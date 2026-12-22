@@ -9,7 +9,7 @@ final class BookReadsTests: XCTestCase {
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone,
                           support: store.documentsURL.appendingPathComponent("Support"),
-                          kinds: [.book], finalMode: false, availableBytes: { _ in .max })
+                          kinds: [.book], exceptionDefaults: conversionDefaults(), availableBytes: { _ in .max })
     }
 
     private func convert(_ store: ModuleDatabase, fetching server: LibraryServer? = nil) async throws {
@@ -234,7 +234,7 @@ final class BookReadsTests: XCTestCase {
         }
     }
 
-    func testEditableBookBlocksTheWholeKindByName() async throws {
+    func testEditableBookIsSetAsideWhileOtherBooksConvert() async throws {
         for fetch in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(in: self)
             try store.write { db in
@@ -244,46 +244,25 @@ final class BookReadsTests: XCTestCase {
                     INSERT INTO book_modules(id, title, language, schema_version) VALUES ('atlas', 'Atlas', 'en', '1.0');
                     """)
             }
-            var job = conversion(store)
-            var lines: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { lines.append($0) }
+            if fetch {
+                // Even when both local flags are wrong the editable archive must stay out.
+                try store.write { try $0.execute(sql: "UPDATE book_modules SET is_editable = 0") }
+            }
+            let job = conversion(store)
             let bundle = await server.file(LampSyncSettingsStore.path)
             let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
             let evidence = LibraryConversion.Server(source: UserModulesFixture.source,
                                                     storage: LibraryServerStorage(server: server), manifest: manifest)
             await job.run(fetch ? evidence : nil)
-            // A run that rests the kind says for how long; the rest follows
-            // the attempt's own cost, so only the blocker itself is fixed here.
-            func withoutRest(_ lines: [LibraryConversionPreflight.LogLine]) -> [LibraryConversionPreflight.LogLine] {
-                lines.map {
-                    LibraryConversionPreflight.LogLine(
-                        publicText: $0.publicText.replacingOccurrences(
-                            of: #" retryAfter=\d+$"#, with: "", options: .regularExpression),
-                        moduleID: $0.moduleID, path: $0.path)
-                }
-            }
-            let blocker = LibraryConversionPreflight.LogLine(publicText: "Library conversion book blocked: editableBook",
-                                                             moduleID: "guide")
-            XCTAssertEqual(withoutRest(lines), [blocker])
+            XCTAssertTrue(store.isClaimed(.book))
+            XCTAssertEqual(try store.books.bookIDs(), ["atlas"])
+            XCTAssertEqual(try store.phone.installedModules().map(\.module.id), ["atlas"])
             let gets = await server.fetches
-            XCTAssertTrue(gets.isEmpty)
-            XCTAssertFalse(store.isClaimed(.book))
-            XCTAssertEqual(try store.books.bookIDs(), ["atlas", "guide"])
-            XCTAssertTrue(try store.phone.installedModules().isEmpty)
-            if fetch {
-                // Even if both local flags are wrong, don't stage the editable server file.
-                try store.write { try $0.execute(sql: "UPDATE book_modules SET is_editable = 0") }
-                lines.removeAll()
-                await job.run(evidence)
-                XCTAssertEqual(withoutRest(lines), [blocker])
-                XCTAssertFalse(store.isClaimed(.book))
-                try await store.phone.load()
-                XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "guide" })
-            }
+            XCTAssertEqual(gets, fetch ? ["Books/guide.lamp"] : [])
         }
     }
 
-    func testNullBlocksKindAndNamesColumn() async throws {
+    func testNullSetsAsideModuleAndNamesColumn() async throws {
         for (table, column) in [("book_modules", "schema_version"), ("book_sections", "content_json")] {
             let store = try UserModulesFixture.settled(in: self, editableBook: false)
             try store.write { db in
@@ -292,13 +271,9 @@ final class BookReadsTests: XCTestCase {
                     ALTER TABLE \(table) ADD COLUMN \(column) TEXT;
                     """)
             }
-            var job = conversion(store)
-            var lines: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { lines.append($0) }
-            await job.run(nil)
-            XCTAssertEqual(lines, [.init(publicText: "Library conversion book blocked: notRebuildable \(table).\(column)",
-                                         moduleID: "guide")])
-            XCTAssertFalse(store.isClaimed(.book))
+            await conversion(store).run(nil)
+            XCTAssertTrue(store.isClaimed(.book))
+            XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "guide" })
             do {
                 try await ModuleRebuild.withDatabase(kind: .book, moduleID: "guide", from: store.fileURL) { _ in
                     XCTFail("Rebuilt with NULL \(column)")
@@ -327,26 +302,6 @@ final class BookReadsTests: XCTestCase {
             XCTAssertTrue(reached)
             XCTAssertFalse(store.isClaimed(.book))
         }
-    }
-
-    func testPassReadsNewBookForPicturesBeforeBatchEnds() async throws {
-        let (store, server, _) = try await UserModulesFixture.agreed(in: self, editableBook: false)
-        try await convert(store)
-        try await store.phone.remove(moduleID: "guide", kind: .book)
-        let path = "Books/guide.lamp"
-        let body = await server.file(path)
-        let url = store.documentsURL.appendingPathComponent("new.lamp")
-        try XCTUnwrap(body).data.write(to: url)
-        let image = store.documentsURL.appendingPathComponent("ModuleMediaCache/guide/map.png")
-        let expected = try Data(contentsOf: image)
-        try FileManager.default.removeItem(at: image)
-        let pass = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
-                                    deviceName: "Phone", database: store)
-        _ = try await pass.gather()
-        _ = try await pass.install(path, from: url)
-        await pass.finishInstalling()
-        await pass.cleanUp()
-        XCTAssertEqual(try Data(contentsOf: image), expected)
     }
 
     func testListingFailureKeepsOtherKindsButStopsIDChecks() async throws {

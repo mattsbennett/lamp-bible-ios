@@ -513,7 +513,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(reports.first?.total.differences, [.picture: 1])
     }
 
-    func testMissingPictureLinkedOnlyInWritingBodyBlocksConversion() async throws {
+    func testMissingPictureLinkedOnlyInWritingBodySetsWritingAside() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let id = WritingCollection.id
         try store.saveModule(Module(id: id, type: .devotional, name: "My Writing",
@@ -526,21 +526,14 @@ final class PersonalConversionDryRunTests: XCTestCase {
         let reports = await (try diagnostic(store, kind: .devotional)).run { _ in }
         let differences = try XCTUnwrap(reports.first).total.differences
         XCTAssertTrue((differences[.picture] ?? 0) > 0 || (differences[.refused] ?? 0) > 0)
-        var job = LibraryConversion(database: store, phone: store.phone,
+        let job = LibraryConversion(database: store, phone: store.phone,
                                     support: store.documentsURL.appendingPathComponent("Support"),
-                                    kinds: [.devotional], finalMode: false, availableBytes: { _ in .max })
-        let start = ContinuousClock.now
-        job.clock = { start }
-        await job.run(nil)
-        XCTAssertFalse(store.isClaimed(.devotional))
-
-        let path = try LampSyncFolderLayout.devotionalMediaPath(
-            moduleID: id, devotionalID: writing.id, filename: "map.png"
-        )
-        _ = try UserModulesFixture.picture(in: store, path: path)
-        job.clock = { start + .seconds(1) }
+                                    kinds: [.devotional], exceptionDefaults: conversionDefaults(), availableBytes: { _ in .max })
         await job.run(nil)
         XCTAssertTrue(store.isClaimed(.devotional))
+        let writings = try await store.phone.library.devotional(moduleID: id, id: writing.id)
+        XCTAssertNil(writings)
+        XCTAssertNotNil(try store.getDevotionalEntry(id: writing.id))
     }
 
     func testMissingWritingPictureDoesNotHideTheOtherModules() async throws {

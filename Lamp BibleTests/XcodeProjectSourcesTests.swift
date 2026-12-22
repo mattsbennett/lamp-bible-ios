@@ -349,9 +349,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("saveNoteChoice")
                 try allow("exportNoteModuleToSQLite")
                 try allow("noteMediaItems")
-            case "Lamp Bible/Data/Sync/LibrarySyncPass.swift":
-                // Timestamp of a module from the pass's unclaimed inventory.
-                try allow("savedAt")
             // Conversion compares the old rows and archives before the flip.
             case "Lamp Bible/Data/LibraryConversion.swift":
                 try allow("empty")
@@ -404,10 +401,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 XCTAssertTrue(compact.contains("guard!needsLibraryWriting(request)else{throwPhoneLibrary.ReadError.writingNotLoaded}"))
                 XCTAssertTrue(compact.contains("ifneedsLibraryWriting(request){files[.devotional]=tryawaitsearchFiles(.devotional,"))
                 XCTAssertTrue(compact.contains("ifletfiles=personal[kind]{returnfiles}"))
-            case "LibrarySyncPass":
-                XCTAssertTrue(compact.contains("database.registry.oldModules(excluding:claims,editableOnly:true)"))
-                XCTAssertTrue(compact.contains("else{deleted=tryLampWritingReviewStore.deletedWritingTimes(in:database.personalDeletionLedger())heldWritings=trydatabase.getAllWritingIDs()"))
-                XCTAssertTrue(compact.contains("excluded.formUnion(collectionClaims)"))
             case "WritingStore":
                 XCTAssertTrue(compact.contains("else{entry=trydatabase.getDevotionalEntry(id:id)"))
                 XCTAssertTrue(compact.contains("WRITINGLISTstore="))
@@ -417,7 +410,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             }
         }
         XCTAssertEqual(readers, [
-            "LibrarySyncPass": ["gather": 1, "savedAt": 1],
             "LibraryRecordsMove": ["inventory": 1],
             "ModuleSearch": ["getAllDevotionalTags": 1, "devotionalResults": 1],
             "WritingStore": ["writing": 1, "held": 1, "titles": 1, "modificationDates": 1, "list": 2, "all": 1, "usedCategories": 1],
@@ -435,23 +427,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "PersonalConversionPreflight": ["writings": 1, "conflicts": 1],
             "PersonalConversionDryRun": ["writingFileForImport": 1],
         ])
-    }
-
-    func testWritingWorkspacePathsStayOnPhoneSide() throws {
-        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/Sync/LibrarySyncPass.swift")
-        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-        let routing = try XCTUnwrap(capture(#"func claimedCollection\(.*?\n    \}"#, in: code, acrossLines: true).first?[0])
-        XCTAssertEqual(try capture(#"\bcase\s+([^\n:]+)"#, in: routing).map { $0[1] },
-                       [".module(.notes), .noteMedia", ".module(.devotionals), .devotionalMedia"])
-        XCTAssertTrue(routing.contains("default: nil"))
-        let compact = code.filter { !$0.isWhitespace }
-        XCTAssertTrue(compact.contains("kind!=.writingReview&&kind!=.writingDocument"))
-        XCTAssertTrue(compact.contains("heldBack(from:sidePaths(publishing))"))
-        XCTAssertTrue(compact.contains("letmembers=sidePaths(Set(manifest.members.map(\\.path)))"))
-        XCTAssertTrue(compact.contains("iflettype=claimedCollection(kind),case.module=kind"))
-        XCTAssertEqual(try capture(#"\b(?:personalSide|side)\??\.(install|keptOverInstall|reconcile|deleteLocally)\("#,
-                                   in: code).map { $0[1] },
-                       ["keptOverInstall", "install", "deleteLocally", "install", "reconcile", "deleteLocally"])
     }
 
     func testLibraryOperationsSpecifyKinds() throws {
@@ -578,9 +553,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightSets": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getAllHighlights": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightThemes": 1,
-            "Lamp Bible/Data/Sync/LibrarySyncPass.swift:gather.getHighlightSets": 2,
-            "Lamp Bible/Data/Sync/LibrarySyncPass.swift:installModule.getHighlightSets": 2,
-            "Lamp Bible/Data/Sync/LibrarySyncPass.swift:settleEmptiedHighlightModules.removeHighlightModulesWithoutSets": 1
         ])
     }
 
@@ -598,13 +570,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
                       "The K26 agreement map must cover Writing/")
     }
 
-    func testFinalConversionStaysOn() throws {
-        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
-        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-        let enabled = try capture(#"\bstatic\s+let\s+finalEnabled\s*=\s*([^\n]*)"#, in: code)
-        XCTAssertEqual(enabled.map { $0[1].trimmingCharacters(in: .whitespaces) }, ["true"])
-        let mode = try capture(#"\bvar\s+finalMode\s*=\s*([^\n]*)"#, in: code)
-        XCTAssertEqual(mode.map { $0[1].trimmingCharacters(in: .whitespaces) }, ["finalEnabled"])
+    func testOnlyCoreRunsTheLibraryPass() throws {
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.contains("LampSyncBundlePass") || text.contains("PhonePassLibrary") else { continue }
+            let code = try strippingTrivia(text)
+            XCTAssertTrue(try capture(#"\bLampSyncBundlePass\s*(?:\.\s*init\s*)?\("#, in: code).isEmpty, file.path)
+            XCTAssertFalse(code.contains("PhonePassLibrary"), file.path)
+        }
     }
 
     func testProductionKindsSourceIncludesHighlightsNotesAndWriting() throws {
@@ -651,7 +624,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let pass = try code("Data/Sync/LibraryPassController.swift")
         let run = try XCTUnwrap(capture(#"staticfuncrunIfMigrated\(storage:(.*?)privatestaticvargateWaiters"#,
                                         in: pass).first?[1])
-        XCTAssertTrue(run.contains("}begin()varpass="))
+        XCTAssertTrue(run.contains("}begin()letpass="))
         XCTAssertTrue(run.contains("letarchiveRevision=storageisWebDAVModuleStorage&&!isInUse(at:storage)?knownArchiveRevision():nil"))
         XCTAssertTrue(run.contains("pass.runIfMigrated(conversion:.live,knownArchiveRevision:archiveRevision)"))
         let schedule = try XCTUnwrap(capture(#"staticfuncschedule\(onstorage:(.*?)staticfuncschedule\(after"#,
@@ -692,7 +665,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let app = try compact("LampBibleApp.swift")
         XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitSelf.realmMigration.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
         let conversion = try compact("Data/LibraryConversion.swift")
-        XCTAssertTrue(conversion.contains("guardfinalMode,!database.isSyncClaimed,database.claimedKinds.isSuperset"))
+        XCTAssertTrue(conversion.contains("guard!database.isSyncClaimed,database.claimedKinds.isSuperset"))
         XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))
         let database = try compact("Data/ModuleDatabase.swift")
         XCTAssertTrue(database.contains("if!readOnly,LibraryRecordsMove.enabled||!isAppDatabase{tryrepairSyncClaims(&kinds)}"))
@@ -704,24 +677,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
         var clearers: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let text = try String(contentsOf: file, encoding: .utf8)
-            guard file.lastPathComponent == "LibrarySyncPass.swift"
-                || ["erasePersonalData", "clearPendingErasure", "LampSyncLibraryPass", "LampSyncBundleLedgers"]
+            guard ["erasePersonalData", "clearPendingErasure", "LampSyncLibraryPass", "LampSyncLibrarySide", "LampSyncBundleLedgers"]
                 .contains(where: text.contains)
             else { continue }
             let code = try strippingTrivia(text)
             let passes = try capture(#"\bLampSyncLibraryPass\s*(?:\.\s*init\s*)?\("#, in: code)
             XCTAssertEqual(passes.count, file.lastPathComponent == "LibraryPassController.swift" ? 1 : 0, file.path)
             XCTAssertTrue(try capture(#"\bLampSyncBundleLedgers\s*\.\s*apply\s*\("#, in: code).isEmpty, file.path)
-            if file.lastPathComponent == "LibrarySyncPass.swift" {
-                let sides = try capture(#"\bLampSyncLibrarySide\s*(?:\.\s*init\s*)?\("#, in: code)
-                let snapshots = try capture(#"\bpendingErasure\s*:\s*pendingErasure\b"#, in: code)
-                XCTAssertEqual(sides.count, 1)
-                XCTAssertEqual(snapshots.count, sides.count)
-                XCTAssertFalse(code.contains("highlightSetIDsByModule"))
-                XCTAssertTrue(try capture(#"\blibrary\s*\.\s*applyPersonalDeletionLedger\s*\(\s*\)"#, in: code).isEmpty)
-                XCTAssertTrue(try capture(#"\blibrary\s*\.\s*mergePersonalDeletionLedger\s*\("#, in: code).isEmpty)
-                XCTAssertEqual(try capture(#"\bside\s*\.\s*applyPersonalDeletionLedger\s*\("#, in: code).count, 1)
-            }
+            XCTAssertTrue(try capture(#"\bLampSyncLibrarySide\s*(?:\.\s*init\s*)?\("#, in: code).isEmpty, file.path)
             var owner = ""
             for call in try capture(#"\bfunc\s+(\w+)\s*\(|\b(erasePersonalData|clearPendingErasure)\s*\("#, in: code) {
                 if call[0].hasPrefix("func") { owner = "\(file.lastPathComponent):\(call[1])" }
@@ -731,7 +694,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
         XCTAssertEqual(erasers.sorted(), ["LibraryConversion.swift:discard", "ModuleDatabase.swift:debugReset",
                                           "ModuleDatabase.swift:wipeAllSyncableData"])
-        XCTAssertEqual(clearers.sorted(), (erasers + ["LibrarySyncPass.swift:saveRecords"]).sorted())
+        XCTAssertEqual(clearers.sorted(), erasers.sorted())
     }
 
     func testVersePreviewViewsDocumentUnreadablePassages() throws {
@@ -923,8 +886,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "TranslationReads.swift": ["TranslationRows.getAllTranslations", "TranslationRows.getTranslationsByLanguage",
                                        "TranslationRows.getTranslationBook", "TranslationRows.getTranslationBooks"],
             "ModuleDatabase.swift": ["TranslationRows.getAllTranslations"],
-            // The pass's unclaimed inventory and the claim-aware readers.
-            "LibrarySyncPass.swift": ["database.getAllTranslations", "database.getTranslation"],
+            // Preflight's unclaimed inventory and the claim-aware readers.
+            "LibraryConversionPreflight.swift": ["database.getAllTranslations"],
+            "LibrarySyncPass.swift": ["database.getTranslation"],
             "ModuleSharing.swift": ["reads.getTranslation", "reads.getAllTranslations"],
             "ModuleSyncManager.swift": ["reads.getAllTranslations", "BundledModuleDatabase.shared.getAllTranslations",
                                         "database.getTranslation"]
@@ -976,8 +940,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
                     code = code.replacingOccurrences(of: "TranslationRows.\(name)(", with: "")
                 }
             }
-            // The sync pass gathers the old inventory before a claim.
-            if file.lastPathComponent == "LibrarySyncPass.swift" {
+            // Preflight reads the old inventory before a claim.
+            if file.lastPathComponent == "LibraryConversionPreflight.swift" {
                 code = code.replacingOccurrences(of: ".getAllTranslations(bundledOnly:", with: "")
             }
             XCTAssertEqual(try translationBypasses(in: code), [], file.lastPathComponent)
@@ -1514,8 +1478,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// in ModuleDatabase itself is just as much a bypass as one in a view.
     func testQuizTablesAreReadOnlyThroughQuizReadsRebuildAndInventory() throws {
         let exceptions: [String: [String]] = [
-            "LibrarySyncPass.swift": ["SELECT id FROM quiz_modules ORDER BY name"],
             "LibraryConversionPreflight.swift": [
+                "SELECT id FROM quiz_modules ORDER BY name",
                 "UNION ALL SELECT id, 'quiz', 0, NULL FROM quiz_modules",
                 #"size("quiz_questions", "quiz_module_id", ["question_json", "answer_json"])"#
             ],

@@ -114,14 +114,9 @@ class SyncCoordinator: ObservableObject {
     /// across launches with the reports, so a stale report never reads as
     /// confirmed.
     @Published private var failedChecks: [String: String] = [:]
-    @Published private var pendingMoves: Set<String> = []
 
     var uncheckedLibraries: [String: String] {
-        var flags = failedChecks
-        for source in pendingMoves {
-            flags[source] = "Sync records haven’t moved. Lamp will try again at the next launch."
-        }
-        return flags
+        failedChecks
     }
     /// Libraries a pass now running has checked the files of.
     private var checkedThisPass: Set<String> = []
@@ -175,11 +170,7 @@ class SyncCoordinator: ObservableObject {
         missingModules = Self.storedMissingModules(defaults)
         missingModuleIDs = defaults.dictionary(forKey: Self.missingModuleIDsKey) as? [String: [String: String]] ?? [:]
         failedChecks = defaults.dictionary(forKey: Self.uncheckedLibrariesKey) as? [String: String] ?? [:]
-        if database.isSyncClaimed {
-            defaults.removeObject(forKey: Self.pendingMovesKey)
-        } else {
-            pendingMoves = Set(defaults.stringArray(forKey: Self.pendingMovesKey) ?? [])
-        }
+        defaults.removeObject(forKey: "LibrarySync.pendingMoves.v1")
         self.database = database
         self.userDatabase = userDatabase
         settings = .default
@@ -717,19 +708,8 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
-    private static let pendingMovesKey = "LibrarySync.pendingMoves.v1"
-
-    // One claim moves every source. A successful old pass proves nothing
-    // about that claim, even if it checks all the same files.
-    func recordsMoveDeferred(source: String) {
-        pendingMoves.insert(source)
-        checkDefaults.set(Array(pendingMoves), forKey: Self.pendingMovesKey)
-    }
-
     func recordsMoveCommitted(handedOver source: String? = nil) async {
         if let source { checkDefaults.set(true, forKey: LibraryRecordsMove.handOverKey(source)) }
-        pendingMoves.removeAll()
-        checkDefaults.removeObject(forKey: Self.pendingMovesKey)
         await ClaimedPassTally.atClaim(database, defaults: checkDefaults)
     }
 
@@ -796,7 +776,7 @@ class SyncCoordinator: ObservableObject {
         checkedThisPass.remove(source)
         libraryCheckFailed(source: source, reason: reason)
         guard !database.isSyncClaimed,
-              conversion?.finalMode ?? (database.isAppDatabase && LibraryConversion.finalEnabled) else { return }
+              conversion != nil || database.isAppDatabase else { return }
         let job = conversion ?? .live
         let modules = manager ?? ModuleSyncManager.shared
         do {

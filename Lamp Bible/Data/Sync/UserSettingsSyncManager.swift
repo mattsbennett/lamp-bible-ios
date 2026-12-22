@@ -206,9 +206,7 @@ class UserSettingsSyncManager {
                 print("[UserSettingsSync] Debounce fired but no storage available")
                 return
             }
-            // A library still in the earlier shape syncs nothing until it moves.
-            if let endpoint = libraryEndpoint(for: storage),
-               LibrarySyncPass.shouldSchedule(at: endpoint, database: .shared) {
+            if let endpoint = libraryEndpoint(for: storage) {
                 LibrarySyncPass.schedule(on: endpoint, after: 0)
             }
         }
@@ -798,32 +796,9 @@ extension UserSettingsSyncManager {
     /// is set aside: each version, then the current copy, is merged without
     /// one (readings as a union, settings field by field by time), and the
     /// result is published, which resolves them.
-    func bundleParticipants(
-        for bundle: LampSyncSettingsBundle?,
-        versions: [LampSyncSettingsBundle] = [],
-        storage: ModuleStorage
-    ) throws -> [any SettingsBundleParticipant] {
-        let source = bundleSource(for: storage)
-        let settings = try prepareSettings(for: bundle, versions: versions, source: source,
-                                           base: readingsBase(for: source), database: .shared)
-        var participants: [any SettingsBundleParticipant] = [
-            settings, SharedPreferenceArchiveSync.BundleParticipant(source: source)
-        ]
-        if let progress = try UserDatabase.shared.planProgress() {
-            participants.append(PlanProgressParticipant(contribution: progress))
-        }
-        let reading = BookReadingState.store()
-        let readingChanged = ([bundle] + versions)
-            .compactMap { $0.flatMap(LampSyncBundleLedgers.bookReading(in:)) }
-            .reduce(false) { reading.merge($1) || $0 }
-        if readingChanged { BookReadingParticipant.announce() }
-        participants.append(BookReadingParticipant(contribution: reading.ledger()))
-        return participants
-    }
-
     fileprivate nonisolated func prepareSettings(
         for bundle: LampSyncSettingsBundle?, versions: [LampSyncSettingsBundle],
-        source: String, base: SettingsSyncBase?, database: UserDatabase
+        base: SettingsSyncBase?, database: UserDatabase
     ) throws -> BundleSettingsParticipant {
         let remote = bundle?.userSettings
         var merged: MergeResult?
@@ -852,122 +827,23 @@ extension UserSettingsSyncManager {
         let publishes = shouldPublish(portable.settings, readingIDs: portable.readingIDs, after: merged)
             || !versions.isEmpty || planChanged
         return BundleSettingsParticipant(
-            source: source,
             mergedAgainst: remote,
             publish: publishes ? portable.data : nil,
             settings: portable.settings,
             readingIDs: publishes ? portable.readingIDs : (merged?.readingIDs ?? portable.readingIDs)
         )
     }
-
-    fileprivate func rememberBundleSettings(
-        source: String, revision: String, settings: UserSettings, readingIDs: [String]
-    ) throws {
-        try rememberReadingsBase(
-            for: source, token: LampSyncConditionalWrite.token(for: revision),
-            settings: settings, readingIDs: readingIDs
-        )
-        UserDatabase.shared.clearUnsyncedChanges(through: settings.updatedAt)
-    }
 }
 
-fileprivate struct BundleSettingsParticipant: SettingsBundleParticipant {
-    let source: String
+fileprivate struct BundleSettingsParticipant {
     let mergedAgainst: Data?
     let publish: Data?
     let settings: UserSettings
     let readingIDs: [String]
 
-    nonisolated func change(_ bundle: inout LampSyncSettingsBundle, now: Int64) throws {
+    nonisolated func change(_ bundle: inout LampSyncSettingsBundle) throws {
         guard bundle.userSettings == mergedAgainst else { throw LibrarySyncPass.BundleMoved() }
         if let publish { bundle.userSettings = publish }
-    }
-
-    func committed(_ written: LampSyncSettingsStore.Snapshot) throws {
-        try UserSettingsSyncManager.shared.rememberBundleSettings(
-            source: source, revision: written.revision, settings: settings, readingIDs: readingIDs
-        )
-    }
-}
-
-/// Plan progress: this device's whole ledger joined into the bundle's on
-/// every pass, which is what puts the part back when an app from before it
-/// wrote the bundle without it.
-@MainActor
-private struct PlanProgressParticipant: SettingsBundleParticipant {
-    let contribution: LampSyncPlanProgress
-
-    func change(_ bundle: inout LampSyncSettingsBundle, now: Int64) throws {
-        try LampSyncBundleLedgers.Contribution(
-            personal: LampPersonalDeletionLedger(), planProgress: contribution
-        ).apply(to: &bundle)
-    }
-
-    /// Marks another device wrote while this pass was retrying its write
-    /// were never applied here. Applied now, the next pass sends them on to
-    /// phones without plan progress.
-    func committed(_ written: LampSyncSettingsStore.Snapshot) throws {
-        guard let progress = LampSyncBundleLedgers.planProgress(in: written.bundle) else { return }
-        try UserDatabase.shared.applyPlanProgress(joining: [progress])
-    }
-}
-
-/// Where each book was left and what is bookmarked in it: this device's whole
-/// record joined into the bundle's on every pass, as plan progress is.
-@MainActor
-private struct BookReadingParticipant: SettingsBundleParticipant {
-    let contribution: LampSyncBookReading
-
-    func change(_ bundle: inout LampSyncSettingsBundle, now: Int64) throws {
-        try LampSyncBundleLedgers.Contribution(
-            personal: LampPersonalDeletionLedger(), bookReading: contribution
-        ).apply(to: &bundle)
-    }
-
-    /// What another device wrote while this pass retried its write.
-    func committed(_ written: LampSyncSettingsStore.Snapshot) throws {
-        guard let reading = LampSyncBundleLedgers.bookReading(in: written.bundle),
-              BookReadingState.store().merge(reading) else { return }
-        Self.announce()
-    }
-
-    static func announce() {
-        NotificationCenter.default.post(name: .bookReadingDidChange, object: nil)
-    }
-}
-
-extension SharedPreferenceArchiveSync {
-    /// The preference ledger, which the merge settles without touching this
-    /// device, so it runs in `change`; what the written bundle settled is
-    /// applied after.
-    @MainActor
-    final class BundleParticipant: SettingsBundleParticipant {
-        let source: String
-        let defaults: UserDefaults
-        private var settled: LampSharedPreferenceLedger.Merge?
-
-        init(source: String, defaults: UserDefaults = .standard) {
-            self.source = source
-            self.defaults = defaults
-        }
-
-        func change(_ bundle: inout LampSyncSettingsBundle, now: Int64) throws {
-            let previous = LampSyncPreferenceState.cached(for: source, in: defaults, key: baseKey)
-            let local = projectedValues(from: UserDatabase.shared.getSettings(), base: previous)
-            let merged = try LampSharedPreferenceLedger.merge(
-                local: local, base: previous, remote: bundle.preferences
-            )
-            if merged.publishable != bundle.preferences && !merged.publishable.fields.isEmpty {
-                bundle.preferences = merged.publishable
-            }
-            settled = merged
-        }
-
-        func committed(_ written: LampSyncSettingsStore.Snapshot) throws {
-            guard let settled else { return }
-            try apply(settled.applicable)
-            try LampSyncPreferenceState.remember(settled.baseline, for: source, in: defaults, key: baseKey)
-        }
     }
 }
 
@@ -1017,7 +893,7 @@ final class PhoneSettingsPart: LampSyncLibraryPass.SettingsPart {
         #endif
         let versions = snapshot.versions.map(\.bundle)
         let settings = try manager.prepareSettings(for: snapshot.bundle, versions: versions,
-                                                   source: source, base: base, database: database)
+                                                   base: base, database: database)
         let joined = versions.reduce(snapshot.bundle.preferences) { $0.joined(with: $1.preferences) }
         var comparison = previous
         if let pending = defaults.dictionary(forKey: pendingKey) as? [String: String] {
@@ -1034,7 +910,7 @@ final class PhoneSettingsPart: LampSyncLibraryPass.SettingsPart {
 
     func contribute(_ bundle: inout LampSyncSettingsBundle) throws {
         guard let prepared else { throw LampSyncBundlePass.PrepareAgain() }
-        try prepared.settings.change(&bundle, now: ModuleDatabase.nowMilliseconds())
+        try prepared.settings.change(&bundle)
         bundle.preferences = prepared.preferences.publishable
         if let progress = prepared.progress {
             try LampSyncBundleLedgers.Contribution(personal: .init(), planProgress: progress).apply(to: &bundle)
@@ -1051,7 +927,7 @@ final class PhoneSettingsPart: LampSyncLibraryPass.SettingsPart {
         defaults.set(try JSONEncoder().encode(base), forKey: UserSettingsSyncManager.readingsBaseKey)
         database.clearUnsyncedChanges(through: settings.settings.updatedAt, defaults: defaults)
         if let book = LampSyncBundleLedgers.bookReading(in: written.bundle), reading.merge(book) {
-            BookReadingParticipant.announce()
+            NotificationCenter.default.post(name: .bookReadingDidChange, object: nil)
         }
         // The protocol has no async commit. The controller joins this
         // work even when saving the file records subsequently fails.

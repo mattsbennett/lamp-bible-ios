@@ -448,7 +448,7 @@ final class HighlightStoreTests: XCTestCase {
     private func flip(_ database: ModuleDatabase) async {
         await LibraryConversion(database: database, phone: database.phone,
                                 support: database.documentsURL.appendingPathComponent("Support"),
-                                kinds: [.highlights], finalMode: false).run(nil)
+                                kinds: [.highlights], exceptionDefaults: conversionDefaults()).run(nil)
         XCTAssertTrue(database.isClaimed(.highlights))
     }
 

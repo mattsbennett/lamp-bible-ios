@@ -69,7 +69,7 @@ enum UserModulesFixture {
 
     /// A convertible collection, editable module and read-only file for
     /// each of notes and writing. Keep the two pictures and deletion history.
-    /// The first pass brings the read-only files down from the server.
+    /// The server supplies the read-only files.
     static func personal(in test: XCTestCase, myNotesOnly: Bool = false) throws -> (ModuleDatabase, [(String, Data)]) {
         let store = try empty(in: test)
         try notes(in: store, extraNotes: myNotesOnly ? nil : "group")

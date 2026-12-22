@@ -8,7 +8,7 @@ import XCTest
 final class CommentaryReadsTests: XCTestCase {
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
-                          kinds: [.commentary], finalMode: false, availableBytes: { _ in .max })
+                          kinds: [.commentary], exceptionDefaults: conversionDefaults(), availableBytes: { _ in .max })
     }
 
     private func convert(_ store: ModuleDatabase, fetching server: LibraryServer? = nil) async throws {
@@ -495,17 +495,12 @@ final class CommentaryReadsTests: XCTestCase {
         XCTAssertEqual(book.seriesFull, "Origins")
     }
 
-    func testNullFootnoteTextBlocksKindAndNamesModule() async throws {
+    func testNullFootnoteTextSetsAsideOnlyTheAffectedModule() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { try $0.execute(sql: "UPDATE commentary_units SET footnotes_text = NULL WHERE module_id = 'origins'") }
-        var job = conversion(store)
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-        await job.run(nil)
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion commentary blocked: notRebuildable commentary_units.footnotes_text",
-                                     moduleID: "origins")])
-        XCTAssertFalse(store.isClaimed(.commentary))
-        XCTAssertTrue(try store.phone.installedModules().isEmpty)
+        await conversion(store).run(nil)
+        XCTAssertTrue(store.isClaimed(.commentary))
+        XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "origins" })
         do {
             try await ModuleRebuild.withDatabase(kind: .commentary, moduleID: "origins", from: store.fileURL) { _ in
                 XCTFail("Allowed a NULL into a compiled NOT NULL column")
@@ -691,23 +686,4 @@ final class CommentaryReadsTests: XCTestCase {
         }
     }
 
-    func testPassReadsNewSeriesForPicturesBeforeBatchEnds() async throws {
-        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
-        try await convert(store)
-        try await store.phone.remove(moduleID: "origins", kind: .commentary)
-        let path = "Commentaries/origins.lamp"
-        let body = await server.file(path)
-        let url = store.documentsURL.appendingPathComponent("origins.lamp")
-        try XCTUnwrap(body).data.write(to: url)
-        let image = store.documentsURL.appendingPathComponent("CommentaryMediaCache/origins/map.png")
-        let expected = try Data(contentsOf: image)
-        try FileManager.default.removeItem(at: image)
-        let pass = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
-                                    deviceName: "Phone", database: store)
-        _ = try await pass.gather()
-        _ = try await pass.install(path, from: url)
-        await pass.finishInstalling()
-        await pass.cleanUp()
-        XCTAssertEqual(try Data(contentsOf: image), expected)
-    }
 }

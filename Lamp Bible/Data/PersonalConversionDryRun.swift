@@ -246,7 +246,6 @@ struct PersonalConversion {
     let database: ModuleDatabase
     let library: LampLibrary
     var dryRun = false
-    var finalMode = false
     var withheldLedger = Set<Key>()
     var afterStage: (ModuleType, URL) async throws -> Void = { _, _ in }
     var hook: (LibraryConversion.Step) throws -> Void = { _ in }
@@ -326,14 +325,14 @@ struct PersonalConversion {
             guard conflicts == other.conflicts else { throw LibraryConversion.ClaimChange.conflicts }
         }
 
-        init(_ kind: ModuleType, in db: Database, finalMode: Bool = false) throws {
+        init(_ kind: ModuleType, in db: Database) throws {
             try ModuleDatabase.requireUnclaimed(kind, in: db)
             let ids = try Data.fetchAll(db, sql: "SELECT CAST(id AS BLOB) FROM modules WHERE type = ?",
                                         arguments: [kind.rawValue])
             var counts = [LampExactID: Int64]()
             for bytes in ids {
                 let id = String(decoding: bytes, as: UTF8.self)
-                guard finalMode || !id.utf8.contains(0), id.utf8.elementsEqual(bytes) else { throw Failure.missingModule }
+                guard id.utf8.elementsEqual(bytes) else { throw Failure.missingModule }
                 if id.utf8.contains(0) {
                     counts[LampExactID(id)] = try Int64.fetchOne(db, sql: """
                         SELECT changes FROM devotional_collection_changes WHERE module_id = CAST(? AS TEXT)
@@ -445,7 +444,7 @@ struct PersonalConversion {
             }
             let file = backup.appendingPathComponent("\(index).lamp")
             let bytes: Data
-            let rejected = finalMode ? owner.rejected : []
+            let rejected = dryRun ? [] : owner.rejected
             switch kind {
             case .notes: bytes = try exporter.exportNoteModuleToSQLite(module, excluding: rejected)
             case .devotional: bytes = try exporter.exportDevotionalModuleToSQLite(module, excluding: rejected)
@@ -456,13 +455,13 @@ struct PersonalConversion {
             try bytes.write(to: file)
             let before = try unpack(file, to: folder.appendingPathComponent("\(kind.rawValue)-\(index).sqlite"))
             let cloud = try conflicts(module, pending: pending.filter {
-                $0.module == LampExactID(module.id) && (!finalMode || !owner.conflictsAside.contains($0.key))
+                $0.module == LampExactID(module.id) && (dryRun || !owner.conflictsAside.contains($0.key))
             },
                                       backup: snapshot != nil, file: backup.appendingPathComponent("\(index)-cloud.lamp"),
                                       before: before.appendingPathExtension("cloud"))
             try Task.checkCancellation()
             var export = Export(module: module, role: role, changes: changes, file: file, cloud: cloud, before: before)
-            export.mergingVerses = finalMode && role != .readOnly && owner.counts[.differingPairs] != nil
+            export.mergingVerses = !dryRun && role != .readOnly && owner.counts[.differingPairs] != nil
             try inspect(&export, root: root, records: &records)
             // The other copy may be the only one that names a picture.
             // It contributes no held items or change dates.

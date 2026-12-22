@@ -2326,12 +2326,8 @@ class ModuleDatabase {
             }
         }
 
-        // The same count for the other two editable collections, so a pass
-        // exports a collection only when something in it moved. Notes carry
-        // their module; a highlight and a theme name a set, which carries
-        // one. See `LibrarySyncPass.exportedBytes` and
-        // `lamp-bible-core/Documentation/decisions/0002`, which is the Mac's
-        // side of the same thing.
+        // Notes carry their module. A highlight and a theme name a set,
+        // which carries the module whose change count advances.
         migrator.registerMigration("v45_note_and_highlight_collection_changes") { db in
             func bump(_ id: String) -> String {
                 """
@@ -2508,10 +2504,8 @@ class ModuleDatabase {
     /// called `devotionals` that is not this device's own writing, an
     /// installed one or one of another kind, is left alone, since its rows
     /// are not the writings'. Nothing either while a module of any kind is
-    /// called `writing`, since this device keeps one module per ID; sync
-    /// says so and stops (`LibrarySyncError.writingCollectionNotRenamed`),
-    /// and this runs again at each launch and each sync, so removing that
-    /// module lets it through. Never throws for a library it doesn't apply
+    /// called `writing`, since this device keeps one module per ID.
+    /// Never throws for a library it doesn't apply
     /// to, since a failed migration can set the database aside.
     static func nameWritingCollectionAsFormatFourDoes(in db: Database) throws {
         let old = LampSyncFolderLayout.FormatThree.writingCollectionID

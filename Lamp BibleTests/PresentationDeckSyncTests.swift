@@ -427,10 +427,15 @@ final class PresentationDeckSyncTests: XCTestCase {
         let database = try ModuleDatabase(at: root.appendingPathComponent("usermodules.db"))
         let server = LibraryServer()
         await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
+        try claimCollections(database)
+        try await database.phone.load()
+        let suite = TemporaryDefaults()
+        try await attemptRecordsMove(database, source: UserModulesFixture.source, suite: suite)
+        XCTAssertTrue(database.isSyncClaimed)
         for entry in try videoArchive().entries { await server.seed(entry.path, entry.data) }
         let storage = LibraryServerStorage(server: server, listingDate: Date(timeIntervalSince1970: 100))
         let pass = LibrarySyncPass(
-            storage: storage, source: UserModulesFixture.source, database: database, defaults: defaults, finalMode: false
+            storage: storage, source: UserModulesFixture.source, database: database, defaults: defaults
         )
         let observer = NotificationCenter.default.addObserver(
             forName: .presentationDecksDidChange, object: nil, queue: nil

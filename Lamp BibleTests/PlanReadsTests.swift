@@ -9,7 +9,7 @@ final class PlanReadsTests: XCTestCase {
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone,
                           support: store.documentsURL.appendingPathComponent("Support"),
-                          kinds: [.plan], finalMode: false, availableBytes: { _ in .max })
+                          kinds: [.plan], exceptionDefaults: conversionDefaults(), availableBytes: { _ in .max })
     }
 
     private func convert(_ store: ModuleDatabase, fetching server: LibraryServer? = nil) async throws {
@@ -163,7 +163,7 @@ final class PlanReadsTests: XCTestCase {
         XCTAssertFalse(store.isClaimed(.plan))
     }
 
-    func testNullBlocksWholeKindAndNamesColumn() async throws {
+    func testNullSetsAsideOnlyTheAffectedPlanAndNamesColumn() async throws {
         let cases: [(String, String, LibraryConversionPreflight.Blocker)] = [
             ("UPDATE plans SET duration = NULL", "duration", .missingDuration),
             ("UPDATE plan_days SET readings_json = NULL", "readings_json", .missingReadingsJSON)
@@ -176,13 +176,10 @@ final class PlanReadsTests: XCTestCase {
             }
             let reports = try LibraryConversionPreflight.read(store, kind: .plan, source: nil, availableBytes: .max)
             XCTAssertEqual(reports.first?.blockers, [blocker])
-            var job = conversion(store)
-            var lines: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { lines.append($0) }
-            await job.run(nil)
-            XCTAssertEqual(lines, [.init(publicText: "Library conversion plan blocked: \(blocker.rawValue)", moduleID: "start")])
-            XCTAssertFalse(store.isClaimed(.plan))
-            XCTAssertEqual(try store.plans.getAllPlans().count, 2)
+            await conversion(store).run(nil)
+            XCTAssertTrue(store.isClaimed(.plan))
+            XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "start" })
+            XCTAssertEqual(try store.plans.getAllPlans().map(\.id), ["valid"])
             do {
                 try await ModuleRebuild.withDatabase(kind: .plan, moduleID: "start", from: store.fileURL) { _ in
                     XCTFail("Rebuilt without \(column)")

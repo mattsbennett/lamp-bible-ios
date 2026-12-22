@@ -360,7 +360,7 @@ enum MoveProgress: Equatable {
         case .resting(let until, let pause, let name, _, let retry):
             var message = "Lamp couldn’t finish moving your library"
             switch LibraryRecordsMove.Stop(rawValue: pause.reason) {
-            case .disabled, .rootsInUse, .missingClaims, .switchPending, .queued, .changed, .noListing, .unplaceable, .ambiguous:
+            case .disabled, .rootsInUse, .missingClaims, .switchPending, .changed, .noListing, .unplaceable, .ambiguous:
                 break
             case nil:
                 if pause.reason == "lowSpace" {
@@ -392,7 +392,7 @@ extension SyncCoordinator {
         _ job: LibraryConversion, source: String?, run: () async throws -> LibrarySyncPass.Outcome
     ) async rethrows -> LibrarySyncPass.Outcome {
         let store = job.database
-        guard job.finalMode, !store.isSyncClaimed else { return try await run() }
+        guard !store.isSyncClaimed else { return try await run() }
         let previous = moveProgress ?? .due
         let started = job.clock()
         let endpoint = source.map(job.endpoint)
@@ -501,13 +501,6 @@ extension LibrarySyncPass {
         return endpoint.librarySource
     }
 
-    static func shouldSchedule(at endpoint: any LibraryEndpoint, database: ModuleDatabase,
-                               checks coordinator: SyncCoordinator? = nil) -> Bool {
-        guard database.isSyncClaimed else { return true }
-        let checks = coordinator ?? .shared
-        return bundleRevision(for: endpoint.librarySource, defaults: checks.checkDefaults) != nil || checks.shouldTryFirstPass
-    }
-
     static func isInUse(at storage: any LibraryEndpoint) -> Bool {
         bundleRevision(for: storage.librarySource) != nil
     }
@@ -539,12 +532,7 @@ extension LibrarySyncPass {
                 guard isActiveLibraryEndpoint(storage) else { throw CancellationError() }
             }
             begin()
-            var pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
-            pass.makeParticipants = { bundle, versions in
-                try UserSettingsSyncManager.shared.bundleParticipants(
-                    for: bundle, versions: versions.map(\.bundle), storage: storage
-                )
-            }
+            let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
             // Only WebDAV ever held the archive; a folder library has none.
             let archiveRevision = storage is WebDAVModuleStorage && !isInUse(at: storage)
                 ? knownArchiveRevision() : nil
@@ -600,12 +588,10 @@ extension LibrarySyncPass {
         _ conversion: LibraryConversion, knownArchiveRevision: String?, offlineError: inout Error?
     ) async throws -> Outcome {
         var pass = self
-        pass.finalMode = conversion.finalMode
         if database.isSyncClaimed { pass.claimedAttempt = ClaimedPassTally.Attempt() }
-        var settledManifest: LampSyncLibraryManifest?
         let outcome: Outcome
         do {
-            if conversion.finalMode, !database.isSyncClaimed {
+            if !database.isSyncClaimed {
                 if let stopped = try await prepareFinal(conversion, knownArchiveRevision: knownArchiveRevision, offlineError: &offlineError) {
                     if case .moving = stopped { return stopped }
                     Self.remember(nil, for: source, defaults: defaults)
@@ -613,15 +599,10 @@ extension LibrarySyncPass {
                 }
                 pass.claimedAttempt = ClaimedPassTally.Attempt()
             }
-            let canConvert = try await conversion.recoverPersonalClaims(source: source)
-            let claims = database.claimedKinds
-            if canConvert, !Set(conversion.kinds).isSubset(of: claims) {
-                pass.onSettled = { settledManifest = $0 }
-            }
-            outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: claims)
+            outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: database.claimedKinds)
         } catch {
             await pass.claimedAttempt?.finish(pass, error: error)
-            if database.isSyncClaimed || !conversion.finalMode || !MoveProgress.interrupted(error) {
+            if database.isSyncClaimed || !MoveProgress.interrupted(error) {
                 checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
             }
             throw error
@@ -632,13 +613,10 @@ extension LibrarySyncPass {
         case .synced(let revision, _):
             await pass.claimedAttempt?.finish(pass)
             Self.remember(revision, for: source, defaults: defaults)
-            if let manifest = settledManifest {
-                await conversion.synced(source: source, storage: storage, manifest: manifest)
-            }
         case .moving: break
         case .notMigrated, .phoneLibrary: Self.remember(nil, for: source, defaults: defaults)
         }
-        if case .synced = outcome, pass.claimedAttempt != nil { return outcome }
+        if case .synced = outcome { return outcome }
         print("[LibrarySync] \(outcome)")
         return outcome
     }
@@ -782,16 +760,14 @@ extension LibrarySyncPass {
     /// A module waiting to go up, a membership change, or a writing's
     /// document or marks unlike what was last sent.
     nonisolated static func hasStoredWork(
-        librarySource: String, database: ModuleDatabase = .shared, records: LampSyncFileRecords? = nil
+        librarySource: String, database: ModuleDatabase, records: LampSyncFileRecords?
     ) -> Bool {
         if ModuleType.allCases.contains(where: {
             !((try? database.pendingModulePublications(type: $0).isEmpty) ?? true)
         }) { return true }
         if !((try? database.pendingManifestChanges(source: librarySource).isEmpty) ?? true) { return true }
-        // Preflight already has the records. Keep the pass's lookup lazy.
-        lazy var files = records ?? (try? database.libraryRecords(source: librarySource))
-        return hasUnsentReviews(source: librarySource, database: database, records: files)
-            || hasUnsentDocuments(source: librarySource, database: database, records: files)
+        return hasUnsentReviews(source: librarySource, database: database, records: records)
+            || hasUnsentDocuments(source: librarySource, database: database, records: records)
     }
 
     /// A writing's document unlike what this device last sent or took in for
@@ -1047,6 +1023,21 @@ extension LibrarySyncPass {
         defaults.set(true, forKey: key)
     }
 
+    // Keep media digests across passes only on volumes with stable file identities.
+    nonisolated private static let digestCacheLock = NSLock()
+    nonisolated(unsafe) private static var heldDigestCache: (root: String, cache: LampSyncDigestCache?)?
+
+    nonisolated static func digestCache(forLibraryAt root: URL) -> LampSyncDigestCache? {
+        let path = root.standardizedFileURL.path
+        digestCacheLock.lock()
+        defer { digestCacheLock.unlock() }
+        if let held = heldDigestCache, held.root == path { return held.cache }
+        let trusted = LampSyncIdentityTrust.trustsIdentity(ofVolumeAt: root)
+        let cache = trusted ? LampSyncDigestCache() : nil
+        heldDigestCache = (path, cache)
+        return cache
+    }
+
     func runCore() async throws -> Outcome {
         let library = database.phone.library
         let stamp = try await library.personalChangeStamp()
@@ -1072,7 +1063,7 @@ extension LibrarySyncPass {
             readingState: reading, deviceName: Self.deviceName, syncsWorkspaceFiles: false,
             syncsDecks: false, adoptsEditableModules: true, here: Self.here,
             settings: .client(part), confirmByReading: Self.confirmsByReading, patience: patience,
-            digests: PhonePassLibrary.digestCache(forLibraryAt: library.rootURL),
+            digests: Self.digestCache(forLibraryAt: library.rootURL),
             setAside: exceptions.withheld,
             log: { _, message, path in
                 libraryPassLogger.info("\(message, privacy: .private) \(path ?? "", privacy: .private)")

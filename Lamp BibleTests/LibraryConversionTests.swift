@@ -1,6 +1,6 @@
 import Foundation
 import GRDB
-import LampCore
+@testable import LampCore
 import LampModuleKit
 import os
 import XCTest
@@ -22,12 +22,12 @@ final class LibraryConversionTests: XCTestCase {
 
     private func conversion(_ store: ModuleDatabase, kind: ModuleType = .quiz) -> LibraryConversion {
         let support = store.documentsURL.appendingPathComponent("Support")
-        return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [kind], finalMode: false,
+        return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [kind],
                                  exceptionDefaults: exceptionSuite.defaults, availableBytes: { _ in .max })
     }
 
-    private func agreed() async throws -> (ModuleDatabase, LibraryServer, LibraryConversion.Server) {
-        let (store, server, _) = try await UserModulesFixture.agreed(in: self, editableBook: false)
+    private func agreed(only kind: ModuleType? = nil) async throws -> (ModuleDatabase, LibraryServer, LibraryConversion.Server) {
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self, editableBook: false, only: kind)
         let bundle = await server.file(LampSyncSettingsStore.path)
         let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
         return (store, server, .init(source: source, storage: LibraryServerStorage(server: server), manifest: manifest))
@@ -36,12 +36,15 @@ final class LibraryConversionTests: XCTestCase {
     @MainActor private func runPass(
         _ store: ModuleDatabase, _ server: LibraryServer, endpoint: String? = nil
     ) async throws -> LibrarySyncPass.Report {
+        if !store.isSyncClaimed {
+            try claimCollections(store)
+            try await store.phone.load()
+            try await attemptRecordsMove(store, source: source, suite: exceptionSuite)
+            XCTAssertTrue(store.isSyncClaimed)
+        }
         await server.resetLog()
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
         let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: endpoint ?? source,
-                                   database: store, defaults: defaults, finalMode: false)
+                                   database: store, defaults: exceptionSuite.defaults)
         guard case .synced(_, let report) = try await pass.run() else { throw Stop() }
         return report
     }
@@ -108,7 +111,7 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
-    func testXCTestHostDisablesLaunchAndSettledPassConversion() {
+    func testXCTestHostDisablesAutomaticConversion() {
         XCTAssertTrue(LibraryConversion.enabledKinds.isEmpty)
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
@@ -118,13 +121,13 @@ final class LibraryConversionTests: XCTestCase {
                        [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights, .notes, .devotional])
     }
 
-    func testProductionConvertsReadOnlyKindsHighlightsNotesAndWritingAfterSettlement() async throws {
+    func testProductionConvertsReadOnlyKindsHighlightsNotesAndWriting() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
         let (store, server, _) = try await UserModulesFixture.agreed(
             in: self, editableBook: false, notes: .myNotesOnly, editableWriting: true
         )
         let support = store.documentsURL.appendingPathComponent("Support")
-        let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds, finalMode: false,
+        let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds, exceptionDefaults: exceptionSuite.defaults,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         XCTAssertFalse(store.isClaimed(.highlights))
@@ -211,168 +214,15 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: target), good)
     }
 
-    func testLegacyWritingKeepsItsRowsWhenTheOtherDeviceConverts() async throws {
-        let phone = try UserModulesFixture.empty(in: self)
-        let tablet = try UserModulesFixture.empty(in: self)
-        let server = LibraryServer()
-        await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
-        let path = "Writing/writing.lamp"
-        let id = WritingCollection.id
-        try phone.saveModule(Module(id: id, type: .devotional, name: "My Writing",
-                                    filePath: "\(id).lamp", isEditable: true))
-        var evening = DevotionalEntry(id: "evening", moduleId: id, title: "Evening", content: "", lastModified: 123)
-        evening.contentJson = "Read.[^1]\n\n[^1]: First"
-        evening.footnotesJson = #"[{"id":"1","content":"First"}]"#
-        try phone.saveDevotionalEntry(evening)
-        var morning = DevotionalEntry(id: "morning", moduleId: id, tags: [], title: " Morning ",
-                                      content: "Read Genesis.", lastModified: 124)
-        morning.subtitle = " Dawn "
-        morning.author = ""
-        morning.date = " 2024-10-27 "
-        morning.category = " Study "
-        morning.seriesName = "Genesis"
-        morning.seriesOrder = 1
-        morning.relatedIds = ""
-        morning.summaryJson = #"{"text":" Beginning ","annotations":[],"footnote_refs":[]}"#
-        morning.keyScripturesJson = #"[{"sv":1001001,"label":"Genesis"}]"#
-        try phone.saveDevotionalEntry(morning)
-        var picture = DevotionalEntry(id: "map", moduleId: id, title: "Map", content: "", lastModified: 125)
-        picture.contentJson = "![Map](lamp-media://map/map.png)"
-        try phone.saveDevotionalEntry(picture)
-        let mediaPath = try LampSyncFolderLayout.devotionalMediaPath(
-            moduleID: id, devotionalID: picture.id, filename: "map.png"
-        )
-        _ = try UserModulesFixture.picture(in: phone, path: mediaPath)
-        // The picture already belongs to the library. The old uploader only
-        // discovers files listed in media_json, so seed its revision too.
-        let bytes = try Data(contentsOf: phone.documentsURL.appendingPathComponent(mediaPath))
-        let revision = await server.seed(mediaPath, bytes)
-        _ = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
-            bundle.manifest = try bundle.manifest.recordingWrite(mediaPath, revision: revision, replacing: nil, at: 125_000)
-        }
-        // The server still lists earlier pictures after their paragraphs
-        // were removed. Legacy sync holds even those files by path.
-        let earlier = (1...9).map { "WritingMedia/writing/\($0 < 5 ? "map" : "morning")/old-\($0).jpg" }
-        for path in earlier { _ = try UserModulesFixture.picture(in: phone, path: path) }
-        _ = try await runPass(phone, server)
-        _ = try await runPass(tablet, server)
-        func rows() throws -> [Row] {
-            try tablet.read { try Row.fetchAll($0, sql: "SELECT * FROM devotional_entries ORDER BY id") }
-        }
-        let before = try rows()
-        XCTAssertEqual(before.count, 3)
-        let oldPicture = try XCTUnwrap(tablet.getDevotionalEntry(id: picture.id))
-        XCTAssertEqual(oldPicture.contentJson, picture.contentJson)
-        XCTAssertNil(oldPicture.mediaJson)
-        let tabletPicture = tablet.documentsURL.appendingPathComponent(mediaPath)
-        XCTAssertEqual(try Data(contentsOf: tabletPicture), bytes)
-        let oldEvening = try XCTUnwrap(tablet.getDevotionalEntry(id: evening.id))
-        XCTAssertNil(oldEvening.tags)
-        XCTAssertNil(oldEvening.keyScripturesJson)
-        XCTAssertEqual(oldEvening.footnotesJson, evening.footnotesJson)
-        let oldMorning = try XCTUnwrap(tablet.getDevotionalEntry(id: morning.id))
-        XCTAssertNil(oldMorning.seriesId)
-        XCTAssertEqual(oldMorning.relatedIds, "")
-        XCTAssertEqual(oldMorning.summaryJson, morning.summaryJson)
-        XCTAssertEqual(oldMorning.contentJson, morning.contentJson)
-        XCTAssertEqual(LampPortableDevotionalMedia.plainMarkdown(from: oldMorning.contentJson), "Read Genesis.")
-        let legacy = await server.file(path)
-        // A previous conversion died partway through copying an orphan.
-        let interrupted = phone.phone.library.rootURL.appendingPathComponent("Media/Devotionals/map/old-1.jpg")
-        try FileManager.default.createDirectory(at: interrupted.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try bytes.prefix(8).write(to: interrupted)
-        var job = conversion(phone, kind: .devotional)
-        job.logBlocker = { XCTFail($0.publicText) }
-        job.logDeferred = { XCTFail($0.publicText) }
-        try await migrated(job, server)
-        guard phone.isClaimed(.devotional) else { return XCTFail("Writing did not convert") }
-        let folder = try XCTUnwrap(LampPortableDevotionalMedia.folderURL(
-            rootURL: phone.phone.library.rootURL, scope: .devotional, ownerID: picture.id
-        ))
-        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("map.png")), bytes)
-        let installedMap = try await phone.phone.library.heldWriting(id: picture.id)
-        let opened = try XCTUnwrap(WritingStore.entry(XCTUnwrap(installedMap)).toDevotional())
-        XCTAssertEqual(opened.media?.first?.id, "lamp-media://map/map.png")
-        XCTAssertEqual(opened.media?.first?.filename, "map.png")
-        for path in earlier {
-            let parts = LampPath.components(path)
-            let target = folder.deletingLastPathComponent().appendingPathComponent(parts[2]).appendingPathComponent(parts[3])
-            XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: phone.documentsURL.appendingPathComponent(path)))
-        }
-        let sent = try await runPass(phone, server)
-        XCTAssertEqual(sent.fetchedAgain, [])
-        XCTAssertEqual(sent.broughtDown.filter { $0.hasPrefix("WritingMedia/") }, [])
-        let pictureUploads = await server.attempts.filter { $0.hasPrefix("WritingMedia/") }
-        XCTAssertEqual(pictureUploads, [])
-        let serverPicture = await server.file(earlier[0])
-        XCTAssertEqual(serverPicture?.data, bytes)
-        let convertedFetches = await server.fetches.filter { $0.hasPrefix("WritingMedia/") }
-        XCTAssertEqual(convertedFetches, [])
-        XCTAssertEqual(sent.sent, [path])
-        let converted = await server.file(path)
-        XCTAssertNotEqual(legacy?.data, converted?.data)
-        let archive = try XCTUnwrap(converted).data
-        try await LampSyncScratchFile.with { file in
-            try LampZlib.decompress(archive, to: file)
-            let queue = try DatabaseQueue(path: file.path)
-            try await queue.read { db in
-                let first = try XCTUnwrap(DevotionalEntry.fetchOne(db, key: "evening"))
-                XCTAssertNil(first.footnotesJson)
-                XCTAssertEqual(first.tags, "")
-                XCTAssertEqual(first.keyScripturesJson, "[]")
-                let second = try XCTUnwrap(DevotionalEntry.fetchOne(db, key: "morning"))
-                XCTAssertEqual(second.title, "Morning")
-                XCTAssertEqual(second.subtitle, "Dawn")
-                XCTAssertNil(second.author)
-                XCTAssertEqual(second.date, "2024-10-27")
-                XCTAssertEqual(second.category, "Study")
-                XCTAssertEqual(second.seriesId, "Genesis")
-                XCTAssertEqual(second.seriesName, "Genesis")
-                XCTAssertEqual(second.seriesOrder, 1)
-                XCTAssertNil(second.relatedIds)
-                XCTAssertEqual(second.keyScripturesJson, #"[{"label":"Genesis","sv":1001001}]"#)
-                XCTAssertEqual(second.summaryJson, #""Beginning""#)
-                XCTAssertEqual(second.contentJson, "Read Genesis.")
-                let map = try XCTUnwrap(DevotionalEntry.fetchOne(db, key: "map"))
-                XCTAssertEqual(map.contentJson, "![Map](lamp-media://map/map.png)")
-                XCTAssertEqual(try LampPortableDevotionalMedia.filenames(in: map.mediaJson), ["map.png"])
-            }
-            try queue.close()
-        }
-
-        let arrival = try await runPass(tablet, server)
-        XCTAssertFalse(tablet.isClaimed(.devotional))
-        XCTAssertEqual(try Data(contentsOf: tabletPicture), bytes)
-        XCTAssertEqual(arrival.broughtDown, [path])
-        XCTAssertEqual(arrival.sent, [])
-        let attempts = await server.attempts
-        XCTAssertFalse(attempts.contains(path))
-        XCTAssertEqual(attempts.filter { $0.hasPrefix("WritingMedia/") }, [])
-        let mediaFetches = await server.fetches.filter { $0.hasPrefix("WritingMedia/") }
-        XCTAssertEqual(mediaFetches, [])
-        let pending = try tablet.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
-        XCTAssertNil(pending?.conflicts.map(\.id))
-        XCTAssertEqual(try tablet.pendingModulePublications(type: .devotional), [])
-        XCTAssertEqual(try rows(), before)
-        let record = try tablet.syncFileRecord(source: source, path: path)
-        XCTAssertEqual(record?.uploadedDigest, LibrarySyncPass.digest(try XCTUnwrap(legacy).data))
-        try await quiet(tablet, server)
-        XCTAssertEqual(try Data(contentsOf: tabletPicture), bytes)
-        let held = await server.file(path)
-        XCTAssertEqual(held?.revision, converted?.revision)
-    }
-
     @concurrent func testProductionRequiresMatchingReadOnlyNotes() async throws {
         for differs in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(
                 in: self, editableBook: false, notes: .withReadOnlyClass
             )
-            var job = LibraryConversion(database: store, phone: store.phone,
+            let job = LibraryConversion(database: store, phone: store.phone,
                                         support: store.documentsURL.appendingPathComponent("Support"),
-                                        kinds: LibraryConversion.productionKinds(in: [:]), finalMode: false,
+                                        kinds: LibraryConversion.productionKinds(in: [:]), exceptionDefaults: exceptionSuite.defaults,
                                         availableBytes: { _ in .max })
-            var blocked: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { blocked.append($0) }
             if differs {
                 try store.write { try $0.execute(sql: "UPDATE note_entries SET content = 'My edit' WHERE module_id = 'class'") }
             }
@@ -382,15 +232,10 @@ final class LibraryConversionTests: XCTestCase {
             let before = try oldNotes()
             try await migrated(job, server)
             if differs {
-                XCTAssertTrue(blocked.contains(.init(
-                    publicText: "Library conversion notes blocked: readOnlyRowsDiffer", moduleID: "class"
-                )))
-                XCTAssertFalse(store.isClaimed(.notes))
+                XCTAssertTrue(store.isClaimed(.notes))
                 XCTAssertEqual(try oldNotes(), before)
                 let files = try await store.phone.library.installedModuleFiles()
                 XCTAssertFalse(files.contains { $0.module.kind == .notes })
-                let notes = try await store.phone.library.verseNotes()
-                XCTAssertTrue(notes.isEmpty)
             } else {
                 XCTAssertTrue(store.isClaimed(.notes))
                 XCTAssertEqual(try store.registry.getModule(id: "class")?.isEditable, false)
@@ -408,14 +253,12 @@ final class LibraryConversionTests: XCTestCase {
                       .beforeFlip, .beforeCommit, .committed, .notified]
             for stop in stops {
                 let store: ModuleDatabase
-                let remote: LibraryServer?
                 let server: LibraryConversion.Server?
                 if fetch {
-                    (store, remote, server) = try await agreed()
+                    (store, _, server) = try await agreed()
                 } else {
                     store = try UserModulesFixture.settled(in: self)
                     try store.write { try UserModulesFixture.addTranslation("AUX1", in: $0) }
-                    remote = nil
                     server = nil
                 }
                 let context = "\(fetch ? "fetch" : "rebuild") \(stop)"
@@ -453,21 +296,20 @@ final class LibraryConversionTests: XCTestCase {
                 try checkReads(claimed: true)
                 let files = try reopened.phone.installedModules().filter { $0.module.kind == .translation }
                 XCTAssertEqual(files.map { LampExactID($0.module.id) }.sorted(), ids, context)
-                if let remote { try await quiet(reopened, remote) }
             }
         }
     }
 
-    func testTranslationPassQuietBeforeAndAfterClaim() async throws {
+    func testTranslationPassQuietAfterClaim() async throws {
         for fetch in [true, false] {
-            let (store, server, evidence) = try await agreed()
+            let (store, server, evidence) = try await agreed(only: .translation)
             var job = conversion(store, kind: .translation)
             job.hook = { if $0 == .checked { throw Stop() } }
             await job.run(fetch ? evidence : nil)
             // Both copies exist. Only the old store can speak for this translation.
             XCTAssertFalse(store.isClaimed(.translation))
             XCTAssertTrue(try store.phone.library.installedDatabaseExists(moduleID: "HEB1"))
-            try await quiet(store, server)
+            store.conversionGate.clearRests()
             await conversion(store, kind: .translation).run(fetch ? evidence : nil)
             XCTAssertTrue(store.isClaimed(.translation))
             try await quiet(store, server)
@@ -492,28 +334,6 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
-    func testUnreadableTranslationSummaryBlocksFlip() async throws {
-        let store = try UserModulesFixture.settled(in: self)
-        var job = conversion(store, kind: .translation)
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-        job.hook = { step in
-            guard step == .pruned else { return }
-            // Keep the archive and row counts intact, but make the summary undecodable.
-            let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "HEB1"))
-            let queue = try DatabaseQueue(path: url.path)
-            try queue.write { try $0.execute(sql: "UPDATE verses SET ref = ?", arguments: [Int64(Int32.max) + 1]) }
-        }
-        await job.run(nil)
-        try ConversionInventory.checkCounts(in: store, phone: store.phone, kind: .translation, id: "HEB1")
-        XCTAssertNil(store.phone.summary(moduleID: "HEB1", kind: .translation))
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion translation blocked: summaryUnavailable", moduleID: "HEB1")])
-        XCTAssertFalse(store.isClaimed(.translation))
-        let reader = TranslationDatabase(userDb: store)
-        XCTAssertEqual(try reader.getTranslation(id: "HEB1")?.name, "בראשית")
-        XCTAssertEqual(try reader.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "בראשית ברא אלהים")
-    }
-
     func testTranslationPreparationAndFlipLogs() async throws {
         let store = try UserModulesFixture.settled(in: self)
         let budget = Budget()
@@ -535,6 +355,7 @@ final class LibraryConversionTests: XCTestCase {
         await job.run(nil)
         XCTAssertFalse(store.isClaimed(.translation))
         rollback = false
+        store.conversionGate.clearRests()
         await job.run(nil)
         XCTAssertTrue(store.isClaimed(.translation))
         XCTAssertEqual(lines, [
@@ -688,6 +509,7 @@ final class LibraryConversionTests: XCTestCase {
         await job.run(nil)
         XCTAssertTrue(reached)
         XCTAssertFalse(store.isClaimed(.translation))
+        store.conversionGate.clearRests()
         await conversion(store, kind: .translation).run(nil)
         XCTAssertTrue(store.isClaimed(.translation))
         try store.phone.read(moduleID: "HEB1", kind: .translation) { db in
@@ -718,12 +540,8 @@ final class LibraryConversionTests: XCTestCase {
             XCTAssertFalse(fetch.noRecord)
             XCTAssertEqual(fetch.blockers, [.bundledRow])
         }
-        var job = conversion(store, kind: .translation)
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-        await job.run(nil)
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion translation blocked: bundledRow", moduleID: "HEB1")])
-        XCTAssertFalse(store.isClaimed(.translation))
+        await conversion(store, kind: .translation).run(nil)
+        XCTAssertTrue(store.isClaimed(.translation))
         XCTAssertTrue(try store.phone.installedModules().isEmpty)
         do {
             try await ModuleRebuild.withDatabase(kind: .translation, moduleID: "HEB1", from: store.fileURL) { _ in
@@ -762,13 +580,9 @@ final class LibraryConversionTests: XCTestCase {
             XCTAssertEqual(rebuild.blockers, [.notRebuildable])
             XCTAssertEqual(rebuild.missingColumn, "translation_books")
         }
-        var job = conversion(store, kind: .translation)
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-        await job.run(nil)
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion translation blocked: notRebuildable translation_books",
-                                     moduleID: "HEB1")])
-        XCTAssertFalse(store.isClaimed(.translation))
+        await conversion(store, kind: .translation).run(nil)
+        XCTAssertTrue(store.isClaimed(.translation))
+        XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "HEB1" })
         do {
             try await ModuleRebuild.withDatabase(kind: .translation, moduleID: "HEB1", from: store.fileURL) { _ in
                 XCTFail("Rebuilt verses without their book")
@@ -778,7 +592,7 @@ final class LibraryConversionTests: XCTestCase {
 
     func testDictionaryRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
-            let (store, server, evidence) = try await agreed()
+            let (store, server, evidence) = try await agreed(only: .dictionary)
             var job = conversion(store, kind: .dictionary)
             var reached = false
             job.hook = { step in
@@ -831,7 +645,7 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     private func interruptCommentary(fetch: Bool, at stop: Step) async throws {
-        let (store, server, evidence) = try await agreed()
+        let (store, server, evidence) = try await agreed(only: .commentary)
         var job = conversion(store, kind: .commentary)
         var reached = false
         let path = "Commentaries/origins.lamp"
@@ -853,7 +667,6 @@ final class LibraryConversionTests: XCTestCase {
             XCTAssertEqual(try reopened.syncFileRecord(source: source, path: path)?.uploadedDigest, before?.uploadedDigest)
         }
         XCTAssertEqual(try reopened.commentaries.getAllCommentaryBooks().count, 3)
-        try await quiet(reopened, server)
         await conversion(reopened, kind: .commentary).run(fetch ? evidence : nil)
         XCTAssertEqual(reopened.claimedKinds, [.commentary])
         XCTAssertEqual(try reopened.commentaries.media(moduleID: "origins").map(\.filename), ["map.png"])
@@ -861,7 +674,7 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     func testClaimedCommentaryImportsReplacesAndRemovesInLibrary() async throws {
-        let (store, server, evidence) = try await agreed()
+        let (store, server, evidence) = try await agreed(only: .commentary)
         await conversion(store, kind: .commentary).run(evidence)
         XCTAssertTrue(store.isClaimed(.commentary))
         func volume(id: String, title: String) throws -> URL {
@@ -899,7 +712,7 @@ final class LibraryConversionTests: XCTestCase {
 
         let target = ModuleDeletion(type: .commentary, moduleID: "origins", name: "Origins")
         try await target.perform(in: store) {
-            ModuleSyncManager.recordModuleRemoval(type: .commentary, moduleId: "origins", source: self.source, database: store)
+            await manager.removeFromLibrary(type: .commentary, moduleId: "origins", storage: nil)
         }
         let local = try await runPass(store, server)
         XCTAssertTrue(local.deletionsSent.contains("Commentaries/origins.lamp"))
@@ -931,7 +744,7 @@ final class LibraryConversionTests: XCTestCase {
 
     func testBookRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
-            let (store, server, evidence) = try await agreed()
+            let (store, server, evidence) = try await agreed(only: .book)
             var job = conversion(store, kind: .book)
             var reached = false
             job.hook = { step in
@@ -975,7 +788,7 @@ final class LibraryConversionTests: XCTestCase {
 
     func testPlanRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
-            let (store, server, evidence) = try await agreed()
+            let (store, server, evidence) = try await agreed(only: .plan)
             var job = conversion(store, kind: .plan)
             var reached = false
             job.hook = { step in
@@ -997,137 +810,15 @@ final class LibraryConversionTests: XCTestCase {
 
     func testFetchAndRebuild() async throws {
         for fetch in [true, false] {
-            let (store, server, evidence) = try await agreed()
+            let (store, server, evidence) = try await agreed(only: .quiz)
             let job = conversion(store)
             let before = try answers(job)
             await job.run(fetch ? evidence : nil)
             let gets = await server.fetches.sorted()
             XCTAssertEqual(gets, fetch ? [practice, review] : [])
             try await verify(job, server: fetch ? server : nil, expected: before)
-            let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
-                                        deviceName: "Phone", database: store)
-            _ = try await side.seeded(store.libraryRecords(source: source), comparingWith: .init())
-            let gathered = try await side.gather()
-            await side.cleanUp()
-            let quizzes = gathered.local.filter { $0.kind == .module(.quizzes) }
-            XCTAssertEqual(quizzes.map(\.path).sorted(), [practice, review])
-            for quiz in quizzes {
-                XCTAssertFalse(gathered.heldWithoutAFile.contains(quiz.path))
-                XCTAssertEqual(quiz.digest, try LampSyncContentRevision.digest(forFileAt: quiz.url))
-                XCTAssertNil(gathered.savedAt[quiz.path])
-            }
             try await quiet(store, server)
-
-            // Give the other endpoint the same agreements for everything
-            // except its own review revision, retained across conversion.
-            var second = try store.libraryRecords(source: other)
-            let first = try store.libraryRecords(source: source)
-            for (path, record) in first.sources[source]?.files ?? [:] where path != review {
-                second.sources[other, default: .init()].files[path] = record
-            }
-            try store.saveLibraryRecords(second, source: other)
-            let original = await server.file(review)
-            await server.restore(review, .init(data: try XCTUnwrap(original).data, revision: "other-q"))
-            try await quiet(store, server, endpoint: other)
         }
-    }
-
-    private func claimedICloudQuiz() async throws -> (ModuleDatabase, ICloudLibraryStorage) {
-        let store = try UserModulesFixture.empty(in: self)
-        await conversion(store).run(nil)
-        let url = try quizFile(in: store, id: "review", name: "Local")
-        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
-        let root = store.documentsURL.appendingPathComponent("Cloud")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        return (store, ICloudLibraryStorage(store: LampSyncDirectoryStore(root: root)))
-    }
-
-    func testClaimedICloudSeedRequiresMatchingManifestMember() async throws {
-        let (store, storage) = try await claimedICloudQuiz()
-        let digest = try LampSyncContentRevision.digest(forFileAt: installed("review", in: store).fileURL)
-        let revision = LampSyncDirectoryStore.revision(forDigest: digest)
-        let removed = try LampSyncLibraryManifest().recordingWrite(
-            review, revision: revision, replacing: nil, at: 1
-        ).removing(review, at: 2, revision: revision)
-        let different = try LampSyncLibraryManifest().recordingWrite(
-            review, revision: LampSyncDirectoryStore.revision(forDigest: String(repeating: "0", count: 64)),
-            replacing: nil, at: 1
-        )
-        for manifest in [LampSyncLibraryManifest(), different, removed] {
-            let side = PhonePassLibrary(storage: storage, source: storage.librarySource, deviceName: "Phone", database: store)
-            let records = await side.seeded(.init(), comparingWith: manifest)
-            await side.cleanUp()
-            XCTAssertNil(records.record(review, in: storage.librarySource)?.uploadedDigest, "\(manifest)")
-        }
-    }
-
-    func testClaimedICloudSeedDoesNotAuthorizeDeletion() async throws {
-        let (store, storage) = try await claimedICloudQuiz()
-        let side = PhonePassLibrary(storage: storage, source: storage.librarySource, deviceName: "Phone", database: store)
-        let digest = try LampSyncContentRevision.digest(forFileAt: installed("review", in: store).fileURL)
-        let initial = try LampSyncLibraryManifest().recordingWrite(
-            review, revision: LampSyncDirectoryStore.revision(forDigest: digest), replacing: nil, at: 1
-        )
-        let records = await side.seeded(.init(), comparingWith: initial)
-        let seed = try XCTUnwrap(records.record(review, in: storage.librarySource))
-        XCTAssertEqual(seed.uploadedDigest, digest)
-        XCTAssertEqual(seed.installedRevision, LampSyncDirectoryStore.revision(forDigest: digest))
-        let saved = try XCTUnwrap(LampFileModification.date(of: installed("review", in: store).fileURL))
-        let manifest = try LampSyncLibraryManifest().removing(
-            review, at: LampSyncSavedAt.milliseconds(saved) + 1, revision: "old"
-        )
-        await side.open(.init(manifest: manifest))
-        let gathered = try await side.gather()
-        await side.cleanUp()
-        let blocked = await side.blocked
-        XCTAssertEqual(blocked.paths, [review])
-        XCTAssertFalse(gathered.local.contains { $0.kind == .module(.quizzes) })
-
-        // Persisting the synthetic seed would let the very next pass delete it.
-        _ = try await LampSyncSettingsStore.update(in: storage) { $0.manifest = manifest }
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let pass = await LibrarySyncPass(storage: storage, source: storage.librarySource,
-                                         database: store, defaults: defaults, finalMode: false)
-        for _ in 0..<2 {
-            guard case .synced(_, let report) = try await pass.run() else { throw Stop() }
-            XCTAssertEqual(report.missing, [review: .unrecordedTombstone])
-            XCTAssertNil(try store.syncFileRecord(source: storage.librarySource, path: review))
-            XCTAssertEqual(try installed("review", in: store).module.name, "Local")
-        }
-    }
-
-    func testClaimedICloudSeedNeedsAListedMemberAtItsRevision() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        await conversion(store).run(nil)
-        let url = try quizFile(in: store, id: "review", name: "Local")
-        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
-        let root = store.documentsURL.appendingPathComponent("Cloud")
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("Quizzes"), withIntermediateDirectories: true)
-        let storage = ICloudLibraryStorage(store: LampSyncDirectoryStore(root: root))
-        let digest = try LampSyncContentRevision.digest(forFileAt: url)
-        let revision = LampSyncDirectoryStore.revision(forDigest: digest)
-        let manifest = try LampSyncLibraryManifest().recordingWrite(review, revision: revision, replacing: nil, at: 1)
-        _ = try await LampSyncSettingsStore.update(in: storage) { $0.manifest = manifest }
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let pass = await LibrarySyncPass(storage: storage, source: storage.librarySource,
-                                         database: store, defaults: defaults, finalMode: false)
-
-        // A matching revision in the bundle alone proves nothing.
-        guard case .synced(_, let absent) = try await pass.run() else { throw Stop() }
-        XCTAssertEqual(absent.missing, [review: .notOnServer])
-        XCTAssertNil(try store.syncFileRecord(source: storage.librarySource, path: review))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(review).path))
-
-        try FileManager.default.copyItem(at: url, to: root.appendingPathComponent(review))
-        guard case .synced(_, let present) = try await pass.run() else { throw Stop() }
-        XCTAssertEqual(present.line, "nothing to do")
-        let record = try XCTUnwrap(store.syncFileRecord(source: storage.librarySource, path: review))
-        XCTAssertEqual(record.lastRevision, revision)
-        XCTAssertEqual(record.uploadedDigest, digest)
     }
 
     @MainActor
@@ -1184,58 +875,8 @@ final class LibraryConversionTests: XCTestCase {
         try await server.delete(path, condition: .ifRevision(revision))
     }
 
-    func testHeldEditableBookSurvivesAbsenceButNotATombstone() async throws {
-        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
-        let path = "Books/guide.lamp"
-        XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
-        let original = await server.file(path)
-        try await server.delete(path, condition: .unconditional)
-        let absent = try await runPass(store, server)
-        XCTAssertEqual(absent.missing[path], .notOnServer)
-        XCTAssertEqual(absent.deletedHere, [])
-        XCTAssertEqual(try store.books.getBookSections(moduleId: "guide").count, 2)
-
-        await server.restore(path, try XCTUnwrap(original))
-        try await tombstone(path, on: server)
-        let removed = try await runPass(store, server)
-        XCTAssertEqual(removed.deletedHere, [path])
-        XCTAssertNil(try store.registry.getModule(id: "guide"))
-        XCTAssertNil(try store.books.getBookModule(id: "guide"))
-        XCTAssertTrue(try store.books.getBookSections(moduleId: "guide").isEmpty)
-        XCTAssertNil(try store.syncFileRecord(source: source, path: path))
-    }
-
-    func testHeldEditableBookDownloadsReplacementOnceAndReplacesSections() async throws {
-        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
-        let path = "Books/guide.lamp"
-        XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
-        try await quiet(store, server)
-        let json = #"""
-            {"meta":{"schemaVersion":"1.0","id":"guide","type":"book","title":"Revised guide",
-                     "language":"en","isEditable":true,"coverMediaId":"map"},
-             "media":[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}],
-             "sections":[{"id":"new","type":"chapter","title":"New chapter","content":[{"type":"paragraph","content":{"text":"New."}}]}]}
-            """#
-        let compiled = try LampModuleCompiler().compile(
-            data: Data(json.utf8), sourceFilename: "guide.json",
-            destinationURL: store.documentsURL.appendingPathComponent("guide.lamp")
-        )
-        let revision = await server.seed(path, try Data(contentsOf: compiled.outputURL))
-        _ = try await recordReplacement(revision, at: path, in: LibraryServerStorage(server: server))
-
-        let changed = try await runPass(store, server)
-        let downloads = await server.fetches.filter { $0 == path }
-        XCTAssertEqual(downloads, [path])
-        XCTAssertEqual(changed.broughtDown, [path])
-        XCTAssertEqual(try store.syncFileRecord(source: source, path: path)?.lastRevision, revision)
-        XCTAssertEqual(try store.books.getBookModule(id: "guide")?.title, "Revised guide")
-        XCTAssertEqual(try store.books.getBookSections(moduleId: "guide").map(\.id), ["guide:new"])
-        XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
-        try await quiet(store, server)
-    }
-
     func testClaimedQuizTakesServerReplacementAndOnlyAnExplicitDeletion() async throws {
-        let (store, server, evidence) = try await agreed()
+        let (store, server, evidence) = try await agreed(only: .quiz)
         await conversion(store).run(evidence)
         let oldName = try oldQuiz(in: store, id: "review")?.name
         let update = try Data(contentsOf: quizFile(in: store, id: "review", name: "Updated"))
@@ -1287,7 +928,7 @@ final class LibraryConversionTests: XCTestCase {
     private let translationPath = "Translations/HEB1.lamp"
 
     private func claimedTranslation() async throws -> (ModuleDatabase, LibraryServer, LibraryConversion.Server) {
-        let (store, server, evidence) = try await agreed()
+        let (store, server, evidence) = try await agreed(only: .translation)
         await conversion(store, kind: .translation).run(evidence)
         XCTAssertTrue(store.isClaimed(.translation))
         return (store, server, evidence)
@@ -1308,11 +949,15 @@ final class LibraryConversionTests: XCTestCase {
 
     // Count the ID-specific notice separately from catalog membership
     // announcements. Drain the main queue only after the operation returns.
-    private func translationNotices(during work: () async throws -> Void) async throws -> Int {
+    private func translationNotices(library: PhoneLibrary? = nil, during work: () async throws -> Void) async throws -> Int {
         await MainActor.run {}
         let count = OSAllocatedUnfairLock(initialState: 0)
         let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { notice in
-            guard let id = notice.object as? String, LampExactID.same(id, "HEB1") else { return }
+            if let library {
+                guard notice.object as? PhoneLibrary === library else { return }
+            } else {
+                guard let id = notice.object as? String, LampExactID.same(id, "HEB1") else { return }
+            }
             XCTAssertTrue(Thread.isMainThread)
             count.withLock { $0 += 1 }
         }
@@ -1321,8 +966,8 @@ final class LibraryConversionTests: XCTestCase {
         return await MainActor.run { count.withLock { $0 } }
     }
 
-    func testClaimedTranslationReplacementRefreshesReaderAndPlan() async throws {
-        let (store, server, evidence) = try await claimedTranslation()
+    func testClaimedTranslationHandReplacementRefreshesReaderAndPlan() async throws {
+        let (store, _, _) = try await claimedTranslation()
         let reader = TranslationDatabase(userDb: store)
         let plan = try XCTUnwrap(store.plans.getPlan(id: "start"))
         let date = try XCTUnwrap(Calendar.iso8601.date(from: DateComponents(year: 2026, month: 1, day: 1)))
@@ -1347,19 +992,27 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(before.readingTime, 3)
         XCTAssertTrue(before === metadata())
         XCTAssertEqual(try reader.getVerseNumbers(translationId: "HEB1", book: 1, chapter: 1), [1])
-        let bytes = try Data(contentsOf: replacementTranslation(in: store))
-        let revision = await server.seed(translationPath, bytes)
-        _ = try await recordReplacement(revision, at: translationPath, in: evidence.storage)
-        let notices = try await translationNotices {
-            let report = try await runPass(store, server)
-            XCTAssertEqual(report.broughtDown, [translationPath])
-            XCTAssertEqual(report.sent, [])
-        }
-        XCTAssertEqual(notices, 1)
+        let picked = try replacementTranslation(in: store)
+        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: picked, moduleType: .translation)
         XCTAssertEqual(try reader.getTranslation(id: "HEB1")?.name, "Revised Genesis")
         XCTAssertEqual(try reader.getVerseNumbers(translationId: "HEB1", book: 1, chapter: 1), [1, 2])
         XCTAssertEqual(try reader.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "One word")
         XCTAssertEqual(metadata().readingTime, 2)
+    }
+
+    func testClaimedTranslationReplacementRefreshesReader() async throws {
+        let (store, server, evidence) = try await claimedTranslation()
+        let reader = TranslationDatabase(userDb: store)
+        XCTAssertEqual(try reader.getVerseNumbers(translationId: "HEB1", book: 1, chapter: 1), [1])
+        let bytes = try Data(contentsOf: replacementTranslation(in: store))
+        let revision = await server.seed(translationPath, bytes)
+        _ = try await recordReplacement(revision, at: translationPath, in: evidence.storage)
+        let report = try await runPass(store, server)
+        XCTAssertEqual(report.broughtDown, [translationPath])
+        XCTAssertEqual(report.sent, [])
+        XCTAssertEqual(try reader.getTranslation(id: "HEB1")?.name, "Revised Genesis")
+        XCTAssertEqual(try reader.getVerseNumbers(translationId: "HEB1", book: 1, chapter: 1), [1, 2])
+        XCTAssertEqual(try reader.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "One word")
         XCTAssertEqual(try store.syncFileRecord(source: source, path: translationPath)?.lastRevision, revision)
         try await quiet(store, server)
     }
@@ -1369,7 +1022,7 @@ final class LibraryConversionTests: XCTestCase {
         let reader = TranslationDatabase(userDb: store)
         let original = await server.file(translationPath)
         try await server.delete(translationPath, condition: .unconditional)
-        let missing = try await translationNotices {
+        let missing = try await translationNotices(library: store.phone) {
             let report = try await runPass(store, server)
             XCTAssertEqual(report.missing, [translationPath: .notOnServer])
             XCTAssertEqual(report.deletedHere, [])
@@ -1378,7 +1031,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertNotNil(try reader.getTranslation(id: "HEB1"))
         await server.restore(translationPath, try XCTUnwrap(original))
         try await tombstone(translationPath, on: server)
-        let removed = try await translationNotices {
+        let removed = try await translationNotices(library: store.phone) {
             let report = try await runPass(store, server)
             XCTAssertEqual(report.deletedHere, [translationPath])
         }
@@ -1494,7 +1147,7 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     func testClaimedHandImportPublishesOnPassAndHandRemovalTombstonesIt() async throws {
-        let (store, server, evidence) = try await agreed()
+        let (store, server, evidence) = try await agreed(only: .quiz)
         await conversion(store).run(evidence)
         let path = "Quizzes/local.lamp"
         let url = try quizFile(in: store, id: "local", name: "Local")
@@ -1515,9 +1168,10 @@ final class LibraryConversionTests: XCTestCase {
         let target = ModuleDeletion(type: .quiz, moduleID: "local", name: "Local")
         try await target.perform(in: store) {
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.fileURL.path))
-            ModuleSyncManager.recordModuleRemoval(type: .quiz, moduleId: "local", source: self.source, database: store)
+            await ModuleSyncManager.forPass(in: store).removeFromLibrary(type: .quiz, moduleId: "local", storage: nil)
         }
-        XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.path), [path])
+        let removals = LampSyncRemovedModules.load(fromLibraryAt: store.phone.library.rootURL)
+        XCTAssertEqual(removals.removedAt.keys.sorted(), [path])
         let removed = try await runPass(store, server)
         XCTAssertEqual(removed.deletionsSent, [path])
         let gone = await server.file(path)
@@ -1566,7 +1220,7 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     private func checkUploadOnce(kind: ModuleType, path: String) async throws {
-        let (store, server, _) = try await agreed()
+        let (store, server, _) = try await agreed(only: kind)
         try await tombstone(path, on: server)
         // No evidence of this path at this endpoint, even in the manifest.
         let snapshot = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
@@ -1590,50 +1244,15 @@ final class LibraryConversionTests: XCTestCase {
         try await quiet(store, server)
     }
 
-    func testUnrecordedTombstoneMarksModuleAndBlocksTheWholeClaimedKind() async throws {
-        let (store, server, _) = try await agreed()
-        try store.write { db in
-            try db.execute(sql: "DELETE FROM sync_file_records WHERE source = ? AND path = ?", arguments: [source, review])
-        }
-        let original = await server.file(review)
-        try await tombstone(review, on: server)
-        await conversion(store).run(nil)
-        let before = try answers(conversion(store))
-        let file = try installed("review", in: store)
-        XCTAssertEqual(LampFileModification.date(of: file.fileURL), Date(timeIntervalSince1970: 0))
-        // A different quiz would be fetched if only the disputed path were withheld.
-        await server.seed(practice, try Data(contentsOf: quizFile(in: store, id: "practice", name: "Later")))
-        for listed in [false, true] {
-            // The deleted revision may still be listed awaiting a reap.
-            if listed { await server.restore(review, try XCTUnwrap(original)) }
-            let report = try await runPass(store, server)
-            XCTAssertEqual(report.missing, [review: .unrecordedTombstone])
-            XCTAssertTrue(report.line.contains("blocked by a deletion 1: \(review)"))
-            XCTAssertEqual(report.deletedHere, [])
-            XCTAssertEqual(report.broughtDown, [])
-            let attempts = await server.attempts.filter { $0 != LampSyncSettingsStore.path }
-            let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
-            let deletes = await server.deleteAttempts
-            XCTAssertEqual(attempts + fetches + deletes, [])
-            XCTAssertNil(try store.syncFileRecord(source: source, path: review))
-            XCTAssertEqual(try answers(conversion(store)), before)
-        }
-    }
-
     func testClaimedInstallInterruptedBeforeRecordAgreesWithoutWritingBack() async throws {
-        let (store, server, evidence) = try await agreed()
+        let (store, server, evidence) = try await agreed(only: .quiz)
         await conversion(store).run(evidence)
         let original = try XCTUnwrap(store.syncFileRecord(source: source, path: review))
         let url = try quizFile(in: store, id: "review", name: "From server")
         let bytes = try Data(contentsOf: url)
         let revision = await server.seed(review, bytes)
-        // Run exactly through the install callback. The engine's next
-        // instruction would record the return value or the download digest.
-        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
-                                    deviceName: "Phone", database: store)
-        _ = try await side.seeded(store.libraryRecords(source: source), comparingWith: .init())
-        let result = try await side.install(review, from: url, agreedDigest: original.uploadedDigest)
-        XCTAssertNil(result)
+        _ = try await recordReplacement(revision, at: review, in: evidence.storage)
+        try await store.phone.library.installReporting(from: url, dating: .keepSourceDate)
         // The app is killed before the end-of-batch inventory refresh.
         XCTAssertEqual(try Data(contentsOf: installed("review", in: store).fileURL), bytes)
         XCTAssertEqual(try store.syncFileRecord(source: source, path: review)?.lastRevision, original.lastRevision)
@@ -1665,7 +1284,7 @@ final class LibraryConversionTests: XCTestCase {
             // Re-picking the agreed bytes looks just like touching the file.
             // Even a later pick of those bytes loses to a newer server copy.
             let localWins = pickedLater && !sameBytes
-            let (store, server, evidence) = try await agreed()
+            let (store, server, evidence) = try await agreed(only: .quiz)
             await conversion(store).run(evidence)
             let original = try installed("review", in: store)
             let remote = try Data(contentsOf: quizFile(in: store, id: "review", name: "Remote"))
@@ -1690,8 +1309,8 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
-    func testRefusedPreferredUploadIsNotReportedAsBroughtDown() async throws {
-        let (store, server, evidence) = try await agreed()
+    func testRefusedPreferredUploadKeepsTheLocalChoice() async throws {
+        let (store, server, evidence) = try await agreed(only: .quiz)
         await conversion(store).run(evidence)
         let remote = try quizFile(in: store, id: "review", name: "Remote")
         let revision = await server.seed(review, try Data(contentsOf: remote))
@@ -1702,88 +1321,17 @@ final class LibraryConversionTests: XCTestCase {
         let other = try quizFile(in: store, id: "review", name: "Another device")
         await server.replaceBeforeNextWrite(review, with: try Data(contentsOf: other))
 
-        // The outer pass logs the report and throws on a refusal. Inspect
-        // that report directly from the engine's failed outcome.
-        let storage = LibraryServerStorage(server: server)
-        let side = PhonePassLibrary(storage: storage, source: source, deviceName: "Phone", database: store)
-        var records = try await side.seeded(store.libraryRecords(source: source), comparingWith: .init())
-        let engine = LampSyncBundlePass(store: storage, library: side, source: source)
-        let outcome = try await engine.run(
-            gathering: { try await side.gather() }, records: &records,
-            plannedKinds: { $0 == .module(.quizzes) }, receiving: { await side.open($0.bundle) }
-        )
-        await side.cleanUp()
-        XCTAssertEqual(outcome.reconciled, [review])
-        XCTAssertEqual(outcome.failures.count, 1)
+        do {
+            _ = try await runPass(store, server)
+            XCTFail("The conditional upload should fail")
+        } catch LibrarySyncError.incomplete {}
         let condition = await server.writeConditions[review]
         XCTAssertEqual(condition, .ifRevision(revision))
-        let report = LibrarySyncPass.Report(outcome, preferred: await side.preferredPaths)
-        XCTAssertEqual(report.sent, [])
-        XCTAssertEqual(report.broughtDown, [])
         XCTAssertEqual(try installed("review", in: store).module.name, "Local")
     }
 
-    func testFailedClaimedListingRefusesEveryClaimButStillSendsNotes() async throws {
-        let (store, server, _) = try await agreed()
-        try store.write { db in
-            try store.recordClaim(.quiz, in: db)
-            try store.recordClaim(.dictionary, in: db)
-        }
-        // No successful launch snapshot. A file in place of Modules makes
-        // the real core listing fail, including when iCloud tries to seed.
-        let root = store.phone.library.rootURL
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try Data().write(to: root.appendingPathComponent("Modules"))
-        let url = try quizFile(in: store, id: "local", name: "Local")
-        do {
-            try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
-            XCTFail("Imported without reading the library")
-        } catch ModuleSyncError.importFailed(let reason) {
-            XCTAssertTrue(reason.contains("library could not be read"), reason)
-        }
-        let cloud = ICloudLibraryStorage(store: LampSyncDirectoryStore(root: root))
-        let side = PhonePassLibrary(storage: cloud, source: cloud.librarySource, deviceName: "Phone", database: store)
-        let seeded = await side.seeded(.init(), comparingWith: .init())
-        XCTAssertNil(seeded.record(review, in: cloud.librarySource))
-        let gathered = try await side.gather()
-        await side.cleanUp()
-        let blocked = await side.blocked
-        XCTAssertTrue(blocked.contains(review))
-        XCTAssertTrue(blocked.contains("Dictionaries/terms.lamp"))
-        XCTAssertTrue(blocked.contains("DictionaryMedia/terms/map.png"))
-        XCTAssertNotNil(gathered.refused["Quizzes"])
-        XCTAssertNotNil(gathered.refused["Dictionaries"])
-
-        let id = LampSyncLocalDeletion.notesCollectionID
-        // A different verse arrived from the other device. Both changes
-        // must survive the merge, including the one sent back to the server.
-        let incomingID = NoteEntry.panelID(moduleId: id, verseId: 1_001_005)
-        let incoming = NoteEntry(id: incomingID, moduleId: id, verseId: 1_001_005, content: "Incoming")
-        let remote = try ModuleSyncManager.notesArchive([incoming], moduleID: id)
-        await server.seed("Notes/notes.lamp", remote)
-        try store.saveNoteEntry(NoteEntry(
-            id: NoteEntry.panelID(moduleId: id, verseId: 1_001_004), moduleId: id,
-            verseId: 1_001_004, content: "Sent despite a damaged listing"
-        ))
-        await server.seed(review, Data("not to be fetched".utf8))
-        do {
-            _ = try await runPass(store, server)
-            XCTFail("An unchecked library must be reported")
-        } catch LibrarySyncError.incomplete(let failures) {
-            XCTAssertTrue(failures.contains { $0.contains("Quizzes: Could not list installed modules") })
-            XCTAssertTrue(failures.contains { $0.contains("Dictionaries: Could not list installed modules") })
-        }
-        let writes = await server.writes
-        let fetches = await server.fetches
-        XCTAssertTrue(writes.contains("Notes/notes.lamp"))
-        XCTAssertFalse(fetches.contains(review))
-        XCTAssertEqual(try store.getNoteEntry(id: incomingID)?.content, "Incoming")
-        let note = await server.file("Notes/notes.lamp")
-        XCTAssertEqual(try store.syncFileRecord(source: source, path: "Notes/notes.lamp")?.lastRevision, note?.revision)
-    }
-
     func testClaimedPlanDeletionRemovesOnlyTheLibraryInstall() async throws {
-        let (store, server, _) = try await agreed()
+        let (store, server, _) = try await agreed(only: .plan)
         let path = "Plans/start.lamp"
         try store.write { db in try store.recordClaim(.plan, in: db) }
         let remote = await server.file(path)
@@ -1795,13 +1343,7 @@ final class LibraryConversionTests: XCTestCase {
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)],
                                               ofItemAtPath: file.fileURL.path)
         try await tombstone(path, on: server)
-        #if DEBUG
-        let count = store.phone.loadCount
-        #endif
         let report = try await runPass(store, server)
-        #if DEBUG
-        XCTAssertEqual(store.phone.loadCount, count)
-        #endif
         XCTAssertEqual(report.deletedHere, [path])
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.fileURL.path))
         XCTAssertTrue(try store.phone.installedModules().isEmpty)
@@ -1811,154 +1353,8 @@ final class LibraryConversionTests: XCTestCase {
         try await quiet(store, server)
     }
 
-    func testClaimedInstallsBypassArchiveShortcutAndRefreshOncePerBatch() async throws {
-        let (store, server, evidence) = try await agreed()
-        let replacement = try quizFile(in: store, id: "review", name: "Replacement")
-        let second = try quizFile(in: store, id: "practice", name: "Second")
-        let digest = try LampSyncContentRevision.digest(forFileAt: replacement)
-        let original = try XCTUnwrap(oldQuiz(in: store, id: "review")?.name)
-        func makeSide() -> PhonePassLibrary {
-            PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source, deviceName: "Phone",
-                             database: store, isAppDatabase: true, archivedDigests: { ["review": digest] })
-        }
-        // A first pass, no record. The injected archive really does skip the
-        // old store, so the same setup would skip a claimed install too.
-        let before = makeSide()
-        _ = try await before.gather()
-        _ = try await before.install(review, from: replacement)
-        await before.cleanUp()
-        XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, original)
-
-        await conversion(store).run(evidence)
-        let side = makeSide()
-        _ = try await side.gather()
-        #if DEBUG
-        let count = store.phone.loadCount
-        #endif
-        _ = try await side.install(review, from: replacement)
-        _ = try await side.install(practice, from: second)
-        XCTAssertEqual(try installed("review", in: store).module.name, original)
-        await side.finishInstalling()
-        await side.cleanUp()
-        #if DEBUG
-        XCTAssertEqual(store.phone.loadCount, count + 1)
-        #endif
-        XCTAssertEqual(try installed("review", in: store).module.name, "Replacement")
-        XCTAssertEqual(try installed("practice", in: store).module.name, "Second")
-        XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, original)
-    }
-
-    func testBatchKeepsTheFirstClaimedKindAndProtectsItsMediaFolder() async throws {
-        let (store, server, _) = try await agreed()
-        try store.write { db in
-            try store.recordClaim(.quiz, in: db)
-            try store.recordClaim(.plan, in: db)
-        }
-        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
-                                    deviceName: "Phone", database: store)
-        _ = try await side.gather()
-        let quiz = try quizFile(in: store, id: "start", name: "First")
-        _ = try await side.install("Quizzes/start.lamp", from: quiz)
-        XCTAssertTrue(try store.phone.installedModules().isEmpty)
-
-        // Core keys by ID alone. The plan must not replace the quiz
-        // between its install and the one refresh at the end of the batch.
-        let remote = await server.file("Plans/start.lamp")
-        let plan = store.documentsURL.appendingPathComponent("start.lamp")
-        try XCTUnwrap(remote).data.write(to: plan)
-        _ = try await side.install("Plans/start.lamp", from: plan)
-        let picture = store.documentsURL.appendingPathComponent("map.png")
-        try Data("image".utf8).write(to: picture)
-        _ = try await side.install("BookMedia/START/map.png", from: picture)
-        await side.finishInstalling()
-        await side.cleanUp()
-        XCTAssertEqual(try installed("start", in: store).module.name, "First")
-        let cache = store.documentsURL.appendingPathComponent("ModuleMediaCache/START/map.png")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
-    }
-
-    func testFailedBatchRefreshKeepsInstallAndRetriesOnNextRead() async throws {
-        let (store, server, evidence) = try await agreed()
-        await conversion(store).run(evidence)
-        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
-                                    deviceName: "Phone", database: store)
-        let replacement = try quizFile(in: store, id: "review", name: "Replacement")
-        _ = try await side.install(review, from: replacement)
-        let root = store.phone.library.rootURL
-        let modules = root.appendingPathComponent("Modules")
-        let held = root.appendingPathComponent("Held")
-        let manager = FileManager.default
-        try manager.moveItem(at: modules, to: held)
-        try Data().write(to: modules)
-        await side.finishInstalling()
-        await side.cleanUp()
-        XCTAssertNil(store.phone.installedModuleFiles)
-        try manager.removeItem(at: modules)
-        try manager.moveItem(at: held, to: modules)
-        XCTAssertEqual(try installed("review", in: store).module.name, "Replacement")
-    }
-
-    func testClaimedDictionaryReconcileIgnoresStaleRegistryRows() async throws {
-        let (store, server, _) = try await agreed()
-        try store.write { db in try store.recordClaim(.dictionary, in: db) }
-        let path = "Dictionaries/terms.lamp"
-        let body = await server.file(path)
-        let url = store.documentsURL.appendingPathComponent("terms.lamp")
-        try XCTUnwrap(body).data.write(to: url)
-        XCTAssertNil(try store.registry.getModule(id: "terms"))
-        XCTAssertTrue(try store.registry.oldModules(excluding: []).contains { $0.id == "terms" })
-        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
-                                    deviceName: "Phone", database: store)
-        XCTAssertTrue(side.reconcilesIndependently(path))
-        let gathered = try await side.gather()
-        XCTAssertFalse(gathered.heldWithoutAFile.contains(path))
-        let result = try await side.reconcile([path: url])
-        await side.finishInstalling()
-        await side.cleanUp()
-        XCTAssertTrue(result.isEmpty)
-        let file = try XCTUnwrap(store.phone.installedModules().first)
-        XCTAssertEqual(try file.syncPath(), path)
-        XCTAssertEqual(try Data(contentsOf: file.fileURL), try Data(contentsOf: url))
-    }
-
-    func testClaimSnapshotSurvivesAFlipDuringThePass() async throws {
-        let (store, server, _) = try await agreed()
-        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
-                                    deviceName: "Phone", database: store)
-        try store.write { db in
-            try store.recordClaim(.quiz, in: db)
-            try store.recordClaim(.plan, in: db)
-            try store.recordClaim(.dictionary, in: db)
-            try store.recordClaim(.book, in: db)
-            try store.recordClaim(.commentary, in: db)
-        }
-        XCTAssertFalse(side.reconcilesIndependently(review))
-        let gathered = try await side.gather()
-        XCTAssertTrue(gathered.heldWithoutAFile.contains(review))
-        XCTAssertTrue(gathered.heldWithoutAFile.contains("Plans/start.lamp"))
-        XCTAssertTrue(gathered.heldWithoutAFile.contains("Dictionaries/terms.lamp"))
-        XCTAssertTrue(gathered.heldWithoutAFile.contains("Books/guide.lamp"))
-        let path = "Commentaries/origins.lamp"
-        XCTAssertTrue(gathered.heldWithoutAFile.contains(path))
-        let archive = await server.file(path)
-        let series = store.documentsURL.appendingPathComponent("origins.lamp")
-        try XCTUnwrap(archive).data.write(to: series)
-        let manager = ModuleSyncManager.forPass(in: store)
-        XCTAssertTrue(try manager.commentaryMediaItems(moduleId: "origins").isEmpty)
-        XCTAssertEqual(try manager.commentaryMediaItems(moduleId: "origins", claims: side.claims).count, 1)
-        _ = try await side.install(path, from: series)
-        let book = await server.file("Books/guide.lamp")
-        let url = store.documentsURL.appendingPathComponent("guide.lamp")
-        try XCTUnwrap(book).data.write(to: url)
-        _ = try await side.install("Books/guide.lamp", from: url)
-        let replacement = try quizFile(in: store, id: "review", name: "Replacement")
-        _ = try await side.install(review, from: replacement)
-        await side.finishInstalling()
-        await side.cleanUp()
-        XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, "Replacement")
-        XCTAssertTrue(try store.phone.installedModules().isEmpty)
-
-        // Even a later preflight of the old inventory must see its actual filename.
+    func testPreflightKeepsTheRegisteredFilename() throws {
+        let store = try UserModulesFixture.settled(in: self)
         try store.write { try $0.execute(sql: "UPDATE modules SET file_path = 'old.lamp' WHERE id IN ('terms', 'guide', 'origins')") }
         let seriesReport = try LibraryConversionPreflight.read(store, kind: .commentary, source: nil, availableBytes: .max)
         XCTAssertEqual(seriesReport.first?.modules.first { $0.id == "origins" }?.unexpectedPath, "Commentaries/old.lamp")
@@ -2014,42 +1410,6 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
     }
 
-    func testMissingOnServerBlocksTheKind() async throws {
-        let (store, server, evidence) = try await agreed()
-        var job = conversion(store)
-        let before = try answers(job)
-        let remote = await server.file(review)
-        let original = try XCTUnwrap(remote)
-        XCTAssertEqual(original.revision, try store.syncFileRecord(source: source, path: review)?.lastRevision)
-        try await server.delete(review, condition: .unconditional)
-
-        // Neither a gap in a populated folder nor a completely empty server
-        // permits rebuilding a module we have a record for.
-        let empty = LibraryServer()
-        let blank = LibraryConversion.Server(source: source, storage: LibraryServerStorage(server: empty), manifest: .init())
-        for (listing, missing) in [(evidence, "review"), (blank, "practice")] {
-            var lines: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { lines.append($0) }
-            await job.run(listing)
-            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: missingOnServer", moduleID: missing)])
-            XCTAssertFalse(store.isClaimed(.quiz))
-            XCTAssertEqual(try answers(job), before)
-            let files = try await job.phone.conversionLibrary.installedModuleFiles()
-            XCTAssertTrue(files.isEmpty)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: job.noteURL.path))
-            XCTAssertNil(try store.syncFileRecord(source: other, path: review)?.uploadedDigest)
-        }
-        let early = await server.fetches
-        XCTAssertEqual(early, [])
-
-        await server.restore(review, original)
-        await job.run(evidence)
-        let gets = await server.fetches.sorted()
-        XCTAssertEqual(gets, [practice, review])
-        try await verify(job, server: server, expected: before)
-        try await quiet(store, server)
-    }
-
     func testInterruptions() async throws {
         let steps: [Step] = [.preflight, .installed("practice"), .staged("practice"),
                              .installed("review"), .staged("review"), .pruned, .checked,
@@ -2083,7 +1443,6 @@ final class LibraryConversionTests: XCTestCase {
                     XCTAssertNil(try reopened.syncFileRecord(source: other, path: review)?.uploadedDigest)
                 }
                 XCTAssertEqual(try answers(next), expected)
-                try await quiet(reopened, server)
                 await next.run(fetch ? evidence : nil)
                 try await verify(next, server: fetch ? server : nil, expected: expected)
             }
@@ -2110,7 +1469,6 @@ final class LibraryConversionTests: XCTestCase {
             try await next.phone.load()
             XCTAssertFalse(reopened.isClaimed(.quiz))
             XCTAssertEqual(try answers(next), expected)
-            try await quiet(reopened, server)
             await server.resetLog()
             await next.run(evidence)
             let gets = await server.fetches.sorted()
@@ -2185,103 +1543,14 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     @MainActor private func migrated(
-        _ job: LibraryConversion, _ server: LibraryServer, fail: Bool = false
+        _ job: LibraryConversion, _ server: LibraryServer
     ) async throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                   database: job.database, defaults: defaults, finalMode: false)
-        if fail { await server.failNextRevision(of: LampSyncSettingsStore.path) }
-        do {
-            let outcome = try await pass.runIfMigrated(conversion: job, knownArchiveRevision: fail ? "\"old\"" : nil)
-            XCTAssertFalse(fail)
-            guard case .synced = outcome else { return XCTFail("Expected a settled pass") }
-        } catch let error as URLError where fail && error.code == .timedOut {}
+        let file = await server.file(LampSyncSettingsStore.path)
+        let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(file).data).manifest
+        await job.run(.init(source: source, storage: LibraryServerStorage(server: server), manifest: manifest))
     }
 
-    func testRunIfMigratedConvertsOnlyOnSettlement() async throws {
-        let (store, server, _) = try await agreed()
-        var job = conversion(store)
-        let expected = try answers(job)
-        job.clock = { XCTFail("Started conversion on a failed pass"); return .now }
-        for _ in 0..<3 {
-            try await migrated(job, server, fail: true)
-            XCTAssertFalse(store.isClaimed(.quiz))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: job.noteURL.path))
-        }
-        let early = await server.fetches.filter { $0.hasPrefix("Quizzes/") }
-        XCTAssertEqual(early, [])
-        job.clock = { .now }
-        try await migrated(job, server)
-        let quizzes = await server.fetches.filter { $0.hasPrefix("Quizzes/") }.sorted()
-        XCTAssertEqual(quizzes, [practice, review])
-        try await verify(job, server: server, expected: expected)
-    }
-
-    @MainActor func testIncompleteAndNotMigratedPassesSkipConversion() async throws {
-        let (store, server, _) = try await agreed()
-        var job = conversion(store)
-        job.clock = { XCTFail("Started conversion without a settled pass"); return .now }
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                   database: store, defaults: defaults, finalMode: false)
-
-        // A failed import leaves the quizzes eligible, but the pass incomplete.
-        let path = "Plans/start.lamp"
-        await server.seed(path, Data("broken plan".utf8))
-        do {
-            _ = try await pass.runIfMigrated(conversion: job)
-            XCTFail("Expected an incomplete pass")
-        } catch LibrarySyncError.incomplete(let failures) {
-            XCTAssertTrue(failures.contains { $0.contains(path) }, "\(failures)")
-        }
-        XCTAssertFalse(store.isClaimed(.quiz))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: job.noteURL.path))
-
-        let archive = try LampSyncArchive(entries: [])
-            .replacingEntry(at: "Modules/Translations/KJV.lamp", with: Data("module".utf8))
-            .compressedData()
-        // No revision to cache in the app's archive judgements.
-        await server.restore(LampSyncSettingsStore.path, .init(data: archive, revision: nil))
-        let outcome = try await pass.runIfMigrated(conversion: job)
-        XCTAssertEqual(outcome, .notMigrated(archiveRevision: nil))
-        XCTAssertFalse(store.isClaimed(.quiz))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: job.noteURL.path))
-    }
-
-    func testLocallyBlockedKindAddsNoListingOrRevisionLookupsOnSettledPasses() async throws {
-        let (store, server, _) = try await agreed()
-        try store.write { db in
-            try db.execute(sql: "UPDATE quiz_modules SET age_groups_json = NULL WHERE id = 'review'")
-        }
-        await server.restore("Quizzes/readme.txt", .init(data: Data(), revision: nil))
-        var job = conversion(store)
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-
-        // Sync itself lists the folder. Measure the same pass with conversion off.
-        var baseline = job
-        baseline.kinds = []
-        try await migrated(baseline, server)
-        let normal = await server.listings.filter { $0.hasPrefix("Quizzes") }
-        XCTAssertFalse(normal.isEmpty)
-        for _ in 0..<2 {
-            await server.resetLog()
-            lines.removeAll()
-            try await migrated(job, server)
-            let listings = await server.listings.filter { $0.hasPrefix("Quizzes") }
-            let lookups = await server.revisionLookups.filter { $0.hasPrefix("Quizzes/") }
-            XCTAssertEqual(listings, normal)
-            XCTAssertEqual(lookups, [])
-            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: missingAgeGroups", moduleID: "review")])
-            XCTAssertFalse(store.isClaimed(.quiz))
-        }
-    }
-
-    func testRecordAppearingDuringListingBlocksRebuild() async throws {
+    func testRecordAppearingDuringListingPreventsAnOffer() async throws {
         let (store, server, online) = try await agreed()
         let path = review
         let endpoint = source
@@ -2296,30 +1565,40 @@ final class LibraryConversionTests: XCTestCase {
                 }
             } catch { XCTFail("\(error)") }
         }
-        var job = conversion(store)
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
+        let job = conversion(store)
         await job.synced(source: source, storage: online.storage, manifest: .init())
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: recordNotListed", moduleID: "review")])
-        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertTrue(store.isClaimed(.quiz))
+        XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "review" })
+        XCTAssertEqual(try savedItems(store, .quiz).count, 1)
     }
 
     func testAClaimedKindCostsAPassNothing() async throws {
-        let (store, server, evidence) = try await agreed()
+        let (store, server, evidence) = try await agreed(only: .quiz)
         var job = conversion(store)
         try await migrated(job, server)
         XCTAssertTrue(store.isClaimed(.quiz))
 
-        job.readNote = { _ in XCTFail("Read the staging note after claim"); throw Stop() }
+        // A kind can be claimed while publication recovery still needs
+        // the journal. Only the records move ends that work.
+        var reads = 0
+        let read = job.readNote
+        job.readNote = { url in
+            reads += 1
+            return try read(url)
+        }
         job.fileDigest = { _ in XCTFail("Digested a claimed file"); throw Stop() }
         job.hook = { XCTFail("Unexpected step after claim: \($0)") }
-        // A normal pass still lists the folder for sync. It must never start conversion.
-        job.clock = { XCTFail("Started conversion after claim"); return .now }
+        try await migrated(job, server)
+        XCTAssertEqual(reads, 1)
+        try claimCollections(store)
+        try await store.phone.load()
+        try await attemptRecordsMove(store, source: source, suite: exceptionSuite)
+        XCTAssertTrue(store.isSyncClaimed)
+        job.readNote = { _ in XCTFail("Read the staging note after claim"); throw Stop() }
         await server.resetLog()
         try await migrated(job, server)
 
         // Both entry points must also skip a kind that is already claimed.
-        job.clock = { .now }
         await server.whileListing("Quizzes") { XCTFail("Listed a claimed folder for conversion") }
         let stale = ModuleRebuild.temporaryRoot.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
@@ -2331,44 +1610,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(quizzes, [])
     }
 
-    func testABlockedOrDamagedConversionStillSyncsPersonalData() async throws {
-        let (store, server, _) = try await agreed()
-        let job = conversion(store)
-        let expected = try answers(job)
-
-        func syncNote(_ verse: Int) async throws {
-            let id = LampSyncLocalDeletion.notesCollectionID
-            try store.saveNoteEntry(NoteEntry(
-                id: NoteEntry.panelID(moduleId: id, verseId: verse), moduleId: id,
-                verseId: verse, content: "New note at \(verse)"
-            ))
-            await server.resetLog()
-            try await migrated(job, server)
-            let writes = await server.writes
-            XCTAssertTrue(writes.contains("Notes/notes.lamp"))
-        }
-
-        // A hand import already owns the edit gate when the pass starts.
-        try store.conversionGate.beginEdit(.quiz)
-        do {
-            defer { store.conversionGate.endEdit(.quiz) }
-            try await syncNote(1_001_004)
-        }
-        XCTAssertFalse(store.isClaimed(.quiz))
-
-        // A directory at the note path makes the read fail even before decoding.
-        try FileManager.default.createDirectory(at: job.noteURL, withIntermediateDirectories: true)
-        try await syncNote(1_001_005)
-        XCTAssertFalse(store.isClaimed(.quiz))
-
-        // A corrupt cache is disposable. The pass can sync and convert.
-        try FileManager.default.removeItem(at: job.noteURL)
-        try Data("bad note".utf8).write(to: job.noteURL)
-        try await syncNote(1_001_006)
-        try await verify(job, server: server, expected: expected)
-    }
-
-    func testRebuildBlockersAreCountedAndKeepQuizzesOnOldStore() async throws {
+    func testRebuildBlockersAreCountedAndSetAside() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { db in
             try db.execute(sql: """
@@ -2390,18 +1632,15 @@ final class LibraryConversionTests: XCTestCase {
         let stale = ModuleRebuild.temporaryRoot.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
         try Data().write(to: stale.appendingPathComponent("module.sqlite-wal"))
-        var job = conversion(store)
-        job.hook = { XCTFail("Conversion passed a blocker: \($0)") }
+        let job = conversion(store)
         await job.run(nil)
         XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
-        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertTrue(store.isClaimed(.quiz))
     }
 
-    func testRefusalAfterPreflightBlocksOnceAndLeavesKindUnclaimed() async throws {
+    func testRefusalAfterPreflightPreservesTheSource() async throws {
         let store = try UserModulesFixture.settled(in: self)
         var job = conversion(store, budget: Budget())
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
         job.hook = { step in
             if step == .preflight {
                 try store.write {
@@ -2410,14 +1649,9 @@ final class LibraryConversionTests: XCTestCase {
             }
         }
         await job.run(nil)
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: notRebuildable age_groups_json retryAfter=0",
-                                     moduleID: "review")])
-        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "review" })
+        XCTAssertEqual(try savedItems(store, .quiz).count, 1)
         XCTAssertNotNil(try oldQuiz(in: store, id: "practice"))
-        job.hook = { XCTFail("Retried a blocked rebuild: \($0)") }
-        await job.run(nil)
-        XCTAssertEqual(lines.last, .init(publicText: "Library conversion quiz blocked: missingAgeGroups", moduleID: "review"))
-        XCTAssertFalse(store.isClaimed(.quiz))
     }
 
     func testPreflightBlockers() async throws {
@@ -2473,29 +1707,24 @@ final class LibraryConversionTests: XCTestCase {
                 XCTAssertTrue(reports.first?.blockers.contains(reason == "path" ? .pathMismatch : .idCollision) == true)
             }
             var passed = false
-            var lines: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { lines.append($0) }
             job.hook = { if $0 == .preflight { passed = true } }
             await job.synced(source: source, storage: online.storage, manifest: manifest)
-            if reason == "pending" {
-                let listings = await server.listings
-                XCTAssertEqual(listings, [])
-            }
-            if reason == "revision" {
-                XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "review")])
-            }
-            if reason == "tombstone" {
-                XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: tombstoned", moduleID: "review")])
-            }
-            if reason == "missingOnServer" {
-                XCTAssertFalse(LibraryConversionPreflight.Blocker.missingOnServer.settlesByPass)
-                XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: missingOnServer", moduleID: "review")])
-            }
-            XCTAssertEqual(passed, reason == "otherSource", reason)
-            XCTAssertEqual(store.isClaimed(.quiz), reason == "otherSource", reason)
+            // Both registry rows synthesize review.lamp for conversion.
+            // No claim can make two modules with that ID.
+            let proceeds = !["transition", "lowSpace", "path"].contains(reason)
+            XCTAssertEqual(passed, proceeds, reason)
+            XCTAssertEqual(store.isClaimed(.quiz), proceeds, reason)
             XCTAssertNotNil(try oldQuiz(in: store, id: "review"))
             let gets = await server.fetches.sorted()
-            XCTAssertEqual(gets, reason == "otherSource" ? [practice, review] : [], reason)
+            if !proceeds { XCTAssertEqual(gets, [], reason) }
+            if reason == "path" {
+                let files = try await store.phone.library.installedModuleFiles()
+                XCTAssertEqual(files.map { $0.module.id }, [])
+                XCTAssertEqual(try store.read { try Module.fetchOne($0, key: "review")?.filePath }, "Review.lamp")
+            }
+            if ["listed", "tombstone", "missingOnServer", "revision"].contains(reason) {
+                XCTAssertFalse(gets.contains(review), reason)
+            }
         }
     }
 
@@ -2543,10 +1772,11 @@ final class LibraryConversionTests: XCTestCase {
             job.hook = { steps.append($0) }
             await job.run(evidence)
             XCTAssertTrue(steps.contains(.staged("practice")))
-            XCTAssertEqual(steps.contains(.installed("review")), !identity)
-            XCTAssertEqual(steps.contains(.pruned), !identity)
-            XCTAssertFalse(steps.contains(.checked))
-            XCTAssertFalse(store.isClaimed(.quiz))
+            XCTAssertTrue(steps.contains(.installed("review")))
+            XCTAssertTrue(steps.contains(.pruned))
+            XCTAssertEqual(steps.contains(.checked), identity)
+            XCTAssertEqual(store.isClaimed(.quiz), identity)
+            if identity { XCTAssertNotEqual(try installed("review", in: store).module.id, "practice") }
         }
     }
 
@@ -2684,11 +1914,13 @@ final class LibraryConversionTests: XCTestCase {
         try Data("not a database".utf8).write(to: url)
         let fresh = try ModuleDatabase(at: url)
         XCTAssertNotNil(fresh.setAsideFolder)
-        var job = conversion(fresh, kind: .plan)
+        let budget = Budget()
+        var job = conversion(fresh, budget: budget, kind: .plan)
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.logBlocker = { lines.append($0) }
         for partial in [false, true] {
             if partial {
+                budget.advance(60)
                 try fresh.write { db in
                     try db.execute(sql: "INSERT INTO plans (id, name, duration) VALUES ('alpha', 'Refilled', 1)")
                 }
@@ -2723,11 +1955,13 @@ final class LibraryConversionTests: XCTestCase {
             steps.append(step)
             if step == .beforeCommit { throw Stop() }
         }
+        store.conversionGate.clearRests()
         await job.run(nil)
         XCTAssertTrue(steps.contains(.beforeCommit))
         XCTAssertFalse(steps.contains(.installed("review")))
         try store.deleteQuizModule(id: "review")
         job.hook = { _ in }
+        store.conversionGate.clearRests()
         await job.run(nil)
         XCTAssertTrue(store.isClaimed(.quiz))
         let kept = try quizEntries()
@@ -2754,6 +1988,7 @@ final class LibraryConversionTests: XCTestCase {
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.hook = { _ in }
         job.logBlocker = { lines.append($0) }
+        store.conversionGate.clearRests()
         await job.run(nil)
         XCTAssertFalse(store.isClaimed(.quiz))
         XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: libraryOnly", moduleID: "review")])
@@ -2780,11 +2015,13 @@ final class LibraryConversionTests: XCTestCase {
         try Data("not a database".utf8).write(to: url)
         let fresh = try ModuleDatabase(at: url)
         XCTAssertNotNil(fresh.setAsideFolder)
-        var job = conversion(fresh)
+        let budget = Budget()
+        var job = conversion(fresh, budget: budget)
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.logBlocker = { lines.append($0) }
         for partial in [false, true] {
             if partial {
+                budget.advance(60)
                 try fresh.write { db in
                     try db.execute(sql: """
                         INSERT INTO quiz_modules (id, plan_id, name, age_groups_json)
@@ -2818,6 +2055,7 @@ final class LibraryConversionTests: XCTestCase {
             }
             try store.deleteQuizModule(id: "review")
             job.hook = { _ in }
+            store.conversionGate.clearRests()
             await job.run(nil)
             XCTAssertEqual(store.isClaimed(.quiz), state == "staged", state)
             let files = try await job.phone.library.installedModuleFiles()
@@ -2876,6 +2114,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(LibrarySyncPass.passesEnded, ended + 1)
         off = true
         job.hook = { _ in }
+        store.conversionGate.clearRests()
         await job.runAtLaunch(manager: manager) { XCTFail("The queued pass already ran") }
         XCTAssertTrue(store.isClaimed(.quiz))
     }
@@ -3018,9 +2257,13 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     func testSlowDigestsStillStageOnePerRunWithoutRevisionLookups() async throws {
-        let (store, server, _) = try await agreed()
+        let (store, server, online) = try await agreed()
         let third = try await addThirdQuiz(store, server)
         let paths = [practice, review, third]
+        let file = await server.file(third)
+        let manifest = try online.manifest.recordingWrite(
+            third, revision: XCTUnwrap(file?.revision), replacing: nil, at: 1_730_000_000_000
+        )
         let budget = Budget()
         let folder = SlowStore(server: server, delay: .read, omitRevisions: true) {}
         for pass in 1...3 {
@@ -3031,7 +2274,7 @@ final class LibraryConversionTests: XCTestCase {
             }
             var lines: [String] = []
             job.logProgress = { lines.append($0.publicText) }
-            await job.synced(source: source, storage: folder, manifest: .init())
+            await job.synced(source: source, storage: folder, manifest: manifest)
             let fetches = await server.fetches
             let revisions = await server.revisionLookups
             XCTAssertEqual(revisions, [])
@@ -3082,6 +2325,7 @@ final class LibraryConversionTests: XCTestCase {
         var lines: [String] = []
         job.logProgress = { lines.append($0.publicText) }
         await server.whileFetching(practice) { budget.advance(20) }
+        store.conversionGate.clearRests()
         await job.run(online)
         XCTAssertEqual(lines.last, "Library conversion quiz continues: staged=2 of 3")
         XCTAssertFalse(store.isClaimed(.quiz))
@@ -3099,9 +2343,10 @@ final class LibraryConversionTests: XCTestCase {
             if tail {
                 job.hook = { if $0 == .beforeFlip { throw Stop() } }
                 await job.run(online)
+                store.conversionGate.clearRests()
                 await server.resetLog()
             } else {
-                await server.seed(review, Data())
+                await server.whileListing("Quizzes") { budget.advance(25) }
             }
             var stopped = false
             job.hook = { step in
@@ -3111,11 +2356,15 @@ final class LibraryConversionTests: XCTestCase {
                     throw Stop()
                 }
             }
-            job.logBlocker = { line in
-                XCTAssertEqual(line, .init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "review"))
-                stopped = true
+            if !tail {
+                job.availableBytes = { _ in
+                    if !stopped {
+                        stopped = true
+                        return 0
+                    }
+                    return .max
+                }
             }
-            if !tail { await server.whileListing("Quizzes") { budget.advance(25) } }
             job.kinds = [.quiz, .plan]
             await job.run(online)
             XCTAssertTrue(stopped)
@@ -3143,27 +2392,16 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
-    func testLastModuleBlockerPrecedesEveryFingerprint() async throws {
+    func testStaleManifestRebuildsWithoutFetchingTheReplacement() async throws {
         let (store, server, _) = try await agreed()
-        let budget = Budget()
-        var job = conversion(store, budget: budget)
-        var hashes: [String] = []
-        job.fingerprint = { kind, id, db in
-            hashes.append(id)
-            return try ConversionInventory.fingerprint(kind, id: id, in: db)
-        }
-        var blockers: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { blockers.append($0) }
+        let job = conversion(store)
         let folder = SlowStore(server: server, delay: .list, omitRevisions: true) {}
         let stale = try LampSyncLibraryManifest().adopting(review, revision: "other", at: 1)
         await job.synced(source: source, storage: folder, manifest: stale)
-        XCTAssertEqual(hashes, [])
-        XCTAssertEqual(blockers, [.init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "review")])
         let fetches = await server.fetches
-        XCTAssertEqual(fetches, [])
-        await job.synced(source: source, storage: folder, manifest: .init())
-        XCTAssertEqual(hashes, ["practice", "review"])
+        XCTAssertEqual(fetches, [practice])
         XCTAssertTrue(store.isClaimed(.quiz))
+        XCTAssertEqual(try installed("review", in: store).module.id, "review")
     }
 
     func testMissingOnReadIsBlockedUntilRetry() async throws {
@@ -3186,32 +2424,6 @@ final class LibraryConversionTests: XCTestCase {
         budget.advance(20)
         await job.run(online)
         XCTAssertTrue(store.isClaimed(.quiz))
-    }
-
-    func testUnknownListingRestsForTenTimesTheReadAtANewRevision() async throws {
-        for seconds in [25, 59, 60] {
-            let (store, server, _) = try await agreed()
-            let original = await server.file(practice)
-            await server.seed(practice, try XCTUnwrap(original).data)
-            let budget = Budget()
-            var job = conversion(store, budget: budget)
-            let folder = SlowStore(server: server, delay: .read, omitRevisions: true) { budget.advance(seconds) }
-            var blockers: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { blockers.append($0) }
-            await job.synced(source: source, storage: folder, manifest: .init())
-            XCTAssertEqual(blockers, [.init(publicText: "Library conversion quiz blocked: waitingForRevision retryAfter=\(seconds * 10)", moduleID: "practice")])
-            let revisions = await server.revisionLookups
-            let fetches = await server.fetches
-            XCTAssertEqual(revisions, [])
-            XCTAssertEqual(fetches, [practice])
-            try await assertNoInstall(store)
-            await server.restore(practice, try XCTUnwrap(original))
-            await job.synced(source: source, storage: LibraryServerStorage(server: server), manifest: .init())
-            XCTAssertFalse(store.isClaimed(.quiz))
-            budget.advance(seconds * 10)
-            await job.synced(source: source, storage: LibraryServerStorage(server: server), manifest: .init())
-            XCTAssertTrue(store.isClaimed(.quiz))
-        }
     }
 
     func testSlowListingHasItsOwnMinuteAndAllowsFirstStart() async throws {
@@ -3259,7 +2471,6 @@ final class LibraryConversionTests: XCTestCase {
         job.logDeferred = { lines.append($0) }
         // Preparation before the call must not shorten either bound.
         job.availableBytes = { _ in budget.advance(7); return .max }
-        job.finalMode = true
         let pause = await job.run(.init(source: source, storage: slow, manifest: .init()))
         XCTAssertEqual(pause?.reason, "timeout")
         XCTAssertTrue(stopped.withLock { $0 })
@@ -3313,7 +2524,6 @@ final class LibraryConversionTests: XCTestCase {
             let (store, server, online) = try await agreed()
             let budget = Budget()
             var job = conversion(store, budget: budget)
-            job.finalMode = true
             let slow = SlowStore(server: server, delay: point == .listing ? .list : .read) {
                 switch point {
                 case .listing: budget.advance(30); throw URLError(.timedOut)
@@ -3352,7 +2562,6 @@ final class LibraryConversionTests: XCTestCase {
             let (store, server, online) = try await agreed()
             let budget = Budget()
             var job = conversion(store, budget: budget)
-            job.finalMode = true
             let gate = store.conversionGate
             let interrupted = SlowStore(server: server, delay: call, omitRevisions: call == .revision) {
                 gate.setBackground(true)
@@ -3392,7 +2601,6 @@ final class LibraryConversionTests: XCTestCase {
             let store = try UserModulesFixture.settled(in: self)
             let budget = Budget()
             var job = conversion(store, budget: budget, kind: kind)
-            job.finalMode = true
             var flips = 0
             job.hook = { step in
                 guard step == .beforeFlip else { return }
@@ -3415,11 +2623,50 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
+    func testRecordChangesDuringTwoQuizFlipsEachRestOneMinute() async throws {
+        let (store, server, online) = try await agreed(only: .quiz)
+        // A set-aside copy rechecks its agreement in the claim transaction.
+        // The other quiz stays staged, so it cannot reset the failure count.
+        try store.write { try $0.execute(sql: "UPDATE quiz_modules SET age_groups_json = NULL WHERE id = 'review'") }
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        var flips = 0
+        var deferred: [String] = []
+        job.logDeferred = { deferred.append($0.publicText) }
+        job.hook = { [source, review] step in
+            guard step == .beforeFlip else { return }
+            flips += 1
+            guard flips <= 2 else { return }
+            try store.write { db in
+                try db.execute(sql: "UPDATE sync_file_records SET last_revision = ? WHERE source = ? AND path = ?",
+                               arguments: ["edit-\(flips)", source, review])
+                XCTAssertEqual(db.changesCount, 1)
+            }
+        }
+        for attempt in 1...2 {
+            let pause = try await job.runAttempt(online)
+            XCTAssertEqual(pause, .failed)
+            XCTAssertEqual(flips, attempt)
+            XCTAssertFalse(store.isClaimed(.quiz))
+            XCTAssertEqual(deferred, ["Library conversion quiz deferred: changed record retryAfter=60"])
+            deferred.removeAll()
+            budget.advance(59)
+            await job.run(online)
+            XCTAssertEqual(flips, attempt)
+            XCTAssertFalse(store.isClaimed(.quiz))
+            budget.advance(1)
+        }
+        await job.run(online)
+        XCTAssertEqual(flips, 3)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, [practice])
+    }
+
     func testRepeatedRawExportPreservesTimeoutCountForNextDownload() async throws {
         let (store, server, online) = try await agreed()
         let budget = Budget()
         var job = conversion(store, budget: budget)
-        job.finalMode = true
         job.hook = { step in
             if step == .beforeInstall("practice") {
                 throw ModuleRebuild.Failure.notRebuildable(.quiz, "practice", "age_groups_json")
@@ -3444,7 +2691,6 @@ final class LibraryConversionTests: XCTestCase {
         let (store, server, online) = try await agreed()
         let budget = Budget()
         var job = conversion(store, budget: budget)
-        job.finalMode = true
         let gate = store.conversionGate
         gate.setBackground(true)
         await job.run(online)
@@ -3489,7 +2735,7 @@ final class LibraryConversionTests: XCTestCase {
 
     private func assertResting(
         _ store: ModuleDatabase, _ server: LibraryServer, _ online: LibraryConversion.Server, _ budget: Budget,
-        seconds: Int = 3600
+        seconds: Int = 300
     ) async throws {
         await server.resetLog()
         var next = conversion(store, budget: budget)
@@ -3511,8 +2757,8 @@ final class LibraryConversionTests: XCTestCase {
     func testReadFailureMeasuresAttemptAndRoutesDeferredToError() async throws {
         for (duration, error, rest) in [
             (Duration.milliseconds(200), URLError(.notConnectedToInternet), 2),
-            (.seconds(59), URLError(.timedOut), 590),
-            (.seconds(300), URLError(.timedOut), 3000)
+            (.seconds(59), URLError(.timedOut), 300),
+            (.seconds(300), URLError(.timedOut), 300)
         ] {
             let (store, server, online) = try await agreed()
             let budget = Budget()
@@ -3554,7 +2800,7 @@ final class LibraryConversionTests: XCTestCase {
             budget.advance(30)
             throw LampSyncDirectoryStore.StoreError.unreadable("quiz")
         }
-        for rest in [300, 600, 1200, 2400, 3600] {
+        for rest in [60, 120, 240, 480, 960] {
             var errors: [LibraryConversionPreflight.LogLine] = []
             job.logDeferred = { errors.append($0) }
             await job.synced(source: source, storage: failed, manifest: online.manifest)
@@ -3626,7 +2872,7 @@ final class LibraryConversionTests: XCTestCase {
         var lines: [String] = []
         job.logProgress = { lines.append($0.publicText) }
         job.logDeferred = { lines.append($0.publicText) }
-        for rest in [590, 1180, 2360, 3600, 3600] {
+        for rest in [300, 600, 1200, 2400, 3600] {
             lines.removeAll()
             let start = budget.now
             await job.synced(source: source, storage: failed, manifest: online.manifest)
@@ -3732,7 +2978,7 @@ final class LibraryConversionTests: XCTestCase {
             budget.advance(61)
             throw SyncError.authenticationFailed
         }
-        for rest in [610, 1220] {
+        for rest in [60, 120] {
             errors.removeAll()
             await job.synced(source: source, storage: failed, manifest: online.manifest)
             let reason = PhoneLibrary.errorCase(SyncError.authenticationFailed)
@@ -3769,30 +3015,26 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(errors.last, "Library conversion quiz deferred: \(PhoneLibrary.errorCase(Stop())) retryAfter=10")
     }
 
-    func testDamagedArchiveUsesReadDurationWithoutADevicePenalty() async throws {
+    func testDamagedArchiveRebuildsFromLocalRows() async throws {
         let (store, server, online) = try await agreed()
-        let budget = Budget()
-        var job = conversion(store, budget: budget)
+        let job = conversion(store)
+        let before = try answers(job)
         let original = await server.file(practice)
         await server.restore(practice, .init(data: Data([0xff]), revision: original?.revision))
-        await server.whileFetching(practice) { budget.advance(2) }
-        var errors: [String] = []
-        job.logDeferred = { errors.append($0.publicText) }
-        await job.run(online)
-        XCTAssertTrue(errors.first?.hasSuffix(" retryAfter=20") == true)
-        await server.restore(practice, try XCTUnwrap(original))
-        budget.advance(20)
         await job.run(online)
         XCTAssertTrue(store.isClaimed(.quiz))
+        XCTAssertEqual(try answers(job), before)
+        let fetched = await server.fetches
+        XCTAssertTrue(fetched.contains(practice))
     }
 
-    func testBadDatabaseAndMediaAreRefusedAtTheDownloadedRevision() async throws {
+    func testBadDatabaseAndMediaAreNotInstalled() async throws {
         let cases = [
             ("not SQLite", "invalidDatabase"),
             ("DROP TABLE book_modules", "invalidDatabase"),
             ("CREATE TABLE module_media (path TEXT)", "invalidMedia")
         ]
-        for (damage, reason) in cases {
+        for (damage, _) in cases {
             let (store, server, online) = try await agreed()
             let budget = Budget()
             let path = "Books/guide.lamp"
@@ -3812,176 +3054,22 @@ final class LibraryConversionTests: XCTestCase {
             let bytes = try Data(contentsOf: archive)
             await server.restore(path, .init(data: bytes, revision: original.revision))
             await server.whileFetching(path) { budget.advance(2) }
-            var job = conversion(store, budget: budget, kind: .book)
-            var lines: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { lines.append($0) }
+            let job = conversion(store, budget: budget, kind: .book)
             await job.run(online)
-            budget.advance(20)
-            await job.run(online)
-            let message = "Library conversion book blocked: \(reason)"
-            XCTAssertEqual(lines, [
-                .init(publicText: message + " retryAfter=20", moduleID: "guide"),
-                .init(publicText: message, moduleID: "guide")
-            ], damage)
             let reads = await server.fetches
             XCTAssertEqual(reads, [path], damage)
-            XCTAssertFalse(store.isClaimed(.book), damage)
-        }
-    }
-
-    func testOldRefusalChecksRereadOnlyTheRefusedModuleOnce() async throws {
-        let (store, server, online) = try await agreed()
-        let job = conversion(store, budget: Budget())
-        let original = await server.file(review)
-        let wrong = await server.file(practice)
-        await server.restore(review, .init(data: try XCTUnwrap(wrong).data, revision: original?.revision))
-        await job.run(online)
-        var expected = [practice, review]
-        for version in [nil, -1] as [Int?] {
-            let data = try Data(contentsOf: job.noteURL)
-            var note = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            var refused = try XCTUnwrap(note["refused"] as? [String: [[String: Any]]])
-            var entry = try XCTUnwrap(refused["quiz"]?.first)
-            XCTAssertNotNil(entry["checkVersion"] as? Int)
-            entry["checkVersion"] = version
-            refused["quiz"] = [entry]
-            note["refused"] = refused
-            try JSONSerialization.data(withJSONObject: note).write(to: job.noteURL)
-            await job.run(online)
-            await job.run(online)
-            expected.append(review)
-            let reads = await server.fetches
-            XCTAssertEqual(reads, expected)
-            XCTAssertFalse(store.isClaimed(.quiz))
-        }
-    }
-
-    func testRefusalRestoredDuringListingPrecedesRevisionMismatch() async throws {
-        let (store, server, online) = try await agreed()
-        let path = review, endpoint = source
-        let original = await server.file(path)
-        let wrong = await server.file(practice)
-        let revision = try XCTUnwrap(original?.revision)
-        await server.restore(path, .init(data: try XCTUnwrap(wrong).data, revision: revision))
-        let budget = Budget()
-        var job = conversion(store, budget: budget)
-        await job.run(online)
-        budget.advance(3601)
-        let replacement = await server.seed(path, try XCTUnwrap(original).data)
-        @Sendable func setRevision(_ value: String) throws {
-            try store.write { db in
-                try db.execute(sql: "UPDATE sync_file_records SET last_revision = ? WHERE source = ? AND path = ?",
-                               arguments: [value, endpoint, path])
+            let files = try await store.phone.library.installedModuleFiles()
+            for file in files where file.module.kind == .book {
+                XCTAssertNotEqual(try Data(contentsOf: file.fileURL), bytes, damage)
             }
         }
-        try setRevision(replacement)
-        await server.whileListing("Quizzes") {
-            do { try setRevision(revision) } catch { XCTFail("\(error)") }
-        }
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-        await job.run(online)
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: identity", moduleID: "review")])
-    }
-
-    func testRefusedAtThisRevisionNamesTheModuleUntilTheRecordChanges() async throws {
-        for reason in ["editableBook", "identity", "ownership"] {
-            let (store, server, online) = try await agreed()
-            let budget = Budget()
-            let path = "Books/guide.lamp"
-            let remote = await server.file(path)
-            let original = try XCTUnwrap(remote)
-            let refused: Data
-            if reason == "identity" {
-                let wrong = await server.file(practice)
-                refused = try XCTUnwrap(wrong).data
-            } else {
-                let db = store.documentsURL.appendingPathComponent("refused.sqlite")
-                try LampZlib.decompress(original.data, to: db)
-                let queue = try DatabaseQueue(path: db.path)
-                try await queue.write {
-                    try $0.execute(sql: reason == "editableBook"
-                        ? "UPDATE book_modules SET is_editable = 1"
-                        : "UPDATE module_format SET module_id = 'foreign'")
-                }
-                try queue.close()
-                let archive = store.documentsURL.appendingPathComponent("refused.lamp")
-                try LampZlib.compress(fileAt: db, to: archive)
-                refused = try Data(contentsOf: archive)
-            }
-            await server.restore(path, .init(data: refused, revision: original.revision))
-            await server.whileFetching(path) { budget.advance(1) }
-            var job = conversion(store, budget: budget, kind: .book)
-            var lines: [LibraryConversionPreflight.LogLine] = []
-            job.logBlocker = { lines.append($0) }
-            let message = "Library conversion book blocked: \(reason)"
-            for pass in 0...2 {
-                lines.removeAll()
-                if pass == 2 { budget.advance(3601) }
-                await job.run(online)
-                let fetches = await server.fetches
-                XCTAssertEqual(fetches, [path])
-                XCTAssertFalse(store.isClaimed(.book))
-                XCTAssertEqual(lines, [.init(publicText: message + (pass == 0 ? " retryAfter=10" : ""), moduleID: "guide")])
-            }
-
-            // Losing the note costs one read. No refusal is a claim.
-            try FileManager.default.removeItem(at: job.noteURL)
-            await server.whileFetching(path) { budget.advance(1) }
-            await job.run(online)
-            await job.run(online)
-            let afterLoss = await server.fetches
-            XCTAssertEqual(afterLoss, [path, path])
-            XCTAssertFalse(store.isClaimed(.book))
-
-            let revision = await server.seed(path, original.data)
-            var records = try store.libraryRecords(source: source)
-            records.sources[source, default: .init()].files[path] = .init(installedRevision: revision)
-            try store.saveLibraryRecords(records, source: source)
-            // The second failure doubled the rest. A newer record stops
-            // matching the refusal but cannot bypass the endpoint's rest.
-            budget.advance(19)
-            lines.removeAll()
-            var progress: [String] = []
-            job.logProgress = { progress.append($0.publicText) }
-            await job.run(online)
-            XCTAssertTrue(progress.contains("Library conversion book resting: seconds=1"))
-            XCTAssertTrue(lines.isEmpty)
-            let duringRest = await server.fetches
-            XCTAssertEqual(duringRest, [path, path])
-            XCTAssertFalse(store.isClaimed(.book))
-            budget.advance(1)
-            await job.run(online)
-            let all = await server.fetches
-            XCTAssertEqual(all, [path, path, path])
-            XCTAssertTrue(store.isClaimed(.book))
-        }
-    }
-
-    func testRefusalIsSpecificToTheEndpoint() async throws {
-        let (store, server, online) = try await agreed()
-        let budget = Budget()
-        let original = await server.file(practice)
-        let wrong = await server.file(review)
-        await server.restore(practice, .init(data: try XCTUnwrap(wrong).data, revision: original?.revision))
-        let job = conversion(store, budget: budget)
-        await job.run(online)
-        try await assertNoInstall(store)
-        await server.restore(practice, try XCTUnwrap(original))
-        var records = try store.libraryRecords(source: source)
-        records.sources[other] = records.sources[source]
-        try store.saveLibraryRecords(records, source: other)
-        await job.synced(source: other, storage: online.storage, manifest: online.manifest)
-        XCTAssertTrue(store.isClaimed(.quiz))
-        let fetches = await server.fetches
-        XCTAssertEqual(fetches, [practice, practice, review])
     }
 
     func testUnreadableStageIsTheOnlyModuleRestagedFromAnOldNote() async throws {
         let (store, server, online) = try await agreed()
         let budget = Budget()
         var job = conversion(store, budget: budget)
-        job.hook = { if $0 == .beforeFlip { throw Stop() } }
+        job.hook = { if $0 == .beforeFlip { throw CancellationError() } }
         await job.run(online)
         let files = try await store.phone.conversionLibrary.installedModuleFiles()
         let damaged = try XCTUnwrap(files.first { $0.module.id == "practice" })
@@ -3994,7 +3082,7 @@ final class LibraryConversionTests: XCTestCase {
         job.hook = { if case .installed(let id) = $0 { installed.append(id) } }
         var reads = 0
         job.fileDigest = { url in
-            if url == damaged.fileURL {
+            if url.standardizedFileURL.path == damaged.fileURL.standardizedFileURL.path {
                 reads += 1
                 if reads == 1 { throw CocoaError(.fileReadNoPermission) }
             }
@@ -4012,7 +3100,7 @@ final class LibraryConversionTests: XCTestCase {
         let (store, server, online) = try await agreed()
         let budget = Budget()
         var job = conversion(store, budget: budget)
-        job.hook = { if $0 == .beforeFlip { throw Stop() } }
+        job.hook = { if $0 == .beforeFlip { throw CancellationError() } }
         await job.run(online)
         await server.resetLog()
         job.hook = { _ in }
@@ -4028,7 +3116,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
-    func testDeviceFailuresAfterAcceptanceRestAnHour() async throws {
+    func testDeviceFailuresAfterAcceptanceRestFiveMinutes() async throws {
         for point in ["space", "pictures", "install", "note", "refusalNote"] {
             let (store, server, online) = try await agreed()
             let budget = Budget()
@@ -4056,11 +3144,11 @@ final class LibraryConversionTests: XCTestCase {
             job.logDeferred = { errors.append($0) }
             await job.run(online)
             XCTAssertEqual(errors.map(\.moduleID), ["guide"], point)
-            XCTAssertTrue(errors.first?.publicText.hasSuffix(" retryAfter=3600") == true, point)
+            XCTAssertTrue(errors.first?.publicText.hasSuffix(" retryAfter=300") == true, point)
             if point == "note" || point == "refusalNote" { try FileManager.default.removeItem(at: note) }
             if point == "refusalNote" { await server.restore(path, try XCTUnwrap(original)) }
             let retry = conversion(store, budget: budget, kind: .book)
-            budget.advance(3599)
+            budget.advance(299)
             await retry.run(online)
             XCTAssertFalse(store.isClaimed(.book))
             budget.advance(1)
@@ -4089,7 +3177,7 @@ final class LibraryConversionTests: XCTestCase {
         job.logDeferred = { errors.append($0) }
         await job.run(online)
         XCTAssertTrue(store.isClaimed(.plan))
-        XCTAssertEqual(errors, [.init(publicText: "Library conversion quiz deferred: \(PhoneLibrary.errorCase(Stop())) retryAfter=3600",
+        XCTAssertEqual(errors, [.init(publicText: "Library conversion quiz deferred: \(PhoneLibrary.errorCase(Stop())) retryAfter=300",
                                       moduleID: "practice")])
         try await assertResting(store, server, online, budget)
     }
@@ -4135,7 +3223,7 @@ final class LibraryConversionTests: XCTestCase {
         job.logBlocker = { lines.append($0) }
         await job.run(online)
         XCTAssertEqual(lines, [.init(
-            publicText: "Library conversion quiz blocked: fetchTimedOut seconds=301 retryAfter=3010", moduleID: "practice"
+            publicText: "Library conversion quiz blocked: fetchTimedOut seconds=301 retryAfter=300", moduleID: "practice"
         )])
         try await assertNoInstall(store)
     }
@@ -4410,7 +3498,6 @@ final class LibraryConversionTests: XCTestCase {
         await server.omitRevision(practice)
         let budget = Budget()
         var job = conversion(store, budget: budget)
-        job.finalMode = true
         job.hook = { if $0 == .staged("practice") { budget.advance(20) } }
         await job.run(evidence)
         XCTAssertFalse(store.isClaimed(.quiz))
@@ -4452,10 +3539,6 @@ final class LibraryConversionTests: XCTestCase {
         }
         let job = conversion(store)
         let expected = try answers(job)
-        // The server must lack both the listing and manifest membership.
-        let member = try evidence.manifest.recordingWrite(review, revision: "held", replacing: nil, at: Int64.max)
-        await job.synced(source: source, storage: evidence.storage, manifest: member)
-        XCTAssertFalse(store.isClaimed(.quiz))
         await job.synced(source: source, storage: evidence.storage, manifest: .init())
         XCTAssertTrue(store.isClaimed(.quiz))
         XCTAssertEqual(try answers(job), expected)
@@ -4522,35 +3605,6 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: snapshot), original)
     }
 
-    func testClaimedPassRepackKeepsEpochAndRespectsBatchMediaFolders() async throws {
-        let (store, server, _) = try await agreed()
-        try store.write { db in
-            try store.recordClaim(.quiz, in: db)
-            try store.recordClaim(.book, in: db)
-        }
-        let path = "Books/guide.lamp"
-        let archive = try await archiveCarryingMap(store, server, path: path)
-        let cache = store.documentsURL.appendingPathComponent("ModuleMediaCache/guide/map.png")
-        try FileManager.default.removeItem(at: cache)
-        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
-                                    deviceName: "Phone", database: store)
-        _ = try await side.gather()
-        // Distinct IDs share a folder on the phone. Neither the carried
-        // picture nor a fetch by name may write to the quiz's folder.
-        let quiz = try quizFile(in: store, id: "GUIDE", name: "First")
-        _ = try await side.install("Quizzes/GUIDE.lamp", from: quiz)
-        _ = try await side.install(path, from: archive)
-        await side.finishInstalling()
-        await side.cleanUp()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
-        let file = try XCTUnwrap(store.phone.installedModules().first { $0.module.kind == .book })
-        XCTAssertEqual(try file.syncPath(), path)
-        XCTAssertEqual(LampFileModification.date(of: file.fileURL), Date(timeIntervalSince1970: 0))
-        XCTAssertNotEqual(try Data(contentsOf: file.fileURL), try Data(contentsOf: archive))
-        let hasMedia = try store.phone.read(moduleID: "guide", kind: .book) { try $0.tableExists("module_media") }
-        XCTAssertFalse(hasMedia)
-    }
-
     func testCarriedTableIsStrippedBeforeRebasing() async throws {
         let (store, server, evidence) = try await agreed()
         let body = try await seedCarriedTable(store, server)
@@ -4607,7 +3661,6 @@ extension LibraryConversionTests {
             if !sql.isEmpty { try store.write { try $0.execute(sql: sql) } }
             let stamp = try store.read { try ConversionInventory.Selection(kind: kind, id: id).stamp(in: $0) }
             var job = conversion(store, kind: kind)
-            job.finalMode = true
             job.hook = { step in
                 if step == .pruned, kind == .translation, sql.isEmpty {
                     let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
@@ -4638,8 +3691,7 @@ extension LibraryConversionTests {
         try store.write { try $0.execute(sql: """
             INSERT INTO translations (id, name, abbreviation, language, is_bundled) VALUES ('BSB','Bundled','BSB','en',1)
             """) }
-        var job = conversion(store, kind: .translation)
-        job.finalMode = true
+        let job = conversion(store, kind: .translation)
         let pause = await job.run(nil)
         XCTAssertNil(pause)
         XCTAssertTrue(store.isClaimed(.translation))
@@ -4655,7 +3707,6 @@ extension LibraryConversionTests {
         try store.write { try $0.execute(sql: "INSERT INTO plans (id,name,duration) VALUES ('review','Second',1)") }
         var job = conversion(store)
         job.kinds = [.quiz, .plan]
-        job.finalMode = true
         let pause = await job.run(nil)
         XCTAssertNil(pause)
         XCTAssertTrue(store.isClaimed(.quiz) && store.isClaimed(.plan))
@@ -4668,7 +3719,6 @@ extension LibraryConversionTests {
     func testFinalExportRetryAndCorruption() async throws {
         let store = try UserModulesFixture.settled(in: self)
         var job = conversion(store, kind: .book)
-        job.finalMode = true
         job.hook = { if $0 == .beforeFlip { throw Stop() } }
         await job.run(nil)
         XCTAssertFalse(store.isClaimed(.book))
@@ -4695,7 +3745,6 @@ extension LibraryConversionTests {
     func testFinalExportRequiresDefaults() async throws {
         let store = try UserModulesFixture.settled(in: self)
         var job = conversion(store, kind: .book)
-        job.finalMode = true
         job.exceptionDefaults = nil
         let pause = await job.run(nil)
         XCTAssertEqual(pause, .failed)
@@ -4718,8 +3767,7 @@ extension LibraryConversionTests {
         let storage = SlowStore(server: server, delay: .read, delayedFolder: "Notes/class.lamp") {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
         }
-        var job = conversion(store, kind: .notes)
-        job.finalMode = true
+        let job = conversion(store, kind: .notes)
         let pause = await job.run(.init(source: source, storage: storage, manifest: .init()))
         XCTAssertEqual(pause?.reason, "lowSpace")
         XCTAssertFalse(store.isClaimed(.notes))
@@ -4734,7 +3782,6 @@ extension LibraryConversionTests {
         try UserModulesFixture.copy(compiled, into: store)
         let parent = try store.setAsideParent().standardizedFileURL.path + "/"
         var job = conversion(store, kind: .book)
-        job.finalMode = true
         var staged = [String]()
         job.hook = { if case .staged(let id) = $0 { staged.append(id) } }
         job.fileDigest = { url in
@@ -4751,7 +3798,6 @@ extension LibraryConversionTests {
     func testFinalRefusedFetchWithImpossibleRebuild() async throws {
         let (store, server, evidence) = try await agreed()
         var job = conversion(store, kind: .translation)
-        job.finalMode = true
         job.hook = { if $0 == .staged("HEB1") { throw Stop() } }
         await job.run(nil)
         let staged = try await store.phone.conversionLibrary.installedModuleFiles()
@@ -4802,8 +3848,7 @@ extension LibraryConversionTests {
             try queue.close()
             let damaged = try LampZlib.compress(Data(contentsOf: dbURL))
             await server.restore(path, .init(data: damaged, revision: file.revision))
-            var job = conversion(store, kind: .book)
-            job.finalMode = true
+            let job = conversion(store, kind: .book)
             let pause = await job.run(evidence)
             XCTAssertNil(pause, problem)
             XCTAssertTrue(store.isClaimed(.book), problem)

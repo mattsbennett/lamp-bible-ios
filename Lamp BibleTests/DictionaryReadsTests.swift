@@ -53,7 +53,7 @@ final class DictionaryReadsTests: XCTestCase {
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone,
                           support: store.documentsURL.appendingPathComponent("Support"),
-                          kinds: [.dictionary], finalMode: false, availableBytes: { _ in .max })
+                          kinds: [.dictionary], exceptionDefaults: conversionDefaults(), availableBytes: { _ in .max })
     }
 
     private func convert(_ store: ModuleDatabase, fetching server: LibraryServer? = nil) async throws {
@@ -528,32 +528,6 @@ final class DictionaryReadsTests: XCTestCase {
         }
     }
 
-    func testPassInstallReadsNewDictionaryForMediaBeforeBatchEnds() async throws {
-        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
-        try await convert(store)
-        try await store.phone.remove(moduleID: "terms", kind: .dictionary)
-        let path = "Dictionaries/terms.lamp"
-        let file = await server.file(path)
-        let url = store.documentsURL.appendingPathComponent("terms.lamp")
-        try XCTUnwrap(file).data.write(to: url)
-        let bytes = Data("dawn".utf8)
-        await server.seed("DictionaryMedia/terms/dawn.png", bytes)
-        let pass = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
-                                    deviceName: "Phone", database: store)
-        _ = try await pass.gather()
-        _ = try await pass.install(path, from: url)
-        await pass.finishInstalling()
-        await pass.cleanUp()
-        let image = ModuleMediaStorage(documentsURL: store.documentsURL)
-            .dictionaryFolders(for: "terms", among: ["roots", "terms"]).install.appendingPathComponent("dawn.png")
-        XCTAssertEqual(try Data(contentsOf: image), bytes)
-        let place = try XCTUnwrap(DictionaryArticlePlace(.dictionaryEntry(moduleID: "terms", key: "light", anchor: nil)))
-        let loaded = try await DictionaryArticlePages.read(place, fontSize: 17, user: store)
-        let page = try XCTUnwrap(loaded)
-        let ref = try XCTUnwrap(page.mediaByID["dawn"])
-        XCTAssertEqual(page.mediaLookup.url(for: ref, moduleId: "terms")?.standardizedFileURL, image.standardizedFileURL)
-    }
-
     #if DEBUG
     func testCancellationEscapesDictionaryListAndSearch() async throws {
         let store = try UserModulesFixture.settled(in: self)
@@ -586,7 +560,7 @@ final class DictionaryReadsTests: XCTestCase {
         }
     }
 
-    func testNullBlocksKindAndNamesColumn() async throws {
+    func testNullSetsAsideModuleAndNamesColumn() async throws {
         let store = try UserModulesFixture.settled(in: self)
         // An older landing with a weaker title constraint.
         try store.write { db in
@@ -595,14 +569,9 @@ final class DictionaryReadsTests: XCTestCase {
                 ALTER TABLE dictionary_articles ADD COLUMN title TEXT;
                 """)
         }
-        var job = conversion(store)
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-        await job.run(nil)
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion dictionary blocked: notRebuildable dictionary_articles.title",
-                                     moduleID: "terms")])
-        XCTAssertFalse(store.isClaimed(.dictionary))
-        XCTAssertTrue(try store.phone.installedModules().isEmpty)
+        await conversion(store).run(nil)
+        XCTAssertTrue(store.isClaimed(.dictionary))
+        XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "terms" })
         do {
             try await ModuleRebuild.withDatabase(kind: .dictionary, moduleID: "terms", from: store.fileURL) { _ in
                 XCTFail("Rebuilt without a title")

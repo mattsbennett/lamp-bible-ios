@@ -173,14 +173,14 @@ enum PersonalConversionPreflight {
                 owners[key, default: []].insert(type)
                 folded[LampBookMediaFiles.fileSystemKey(id), default: []].insert(key)
             }
-            for row in rows where !inputs.finalMode || !(row["bundled"] as Bool) {
+            for row in rows where !inputs.forConversion || !(row["bundled"] as Bool) {
                 register(row["id"], row["type"])
             }
             for file in installed ?? [] { register(file.module.id, file.module.kind.rawValue) }
 
             return try selected.map { kind in
                 var report = Report(kind: kind, common: inputs.common, installedUnknown: installed == nil)
-                var pictures = Pictures(database: database, finalMode: inputs.finalMode)
+                var pictures = Pictures(database: database, forConversion: inputs.forConversion)
                 var seen = Set<LampExactID>()
                 for row in rows where (row["type"] as String) == kind.rawValue {
                     let id: String = row["id"]
@@ -194,12 +194,12 @@ enum PersonalConversionPreflight {
                         || (kind == .devotional && editable && id == WritingCollection.id)
                     var module = Module(id: id, role: collection ? .collection : editable ? .editable : .readOnly)
                     if old { module.add(.oldCollection) }
-                    let cannotCreate = inputs.finalMode && module.role == .editable && (
+                    let cannotCreate = inputs.forConversion && module.role == .editable && (
                         !LampLibrary.fitsModuleCreationLength(id) || LampLibrary.isReservedForModuleCreation(id)
                     )
                     if !LampModuleIdentifier.isValid(id) || cannotCreate { module.add(.invalidID) }
                     if owners[key, default: []].count > 1,
-                       !inputs.finalMode || owners[key, default: []].contains(where: { ConversionInventory.precedes($0, kind) }) {
+                       !inputs.forConversion || owners[key, default: []].contains(where: { ConversionInventory.precedes($0, kind) }) {
                         module.add(.idCollision)
                     }
                     if folded[LampBookMediaFiles.fileSystemKey(id), default: []].count > 1 { module.add(.foldedID) }
@@ -215,7 +215,7 @@ enum PersonalConversionPreflight {
                     let record = inputs.source.flatMap { source in
                         path.flatMap { inputs.records?.record($0, in: source) }
                     }
-                    if !inputs.finalMode, record?.pendingRevision != nil { module.add(.pendingRevision) }
+                    if !inputs.forConversion, record?.pendingRevision != nil { module.add(.pendingRevision) }
                     if inputs.source != nil, path != nil, record == nil { module.add(.noRecord) }
                     if kind != .highlights, module.role == .readOnly, record?.effectiveRevision == nil {
                         module.add(.readOnlyNoServerCopy)
@@ -372,7 +372,7 @@ enum PersonalConversionPreflight {
             let invalid = module.counts[.invalidMedia]
             let before = module.counts[missing]
             pictures.check(row["media_json"], module: &module, missing: missing,
-                           content: pictures.finalMode || module.role == .readOnly ? row["content_json"] : nil, writingID: row["id"]) { id, name in
+                           content: pictures.forConversion || module.role == .readOnly ? row["content_json"] : nil, writingID: row["id"]) { id, name in
                 try LampPortableDevotionalMedia.iOSRemotePath(moduleID: id, devotionalID: row["id"], filename: name)
             }
             if module.counts[missing] != before || module.counts[.invalidMedia] != invalid {
@@ -412,7 +412,7 @@ enum PersonalConversionPreflight {
 
     private struct Pictures {
         let database: ModuleDatabase
-        let finalMode: Bool
+        let forConversion: Bool
         var referenced = Set<String>()
         var readOnlyWriting = Set<String>()
 

@@ -20,7 +20,7 @@ final class WritingStoreTests: XCTestCase {
         try database.write { try $0.execute(sql: "UPDATE devotional_entries SET footnotes_json = NULL") }
         await LibraryConversion(database: database, phone: database.phone,
                                 support: database.documentsURL.appendingPathComponent("Support"),
-                                kinds: [.devotional], finalMode: false).run(nil)
+                                kinds: [.devotional], exceptionDefaults: conversionDefaults()).run(nil)
         XCTAssertTrue(database.isClaimed(.devotional))
         let library = database.phone.library
         let converted = try await library.heldWriting(id: "Café")
