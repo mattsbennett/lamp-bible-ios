@@ -7,6 +7,7 @@
 
 import Foundation
 import Combine
+import LampCore
 import LampModuleKit
 import os
 
@@ -288,33 +289,75 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
-    /// The writings' documents, set aside while a switch that discards them
-    /// commits: put back if it didn't, removed once it did. Never gathered
-    /// by a pass, so none goes up to the new endpoint meanwhile.
-    private static func setAsideDocumentsURL(_ roots: PhoneRoots) -> URL {
-        roots.documentStore.rootURL.deletingLastPathComponent()
-            .appendingPathComponent("WritingWorkspaces-discarding", isDirectory: true)
+    /// A folder of the writings' files, set aside while a switch that
+    /// discards them commits: put back if it didn't, removed once it did. A
+    /// pass looks only in the live folders, so none goes up to the new
+    /// endpoint meanwhile.
+    private struct WritingFolder {
+        let live: URL
+        let setAside: URL
+        /// Puts what's set aside back beside files written since.
+        let merge: @MainActor (URL) throws -> Void
+
+        init(_ live: URL, discard: String, merge: @escaping @MainActor (URL) throws -> Void) {
+            self.live = live
+            setAside = live.deletingLastPathComponent().appendingPathComponent(discard, isDirectory: true)
+            self.merge = merge
+        }
     }
 
-    /// Settles documents a switch set aside: back in place when the switch
-    /// is being undone, gone when it committed. Throws where any are left
-    /// set aside, so the switch's record, which says where they go, is kept
-    /// until none is.
-    private static func settleSetAsideDocuments(_ database: ModuleDatabase, restoring: Bool) throws {
+    // A pending provider transition blocks the claim until recovery
+    // finishes, so the roots needn't be pinned, which would block it after.
+    private static func writingFolders(in database: ModuleDatabase) -> [WritingFolder] {
+        let documents = database.readRoots.documentStore.rootURL
+        let reviews = database.readRoots.reviewStore
+        return [
+            WritingFolder(documents, discard: "WritingWorkspaces-discarding") { try mergeDocuments($0, into: documents) },
+            WritingFolder(reviews.directoryURL, discard: "WritingReview-discarding") { try mergeReviews($0, into: reviews) }
+        ]
+    }
+
+    /// Settles folders a switch set aside: back in place when the switch is
+    /// being undone, gone when it committed. Throws where any is left set
+    /// aside, so the switch's record, which says where they go, is kept until
+    /// none is. One that can't be settled doesn't hold up the others.
+    private static func settle(_ folders: [WritingFolder], restoring: Bool) throws {
+        let files = FileManager.default
+        var failure: Error?
+        for folder in folders where files.fileExists(atPath: folder.setAside.path) {
+            do {
+                if restoring, !files.fileExists(atPath: folder.live.path) {
+                    try files.moveItem(at: folder.setAside, to: folder.live)
+                    continue
+                }
+                if restoring { try folder.merge(folder.setAside) }
+                try files.removeItem(at: folder.setAside)
+            } catch { failure = failure ?? error }
+        }
+        if let failure { throw failure }
+    }
+
+    private static func mergeReviews(_ setAside: URL, into reviews: LampWritingReviewStore) throws {
+        let files = FileManager.default
+        for file in try files.contentsOfDirectory(at: setAside, includingPropertiesForKeys: nil) {
+            let destination = reviews.directoryURL.appendingPathComponent(file.lastPathComponent)
+            guard files.fileExists(atPath: destination.path) else {
+                try files.moveItem(at: file, to: destination)
+                continue
+            }
+            // A copy's name would detach these marks from their writing.
+            let data = try Data(contentsOf: file)
+            let path = "\(LampSyncFolderLayout.writingReviewDirectory)/\(file.lastPathComponent)"
+            guard let place = LampWritingDocumentReview.place(
+                of: path, record: try? LampWritingReview.decoded(from: data)
+            ) else { throw LampWritingReviewStore.StoreError.notThisDocument }
+            try reviews.takeIn(downloaded: data, writingID: place.writingID, document: place.document)
+            try files.removeItem(at: file)
+        }
+    }
+
+    private static func mergeDocuments(_ setAside: URL, into documents: URL) throws {
         let fileManager = FileManager.default
-        // A pending provider transition blocks the claim until recovery
-        // finishes. No editor retains these paths.
-        let selected = database.readRoots
-        let setAside = setAsideDocumentsURL(selected)
-        guard fileManager.fileExists(atPath: setAside.path) else { return }
-        guard restoring else {
-            return try fileManager.removeItem(at: setAside)
-        }
-        let documents = selected.documentStore.rootURL
-        guard fileManager.fileExists(atPath: documents.path) else {
-            try fileManager.moveItem(at: setAside, to: documents)
-            return
-        }
         // Written to since, as a save can be: each set-aside file put back
         // beside what's there, under a copy's name where the name is taken.
         let device = LibrarySyncPass.deviceName
@@ -333,7 +376,6 @@ class SyncCoordinator: ObservableObject {
                 try fileManager.moveItem(at: file, to: destination)
             }
         }
-        try fileManager.removeItem(at: setAside)
     }
 
     /// The new row wins if a kill left both. Keep the decoded choice
@@ -360,7 +402,7 @@ class SyncCoordinator: ObservableObject {
             checkedLegacyJournal = true
             guard let pending else {
                 // An earlier build cleared its journal before removing these.
-                do { try Self.settleSetAsideDocuments(database, restoring: false) } catch {
+                do { try Self.settle(Self.writingFolders(in: database), restoring: false) } catch {
                     throw WipeUnfinished(underlying: error, erased: true)
                 }
                 return nil
@@ -369,7 +411,7 @@ class SyncCoordinator: ObservableObject {
                 try await Self.finishWipe(in: database, manager: .forPass(in: database), from: pending.phase)
                 return await savedSettings() ?? .default
             }
-            try Self.settleSetAsideDocuments(database, restoring: true)
+            try Self.settle(Self.writingFolders(in: database), restoring: true)
             try await Task.detached { [userDatabase] in
                 try userDatabase.clearPendingBackendTransition(restoring: true)
             }.value
@@ -437,27 +479,28 @@ class SyncCoordinator: ObservableObject {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
             // The gate holds off passes and the move for the whole wipe,
             // undone or not. It does not hold off an editor's saves.
-            let selected = database.readRoots
-            let fileManager = FileManager.default
-            let documents = selected.documentStore.rootURL
-            var setAside = false
+            let folders = Self.writingFolders(in: database)
+            var moved: [WritingFolder] = []
+            // A mark's queued save can make its file again after its writing
+            // is gone. Let it finish before moving either folder.
+            await WritingReviewMarks.work.drained()
             do {
-                if fileManager.fileExists(atPath: documents.path) {
+                for folder in folders where FileManager.default.fileExists(atPath: folder.live.path) {
                     // Recovery has removed or put back every earlier one, so
-                    // one here already isn't this switch's to replace.
-                    try fileManager.moveItem(at: documents, to: Self.setAsideDocumentsURL(selected))
-                    setAside = true
+                    // one set aside already isn't this switch's to replace.
+                    try FileManager.default.moveItem(at: folder.live, to: folder.setAside)
+                    moved.append(folder)
                 }
                 try await database.wipeAllSyncableData(hook: hook) {
-                    try Self.settleSetAsideDocuments(database, restoring: false)
+                    try Self.settle(folders, restoring: false)
                 }
             } catch {
                 // Report what stopped the wipe. The journal still says what
                 // to put back if this can't.
                 let phase = try? await Task.detached { try database.userDatabase.backendTransition()?.phase }.value
-                if setAside, phase == .asked {
-                    do { try Self.settleSetAsideDocuments(database, restoring: true) } catch {
-                        Logger().error("Documents stay set aside (\(PhoneLibrary.errorCase(error), privacy: .public))")
+                if phase == .asked {
+                    do { try Self.settle(moved, restoring: true) } catch {
+                        Logger().error("Writing files stay set aside (\(PhoneLibrary.errorCase(error), privacy: .public))")
                     }
                 }
                 throw error
@@ -476,15 +519,16 @@ class SyncCoordinator: ObservableObject {
         }) {
             // As in `wipePersonalData`, an editor can still save here, and
             // from `erasing` what it saves is erased with the rest.
+            let folders = Self.writingFolders(in: database)
             if phase == .erasing {
-                // Documents saved since the wipe stopped, whose rows go now.
-                let documents = database.readRoots.documentStore.rootURL
-                if FileManager.default.fileExists(atPath: documents.path) {
-                    try FileManager.default.removeItem(at: documents)
+                await WritingReviewMarks.work.drained()
+                // Files saved since the wipe stopped, whose rows go now.
+                for folder in folders where FileManager.default.fileExists(atPath: folder.live.path) {
+                    try FileManager.default.removeItem(at: folder.live)
                 }
             }
             try await database.wipeAllSyncableData(from: phase, hook: hook) {
-                try Self.settleSetAsideDocuments(database, restoring: false)
+                try Self.settle(folders, restoring: false)
             }
         }
         await reloadConflicts(manager)
@@ -568,9 +612,9 @@ class SyncCoordinator: ObservableObject {
                     // back to, and recovery finishes the wipe.
                     let phase = try await Task.detached { try userDatabase.backendTransition()?.phase }.value
                     guard phase == .asked else { return }
-                    // Documents set aside go back before the switch's record
+                    // Folders set aside go back before the switch's record
                     // goes; where they can't, it stays, and recovery tries again.
-                    try Self.settleSetAsideDocuments(self.database, restoring: true)
+                    try Self.settle(Self.writingFolders(in: self.database), restoring: true)
                     try await Task.detached { try userDatabase.clearPendingBackendTransition(restoring: true) }.value
                 },
                 activateBackend: { selection in

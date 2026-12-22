@@ -8105,6 +8105,289 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(pending.paths, [])
     }
 
+    private struct Interrupted: Error {}
+
+    private let wipeDefaults = TemporaryDefaults()
+
+    private func markedWriting(claimed: Bool) async throws -> ModuleDatabase {
+        let store = try await Task.detached { [self] in
+            let database = try UserModulesFixture.empty(in: self)
+            try claimCollections(database)
+            return database
+        }.value
+        try await store.phone.load()
+        if claimed {
+            try await attemptRecordsMove(store, source: UserModulesFixture.source, suite: wipeDefaults)
+        }
+        XCTAssertEqual(store.isSyncClaimed, claimed)
+        let reviews = store.readRoots.reviewStore
+        XCTAssertEqual(reviews.rootURL, claimed ? store.phone.library.rootURL : store.documentsURL)
+        try await store.phone.library.savePersonalDevotional(writing("w"))
+        for document: String? in [nil, "outline.md"] {
+            try reviews.save(LampWritingReview(writingID: "w", document: document)
+                .markingAssistantChange(from: "Earlier words.", to: "Revised words."))
+        }
+        XCTAssertEqual(try reviews.paths().count, 2)
+        return store
+    }
+
+    private func reviewDiscard(_ store: ModuleDatabase) -> URL {
+        store.readRoots.reviewStore.rootURL.appendingPathComponent("WritingReview-discarding", isDirectory: true)
+    }
+
+    private func recoverWipe(_ store: ModuleDatabase) async throws -> Bool {
+        let reopened = try await Task.detached { try ModuleDatabase(at: store.fileURL) }.value
+        let user = await Task.detached { reopened.userDatabase }.value
+        let coordinator = SyncCoordinator(database: reopened, userDatabase: user, defaults: wipeDefaults.defaults)
+        await coordinator.launchTask?.value
+        return try await Task.detached { try user.pendingBackendTransition() == nil }.value
+    }
+
+    func testWipeDiscardsProseAndDocumentMarksInBothLayouts() async throws {
+        for claimed in [false, true] {
+            let store = try await markedWriting(claimed: claimed)
+            let reviews = store.readRoots.reviewStore
+            let discard = reviewDiscard(store)
+            let manager = ModuleSyncManager.forPass(in: store)
+            try await prepareSwitch(in: store)
+            try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {}) { step in
+                XCTAssertTrue(manager.isSyncing)
+                XCTAssertTrue(try reviews.paths().isEmpty, "\(step)")
+                guard step != .removedSetAsides else { return }
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: discard.path).count, 2)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: reviews.directoryURL.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: discard.path))
+            let held = try await store.phone.library.heldWriting(id: "w")
+            XCTAssertNil(held)
+        }
+    }
+
+    func testFailedReviewMovePutsDocumentsBackBeforeErasing() async throws {
+        let store = try await markedWriting(claimed: true)
+        let documents = store.readRoots.documentStore
+        let draft = Data("Draft".utf8)
+        XCTAssertTrue(try documents.write(draft, writingID: "w", name: "outline.md", replacing: nil))
+        try await prepareSwitch(in: store)
+        try FileManager.default.createDirectory(at: reviewDiscard(store), withIntermediateDirectories: true)
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { _ in
+                XCTFail("Started erasing after a failed move")
+            }
+            XCTFail("Replaced an occupied discard")
+        } catch CocoaError.fileWriteFileExists {}
+        let url = try documents.url(writingID: "w", name: "outline.md")
+        XCTAssertEqual(try Data(contentsOf: url), draft)
+        XCTAssertEqual(try store.readRoots.reviewStore.paths().count, 2)
+        let held = try await store.phone.library.heldWriting(id: "w")
+        XCTAssertNotNil(held)
+    }
+
+    func testFailedEraseRestoresMarksBeforeReleasingGate() async throws {
+        let store = try await markedWriting(claimed: true)
+        let reviews = store.readRoots.reviewStore
+        try await prepareSwitch(in: store)
+        var restoredAtRelease = false
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {
+                restoredAtRelease = (try? reviews.paths().count) == 2
+            }) { _ in
+                XCTAssertTrue(try reviews.paths().isEmpty)
+                LibrarySyncPass.passAgainAfterThisOne()
+                throw Interrupted()
+            }
+            XCTFail("Expected the erase to stop")
+        } catch is Interrupted {}
+        XCTAssertTrue(restoredAtRelease)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reviewDiscard(store).path))
+    }
+
+    func testKilledWipeRestoresExactReviewBytesOnlyBeforeTheErase() async throws {
+        for claimed in [false, true] {
+            for stop in ModuleDatabase.WipeStep.allCases {
+                let store = try await markedWriting(claimed: claimed)
+                let reviews = store.readRoots.reviewStore
+                var expected: [URL: Data] = [:]
+                for path in try reviews.paths() {
+                    let url = reviews.rootURL.appendingPathComponent(path)
+                    // A decode and re-encode would drop the trailing newline.
+                    let bytes = try Data(contentsOf: url) + Data([10])
+                    try bytes.write(to: url)
+                    expected[url] = bytes
+                }
+                try await prepareSwitch(in: store)
+                // A kill skips the coordinator's catch and leaves the rename in place.
+                try FileManager.default.moveItem(at: reviews.directoryURL, to: reviewDiscard(store))
+                do {
+                    try await store.wipeAllSyncableData { if $0 == stop { throw Interrupted() } }
+                    XCTFail("Missed wipe hook \(stop)")
+                } catch is Interrupted {}
+                let recovered = try await recoverWipe(store)
+                XCTAssertTrue(recovered)
+                for (url, bytes) in expected {
+                    XCTAssertEqual(try? Data(contentsOf: url), stop == .forgotRecords ? bytes : nil, "\(stop)")
+                }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: reviewDiscard(store).path))
+            }
+        }
+    }
+
+    func testCommittedReviewDiscardIsOutOfReachUntilLaunchRemovesIt() async throws {
+        let store = try await markedWriting(claimed: true)
+        let reviews = store.readRoots.reviewStore
+        let discard = reviewDiscard(store)
+        try await prepareSwitch(in: store)
+        try FileManager.default.moveItem(at: reviews.directoryURL, to: discard)
+        try await store.wipeAllSyncableData()
+        // The journal cleared but the process died before removing the folder.
+        XCTAssertTrue(try reviews.paths().isEmpty)
+        XCTAssertTrue(try reviews.deletions(deletedAt: ["w": 1], held: [], members: [:]).isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: discard.path).count, 2)
+        let recovered = try await recoverWipe(store)
+        XCTAssertTrue(recovered)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discard.path))
+        XCTAssertTrue(try reviews.paths().isEmpty)
+    }
+
+    func testRecoveryMergesMarksWrittenSinceTheWipeStopped() async throws {
+        let store = try await markedWriting(claimed: true)
+        let reviews = store.readRoots.reviewStore
+        try await prepareSwitch(in: store)
+        let documents: [String?] = [nil, "outline.md"]
+        let originals = try documents.map { try reviews.review(writingID: "w", document: $0) }
+        try FileManager.default.moveItem(at: reviews.directoryURL, to: reviewDiscard(store))
+        for original in originals {
+            try reviews.save(LampWritingReview(writingID: "w", document: original.document)
+                .markingAssistantChange(from: "Another sentence.", to: "New sentence."))
+        }
+        let newer = try documents.map { try reviews.review(writingID: "w", document: $0) }
+        let recovered = try await recoverWipe(store)
+        XCTAssertTrue(recovered)
+        for (old, new) in zip(originals, newer) {
+            let merged = try reviews.review(writingID: "w", document: old.document)
+            XCTAssertEqual(merged, new.merged(with: old))
+            XCTAssertEqual(merged.marks.count, 2)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reviewDiscard(store).path))
+    }
+
+    func testUnreadableReviewKeepsDiscardAndJournalForRetry() async throws {
+        let store = try await markedWriting(claimed: false)
+        let reviews = store.readRoots.reviewStore
+        let url = try reviews.url(writingID: "w")
+        let before = try Data(contentsOf: url)
+        try await prepareSwitch(in: store)
+        let discard = reviewDiscard(store)
+        try FileManager.default.moveItem(at: reviews.directoryURL, to: discard)
+        try FileManager.default.createDirectory(at: reviews.directoryURL, withIntermediateDirectories: true)
+        let unreadable = Data("{".utf8)
+        try unreadable.write(to: url)
+        let recovered = try await recoverWipe(store)
+        XCTAssertFalse(recovered)
+        XCTAssertEqual(try Data(contentsOf: url), unreadable)
+        XCTAssertEqual(try Data(contentsOf: discard.appendingPathComponent(url.lastPathComponent)), before)
+        try FileManager.default.removeItem(at: url)
+        let retried = try await recoverWipe(store)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(try Data(contentsOf: url), before)
+        XCTAssertEqual(try reviews.paths().count, 2)
+    }
+
+    func testNextEndpointReceivesNoReviewOfWipedWriting() async throws {
+        for claimed in [false, true] {
+            let store = try await markedWriting(claimed: claimed)
+            let paths = try store.readRoots.reviewStore.paths()
+            if claimed {
+                XCTAssertTrue(try store.readRoots.documentStore.write(
+                    Data("Revised words.".utf8), writingID: "w", name: "outline.md", replacing: nil
+                ))
+            }
+            func runPass(_ source: String, _ server: LibraryServer) async throws {
+                let storage = LibraryServerStorage(librarySource: source, server: server)
+                var pass = LibrarySyncPass(storage: storage, source: source, database: store, defaults: wipeDefaults.defaults)
+                pass.patience = .immediate
+                _ = try await synced(pass)
+            }
+            let old = LibraryServer()
+            // Only a store with the sync claim has a pass to run.
+            if claimed {
+                try await runPass(UserModulesFixture.source, old)
+                let sent = await old.writes
+                for path in paths { XCTAssertTrue(sent.contains(path), path) }
+            }
+            try await prepareSwitch(in: store)
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {})
+            if !claimed {
+                try await attemptRecordsMove(store, source: UserModulesFixture.otherSource, suite: wipeDefaults)
+                XCTAssertTrue(store.isSyncClaimed)
+            }
+            let next = LibraryServer()
+            try await runPass(UserModulesFixture.otherSource, next)
+            let attempts = await next.attempts
+            XCTAssertTrue(attempts.contains(LampSyncSettingsStore.path))
+            XCTAssertFalse(attempts.contains { LampSyncFolderLayout.kind(of: $0) == .writingReview })
+            let deletes = await old.deleteAttempts + next.deleteAttempts
+            XCTAssertEqual(deletes, [])
+        }
+    }
+
+    func testWipeWaitsForAnAlreadyQueuedReviewSave() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let store = try await markedWriting(claimed: true)
+        let reviews = store.readRoots.reviewStore
+        let manager = ModuleSyncManager.forPass(in: store)
+        try await prepareSwitch(in: store)
+        // Hold a save in line until the wipe has entered the gate.
+        let save = WritingReviewMarks.work.reserve()
+        let wipe = Task.immediate {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {})
+        }
+        XCTAssertTrue(manager.isSyncing)
+        XCTAssertTrue(save.fill {
+            do {
+                try reviews.update(writingID: "w") { $0.markingAssistantChange(from: "Old.", to: "Queued.") }
+            } catch { XCTFail("Queued save failed: \(error)") }
+        })
+        try await wipe.value
+        await WritingReviewMarks.work.drained()
+        XCTAssertTrue(try reviews.paths().isEmpty)
+    }
+
+    private func prepareSwitch(in store: ModuleDatabase) async throws {
+        try await Task.detached { try store.userDatabase.prepareBackendTransition(previousSettings: .default) }.value
+    }
+
+    func testWipeWithNoMarksLeavesTheSameStoreFreeToClaim() async throws {
+        let store = try await Task.detached { [self] in
+            let store = try UserModulesFixture.empty(in: self)
+            try claimCollections(store)
+            return store
+        }.value
+        try await store.phone.load()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.readRoots.reviewStore.directoryURL.path))
+        try await prepareSwitch(in: store)
+        try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {})
+        XCTAssertFalse(store.rootsResolved)
+        try await attemptRecordsMove(store, source: UserModulesFixture.source, suite: wipeDefaults)
+        XCTAssertTrue(store.isSyncClaimed)
+    }
+
+    func testStuckDocumentsDoNotHoldUpTheMarks() async throws {
+        let store = try await markedWriting(claimed: true)
+        let free = try stickDocument(in: store)
+        try await prepareSwitch(in: store)
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {})
+            XCTFail("Removed a folder that can't be")
+        } catch is CocoaError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: reviewDiscard(store).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: discard(store).path))
+        try free()
+        let recovered = try await recoverWipe(store)
+        XCTAssertTrue(recovered)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discard(store).path))
+    }
+
     private static let fixtureProvider = SyncSettings(
         backend: .webdav, webdavURL: "https://fixture.invalid/Lamp",
         webdavUsername: "reader", backendSelectionWasExplicit: true
