@@ -6687,6 +6687,53 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertTrue(banner.message.contains("Their documents, review marks"))
     }
 
+    func testRescueBannerWaitsForAnotherConnectionsCommit() async throws {
+        // Locks the library's file after the notice is read, just before
+        // the banner looks up the copies it links to.
+        final class Manager: ModuleSyncManager {
+            let lockAfterRead = OSAllocatedUnfairLock(initialState: false)
+
+            @concurrent override func oldestRescueNotice() async throws -> LampRescueNotice? {
+                let next = try await super.oldestRescueNotice()
+                guard next != nil, lockAfterRead.withLock({ $0 }) else { return next }
+                let writer = try DatabaseQueue(
+                    path: database.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+                await withCheckedContinuation { locked in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        var waiting: CheckedContinuation<Void, Never>? = locked
+                        do {
+                            try writer.writeWithoutTransaction { db in
+                                try db.inTransaction(.exclusive) {
+                                    waiting?.resume()
+                                    waiting = nil
+                                    Thread.sleep(forTimeInterval: 0.5)
+                                    return .commit
+                                }
+                            }
+                        } catch {
+                            XCTFail("\(error)")
+                            waiting?.resume()
+                        }
+                    }
+                }
+                return next
+            }
+        }
+        let (store, server, pass) = try await settledNotes()
+        _ = try await synced(pass)
+        try await store.phone.library.savePersonalDevotional(writing("First", in: "journal"))
+        try await removeModuleElsewhere(journal, server, pass)
+        _ = try await synced(pass)
+        let folder = store.readRoots.documentStore.folderURL(writingID: "First")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let manager = Manager(database: store)
+        await manager.initialConflictLoad?.value
+        manager.lockAfterRead.withLock { $0 = true }
+        await manager.readRescueNotices()
+        let notice = try XCTUnwrap(manager.rescueNotice)
+        XCTAssertEqual(manager.phoneWorkspaceNoticeID, notice.id)
+    }
+
     func testRescueNoticeWording() {
         func message(_ count: Int, appended: Bool = false, pictures: Bool = false) -> String {
             RescueNoticeBanner.message(LampRescueNotice(
