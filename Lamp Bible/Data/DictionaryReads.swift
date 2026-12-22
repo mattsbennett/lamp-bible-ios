@@ -12,6 +12,7 @@ extension ModuleDatabase {
 struct DictionaryReads {
     let store: ModuleDatabase
     let claimed: Bool
+    var bundle = BundledModuleDatabase.shared
 
     private func read<T>(
         _ id: String, missing: T, listing: Bool = false, _ body: (Database) throws -> T
@@ -138,7 +139,6 @@ struct DictionaryReads {
         }
         if local.owned { return local.result }
         try Task.checkCancellation()
-        let bundle = BundledModuleDatabase.shared
         guard let source = bundle.dictionary(id: place.moduleID) else { return nil }
         return try bundle.read { db in
             try LampDictionaryReader.resolve(place.link, in: db, module: source.dictionaryReader).map {
@@ -165,7 +165,6 @@ struct DictionaryReads {
             else { unreadable.append(LampExactID(id)) }
         }
         let owned = Set(ids.map(LampExactID.init))
-        let bundle = BundledModuleDatabase.shared
         for item in bundle.lexicons() where !owned.contains(LampExactID(item.moduleId)) {
             try Task.checkCancellation()
             sources.append(try bundle.read {
@@ -178,7 +177,7 @@ struct DictionaryReads {
 
     func page<T>(_ source: LampDictionarySource, _ body: (Database) throws -> T) throws -> T? {
         try Task.checkCancellation()
-        if source.isBundled { return try BundledModuleDatabase.shared.read(body) }
+        if source.isBundled { return try bundle.read(body) }
         return try read(source.moduleID, missing: nil) { try body($0) }
     }
 
@@ -215,11 +214,24 @@ struct DictionaryReads {
         }
     }
 
-    /// Ask in name and ID order in both layouts. Each source keeps the
-    /// original module with its hits when core reopens it for snippets.
+    /// The bundle's Bible dictionaries that no installed copy replaces. An
+    /// installed copy that can't be read still owns its ID, as in `catalog`.
+    func bundledHeadwords() throws -> [BundledModuleDatabase.Lexicon] {
+        let headwords = bundle.lexicons().filter(\.isHeadword)
+        guard !headwords.isEmpty else { return [] }
+        let owned = Set(try dictionaryIDs().map(LampExactID.init))
+        return headwords.filter { !owned.contains(LampExactID($0.moduleId)) }
+    }
+
+    /// Ask in name and ID order in both layouts, then the bundle. Each source
+    /// keeps the original module with its hits when core reopens it for snippets.
     func searchDatabases(filter: ModuleSearchFilter) throws -> [LampModuleSearchDatabase] {
         let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
-        return try getAllModules().filter { chosen?.contains(LampExactID($0.id)) != false }.map { module in
+        let inBundle = filter.includeBundledDictionaries
+            ? try bundledHeadwords().filter { chosen?.contains(LampExactID($0.moduleId)) != false }.map {
+                LampSearchedModule(id: $0.moduleId, name: $0.name, isHeadwordDictionary: true)
+            } : []
+        let installed = try getAllModules().filter { chosen?.contains(LampExactID($0.id)) != false }.map { module in
             let id = module.id
             let searched = LampSearchedModule(id: id, name: module.name, isHeadwordDictionary: module.dictionaryReader.isHeadword)
             return LampModuleSearchDatabase(id: "dictionary:\(id)", modules: { db in
@@ -237,10 +249,17 @@ struct DictionaryReads {
                 try result.get()
             }
         }
+        guard !inBundle.isEmpty else { return installed }
+        // No colon, so it can't be an installed module's.
+        return installed + [LampModuleSearchDatabase(id: "bundled-dictionaries", modules: { _ in inBundle },
+                                                     read: { try bundle.read($0) })]
     }
 
     func searchEntries(query: LampSearchQuery?, filter: ModuleSearchFilter, limit: Int) throws -> [ModuleSearchResult] {
-        let bundled = filter.moduleIds == nil ? [] : BundledModuleDatabase.shared.lexicons().map { LampExactID($0.searchId) }
+        // A lexicon named in the filter is the bundle's. An installed Bible
+        // dictionary replaces the bundle's copy.
+        let bundled = filter.moduleIds == nil ? []
+            : bundle.lexicons().filter { !$0.isHeadword }.map { LampExactID($0.searchId) }
         var results: [ModuleSearchResult] = []
         for module in try getAllModules() {
             try Task.checkCancellation()

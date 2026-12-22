@@ -46,6 +46,12 @@ class BundledModuleDatabase {
         for book in (try? getAllBooks()) ?? [] { englishBookNames[book.id] = book.name }
     }
 
+    /// A bundle already unpacked, as a test supplies one.
+    init(database: DatabaseQueue) {
+        dbQueue = database
+        isAvailable = true
+    }
+
     private func setupDatabase() {
         let dbPath: String
 
@@ -2052,7 +2058,7 @@ extension BundledModuleDatabase.Lexicon {
     }
 
     var dictionaryReader: LampDictionaryReader.Module {
-        .init(id: moduleId, name: name, isHeadword: LampDictionaryKeyType.isHeadword(keyType))
+        .init(id: moduleId, name: name, isHeadword: isHeadword)
     }
 
     var shelfName: String {
@@ -2080,6 +2086,10 @@ extension BundledModuleDatabase.Lexicon {
     /// Whether its entries are keyed by Strong's numbers in its language;
     /// one that isn't, as BDB, is reached through the bundle's mappings.
     var isKeyedByStrongs: Bool { keyType == "strongs-\(language)" }
+
+    /// Whether it is a Bible dictionary, whose entries open as articles and
+    /// give way to an installed copy.
+    var isHeadword: Bool { LampDictionaryKeyType.isHeadword(keyType) }
 
     /// Whether `key` is asked of it (`DictionaryKeyRule`).
     func answers(_ key: String) -> Bool { DictionaryKeyRule.answers(key, keyType: keyType) }

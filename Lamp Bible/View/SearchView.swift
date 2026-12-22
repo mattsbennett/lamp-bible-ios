@@ -324,7 +324,7 @@ extension ModuleSearchResult {
     /// An entry found through its senses can still belong to a Bible dictionary.
     func isLexiconHit(in modules: [SearchableModule]) -> Bool {
         if bundledLexiconKey != nil { return true }
-        let source = modules.first { $0.type == .dictionary && !$0.isBundled && LampExactID.same($0.id, moduleId) }
+        let source = modules.first { $0.type == .dictionary && (!$0.isBundled || $0.isHeadwordDictionary) && LampExactID.same($0.id, moduleId) }
         return source.map { !$0.isHeadwordDictionary } ?? (strongsKey.flatMap(LampStrongsKey.typedKey) != nil)
     }
 

@@ -15831,10 +15831,13 @@ final class BundledLexiconTests: XCTestCase {
     func testTheBundleListsItsLexiconsByTheKeysSavedOrdersUse() throws {
         let lexicons = BundledModuleDatabase.shared.lexicons()
         XCTAssertEqual(
-            lexicons.map(\.moduleId), ["strongs_greek", "strongs_hebrew", "bdb", "tbesg", "ubs_greek"],
-            "The three remaining original lexicons keep their order, followed by newer lexicons by name"
+            lexicons.map(\.moduleId),
+            ["strongs_greek", "strongs_hebrew", "bdb", "ubs_fauna", "bible_teaching", "ubs_realia",
+             "open_bible_dictionary", "ubs_flora", "tbesg", "ubs_greek"],
+            "The three remaining original lexicons keep their order, followed by the others by name"
         )
-        XCTAssertEqual(lexicons.map(\.lexiconKey), ["strongs", "strongs", "bdb", "tbesg", "ubs_greek"])
+        XCTAssertEqual(lexicons.filter { !$0.isHeadword }.map(\.lexiconKey),
+                       ["strongs", "strongs", "bdb", "tbesg", "ubs_greek"])
         for id in ["tbesg", "ubs_greek"] {
             let lexicon = try XCTUnwrap(lexicons.first { $0.moduleId == id })
             XCTAssertEqual(lexicon.lexiconKey, id)
@@ -16008,12 +16011,17 @@ final class BundledLexiconTests: XCTestCase {
 
     /// An entry glossed with the word leads every one that only says it in
     /// passing: before core's `LampModuleSearch.glossNames`, BDB's וְ ("so,
-    /// then, and") led "grace", as on the Mac.
+    /// then, and") led "grace", as on the Mac. Only a Bible dictionary's
+    /// article of that name comes before it.
     func testADictionaryEntryGlossedWithTheWordLeads() throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
-        let results = try ModuleSearch.shared.search(query: "grace", filter: filter, limit: 50)
+        let found = try ModuleSearch.shared.search(query: "grace", filter: filter, limit: 50)
+        let articles = found.prefix { $0.articlePlace != nil }
+        XCTAssertEqual(Set(articles.map(\.title)), ["Grace"])
+        XCTAssertEqual(Set(articles.map(\.moduleId)), ["bible_teaching", "open_bible_dictionary"])
+        let results = found.filter { $0.articlePlace == nil }
         let glossed = results.map { $0.glosses.contains { $0.lowercased() == "grace" } }
         XCTAssertEqual(glossed.first, true, "\(results.first?.title ?? "none"): \(results.first?.glosses ?? [])")
         let lastGlossed = try XCTUnwrap(glossed.lastIndex(of: true))

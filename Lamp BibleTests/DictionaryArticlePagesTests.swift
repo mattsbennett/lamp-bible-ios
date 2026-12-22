@@ -350,6 +350,103 @@ final class DictionaryArticlePagesTests: XCTestCase {
         XCTAssertTrue(try search.search(query: "", filter: filter).isEmpty)
     }
 
+    /// Laid out as lamp-bible-modules' `bundle_lexicons.py` writes it.
+    private func bundle() throws -> BundledModuleDatabase {
+        let queue = try DatabaseQueue()
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE lexicons (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT,
+                    key_type TEXT NOT NULL, language TEXT NOT NULL);
+                CREATE TABLE dictionary_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, module_id TEXT NOT NULL,
+                    key TEXT NOT NULL, lemma TEXT, transliteration TEXT, pronunciation TEXT,
+                    senses_json TEXT NOT NULL, metadata_json TEXT, search_text TEXT, UNIQUE(module_id, key));
+                CREATE TABLE dictionary_articles (id TEXT PRIMARY KEY, module_id TEXT NOT NULL, key TEXT NOT NULL,
+                    title TEXT NOT NULL, division TEXT, order_index INTEGER NOT NULL, blocks_json TEXT NOT NULL,
+                    search_text TEXT NOT NULL DEFAULT '', media_json TEXT);
+                CREATE VIRTUAL TABLE dictionary_articles_fts USING fts5(
+                    title, search_text, content='dictionary_articles', content_rowid='rowid');
+                INSERT INTO lexicons VALUES
+                    ('strongs_greek', 'Strong''s Greek', NULL, 'strongs-greek', 'greek'),
+                    ('sample', 'Bundled Sample', NULL, 'headword', 'english'),
+                    ('crafts', 'Crafts', NULL, 'headword', 'english');
+                INSERT INTO dictionary_entries (module_id, key, lemma, senses_json, search_text) VALUES
+                    ('strongs_greek', 'G42', 'σπινδλ', '[{"id":"1","gloss":"spindle"}]', 'spindle'),
+                    ('sample', 'wheel', 'Wheel', '[]', ''),
+                    ('sample', 'hub', 'Hub', '[{"id":"1","definition":"Turns about the spindle."}]',
+                     'Turns about the spindle.'),
+                    ('crafts', 'loom', 'Loom', '[]', ''),
+                    ('crafts', 'distaff', 'Distaff', '[{"id":"1","definition":"Held beside the spindle."}]',
+                     'Held beside the spindle.');
+                INSERT INTO dictionary_articles (id, module_id, key, title, order_index, blocks_json, search_text) VALUES
+                    ('sample:wheel', 'sample', 'wheel', 'Wheel', 0,
+                     '[{"type":"paragraph","content":{"text":"A bundled spindle."}}]', 'A bundled spindle.'),
+                    ('crafts:loom', 'crafts', 'loom', 'Loom', 0,
+                     '[{"type":"paragraph","content":{"text":"Fed by a spindle."}}]', 'Fed by a spindle.');
+                INSERT INTO dictionary_articles_fts(dictionary_articles_fts) VALUES ('rebuild');
+                """)
+        }
+        return BundledModuleDatabase(database: queue)
+    }
+
+    func testBundledDictionariesAreSearchedAndOpenAsArticles() throws {
+        let user = try UserModulesFixture.empty(in: self)
+        let bundle = try bundle()
+        let search = ModuleSearch(database: user, bundle: bundle)
+        var filter = ModuleSearchFilter(types: [.dictionary])
+        let hits = try search.search(query: "spindle", filter: filter)
+        XCTAssertEqual(Set(hits.map { "\($0.moduleId) \($0.strongsKey ?? "")" }),
+                       ["strongs-greek G42", "sample wheel", "sample hub", "crafts loom", "crafts distaff"])
+        XCTAssertEqual(hits.count, 5)
+        let modules = search.getSearchableModules()
+        for hit in hits where hit.moduleId != "strongs-greek" {
+            XCTAssertEqual(hit.articlePlace, try place(XCTUnwrap(hit.strongsKey), module: hit.moduleId))
+            XCTAssertNil(hit.bundledLexiconKey)
+            XCTAssertTrue(hit.snippet.contains("<mark>spindle</mark>"), hit.snippet)
+            XCTAssertFalse(hit.isLexiconHit(in: modules))
+            var reads = user.dictionaries
+            reads.bundle = bundle
+            XCTAssertNotNil(try reads.resolve(XCTUnwrap(hit.articlePlace)))
+        }
+        let greek = try XCTUnwrap(hits.first { $0.moduleId == "strongs-greek" })
+        XCTAssertNil(greek.articlePlace)
+        XCTAssertEqual(greek.bundledLexiconKey, "strongs")
+        XCTAssertTrue(greek.isLexiconHit(in: modules))
+
+        // Its entry has the same name, and gives way to the article.
+        XCTAssertEqual(try search.search(query: "Loom", filter: filter).map(\.articlePlace), [try place("loom", module: "crafts")])
+        XCTAssertEqual(try search.searchByKind(query: "Loom", filter: filter, limit: 5).results.count, 1)
+
+        filter.moduleIds = ["sample"]
+        XCTAssertEqual(try search.search(query: "spindle", filter: filter).map(\.moduleId), ["sample", "sample"])
+        filter.includeBundledDictionaries = false
+        XCTAssertTrue(try search.search(query: "spindle", filter: filter).isEmpty)
+
+        let key = ModuleSearchFilter(types: [.dictionary], strongsKey: "G42")
+        XCTAssertEqual(try search.search(query: "", filter: key).map(\.moduleId), ["strongs-greek"])
+    }
+
+    func testAnInstalledDictionaryReplacesTheBundledCopyInSearch() throws {
+        let user = try database()
+        try user.write { try insert($0, key: "wheel", title: "Wheel") }
+        let search = ModuleSearch(database: user, bundle: try bundle())
+        // The bundled copy's Hub, which the installed one lacks, stays hidden.
+        for chosen in [nil, Set(["sample"])] {
+            let filter = ModuleSearchFilter(types: [.dictionary], moduleIds: chosen)
+            for query in ["spindle", "Wheel"] {
+                let hits = try search.search(query: query, filter: filter).filter { $0.moduleId == "sample" }
+                XCTAssertEqual(hits.map(\.moduleName), ["Sample"], query)
+            }
+        }
+        let filter = ModuleSearchFilter(types: [.dictionary], moduleIds: ["sample"])
+        XCTAssertTrue(try search.search(query: "bundled", filter: filter).isEmpty)
+        // Found by its senses alone, with no article hit to stand in for it.
+        XCTAssertEqual(try search.search(query: "gloss", filter: filter).map(\.moduleName), ["Sample"])
+        let listed = search.getSearchableModules().filter { $0.type == .dictionary }
+        XCTAssertEqual(listed.filter { $0.id == "sample" }.map(\.isBundled), [false])
+        XCTAssertEqual(listed.first { $0.id == "crafts" }?.seriesAbbrev, "Dictionaries")
+        XCTAssertEqual(listed.first { $0.id == "strongs-greek" }?.seriesAbbrev, "Greek")
+    }
+
     func testDeferredSnippetKeepsTheArticlePlace() throws {
         let user = try database()
         try user.write { try insert($0, key: "wheel") }

@@ -201,10 +201,20 @@ class ModuleSearch {
 
     private let database: ModuleDatabase
     private let translationDb: TranslationDatabase
+    private let bundle: BundledModuleDatabase
 
-    init(database: ModuleDatabase = .shared, translationDb: TranslationDatabase = .shared) {
+    init(database: ModuleDatabase = .shared, translationDb: TranslationDatabase = .shared,
+         bundle: BundledModuleDatabase = .shared) {
         self.database = database
         self.translationDb = translationDb
+        self.bundle = bundle
+    }
+
+    /// One ownership snapshot, with the bundle this search reads.
+    private var dictionaries: DictionaryReads {
+        var reads = database.dictionaries
+        reads.bundle = bundle
+        return reads
     }
 
     // MARK: - Available Modules
@@ -213,11 +223,14 @@ class ModuleSearch {
     func getSearchableModules(highlights: HighlightStore.SearchSource? = nil) -> [SearchableModule] {
         var modules: [SearchableModule] = []
 
-        // Bundled dictionaries, as the bundle lists them - grouped by language
-        for lexicon in BundledModuleDatabase.shared.lexicons() {
+        // The bundled lexicons, grouped by language, and the Bible
+        // dictionaries that no installed copy replaces.
+        let headwords = Set(((try? dictionaries.bundledHeadwords()) ?? []).map(\.moduleId))
+        for lexicon in bundle.lexicons() where !lexicon.isHeadword || headwords.contains(lexicon.moduleId) {
             modules.append(SearchableModule(
                 id: lexicon.searchId, name: lexicon.name, type: .dictionary,
-                isBundled: true, seriesAbbrev: lexicon.language.capitalized
+                isBundled: true, seriesAbbrev: lexicon.isHeadword ? "Dictionaries" : lexicon.language.capitalized,
+                isHeadwordDictionary: lexicon.isHeadword
             ))
         }
 
@@ -692,10 +705,10 @@ class ModuleSearch {
         unsearched: @escaping (String) -> Void,
         missedHighlight: @escaping (String) -> Void
     ) -> LampModuleSearchSources<ModuleSearchResult> {
-        let bundled = BundledModuleDatabase.shared
+        let bundled = bundle
         let commentaries = self.database.commentaries
         let books = self.database.books
-        let dictionaries = self.database.dictionaries
+        let dictionaries = self.dictionaries
         func database(_ id: String, of kind: ModuleType) -> LampModuleSearchDatabase {
             LampModuleSearchDatabase(
                 id: id,
@@ -744,7 +757,8 @@ class ModuleSearch {
                     query: request.hasWords ? request.parsedQuery : nil, filter: filter, limit: limit
                 )
                 if filter.includeBundledDictionaries {
-                    results += self.searchBundledDictionaries(query: query, filter: filter, limit: limit)
+                    results += try self.searchBundledDictionaries(query: query, filter: filter, limit: limit,
+                                                                  headwords: dictionaries.bundledHeadwords())
                 }
                 return results
             },
@@ -937,8 +951,10 @@ class ModuleSearch {
     }
 
     /// Search bundled dictionaries via GRDB BundledModuleDatabase
-    private func searchBundledDictionaries(query: String, filter: ModuleSearchFilter, limit: Int) -> [ModuleSearchResult] {
-        let bundledDb = BundledModuleDatabase.shared
+    private func searchBundledDictionaries(
+        query: String, filter: ModuleSearchFilter, limit: Int, headwords: [BundledModuleDatabase.Lexicon]
+    ) -> [ModuleSearchResult] {
+        let bundledDb = bundle
         var results: [ModuleSearchResult] = []
 
         // The database matches every term, in any sense, and hands back each
@@ -953,10 +969,31 @@ class ModuleSearch {
         for lexicon in bundledDb.lexicons() where searchAll || filter.moduleIds?.contains(where: { LampExactID.same($0, lexicon.searchId) }) == true {
             // A headword dictionary isn't asked for a Strong's number.
             if let key = filter.strongsKey, !lexicon.answers(key) { continue }
+            if lexicon.isHeadword, !headwords.contains(lexicon) { continue }
             // Use LRM (Left-to-Right Mark) to prevent RTL reordering of a Hebrew key.
             let keyMark = lexicon.language == "hebrew" ? "\u{200E}" : ""
             do {
-                if lexicon.isKeyedByStrongs {
+                if lexicon.isHeadword {
+                    // An entry found by its name or senses. Core drops it
+                    // where its article was found too.
+                    for hit in try bundledDb.searchDictionaryEntries(query: query, moduleId: lexicon.moduleId, limit: limit) {
+                        results.append(ModuleSearchResult(
+                            id: "\(lexicon.searchId)-\(hit.key)",
+                            moduleId: lexicon.searchId,
+                            moduleName: lexicon.name,
+                            moduleType: .dictionary,
+                            title: hit.lemma,
+                            snippet: snippet(hit.text),
+                            verseId: nil,
+                            rank: parsedQuery.textRank(in: [hit.lemma, hit.text]),
+                            strongsKey: hit.key,
+                            holdsPhrase: parsedQuery.holdsPhrase(hit.text),
+                            glosses: hit.glosses,
+                            transliteration: hit.transliteration,
+                            articlePlace: DictionaryArticlePlace(moduleID: lexicon.moduleId, key: hit.key)
+                        ))
+                    }
+                } else if lexicon.isKeyedByStrongs {
                     let hits: [BundledModuleDatabase.DictionaryHit]
                     if let key = filter.strongsKey {
                         // Key-only search

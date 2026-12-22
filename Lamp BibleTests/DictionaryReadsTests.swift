@@ -153,6 +153,8 @@ final class DictionaryReadsTests: XCTestCase {
             try source.read { db in searched += try source.modules(db).map(\.id) }
         }
         XCTAssertEqual(searched, ids)
+        XCTAssertEqual(try reads.bundledHeadwords().map(\.moduleId),
+                       ["ubs_fauna", "bible_teaching", "ubs_realia", "open_bible_dictionary", "ubs_flora"])
         let query = LampSearchQuery("create")
         let words = try reads.searchEntries(query: query, filter: filter, limit: 5)
         XCTAssertEqual(words.map(\.id), [entry.id])
@@ -177,20 +179,21 @@ final class DictionaryReadsTests: XCTestCase {
             if claimed { try await convert(store) }
             let catalog = try await PhoneDictionaryCatalog.load(user: store)
             XCTAssertTrue(catalog.unreadable.isEmpty)
-            XCTAssertEqual(catalog.shelf.dictionaries.map(\.moduleID), ["terms"])
-            XCTAssertFalse(try XCTUnwrap(catalog.shelf.dictionaries.first).listsEntries)
+            XCTAssertEqual(catalog.shelf.dictionaries.filter { !$0.isBundled }.map(\.moduleID), ["terms"])
+            XCTAssertFalse(try XCTUnwrap(catalog.shelf.dictionaries.first { $0.moduleID == "terms" }).listsEntries)
             XCTAssertEqual(catalog.shelf.lexicons.filter { !$0.isBundled }.map(\.moduleID), ["roots"])
             let bundled = try XCTUnwrap(catalog.shelf.lexicons.first { $0.moduleID == "strongs_greek" })
             XCTAssertTrue(bundled.isBundled)
             let target = DictionaryArticlePlace(moduleID: bundled.moduleID, key: "G26")
             let available = try await DictionaryArticlePages.contains(target, user: store)
             XCTAssertTrue(available)
-            guard case .dictionaries(let index) = try await catalog.listing(.allDictionaries, user: store),
+            let terms = PhoneDictionaryCatalog.Scope.source(LampExactID("terms"))
+            guard case .dictionaries(let index) = try await catalog.listing(terms, user: store),
                   case .lexicon(let list) = try await catalog.listing(.source(LampExactID("roots")), user: store)
             else { return XCTFail("Wrong source kind") }
             XCTAssertEqual(index.sections.flatMap(\.entries).map(\.title), ["Creation", "Light"])
             XCTAssertEqual(list.sections.flatMap(\.entries).map(\.key), ["H1254"])
-            let hits = try await catalog.search("first", in: .allDictionaries, user: store)
+            let hits = try await catalog.search("first", in: terms, user: store)
             XCTAssertEqual(hits.map(\.id.key.string), ["light"])
             let page = try await DictionaryArticlePages.read(.init(moduleID: "roots", key: "H1254"), fontSize: 16, user: store)
             XCTAssertEqual(page?.lexicon?.lexiconKey, "user-roots")
@@ -203,14 +206,21 @@ final class DictionaryReadsTests: XCTestCase {
         let catalog = try await PhoneDictionaryCatalog.load(user: store)
         let choices = catalog.choices
         XCTAssertEqual(choices.map(\.title), [
-            "All Dictionaries", "Themes", "Brown-Driver-Briggs Hebrew and English Lexicon",
+            "All Dictionaries", "Animals in the Bible", "Bible Teaching", "Human-made Things in the Bible",
+            "Open Bible Dictionary (Lamp edition)", "Plants and Trees in the Bible", "Themes",
+            "Brown-Driver-Briggs Hebrew and English Lexicon",
             "Hebrew roots", "Strong's Greek Dictionary", "Strong's Hebrew Dictionary",
             "Translators Brief Lexicon of Extended Strong's for Greek", "UBS Dictionary of the Greek New Testament"
         ])
-        XCTAssertEqual(choices.map(\.id.stored), ["", "terms", "bdb", "roots",
+        XCTAssertEqual(choices.map(\.id.stored), ["", "ubs_fauna", "bible_teaching", "ubs_realia",
+                                                  "open_bible_dictionary", "ubs_flora", "terms", "bdb", "roots",
                                                   "strongs_greek", "strongs_hebrew", "tbesg", "ubs_greek"])
-        XCTAssertEqual(choices.dropFirst().first?.kind, .dictionary)
-        XCTAssertTrue(choices.dropFirst(2).allSatisfy { $0.kind == .lexicon })
+        XCTAssertTrue(choices.dropFirst().prefix(6).allSatisfy { $0.kind == .dictionary })
+        XCTAssertTrue(choices.dropFirst(7).allSatisfy { $0.kind == .lexicon })
+        guard case .dictionaries(let index) = try await catalog.listing(.allDictionaries, user: store)
+        else { return XCTFail("Expected the dictionaries") }
+        let titles = Set(index.sections.flatMap(\.entries).map(\.title))
+        XCTAssertTrue(titles.isSuperset(of: ["Light", "Ebenezer", "Winnowing fork"]), "Installed and bundled together")
         let greek = try XCTUnwrap(catalog.shelf.lexicons.first { $0.moduleID == "strongs_greek" })
         XCTAssertTrue(greek.isBundled)
         guard case .lexicon(let list) = try await catalog.listing(.source(greek.id), user: store)
@@ -245,7 +255,7 @@ final class DictionaryReadsTests: XCTestCase {
         let catalog = try await PhoneDictionaryCatalog.load(user: store)
         XCTAssertEqual(catalog.unreadable, [LampExactID("roots")])
         XCTAssertFalse(catalog.shelf.lexicons.contains { $0.moduleID == "roots" })
-        XCTAssertEqual(catalog.shelf.dictionaries.map(\.moduleID), ["terms"])
+        XCTAssertEqual(catalog.shelf.dictionaries.filter { !$0.isBundled }.map(\.moduleID), ["terms"])
         XCTAssertTrue(catalog.shelf.lexicons.contains { $0.moduleID == "bdb" })
     }
 
