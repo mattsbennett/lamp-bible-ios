@@ -236,6 +236,7 @@ class UserSettingsSyncManager {
     func pollDue(at endpoint: any LibraryEndpoint, database: ModuleDatabase, checks: SyncCoordinator,
                  now: ContinuousClock.Instant = .now) async -> Bool {
         if !database.isSyncClaimed { return checks.moveDue(at: now) }
+        guard checks.copyDue(at: now) else { return false }
         guard let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource, defaults: checks.checkDefaults)
         else { return checks.shouldTryFirstPass }
         let localWork = await LibrarySyncPass.hasLocalWork(at: endpoint)
@@ -875,7 +876,13 @@ final class PhoneSettingsPart: LampSyncLibraryPass.SettingsPart {
         self.reading = reading
     }
 
+    // Only the opening snapshot feeds the file plan. A write retry
+    // prepares settings again after the file actions have finished.
+    @MainActor var beforeGather: ((LampSyncLibraryManifest) async throws -> Void)?
+
     @MainActor func receive(_ snapshot: LampSyncSettingsStore.Snapshot) async throws {
+        try await beforeGather?(snapshot.bundle.manifest)
+        beforeGather = nil
         let previous = LampSyncPreferenceState.cached(for: source, in: defaults, key: SharedPreferenceArchiveSync.baseKey)
         let base = defaults.data(forKey: UserSettingsSyncManager.readingsBaseKey).flatMap {
             try? JSONDecoder().decode(UserSettingsSyncManager.SettingsSyncBase.self, from: $0)

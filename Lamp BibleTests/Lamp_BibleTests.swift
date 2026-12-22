@@ -20749,12 +20749,13 @@ final class FinalConversionTests: XCTestCase {
         return Fixture(store: store, server: server, suite: suite, manager: manager, checks: checks, pass: pass)
     }
 
-    private func quizFixture(claims: [ModuleType] = []) async throws -> (Fixture, Data) {
+    private func quizFixture(claims: [ModuleType] = [], id: String = "review") async throws -> (Fixture, Data) {
         let f = try await fixture(claims: claims)
         let bytes = try await Task.detached { [store = f.store] in
-            let file = store.documentsURL.appendingPathComponent("review.lamp")
-            let compiled = try LampModuleCompiler().compile(data: Data(UserModulesFixture.quiz.utf8),
-                sourceFilename: "review.json", destinationURL: file)
+            let file = store.documentsURL.appendingPathComponent("\(id).lamp")
+            let json = UserModulesFixture.quiz.replacingOccurrences(of: "review", with: id)
+            let compiled = try LampModuleCompiler().compile(data: Data(json.utf8),
+                sourceFilename: "\(id).json", destinationURL: file)
             try UserModulesFixture.copy(compiled, into: store)
             return try Data([0, 0, 0, 255, 255]) + Data(contentsOf: compiled.outputURL)
         }.value
@@ -20881,6 +20882,374 @@ final class FinalConversionTests: XCTestCase {
     func testNewUpload() async throws { try await exercise(.new) }
     func testFilePlanForEveryState() async throws {
         for state in State.allCases { try await exercise(state, guardPlan: true) }
+    }
+}
+
+extension FinalConversionTests {
+    private func deletedQuiz(_ f: Fixture, path: String? = nil, at time: Int64? = nil) async throws {
+        try await f.seed(LampSyncLibraryManifest().removing(path ?? quiz, at: time ?? when, revision: "gone"))
+    }
+
+    private func quizArchive(_ f: Fixture) async throws -> Data {
+        let installed = try await f.library.installedModuleFiles()
+        let file = try XCTUnwrap(installed.first { $0.module.id == "review" })
+        return try Data(contentsOf: file.fileURL)
+    }
+
+    private func copies(_ f: Fixture) throws -> [Data] {
+        try FileManager.default.contentsOfDirectory(at: f.store.setAsideParent(), includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "lamp" }.map { try Data(contentsOf: $0) }
+    }
+
+    func testOfflineQuizIsSetAsideBeforeFirstDeletion() async throws {
+        let (f, _) = try await quizFixture()
+        await f.claimOffline()
+        let bytes = try await quizArchive(f)
+        XCTAssertTrue(try copies(f).isEmpty)
+        try await deletedQuiz(f)
+        let report = try await f.sync()
+        XCTAssertEqual(report.deletedHere, [quiz])
+        let remaining = try await f.library.installedModuleFiles()
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertEqual(try copies(f), [bytes])
+    }
+
+    func testOnlyAnInstalledOrPendingRevisionSkipsTheCopy() async throws {
+        for record in [LampSyncFileRecords.Record(installedRevision: "gone"),
+                       .init(pendingRevision: "gone"), .init(uploadedDigest: "previous")] {
+            let (f, _) = try await quizFixture()
+            await f.claimOffline()
+            let bytes = try await quizArchive(f)
+            var records = try await f.records()
+            records.sources[source, default: .init()].files[quiz] = record
+            try records.save(toLibraryAt: f.root)
+            try await deletedQuiz(f)
+            let report = try await f.sync()
+            XCTAssertEqual(report.deletedHere, [quiz])
+            XCTAssertEqual(try copies(f), record.effectiveRevision == nil ? [bytes] : [])
+        }
+    }
+
+    func testUnreadableInstalledArchivePausesUntilReimport() async throws {
+        let (f, _) = try await quizFixture()
+        await f.claimOffline()
+        try await deletedQuiz(f)
+        let installed = try await f.library.installedModuleFiles()
+        let archive = try XCTUnwrap(installed.first).fileURL
+        let original = try Data(contentsOf: archive)
+        let fm = FileManager.default
+        let permissions = try XCTUnwrap(fm.attributesOfItem(atPath: archive.path)[.posixPermissions])
+        defer { try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: archive.path) }
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: archive.path)
+        do {
+            try await f.sync()
+            return XCTFail("Sync continued without reading the installed archive")
+        } catch {
+            let notice = try XCTUnwrap(f.checks.copyPause)
+            XCTAssertTrue(notice.contains("couldn’t read “Day one”"))
+            XCTAssertTrue(notice.contains("Nothing was deleted"))
+            XCTAssertTrue(notice.contains("import it again"))
+            XCTAssertTrue(notice.contains("Sync Now"))
+            XCTAssertEqual(error.localizedDescription, notice)
+            XCTAssertEqual(f.checks.uncheckedLibraries[source], notice)
+            XCTAssertFalse(f.checks.moveDue())
+        }
+        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: archive.path)
+        let kept = try await quizArchive(f)
+        XCTAssertEqual(kept, original)
+        XCTAssertTrue(try copies(f).isEmpty)
+
+        let replacement = try await replacementQuiz()
+        let picked = try Data(contentsOf: replacement)
+        try await f.manager.importModuleFromFile(url: replacement, moduleType: .quiz)
+        let report = try await f.sync()
+        XCTAssertEqual(report.deletedHere, [quiz])
+        XCTAssertEqual(try copies(f), [picked])
+        XCTAssertNil(f.checks.copyPause)
+        XCTAssertNil(f.checks.uncheckedLibraries[source])
+        XCTAssertTrue(f.checks.moveDue())
+    }
+
+    func testArchiveRemovedAfterListingDoesNotPauseSync() async throws {
+        struct Checked: Error {}
+        let (f, _) = try await quizFixture()
+        await f.claimOffline()
+        try await deletedQuiz(f)
+        let installed = try await f.library.installedModuleFiles()
+        let archive = try XCTUnwrap(installed.first).fileURL
+        do {
+            try await LibrarySyncPass.$readingForSafetyCopy.withValue({ read in
+                if read == .archive {
+                    do { try FileManager.default.removeItem(at: archive) }
+                    catch { XCTFail("Could not remove the listed archive: \(error)") }
+                }
+            }) {
+                try await LibrarySyncPass.$afterSafetyCheck.withValue({ throw Checked() }) {
+                    try await f.sync()
+                }
+            }
+            XCTFail("Expected to stop after the safety check")
+        } catch is Checked {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+        XCTAssertNil(f.checks.copyPause)
+        XCTAssertTrue(try copies(f).isEmpty)
+    }
+
+    func testObstructedSafetyCopyStopsDeletionAndRetries() async throws {
+        let (f, _) = try await quizFixture()
+        await f.claimOffline()
+        let bytes = try await quizArchive(f)
+        try await deletedQuiz(f)
+        let fm = FileManager.default
+        let folder = try f.store.setAsideParent()
+        let permissions = try XCTUnwrap(fm.attributesOfItem(atPath: folder.path)[.posixPermissions])
+        defer { try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: folder.path) }
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        let before = ContinuousClock.now
+        do {
+            try await f.sync()
+            return XCTFail("Deleted without a verified safety copy")
+        } catch {
+            let notice = try XCTUnwrap(f.checks.copyPause)
+            XCTAssertTrue(notice.contains("in Files, under Lamp › Set Aside"))
+            XCTAssertTrue(notice.contains("Nothing was deleted"))
+            XCTAssertTrue(notice.contains("Sync Now"))
+            XCTAssertFalse(notice.contains(folder.path))
+            XCTAssertEqual(error.localizedDescription, notice)
+            XCTAssertEqual(f.checks.uncheckedLibraries[source], notice)
+        }
+        let questions = try await Task.detached { [store = f.store] in
+            try store.quizzes.getQuizQuestionCount(moduleId: "review")
+        }.value
+        XCTAssertEqual(questions, 2)
+        let kept = try await quizArchive(f)
+        XCTAssertEqual(kept, bytes)
+        let due = await poll(f, at: before + .seconds(59))
+        XCTAssertFalse(due)
+        let later = await poll(f, at: .now + .seconds(60))
+        XCTAssertTrue(later)
+        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: folder.path)
+        let report = try await f.sync()
+        XCTAssertEqual(report.deletedHere, [quiz])
+        XCTAssertEqual(try copies(f), [bytes])
+        XCTAssertNil(f.checks.uncheckedLibraries[source])
+        XCTAssertNil(f.checks.copyPause)
+        XCTAssertTrue(f.checks.moveDue())
+    }
+
+    func testForcedCopyFailureKeepsDeadlineAndProviderChangeClearsPause() async throws {
+        let f = try await fixture()
+        await f.claimOffline()
+        let checks = f.checks, start = ContinuousClock.now
+        let deadline = start + .seconds(60)
+        checks.copyingFinished(source: source, message: "first", started: start, now: start)
+        checks.copyingFinished(source: source, message: "again", started: deadline - .seconds(1), now: deadline)
+        XCTAssertEqual(checks.copyPause, "again")
+        XCTAssertFalse(checks.moveDue(at: deadline - .seconds(1)))
+        XCTAssertTrue(checks.moveDue(at: deadline))
+        checks.copyingFinished(source: source, message: "due", started: deadline, now: deadline)
+        XCTAssertFalse(checks.moveDue(at: deadline + .seconds(119)))
+        XCTAssertTrue(checks.moveDue(at: deadline + .seconds(120)))
+
+        try await Task.detached { [store = f.store] in
+            try store.userDatabase.saveSyncSettings(.default)
+        }.value
+        await checks.reloadSettings()
+        XCTAssertNil(checks.copyPause)
+        XCTAssertTrue(checks.moveDue(at: deadline))
+        checks.copyingFinished(source: source, message: "old server", started: deadline, now: deadline)
+        XCTAssertNil(checks.copyPause)
+    }
+
+    func testOccupiedSafetyCopyNameIsSkippedAndRetryReusesTheCopy() async throws {
+        enum Obstruction: CaseIterable { case wrongBytes, unreadable, folder, link, dangling }
+        struct Interrupted: Error {}
+        let fm = FileManager.default
+        for obstruction in Obstruction.allCases {
+            let (f, _) = try await quizFixture()
+            await f.claimOffline()
+            let bytes = try await quizArchive(f)
+            try await deletedQuiz(f)
+            let folder = try f.store.setAsideParent()
+            let occupied = folder.appendingPathComponent(LampSyncContentRevision.digest(for: bytes) + "-review.lamp")
+            let installed = try await f.library.installedModuleFiles()
+            let archive = try XCTUnwrap(installed.first).fileURL
+            switch obstruction {
+            case .unreadable:
+                try bytes.write(to: occupied)
+                try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: occupied.path)
+            case .wrongBytes: try Data("wrong".utf8).write(to: occupied)
+            case .folder: try fm.createDirectory(at: occupied, withIntermediateDirectories: false)
+            case .link: try fm.createSymbolicLink(at: occupied, withDestinationURL: archive)
+            case .dangling: try fm.createSymbolicLink(atPath: occupied.path, withDestinationPath: "absent")
+            }
+            func alternate() throws -> URL {
+                let names = try fm.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".lamp") }
+                XCTAssertEqual(names.count, 2)
+                XCTAssertTrue(names.contains(occupied.lastPathComponent))
+                return folder.appendingPathComponent(try XCTUnwrap(names.first { $0 != occupied.lastPathComponent }))
+            }
+            do {
+                try await LibrarySyncPass.$afterSafetyCheck.withValue({ throw Interrupted() }) {
+                    try await f.sync()
+                }
+                return XCTFail("Expected an interrupted pass")
+            } catch is Interrupted {}
+            let copy = try alternate()
+            let identity = try LampFileIdentity(regularFileAt: copy)
+            XCTAssertEqual(try Data(contentsOf: copy), bytes)
+            let report = try await f.sync()
+            XCTAssertEqual(report.deletedHere, [quiz])
+            XCTAssertEqual(try alternate(), copy)
+            XCTAssertEqual(try LampFileIdentity(regularFileAt: copy), identity)
+            XCTAssertEqual(try Data(contentsOf: copy), bytes)
+            switch obstruction {
+            case .unreadable:
+                XCTAssertThrowsError(try Data(contentsOf: occupied))
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: occupied.path)
+                XCTAssertEqual(try Data(contentsOf: occupied), bytes)
+            case .wrongBytes: XCTAssertEqual(try Data(contentsOf: occupied), Data("wrong".utf8))
+            case .folder: XCTAssertTrue(try fm.contentsOfDirectory(atPath: occupied.path).isEmpty)
+            case .link, .dangling: XCTAssertNoThrow(try fm.destinationOfSymbolicLink(atPath: occupied.path))
+            }
+        }
+    }
+
+    private func replacementQuiz() async throws -> URL {
+        // The compiler wants the file named for the module's ID.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let replacement = folder.appendingPathComponent("review.lamp")
+        try await Task.detached {
+            let json = UserModulesFixture.quiz.replacingOccurrences(of: "Day one", with: "Another version")
+            _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "review.json",
+                                                 destinationURL: replacement)
+        }.value
+        return replacement
+    }
+
+    func testQuizPickedAfterSafetyCopyDoesNotWaitAndUploadsInSamePass() async throws {
+        let (f, _) = try await quizFixture()
+        await f.claimOffline()
+        let first = try await quizArchive(f)
+        let replacement = try await replacementQuiz()
+        let picked = try Data(contentsOf: replacement)
+        XCTAssertNotEqual(first, picked)
+        try await deletedQuiz(f, at: 1)
+        let report = try await LibrarySyncPass.$afterSafetyCheck.withValue({
+            XCTAssertTrue(f.manager.isSyncing)
+            XCTAssertEqual(try self.copies(f), [first])
+            var finished = false
+            let pick = Task { @MainActor in
+                defer { finished = true }
+                try await f.manager.importModuleFromFile(url: replacement, moduleType: .quiz)
+            }
+            // A gate regression must fail here without waiting for this pass to end.
+            while !finished && !LibrarySyncPass.hasWaiter(for: f.manager) { await Task.yield() }
+            if !finished {
+                XCTFail("Quiz import waited for the pass")
+                pick.cancel()
+                LibrarySyncPass.resumeWaiters(for: f.manager)
+            }
+            try await pick.value
+        }) {
+            try await f.sync()
+        }
+        XCTAssertTrue(report.deletedHere.isEmpty)
+        XCTAssertTrue(report.sent.contains(quiz))
+        let kept = try await quizArchive(f)
+        let uploaded = await f.server.file(quiz)
+        XCTAssertEqual(kept, picked)
+        XCTAssertEqual(uploaded?.data, picked)
+        XCTAssertEqual(try copies(f), [first])
+    }
+
+    func testExistingSafetyCopyIsReusedAndAnotherVersionIsKept() async throws {
+        let (f, _) = try await quizFixture()
+        await f.claimOffline()
+        let first = try await quizArchive(f)
+        let existing = try f.store.setAsideParent()
+            .appendingPathComponent(LampSyncContentRevision.digest(for: first) + "-review.lamp")
+        try first.write(to: existing)
+        let identity = try LampFileIdentity(regularFileAt: existing)
+        try await deletedQuiz(f)
+        let report = try await f.sync()
+        XCTAssertEqual(report.deletedHere, [quiz])
+        XCTAssertEqual(try copies(f), [first])
+        XCTAssertEqual(try LampFileIdentity(regularFileAt: existing), identity)
+
+        let replacement = try await replacementQuiz()
+        try await f.manager.importModuleFromFile(url: replacement, moduleType: .quiz)
+        let second = try await quizArchive(f)
+        XCTAssertNotEqual(first, second)
+        try await deletedQuiz(f, at: when + 1)
+        let again = try await f.sync()
+        XCTAssertEqual(again.deletedHere, [quiz])
+        XCTAssertEqual(Set(try copies(f)), [first, second])
+    }
+
+    func testNoSafetyReadWithoutMatchingTombstone() async throws {
+        let (f, _) = try await quizFixture()
+        await f.claimOffline()
+        let manifest = try LampSyncLibraryManifest()
+            .removing("Quizzes/Review.lamp", at: when, revision: "gone")
+            .removing(quiz, at: when, revision: "old")
+            .recordingWrite(quiz, revision: "live", replacing: nil, at: when + 1)
+        XCTAssertEqual(manifest.entry(at: quiz)?.isMember, true)
+        try await f.seed(manifest)
+        let reads = OSAllocatedUnfairLock(initialState: [LibrarySyncPass.SafetyRead]())
+        try await LibrarySyncPass.$readingForSafetyCopy.withValue({ read in
+            reads.withLock { $0.append(read) }
+        }) {
+            let report = try await f.sync()
+            XCTAssertTrue(report.deletedHere.isEmpty)
+        }
+        XCTAssertEqual(reads.withLock { $0 }, [])
+        XCTAssertTrue(try copies(f).isEmpty)
+    }
+
+    func testCanonicalTombstoneMatchesButItsRecordCannotStandForAnotherSpelling() async throws {
+        let (f, _) = try await quizFixture(id: "Café")
+        await f.claimOffline()
+        let installed = try await f.library.installedModuleFiles()
+        let archive = try XCTUnwrap(installed.first)
+        let path = try archive.syncPath()
+        let alias = "Quizzes/Cafe\u{301}.lamp"
+        XCTAssertFalse(LampExactID.same(path, alias))
+        let bytes = try Data(contentsOf: archive.fileURL)
+        var records = try await f.records()
+        records.recordInstall(alias, in: source, revision: "gone")
+        try records.save(toLibraryAt: f.root)
+        try await deletedQuiz(f, path: alias)
+        let reads = OSAllocatedUnfairLock(initialState: [LibrarySyncPass.SafetyRead]())
+        try await LibrarySyncPass.$readingForSafetyCopy.withValue({ read in
+            XCTAssertFalse(Thread.isMainThread)
+            reads.withLock { $0.append(read) }
+        }) {
+            let report = try await f.sync()
+            // The plan can carry either spelling. Core requires the
+            // archive observation under the spelling it acts on.
+            XCTAssertEqual(report.deletedHere + report.changedDuringPass, [path])
+        }
+        XCTAssertEqual(reads.withLock { $0 }, [.records, .archive])
+        XCTAssertEqual(try copies(f), [bytes])
+    }
+
+    func testSecondSourceDoesNotBorrowFirstSourcesAgreement() async throws {
+        let (f, _) = try await quizFixture()
+        await f.claimOffline()
+        try await f.seed(.init())
+        try await f.sync()
+        let records = try await f.records()
+        XCTAssertNotNil(records.record(quiz, in: source)?.effectiveRevision)
+        let bytes = try await quizArchive(f)
+        let other = f.atOtherSource(LibraryServer())
+        other.checks.moveSource.withLock { [source = other.source] in $0 = source }
+        try await deletedQuiz(other)
+        let report = try await other.sync()
+        XCTAssertEqual(report.deletedHere, [quiz])
+        XCTAssertEqual(try copies(other), [bytes])
     }
 }
 

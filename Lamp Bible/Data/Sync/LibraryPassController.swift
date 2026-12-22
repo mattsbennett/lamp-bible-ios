@@ -1036,7 +1036,65 @@ extension LibrarySyncPass {
         return cache
     }
 
-    func runCore() async throws -> Outcome {
+    #if DEBUG
+    enum SafetyRead: Sendable { case records, archive }
+    @TaskLocal nonisolated static var readingForSafetyCopy: (@Sendable (SafetyRead) -> Void)?
+    @TaskLocal static var afterSafetyCheck: (@MainActor @Sendable () async throws -> Void)?
+    #endif
+
+    @concurrent private static func protectArchives(
+        _ manifest: LampSyncLibraryManifest, database: ModuleDatabase, source: String
+    ) async throws {
+        guard manifest.paths.contains(where: { path in
+            guard let entry = manifest.entry(at: path), !entry.isMember, entry.deletedAt != nil,
+                  case .module = LampSyncLocalDeletion.target(of: path) else { return false }
+            return true
+        }) else { return }
+
+        let library = database.phone.library
+        let installed = try await library.installedModuleFiles()
+        let candidates = LampSyncLocalFiles.installedModules(installed).candidates.filter { file in
+            guard let entry = manifest.entry(at: file.path) else { return false }
+            return !entry.isMember && entry.deletedAt != nil
+        }
+        guard !candidates.isEmpty else { return }
+        #if DEBUG
+        readingForSafetyCopy?(.records)
+        #endif
+        let sources = try database.fileRecords().sources
+        let files = sources.index(forKey: source).flatMap {
+            LampExactID.same(sources[$0].key, source) ? sources[$0].value.files : nil
+        } ?? [:]
+        // Core has already forgotten any pending personal erasures in memory.
+        let erased = try await Set(library.pendingErasure().paths)
+        for file in candidates {
+            try Task.checkCancellation()
+            // Core plans by String. Only an exact agreement belongs to
+            // this archive, even if a canonical twin has a revision.
+            if !erased.contains(file.path), let index = files.index(forKey: file.path),
+               LampExactID.same(files[index].key, file.path), files[index].value.effectiveRevision != nil { continue }
+            #if DEBUG
+            readingForSafetyCopy?(.archive)
+            #endif
+            let digest: String
+            do {
+                digest = try LampSyncContentRevision.digest(forFileAt: file.url)
+            } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
+                // Removed since the listing. There is no archive left to protect.
+                continue
+            } catch {
+                libraryPassLogger.error("Cannot read installed archive: \(error, privacy: .private)")
+                let module = installed.first { $0.fileURL == file.url }?.module
+                let id = module?.id ?? (file.path as NSString).lastPathComponent
+                let name = module?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                throw LibrarySyncError.unreadableArchive(name.isEmpty ? id : name)
+            }
+            try LibraryConversion.setAside(file.url, path: file.path, digest: digest, database: database,
+                                           fileDigest: { try LampSyncContentRevision.digest(forFileAt: $0) })
+        }
+    }
+
+    func runCore(started: ContinuousClock.Instant = .now) async throws -> Outcome {
         let library = database.phone.library
         let stamp = try await library.personalChangeStamp()
         let marks = await Self.localMarks(database)
@@ -1046,6 +1104,27 @@ extension LibrarySyncPass {
         let preferenceSource = UserSettingsSyncManager.shared.bundleSource(for: storage)
         let part = PhoneSettingsPart(source: preferenceSource, defaults: defaults,
                                      database: await Self.settingsDatabase(database), reading: reading)
+        part.beforeGather = { [database, source, checks] manifest in
+            do {
+                try await Self.protectArchives(manifest, database: database, source: source)
+                checks?.copyingFinished(source: source, message: nil, started: started)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                let failure: LibrarySyncError
+                if let reason = error as? LibrarySyncError {
+                    failure = reason
+                } else {
+                    libraryPassLogger.error("Safety copy failed: \(error, privacy: .private)")
+                    failure = .safetyCopy
+                }
+                checks?.copyingFinished(source: source, message: failure.localizedDescription, started: started)
+                throw failure
+            }
+            #if DEBUG
+            try await Self.afterSafetyCheck?()
+            #endif
+        }
         var hold: BackgroundHold?
         var exceptions = try LibraryExceptions.load(defaults)
         // A hand import is a new local choice. Release it before core

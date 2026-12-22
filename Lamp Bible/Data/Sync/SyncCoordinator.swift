@@ -48,8 +48,28 @@ class SyncCoordinator: ObservableObject {
     // earlier library waits for consent or a move on the Mac.
     var shouldTryFirstPass: Bool { !libraryAwaitingMove && !libraryMovable }
 
+    // Claimed libraries no longer use conversion's back-off. Leave a
+    // manual sync free to retry as soon as the person makes room.
+    private var copyRetry: (until: ContinuousClock.Instant, seconds: Int)?
+    @Published private(set) var copyPause: String?
+
+    func copyingFinished(source: String, message: String?, started: ContinuousClock.Instant,
+                         now: ContinuousClock.Instant = .now) {
+        guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
+        if copyPause != message { copyPause = message }
+        guard message != nil else { copyRetry = nil; return }
+        // A forced pass may have waited for the server past the deadline.
+        guard copyDue(at: started) else { return }
+        let seconds = min(3600, (copyRetry?.seconds ?? 30) * 2)
+        copyRetry = (now + .seconds(seconds), seconds)
+    }
+
+    func copyDue(at now: ContinuousClock.Instant) -> Bool {
+        copyRetry.map { now >= $0.until } ?? true
+    }
+
     func moveDue(at now: ContinuousClock.Instant = .now) -> Bool {
-        database.isSyncClaimed ? shouldTryFirstPass : moveProgress?.isDue(at: now) != false
+        database.isSyncClaimed ? shouldTryFirstPass && copyDue(at: now) : moveProgress?.isDue(at: now) != false
     }
 
     func setMove(_ next: MoveProgress?, source: String?) {
@@ -133,6 +153,8 @@ class SyncCoordinator: ObservableObject {
                 return !LampExactID.same(current, source)
             }
             if changed {
+                copyRetry = nil
+                copyPause = nil
                 setMove(database.isSyncClaimed ? nil : .due, source: nil)
                 libraryMoveAsked = false
             }

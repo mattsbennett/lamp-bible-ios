@@ -48,9 +48,17 @@ func libraryEndpoint(for storage: ModuleStorage?) -> (any LibraryEndpoint)? {
 /// the next pass picks up what is left.
 enum LibrarySyncError: LocalizedError, Equatable {
     case incomplete([String])
+    case safetyCopy
+    case unreadableArchive(String)
 
     var errorDescription: String? {
         switch self {
+        case .safetyCopy:
+            return "Sync is paused because Lamp couldn’t save a safety copy in Files, under Lamp › Set Aside. "
+                + "Nothing was deleted. Free up space or check the Set Aside folder, then tap Sync Now."
+        case .unreadableArchive(let name):
+            return "Sync is paused because Lamp couldn’t read “\(name)” to save a safety copy. "
+                + "Nothing was deleted. Delete it here or import it again, then tap Sync Now."
         case .incomplete(let failures):
             let first = failures.first ?? ""
             return failures.count > 1
@@ -199,6 +207,7 @@ struct LibrarySyncPass {
     }
 
     private func performPass(knownArchiveRevision: String?) async throws -> Outcome {
+        let started = ContinuousClock.now
         do {
             try await Self.checkRecords(database)
         } catch {
@@ -223,7 +232,7 @@ struct LibrarySyncPass {
         // The bundle exists even if the handover or first transfer fails.
         checks?.earlierLibrary(at: source, phone: nil)
         try await handOverQueuedDeletions()
-        return try await runCore()
+        return try await runCore(started: started)
     }
 
     nonisolated static let rejectedHighlightsKey = "LibrarySync.rejectedHighlights.v1"

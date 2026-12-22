@@ -1113,7 +1113,8 @@ struct LibraryConversion {
                 continue
             }
             if protect.contains(LampExactID(entry.path)) {
-                try setAside(installed.fileURL, entry: entry)
+                try Self.setAside(installed.fileURL, path: entry.path, digest: entry.digest,
+                                  database: database, fileDigest: fileDigest)
             }
         }
         progress.moduleID = nil
@@ -1130,24 +1131,35 @@ struct LibraryConversion {
         try hook(.notified)
     }
 
-    // The server can replace or delete this unagreed copy on the first
-    // pass. Publish a separate clone before the claim, also on a staging hit.
-    private func setAside(_ archive: URL, entry: Entry) throws {
+    // Conversion protects the rebuild before the claim. A later pass can
+    // meet the same deletion, or the first one at a different source.
+    static func setAside(
+        _ archive: URL, path: String, digest: String, database: ModuleDatabase,
+        fileDigest: (URL) throws -> String
+    ) throws {
         let fm = FileManager.default
         let folder = try database.setAsideParent()
         guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw Failure.changed }
-        let name = (entry.path as NSString).lastPathComponent
-        let filename = name.utf8.count <= 180 ? entry.digest + "-" + name : entry.digest + ".lamp"
-        let destination = folder.appendingPathComponent(filename)
-        if fm.fileExists(atPath: destination.path) {
-            _ = try LampFileIdentity(regularFileAt: destination)
-            guard try fileDigest(destination) == entry.digest else { throw Failure.changed }
-            return
+        let name = (path as NSString).lastPathComponent
+        let suffix = name.utf8.count <= 180 ? "-" + name : ".lamp"
+        var destination = folder.appendingPathComponent(digest + suffix)
+        // Leave other items alone, including dangling links. Walk the same
+        // names on retry so a verified copy under a later name still counts.
+        var number = 2
+        while true {
+            try Task.checkCancellation()
+            do { _ = try fm.attributesOfItem(atPath: destination.path) }
+            catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile { break }
+            if (try? LampFileIdentity(regularFileAt: destination)) != nil,
+               (try? fileDigest(destination)) == digest { return }
+            destination = folder.appendingPathComponent(digest + "-\(number)" + suffix)
+            number += 1
         }
         let scratch = folder.appendingPathComponent("." + UUID().uuidString)
         defer { try? fm.removeItem(at: scratch) }
         try fm.copyItem(at: archive, to: scratch)
-        guard try fileDigest(scratch) == entry.digest else { throw Failure.changed }
+        _ = try LampFileIdentity(regularFileAt: scratch)
+        guard try fileDigest(scratch) == digest else { throw Failure.changed }
         try fm.moveItem(at: scratch, to: destination)
     }
 

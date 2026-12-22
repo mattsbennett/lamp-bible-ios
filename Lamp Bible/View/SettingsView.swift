@@ -609,7 +609,7 @@ struct SettingsView: View {
                             Text(manualSyncError ?? "Sync could not be completed.")
                         }
 
-                        if let pause = syncCoordinator.conversionPause {
+                        if let pause = syncCoordinator.copyPause ?? syncCoordinator.conversionPause {
                             Label(pause, systemImage: "arrow.triangle.2.circlepath")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
