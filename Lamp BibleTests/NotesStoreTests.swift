@@ -300,8 +300,7 @@ final class NotesStoreTests: XCTestCase {
             // Its words cleared, the note is deleted and the section only a
             // place to type, though it was loaded from a stored note.
             if late {
-                pane.save(in: scope, store: store, lateEdit: ("v3", ""), heldSection: pane.sections[0],
-                          heldSource: pane.load.source)
+                pane.save(in: scope, store: store, lateEdit: (pane.sections[0], ""), heldSource: pane.load.source)
                 await pane.waitForSaves()
                 pane.sections[0].content = ""
             } else {
@@ -371,10 +370,10 @@ final class NotesStoreTests: XCTestCase {
         let store = try await claimedNotes()
         try await store.saveChapter([.verse(3, content: "Words")], base: [], in: scope)
         let pane = try await pane(on: store)
-        let held = pane.sections[0]
         for (late, base) in [("Late", "Late"), (" ", "")] {
-            pane.save(in: scope, store: store, lateEdit: ("v3", late), heldSection: held, heldSource: pane.load.source)
+            pane.save(in: scope, store: store, lateEdit: (pane.sections[0], late), heldSource: pane.load.source)
             await pane.waitForSaves()
+            pane.sections[0].content = late
             XCTAssertEqual(pane.load.savedSections.map(\.content), [base])
             XCTAssertEqual(pane.load.savedSections[0].stored == nil, base.isEmpty)
         }
@@ -405,16 +404,18 @@ final class NotesStoreTests: XCTestCase {
     }
 
     @MainActor func testATitleThatArrivedStaysOnANoteTypedOverADeletedOne() async throws {
-        let store = try await titledNotes([3: "Title"])
-        let pane = try await pane(on: store)
-        try await store.database.phone.library.setPersonalVerseNote(
-            reference: scope.verseId(3), title: "Arrived", content: ""
-        )
-        pane.sections = [.verse(3, content: "Typed")]
-        await save(pane, to: store)
-        let rows = try await store.all(moduleId: "notes")
-        XCTAssertEqual(rows.map(\.title), ["Arrived"])
-        XCTAssertEqual(rows.map(\.content), ["Typed"])
+        for (title, words) in [("Arrived", ""), ("Title", "Arrived")] {
+            let store = try await titledNotes([3: "Title"])
+            let pane = try await pane(on: store)
+            try await store.database.phone.library.setPersonalVerseNote(
+                reference: scope.verseId(3), title: title, content: words
+            )
+            pane.sections = [.verse(3, content: "Typed")]
+            await save(pane, to: store)
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.map(\.title), [title])
+            XCTAssertEqual(rows.map(\.content), ["Typed"])
+        }
     }
 
     @MainActor func testDeletingATitledNoteKeepsWordsThatArrivedInIt() async throws {
@@ -449,6 +450,224 @@ final class NotesStoreTests: XCTestCase {
         await pane.waitForSaves()
         let rows = try await store.all(moduleId: "notes")
         XCTAssertEqual(rows.map(\.content), ["Arrived"])
+    }
+
+    /// Reads the chapter again, as the view does when the pane asks.
+    @MainActor private func refresh(_ pane: NotesPane, from store: NotesStore) async throws {
+        XCTAssertFalse(pane.hasEditsNotYetStored)
+        let chapter = try await store.readChapter(scope, creatingMyNotes: false)
+        XCTAssertTrue(pane.takeInSyncedNotes(chapter, for: scope, beforeReplacing: {}))
+    }
+
+    @MainActor func testANoteChangedElsewhereStaysUntilThePaneHasShownIt() async throws {
+        let (json, _) = try picture(try fixture())
+        let takeOut: [(String, (NotesPane) -> Void)] = [
+            ("removed", { $0.sections.removeAll() }),
+            ("cleared", { $0.sections[0].content = "" }),
+            ("a space", { $0.sections[0].content = " " }),
+            ("moved", { $0.sections[0] = $0.sections[0].changingVerses(start: 5, end: 5) })
+        ]
+        for (words, footnotes) in [("Changed", []), ("Words", [LampVerseFootnote(id: "1", content: "Added")])] {
+            for (name, act) in takeOut {
+                let store = try await claimedNotes()
+                let library = store.database.phone.library
+                try await library.setPersonalVerseNote(
+                    reference: scope.verseId(3), title: "Title", content: "Words", mediaJSON: json
+                )
+                let pane = try await pane(on: store)
+                try await library.setPersonalVerseNote(
+                    reference: scope.verseId(3), title: "Title", content: words, footnotes: footnotes
+                )
+                act(pane)
+                await save(pane, to: store)
+                let left = try await library.verseNotes(reference: scope.verseId(3))
+                XCTAssertEqual(left.map(\.content), [words], name)
+                XCTAssertEqual(left.first?.footnotes, footnotes, name)
+                var recorded = try await deleted(in: store)
+                XCTAssertEqual(recorded, [], name)
+                XCTAssertEqual(pane.unseenNotes, 1, name)
+
+                try await refresh(pane, from: store)
+                XCTAssertEqual(pane.sections.first?.content, words, name)
+                pane.sections.removeAll { $0.verseStart == 3 }
+                await save(pane, to: store)
+                recorded = try await deleted(in: store)
+                XCTAssertEqual(recorded, ["personal-notes:1001003"], name)
+                XCTAssertEqual(pane.unseenNotes, 1, name)
+            }
+        }
+    }
+
+    @MainActor func testDeletingANoteWorksTheFirstTimeHoweverItWasStored() async throws {
+        let verse = scope.verseId(3)
+        func note(_ title: String? = nil, _ content: String = "Words", refs: [Int]? = nil) -> NotesStore.Imported {
+            .init(verseId: verse, title: title, content: content, verseRefs: refs, lastModified: 101)
+        }
+        let edit: (NotesPane) -> Void = { $0.sections[0].content += " more" }
+        let cases: [(String, NotesStore.Imported?, ((NotesPane) -> Void)?)] = [
+            ("typed", nil, { $0.sections = [.verse(3, content: "Typed ")] }),
+            ("titled", note("Title"), edit),
+            ("moved", note("Title"), { $0.sections[0] = $0.sections[0].changingVerses(start: 5, end: 6) }),
+            ("label", note("v.3"), nil),
+            ("label edited", note("v.3"), edit),
+            ("blank title", note(" "), nil),
+            ("blank title edited", note(" "), edit),
+            ("footnotes", note(), {
+                $0.sections[0].footnotes = [.init(id: "1", content: .text("Aside \n")), .init(id: "2", content: .text(" "))]
+            }),
+            ("bare range end", note(refs: [5]), edit),
+            ("no references", note(refs: []), edit),
+            ("foreign", note(nil, "\n * Cafe\u{301}\r\n\t* __Star__  \n\n"), nil),
+            ("foreign edited", note(nil, "\n * Cafe\u{301}\r\n\t* __Star__  \n\n"), edit)
+        ]
+        let (json, _) = try picture(try fixture())
+        for (name, stored, change) in cases {
+            let store = try await claimedNotes()
+            if let stored { _ = try await store.importNotes([stored], into: "notes", named: "Study") }
+            let pane = try await pane(on: store)
+            if let stored {
+                // Its pictures came in after the pane read it.
+                try await store.database.phone.library.saveVerseNote(.init(
+                    id: "personal-notes:\(verse)", moduleID: LampPersonalModule.notes.id, reference: verse,
+                    title: stored.title, content: stored.content, verseReferences: stored.verseRefs ?? [], mediaJSON: json,
+                    lastModified: Date(timeIntervalSince1970: 102)
+                ))
+            }
+            if let change {
+                change(pane)
+                await save(pane, to: store)
+            }
+            let before = try await store.all(moduleId: "notes")
+            XCTAssertEqual(before.count, 1, name)
+            pane.sections.removeAll()
+            await save(pane, to: store)
+            let left = try await store.all(moduleId: "notes")
+            XCTAssertTrue(left.isEmpty, name)
+            XCTAssertEqual(pane.unseenNotes, 0, name)
+        }
+    }
+
+    @MainActor func testATitledNoteWithAWhiteSpaceBodyIsShownAndDeletedAsOne() async throws {
+        for (another, spaces) in [(false, false), (false, true), (true, false)] {
+            let store = try await claimedNotes()
+            func keep(_ title: String) async throws {
+                try await store.database.phone.library.setPersonalVerseNote(
+                    reference: scope.verseId(3), title: title, content: "\n"
+                )
+            }
+            try await keep("Title")
+            let pane = try await pane(on: store)
+            if another { try await keep("Another") }
+            if spaces {
+                for text in [" ", "", "  "] {
+                    pane.sections[0].content = text
+                    await save(pane, to: store)
+                }
+                let kept = try await store.all(moduleId: "notes")
+                XCTAssertEqual(kept.map(\.title), ["Title"])
+            }
+            pane.sections.removeAll()
+            await save(pane, to: store)
+            let left = try await store.all(moduleId: "notes")
+            XCTAssertEqual(left.map(\.title), another ? ["Another"] : [])
+            let recorded = try await deleted(in: store)
+            XCTAssertEqual(recorded, another ? [] : ["personal-notes:1001003"])
+        }
+    }
+
+    @MainActor func testTypingInAMovedNoteWithOnlyATitleTakesItFromItsOldVerse() async throws {
+        for savedBetween in [false, true] {
+            let store = try await titledNotes([3: "Title"])
+            let pane = try await pane(on: store)
+            pane.sections[0] = pane.sections[0].changingVerses(start: 4, end: 4)
+            if savedBetween { await save(pane, to: store) }
+            pane.sections[0].content = "Typed"
+            await save(pane, to: store)
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.map(\.verse), [4])
+            XCTAssertEqual(rows.map(\.title), ["Title"])
+            let recorded = try await deleted(in: store)
+            XCTAssertEqual(recorded, ["personal-notes:1001003"])
+        }
+    }
+
+    @MainActor func testANoteTypedWhereATitledOneWasMovedFromCanBeDeleted() async throws {
+        let store = try await titledNotes([3: "Title"])
+        let pane = try await pane(on: store)
+        pane.sections = [pane.sections[0].changingVerses(start: 2, end: 2), .verse(3, content: "Typed")]
+        await save(pane, to: store)
+        pane.sections.remove(at: 1)
+        await save(pane, to: store)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    @MainActor func testMovingANoteRenamedElsewhereLeavesTheRenamedOne() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: scope.verseId(3), title: "A", content: "Words")
+        let pane = try await pane(on: store)
+        try await library.setPersonalVerseNote(reference: scope.verseId(3), title: "B", content: "Words")
+        pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
+        await save(pane, to: store)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertEqual(rows.map(\.verse), [3, 5])
+        XCTAssertEqual(rows.map(\.title), ["B", "A"])
+        XCTAssertEqual(pane.unseenNotes, 1)
+    }
+
+    @MainActor func testALateEditDeletesOnlyWhatItsEditorShowed() async throws {
+        // A space in a blank section, and a note cleared, each where other
+        // words have come in since; then a note cleared after it was moved.
+        for (claimed, shown, late, arrived) in [
+            (false, "", " ", "Arrived"), (true, "", " ", "Arrived"), (true, "Words", "", "Arrived"), (true, "Words", "", nil)
+        ] {
+            let store = claimed ? try await claimedNotes() : try fixture()
+            func keep(_ words: String) async throws {
+                try await store.saveChapter([.verse(3, content: words)], base: [], in: scope)
+            }
+            if !shown.isEmpty { try await keep(shown) }
+            let pane = try await pane(on: store)
+            if shown.isEmpty { pane.sections = [.verse(3, content: "")] }
+            if let arrived {
+                try await keep(arrived)
+            } else {
+                pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
+                await save(pane, to: store)
+            }
+            pane.save(in: scope, store: store, lateEdit: (pane.sections[0], late), heldSource: pane.load.source)
+            await pane.waitForSaves()
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.map(\.content), arrived.map { [$0] } ?? [], "claimed: \(claimed), \(shown)")
+            XCTAssertEqual(pane.unseenNotes, 1)
+        }
+    }
+
+    @MainActor func testALateEditOfANoteNoLongerInTheBaseLeavesItAlone() async throws {
+        let store = try await claimedNotes()
+        try await store.saveChapter([.verse(3, content: "Words")], base: [], in: scope)
+        let pane = try await pane(on: store)
+        let held = pane.sections[0]
+        pane.sections.removeAll()
+        await save(pane, to: store)
+        XCTAssertEqual(pane.unseenNotes, 0)
+        pane.noteEditorWrote("Words, last key", section: held, in: scope, source: pane.load.source, store: store)
+        await pane.waitForSaves()
+        XCTAssertTrue(pane.load.savedSections.isEmpty)
+        XCTAssertEqual(pane.unseenNotes, 1)
+        try await refresh(pane, from: store)
+        XCTAssertEqual(pane.sections.map(\.content), ["Words, last key"])
+    }
+
+    @MainActor func testAnOpenDeleteConfirmationHoldsTheNotes() async throws {
+        let store = try await titledNotes([3: "Title"])
+        let pane = NotesPane()
+        _ = await pane.loadNote(scope, store: store)
+        XCTAssertFalse(pane.holdsNotes)
+        pane.deletionAsked = NoteDeletion(scope: scope, sectionID: "v3", maximized: false)
+        XCTAssertTrue(pane.holdsNotes)
+        pane.deletionAsked = nil
+        XCTAssertFalse(pane.holdsNotes)
     }
 
     func testPhoneMarkdownUsesOnlyOwnChapterAndReadsBareEnd() async throws {
@@ -511,8 +730,11 @@ final class NotesStoreTests: XCTestCase {
         _ = try await store.importNotes([
             .init(verseId: r, title: "Words", content: "Before", verseRefs: [r, r + 1, r + 2])
         ], into: "notes", named: "Study")
+        // The editor opened before another device widened the note's range.
+        var held = NoteSection.verse(1, content: "Before")
+        held.stored = .init(entry: NoteEntry(moduleId: "notes", verseId: r, title: "Words", content: "Before", verseRefs: [r]))
         let pane = NotesPane()
-        await pane.save(in: scope, store: store, lateEdit: ("v1", "After")).value
+        await pane.save(in: scope, store: store, lateEdit: (held, "After")).value
         let rows = try await store.all(moduleId: "notes")
         XCTAssertEqual(rows.map(\.content), ["After"])
         XCTAssertEqual(rows.first?.verseRefs, [r, r + 1, r + 2])
@@ -729,13 +951,11 @@ final class NotesStoreTests: XCTestCase {
         let opened = await pane.loadNote(scope, store: store)
         XCTAssertTrue(opened)
         let held = NoteSection.verse(4, content: "Before", footnotes: [.init(id: "a", content: .text("Source"))])
-        await pane.save(in: installedScope, store: store, lateEdit: ("v4", "Late"),
-                        heldSection: held).value
+        await pane.save(in: installedScope, store: store, lateEdit: (held, "Late")).value
         XCTAssertEqual(pane.recovery?.caption, "The notes module was deleted, so this note was saved in My Notes.")
         let library = store.database.phone.library
         try await library.setPersonalVerseNote(reference: scope.verseId(4), content: "Late plus a My Notes edit")
-        await pane.save(in: installedScope, store: store, lateEdit: ("v4", "Last key"),
-                        heldSection: held).value
+        await pane.save(in: installedScope, store: store, lateEdit: (held, "Last key")).value
         let notes = try await library.verseNotes(reference: scope.verseId(4))
         XCTAssertEqual(notes.map(\.content), ["Late plus a My Notes edit\n\n---\n\nLast key"])
         XCTAssertEqual(notes.first?.footnotes.first?.content, "Source")
@@ -787,8 +1007,7 @@ final class NotesStoreTests: XCTestCase {
         pane.scheduleSave(store: store)
         _ = await pane.loadNote(scope, store: store)
         XCTAssertEqual(pane.sections.map(\.content), ["Prior\n\n---\n\nHeading\n\nDraft"])
-        await pane.save(in: installedScope, store: store, lateEdit: ("v1", "Draft finished"),
-                        heldSection: held, heldSource: source).value
+        await pane.save(in: installedScope, store: store, lateEdit: (held, "Draft finished"), heldSource: source).value
         let notes = try await library.verseNotes(reference: scope.verseId(1))
         XCTAssertEqual(notes.count, 1)
         let body = try XCTUnwrap(notes.first?.content)
@@ -850,8 +1069,7 @@ final class NotesStoreTests: XCTestCase {
         _ = await pane.loadNote(scope, store: store)
         try await library.deleteEditableModule(id: "class")
         for text in ["Late", "Last character"] {
-            await pane.save(in: installedScope, store: store, lateEdit: ("v1", text),
-                            heldSection: held, heldSource: source).value
+            await pane.save(in: installedScope, store: store, lateEdit: (held, text), heldSource: source).value
         }
         let notes = try await library.verseNotes(reference: scope.verseId(1))
         XCTAssertEqual(notes.count, 1)
@@ -1040,7 +1258,7 @@ final class NotesStoreTests: XCTestCase {
         pane.sections = [.verse(2, content: "Unrelated")]
         await pane.save(in: scope, store: failing).value
         XCTAssertTrue(pane.hasUnsavedNotes)
-        await pane.save(in: installedScope, store: store, lateEdit: ("v1", "Last key"), heldSection: held).value
+        await pane.save(in: installedScope, store: store, lateEdit: (held, "Last key")).value
         let notes = try await store.database.phone.library.verseNotes(moduleID: LampPersonalModule.notes.id)
         XCTAssertTrue(notes.isEmpty)
         XCTAssertNil(pane.recovery)
@@ -1515,7 +1733,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertTrue(loaded)
         // The editor returns Markdown only. Removing the last link cannot
         // send an empty picture list while the note itself survives.
-        await pane.save(in: scope, store: store, lateEdit: ("v1", "caption")).value
+        await pane.save(in: scope, store: store, lateEdit: (pane.sections[0], "caption")).value
         XCTAssertEqual(pane.load.savedSections.first?.mediaJson, json)
         let rows = try await library.verseNotes()
         XCTAssertEqual(rows.first?.content, "caption")
@@ -2247,7 +2465,7 @@ final class NotesStoreTests: XCTestCase {
         pane.sections = [.verse(1, content: "queued")]
         pane.save(in: scope, store: store, didSave: record)
         pane.sections[0].content = "second"
-        pane.save(in: scope, store: store, lateEdit: ("v2", "late"), didSave: record)
+        pane.save(in: scope, store: store, lateEdit: (.verse(2, content: ""), "late"), didSave: record)
         await gate.release()
         await pane.waitForSaves()
         XCTAssertFalse(pane.isSaving)
@@ -2382,7 +2600,7 @@ final class NotesStoreTests: XCTestCase {
         var store = fixture
         store.beforeWrite = { throw CocoaError(.fileWriteUnknown) }
         let next = NotesScope(moduleId: scope.moduleId, book: scope.book, chapter: 2)
-        await pane.save(in: next, store: store, lateEdit: ("v1", "elsewhere")).value
+        await pane.save(in: next, store: store, lateEdit: (.verse(1, content: ""), "elsewhere")).value
         XCTAssertFalse(pane.hasUnsavedNotes)
         pane.sections[0].content = "keep me"
         pane.scheduleSave(store: store)

@@ -469,10 +469,20 @@ struct NotesStore {
             database.moduleDeletions(scope.moduleId).completed != localDeletions
     }
 
+    /// Saves what the person changed between `base` and `sections`. A stored
+    /// note they took out or cleared goes only if it still says what the pane
+    /// showed. Any other stays, and its verse is returned for the pane to read
+    /// the chapter again.
+    ///
+    /// A title changed elsewhere, or a base read before the claim, can keep a
+    /// note once. A note that arrived where the pane showed none is written
+    /// over by words typed there. A change made between the read here and
+    /// core's write is not seen.
+    @discardableResult
     @concurrent nonisolated func saveChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
         localDeletions: Int? = nil
-    ) async throws {
+    ) async throws -> [Int] {
         let useLibrary = claimed
         try await beforeWrite()
         let entries = convertSectionsToEntries(sections, in: scope, base: base)
@@ -483,7 +493,7 @@ struct NotesStore {
                     entries, base: original, moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
                 )
                 database.personalMarksDidChange()
-                return
+                return []
             } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
         }
 
@@ -505,8 +515,16 @@ struct NotesStore {
         let stored = Dictionary(uniqueKeysWithValues: current.map { ($0.verseId, $0) })
         let before = Dictionary(original.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
         var operations: [LampLibrary.VerseNoteOperation] = []
-        let shown = Dictionary(base.compactMap { section in section.stored.map { ($0.reference, $0) } },
-                               uniquingKeysWith: { first, _ in first })
+        var shown: [Int: NoteEntry.Shown] = [:]
+        for (section, entry) in zip(base, original) {
+            // A moved section can still name the verse it came from after its
+            // move was saved, so its words may be at either.
+            for row in [section.stored?.reference, section.holdsText ? entry.verseId : nil].compactMap(\.self)
+            where shown[row] == nil {
+                shown[row] = NoteEntry(moduleId: entry.moduleId, verseId: row, title: entry.title, content: entry.content,
+                                       verseRefs: entry.verseRefs, footnotes: entry.footnotes).shown
+            }
+        }
         let drafts = Dictionary(sections.map { (scope.verseId($0.verseStart ?? 0), $0) },
                                 uniquingKeysWith: { first, _ in first })
         for var note in changes.saved {
@@ -515,7 +533,7 @@ struct NotesStore {
             // A new or moved note in the place of one the pane showed there
             // has its own title, not that one's.
             if let was = shown[note.verseId], section?.reference != note.verseId,
-               current == nil || LampExactID.same(current?.title, was.title) {
+               current == nil || current?.shown == was {
                 note.title = section?.isLabel == true ? nil : section?.title
             } else if let current {
                 note.title = current.titleForEditing
@@ -528,32 +546,20 @@ struct NotesStore {
             try copyPicturesAcrossClaim(note.mediaJson, moduleId: note.moduleId, verseId: note.verseId)
             operations.append(.save(reference: note.verseId, edit: note.libraryEdit))
         }
-        // Core records even a deletion of a verse that never held a note.
-        for was in changes.removed where !ModuleDatabase.isBlank(was) && stored[was.verseId] != nil {
-            operations.append(.delete(reference: was.verseId))
-        }
-        for row in Self.emptyRowsTakenOut(from: base, to: sections)
-        where !changes.saved.contains(where: { $0.verseId == row.reference }) {
-            // Words or another title put there since were never shown here.
-            guard let current = stored[row.reference], ModuleDatabase.isEmptied(current),
-                  LampExactID.same(current.title, row.title) else { continue }
-            operations.append(.delete(reference: row.reference))
+        let held = NoteSection.rowsHeld(by: sections, of: base, in: scope)
+        var kept: [Int] = []
+        for (row, was) in shown.sorted(by: { $0.key < $1.key }) where !held.contains(row) {
+            // Core records even a deletion of a verse that never held a note.
+            guard let current = stored[row] else { continue }
+            if current.shown == was {
+                operations.append(.delete(reference: row))
+            } else {
+                kept.append(row)
+            }
         }
         try checkSource()
         try await applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
-    }
-
-    /// Stored notes with no text or footnotes, only a title, that the person
-    /// deleted: a section loaded from such a row is gone from the draft. A
-    /// blank section with no row behind it is only a place to type, and one
-    /// moved to other verses still has its row at the old ones.
-    private static func emptyRowsTakenOut(from base: [NoteSection], to draft: [NoteSection]) -> [NoteSection.Stored] {
-        let kept = Set(draft.compactMap { $0.stored?.reference })
-        return base.compactMap { section in
-            guard section.content.isEmpty, !section.hasFootnotes,
-                  let row = section.stored, !kept.contains(row.reference) else { return nil }
-            return row
-        }
+        return kept
     }
 
     struct Recovery {

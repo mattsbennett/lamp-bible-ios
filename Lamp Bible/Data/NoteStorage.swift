@@ -143,6 +143,28 @@ extension NoteEntry {
            title == "\(prefix)\(raw)", verseRefs?.contains(raw) == true { return nil }
         return title
     }
+
+    /// What a note says, to tell whether a stored row is still the one the
+    /// pane showed, however it was stored since. Its pictures and verses are
+    /// left out: a save can keep the stored ones over the pane's.
+    struct Shown: Equatable {
+        let title: LampExactID?
+        let content: LampExactID
+        let footnotes: [[LampExactID]]
+    }
+
+    var shown: Shown {
+        func trimmed(_ text: String) -> LampExactID? {
+            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return words.isEmpty ? nil : LampExactID(words)
+        }
+        let title = titleForEditing.flatMap { trimmed($0) == nil ? nil : LampExactID($0) }
+        // Core gives a footnote back trimmed, and drops a blank one.
+        let footnotes = (footnotes ?? []).compactMap { note in
+            trimmed(note.plainText).map { [LampExactID(note.id), $0] }
+        }
+        return Shown(title: title, content: LampExactID(content), footnotes: footnotes)
+    }
 }
 
 /// A section of notes within a chapter (introduction, verse-specific, or verse range)
@@ -206,6 +228,27 @@ struct NoteSection: Identifiable {
     var hasFootnotes: Bool {
         guard let notes = footnotes else { return false }
         return !notes.isEmpty
+    }
+
+    /// Whether there is anything in it to store. White space alone isn't.
+    var holdsText: Bool {
+        hasFootnotes || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// The section of `base` whose stored row this one, with nothing in it,
+    /// still stands for: the row it came from, if that had nothing to show
+    /// either, as one with only a title. Any other row has been cleared.
+    func emptyRow(in base: [NoteSection]) -> NoteSection? {
+        guard !holdsText, let row = stored?.reference else { return nil }
+        return base.first { !$0.holdsText && $0.stored?.reference == row }
+    }
+
+    /// The stored rows a draft still stands for. A section with something in
+    /// it has the row at its own verses, wherever it was moved from.
+    static func rowsHeld(by draft: [NoteSection], of base: [NoteSection], in scope: NotesScope) -> Set<Int> {
+        Set(draft.compactMap {
+            $0.holdsText ? scope.verseId($0.verseStart ?? 0) : $0.emptyRow(in: base)?.stored?.reference
+        })
     }
 
     static func general(content: String, footnotes: [UserNotesFootnote]? = nil, mediaJson: String? = nil) -> NoteSection {

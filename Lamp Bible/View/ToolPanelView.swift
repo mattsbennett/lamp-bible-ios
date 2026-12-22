@@ -1525,6 +1525,31 @@ final class NotesPane {
     var isSaving: Bool { tail != nil }
     private(set) var saveTask: Task<Void, Never>?
     private(set) var hasUnsavedNotes = false
+    /// Counts saves that left the store with a note this pane hasn't shown,
+    /// for the view to read the chapter again.
+    private(set) var unseenNotes = 0
+    /// The note whose deletion is being confirmed.
+    var deletionAsked: NoteDeletion?
+
+    /// The notes must stay as they are for now: what is on its way to the
+    /// store, or asked about, is the note on screen.
+    var holdsNotes: Bool { isLoading || hasUnsavedNotes || isSaving || deletionAsked != nil }
+
+    /// Notes here that storage doesn't have, as after a save that failed:
+    /// a synced copy would put the stored ones over them. Compared as a load
+    /// leaves them, a chapter with none showing one empty general note.
+    var hasEditsNotYetStored: Bool {
+        // An empty note, as the chapter's blank general note or a verse note
+        // opened and left untyped, isn't an edit. White space is as empty.
+        func edits(_ sections: [NoteSection]) -> [String] {
+            noteFingerprint(sections.filter { $0.holdsText || !($0.mediaJson ?? "").isEmpty }.map { section in
+                var section = section
+                if !section.holdsText { section.content = "" }
+                return section
+            })
+        }
+        return edits(sections) != edits(load.savedSections)
+    }
 
     struct RecoveryNotice: Identifiable {
         let id = UUID()
@@ -1662,15 +1687,13 @@ final class NotesPane {
         store: NotesStore, didSave: @escaping @MainActor () -> Void = {}
     ) {
         guard let scope else { return }
-        let sectionId = section.id
         if scope == load.scope, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
            let index = Self.index(of: section, in: sections) {
             guard sections[index].content != content else { return }
             sections[index].content = content
             scheduleSave(store: store, didSave: didSave)
         } else {
-            save(in: scope, store: store, lateEdit: (sectionId, content),
-                 heldSection: section, heldSource: source, didSave: didSave)
+            save(in: scope, store: store, lateEdit: (section, content), heldSource: source, didSave: didSave)
         }
     }
 
@@ -1698,8 +1721,8 @@ final class NotesPane {
         // Don't queue an older retry behind a newer edit already in flight.
         if !isSaving {
             for edit in pendingEditorEdits {
-                save(in: edit.scope, store: store, lateEdit: (edit.section.id, edit.content),
-                     heldSection: edit.section, heldSource: edit.source, didSave: didSave)
+                save(in: edit.scope, store: store, lateEdit: (edit.section, edit.content),
+                     heldSource: edit.source, didSave: didSave)
             }
         }
         guard hasUnsavedNotes, let scope = load.scope else { return }
@@ -1709,11 +1732,13 @@ final class NotesPane {
         save(in: scope, store: store, didSave: didSave)
     }
 
+    /// `lateEdit`: an editor's last keystrokes, handed back after its section
+    /// left the pane, with the section as the editor held it. They are saved
+    /// against that, never against notes the editor didn't show.
     @discardableResult
     func save(
         in scope: NotesScope, store: NotesStore,
-        lateEdit: (id: String, content: String)? = nil,
-        heldSection: NoteSection? = nil, heldSource: NotesStore.DraftSource? = nil,
+        lateEdit: (section: NoteSection, content: String)? = nil, heldSource: NotesStore.DraftSource? = nil,
         didSave: @escaping @MainActor () -> Void = {}
     ) -> Task<Void, Never> {
         revision &+= 1
@@ -1729,26 +1754,14 @@ final class NotesPane {
                 let draft: [NoteSection]
                 if let lateEdit {
                     pendingEditorEdits.removeAll {
-                        $0.scope == scope && $0.section.id == lateEdit.id &&
+                        $0.scope == scope && $0.section.id == lateEdit.section.id &&
                         ($0.source?.localDeletions ?? 0) == localDeletions
                     }
-                    // The editor handed back its last keystrokes after leaving
-                    // the section. Apply them over all earlier saves.
-                    do {
-                        // Never rebase the old editor on a replacement's verses.
-                        if store.deletedHere(scope, since: localDeletions) {
-                            base = heldSection.map { [$0] } ?? []
-                        } else {
-                            base = try await store.chapter(scope, creatingMyNotes: false)
-                        }
-                    } catch ModuleSyncError.moduleNotFound(let id)
-                        where store.claimed && LampExactID.same(id, scope.moduleId) {
-                        // The picker already moved on. Keep the editor's own
-                        // footnotes and media when its chapter has gone.
-                        base = heldSection.map { [$0] } ?? []
-                    }
-                    guard let changed = Self.edit(lateEdit, in: base) else { return }
-                    draft = changed
+                    guard lateEdit.section.content != lateEdit.content else { return }
+                    var edited = lateEdit.section
+                    edited.content = lateEdit.content
+                    base = [lateEdit.section]
+                    draft = [edited]
                 } else {
                     guard scope == load.scope else { return }
                     base = load.savedSections
@@ -1756,13 +1769,14 @@ final class NotesPane {
                     // This draft also covers a failed write ahead of us.
                     hasUnsavedNotes = false
                 }
+                var kept: [Int] = []
                 do {
                     // Use the usual deleted-module decision. While a replacement
                     // exists recovery rethrows, leaving the draft unsaved.
                     if store.deletedHere(scope, since: localDeletions) {
                         throw ModuleSyncError.moduleNotEditable(scope.moduleId)
                     }
-                    try await store.saveChapter(draft, base: base, in: scope, localDeletions: localDeletions)
+                    kept = try await store.saveChapter(draft, base: base, in: scope, localDeletions: localDeletions)
                     if recovery != nil, scope == load.scope { recovery = nil }
                 } catch where store.claimed {
                     if let result = try await store.recoverChapter(
@@ -1775,32 +1789,25 @@ final class NotesPane {
                     }
                 }
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
-                    if let lateEdit {
-                        // The chapter was read afresh for this edit and can hold
-                        // notes this pane hasn't shown. Taken into the base,
-                        // they'd look deleted here at the next save.
-                        // One that wrote nothing leaves the base as it was.
-                        if let section = NoteSection(id: lateEdit.id, content: ""),
-                           let index = Self.index(of: section, in: draft),
-                           Self.holdsText(draft[index])
-                            || Self.index(of: section, in: base).map({ !base[$0].content.isEmpty || base[$0].hasFootnotes }) == true {
-                            if let saved = Self.index(of: section, in: load.savedSections) {
-                                load.savedSections[saved] = Self.saved([draft[index]], over: base)[0]
-                            } else if let heldSection, heldSection.stored == nil,
-                                      Self.index(of: section, in: base) == nil {
-                                load.savedSections.append(draft[index])
-                            }
-                        }
+                    let saved = Self.saved(draft, over: base, in: scope)
+                    var isUnseen = !kept.isEmpty
+                    if lateEdit == nil {
+                        load.savedSections = saved
+                    } else if let index = load.savedSections.firstIndex(where: {
+                        $0.stored == base[0].stored && noteFingerprint([$0]) == noteFingerprint(base)
+                    }) {
+                        load.savedSections[index] = saved[0]
                     } else {
-                        load.savedSections = Self.saved(draft, over: base)
+                        isUnseen = true
                     }
+                    if isUnseen { unseenNotes += 1 }
                 }
             } catch {
                 if lateEdit == nil, scope == load.scope { hasUnsavedNotes = true }
-                if let lateEdit, let heldSection, store.claimed {
+                if let lateEdit, store.claimed {
                     let deletions = store.database.moduleDeletions(scope.moduleId)
                     if deletions.pending > 0 || deletions.completed != localDeletions {
-                        pendingEditorEdits.append(.init(scope: scope, source: source, section: heldSection,
+                        pendingEditorEdits.append(.init(scope: scope, source: source, section: lateEdit.section,
                                                         content: lateEdit.content))
                     }
                 }
@@ -1818,31 +1825,24 @@ final class NotesPane {
         return task
     }
 
-    private static func holdsText(_ section: NoteSection) -> Bool {
-        section.hasFootnotes || !section.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// The base after a save. White space typed over a note stores nothing, so
-    /// the base holds nothing there either. Otherwise clearing it later would
-    /// delete a note that arrived on that verse meanwhile. For the same reason
-    /// a section emptied by the save no longer has a stored note behind it,
-    /// while one that held only a title still has.
-    private static func saved(_ draft: [NoteSection], over base: [NoteSection]) -> [NoteSection] {
-        draft.map { section in
+    /// The base after a save: a section with nothing in it has nothing behind
+    /// it, whatever white space was typed there, unless it still stands for
+    /// the row it came from.
+    private static func saved(
+        _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope
+    ) -> [NoteSection] {
+        // A note typed where an empty one was moved from has taken its row.
+        let typed = Set(draft.filter(\.holdsText).map { scope.verseId($0.verseStart ?? 0) })
+        return draft.map { section in
             var section = section
-            guard !holdsText(section) else {
-                if let start = section.verseStart, let chapter = section.stored?.chapterReference {
-                    section.stored?.reference = chapter + start
-                }
-                return section
-            }
-            let was = base.first { $0.id == section.id }
-            if was?.content != section.content { section.content = "" }
-            if let row = section.stored?.reference {
-                let held = base.first { $0.stored?.reference == row }
-                let untouched = held?.id == section.id && held?.content == section.content && held?.hasFootnotes == false
-                let onlyTitled = held?.content.isEmpty == true && held?.hasFootnotes == false
-                if !untouched && !onlyTitled { section.stored = nil }
+            if section.holdsText {
+                section.stored?.reference = scope.verseId(section.verseStart ?? 0)
+            } else if let reference = section.stored?.reference, !typed.contains(reference),
+                      let row = section.emptyRow(in: base) {
+                section.content = row.content
+            } else {
+                section.stored = nil
+                section.content = ""
             }
             return section
         }
@@ -1852,21 +1852,6 @@ final class NotesPane {
     private static func index(of section: NoteSection, in sections: [NoteSection]) -> Int? {
         sections.firstIndex { $0.id == section.id }
             ?? sections.firstIndex { $0.verseStart == section.verseStart }
-    }
-
-    private static func edit(
-        _ edit: (id: String, content: String), in base: [NoteSection]
-    ) -> [NoteSection]? {
-        var stored = base
-        guard let section = NoteSection(id: edit.id, content: edit.content) else { return nil }
-        if let index = index(of: section, in: stored) {
-            guard stored[index].content != edit.content else { return nil }
-            stored[index].content = edit.content
-        } else {
-            stored.append(section)
-            stored.sort { ($0.verseStart ?? 0) < ($1.verseStart ?? 0) }
-        }
-        return stored
     }
 
     func waitForSaves() async {
@@ -2404,7 +2389,10 @@ struct ToolPanelView: View {
     /// A note's passage, open in a sheet.
     @State private var passagePreview: PreviewSheetState? = nil
     @AppStorage("notesPassageContext") private var notesPassageContext: SearchContextAmount = .threeVerses
-    @State private var noteToDelete: NoteDeletion?
+    private var noteToDelete: NoteDeletion? {
+        get { notesPane.deletionAsked }
+        nonmutating set { notesPane.deletionAsked = newValue }
+    }
 
     private var deletionScope: NotesScope? {
         guard !isLoading, !notesPane.load.isReadOnly, loadedNotes == requestedNotes else { return nil }
@@ -2590,6 +2578,10 @@ struct ToolPanelView: View {
             }
             .onChange(of: notesAreBusy) { _, busy in
                 guard !busy, syncedNotesWaiting else { return }
+                Task { await takeInSyncedNotes() }
+            }
+            .onChange(of: notesPane.unseenNotes) {
+                syncedNotesWaiting = true
                 Task { await takeInSyncedNotes() }
             }
     }
@@ -4181,7 +4173,7 @@ struct ToolPanelView: View {
         }
         // Busy first: the first load, before it names its chapter, is busy
         // too, and takes the notes once it lands.
-        guard !notesAreBusy, !hasEditsNotYetStored else {
+        guard !notesAreBusy, !notesPane.hasEditsNotYetStored else {
             syncedNotesWaiting = true
             return
         }
@@ -4201,7 +4193,7 @@ struct ToolPanelView: View {
             if !notesAreBusy { Task { await takeInSyncedNotes() } }
             return
         }
-        guard !notesAreBusy, !hasEditsNotYetStored else {
+        guard !notesAreBusy, !notesPane.hasEditsNotYetStored else {
             syncedNotesWaiting = true
             return
         }
@@ -4216,31 +4208,16 @@ struct ToolPanelView: View {
     }
 
     /// Something in the pane holds the notes as they are: one being typed,
-    /// edits not yet saved, or a sheet that names a note by
-    /// its place in the list, which a synced copy could shift.
+    /// edits not yet saved, a deletion being confirmed, or a sheet that names
+    /// a note by its place in the list, which a synced copy could shift.
     private var notesAreBusy: Bool {
         // `editingSection` is the Change Verses sheet's; its index can be
         // left behind when the sheet is swiped away.
         // A load in flight may have read before the pass: what it brought is
         // read again once the load lands.
-        isLoading || notesPane.hasUnsavedNotes || notesPane.isSaving || editingNoteSectionId != nil || editingSection != nil
+        notesPane.holdsNotes || editingNoteSectionId != nil || editingSection != nil
             || showingFootnoteEditor || showingAddVerseSheet || showingNotePicturePicker
             || showingConflictSheet
-    }
-
-    /// Notes here that storage doesn't have, as after a save that failed:
-    /// a synced copy would put the stored ones over them. Compared as a load
-    /// leaves them, a chapter with none showing one empty general note.
-    private var hasEditsNotYetStored: Bool {
-        noteFingerprint(sections.filter(holdsSomething))
-            != noteFingerprint(notesPane.load.savedSections.filter(holdsSomething))
-    }
-
-    /// A note with anything in it. An empty one, as the chapter's blank
-    /// general note or a verse note opened and left untyped, isn't an edit.
-    private func holdsSomething(_ section: NoteSection) -> Bool {
-        !section.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || section.hasFootnotes || !(section.mediaJson ?? "").isEmpty
     }
 
     /// The chapter's notes were read again from storage: a warm editor page
