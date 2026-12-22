@@ -61,6 +61,7 @@ class SyncCoordinator: ObservableObject {
             message = "Lamp couldn’t finish moving your library"
         }
         pausedThisPass = true
+        if conversionPause == message, failedChecks[source] == message, storedPauses[source] == message { return }
         if conversionPause != message { conversionPause = message }
         libraryCheckFailed(source: source, reason: message)
         var pauses = storedPauses
@@ -731,7 +732,7 @@ class SyncCoordinator: ObservableObject {
     }
 
     func libraryCheckFinished(source: String) {
-        guard !pausedThisPass, !LibrarySyncPass.needsRelaunch(database) else { return }
+        guard !Task.isCancelled, !pausedThisPass, !LibrarySyncPass.needsRelaunch(database) else { return }
         clearPause(source: source)
         if conversionPause != nil { conversionPause = nil }
     }

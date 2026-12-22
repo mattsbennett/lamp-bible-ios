@@ -2948,7 +2948,7 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     struct SlowStore: LampSyncRemoteStore {
-        enum Call { case list, read }
+        enum Call { case list, revision, read }
         let server: LibraryServer
         let delay: Call
         var omitRevisions = false
@@ -2966,6 +2966,7 @@ final class LibraryConversionTests: XCTestCase {
         }
 
         func revision(path: String) async throws -> String? {
+            if delay == .revision { try await wait() }
             try await server.answerRevision(path)
             return await server.visible(path)?.revision
         }
@@ -3343,6 +3344,97 @@ final class LibraryConversionTests: XCTestCase {
                 XCTAssertEqual(failures.count, 1)
                 budget.advance(1)
             }
+        }
+    }
+
+    func testInterruptedConnectionsRestOnlyFromTheSecondLoss() async throws {
+        for call in [SlowStore.Call.list, .revision, .read] {
+            let (store, server, online) = try await agreed()
+            let budget = Budget()
+            var job = conversion(store, budget: budget)
+            job.finalMode = true
+            let gate = store.conversionGate
+            let interrupted = SlowStore(server: server, delay: call, omitRevisions: call == .revision) {
+                gate.setBackground(true)
+                budget.advance(2)
+                gate.setBackground(false)
+                throw URLError(.networkConnectionLost)
+            }
+            let remote = LibraryConversion.Server(source: source, storage: interrupted, manifest: .init())
+            var errors: [String] = []
+            job.logDeferred = { errors.append($0.publicText) }
+            await job.run(remote)
+            await job.run(remote)
+            XCTAssertEqual(errors.count, 2)
+            XCTAssertTrue(errors.last?.hasSuffix(" retryAfter=60") == true)
+            budget.advance(59)
+            await job.run(remote)
+            XCTAssertEqual(errors.count, 2)
+            budget.advance(1)
+            let failed = SlowStore(server: server, delay: call, omitRevisions: call == .revision) {
+                budget.advance(2)
+                throw URLError(.networkConnectionLost)
+            }
+            await job.run(.init(source: source, storage: failed, manifest: .init()))
+            let rest = call == .revision ? 60 : 20
+            XCTAssertTrue(errors.last?.hasSuffix(" retryAfter=\(rest)") == true)
+            budget.advance(rest)
+            await job.run(remote)
+            await job.run(online)
+            XCTAssertTrue(store.isClaimed(.quiz))
+        }
+    }
+
+    func testConsecutiveEditCollisionsAllowTheFlipAfterSixtySecondsEach() async throws {
+        for kind in [ModuleType.quiz, .highlights] {
+            let store = try UserModulesFixture.settled(in: self)
+            let budget = Budget()
+            var job = conversion(store, budget: budget, kind: kind)
+            job.finalMode = true
+            var flips = 0
+            job.hook = { step in
+                guard step == .beforeFlip else { return }
+                flips += 1
+                guard flips <= 2 else { return }
+                budget.advance(7)
+                if kind == .quiz { throw LibraryConversion.Failure.changed }
+                throw LibraryConversion.ClaimChange.userData
+            }
+            for attempt in 1...2 {
+                await job.run(nil)
+                budget.advance(59)
+                await job.run(nil)
+                XCTAssertEqual(flips, attempt)
+                XCTAssertFalse(store.isClaimed(kind))
+                budget.advance(1)
+            }
+            await job.run(nil)
+            XCTAssertTrue(store.isClaimed(kind))
+        }
+    }
+
+    func testRepeatedRawExportPreservesTimeoutCountForNextDownload() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        job.finalMode = true
+        job.hook = { step in
+            if step == .beforeInstall("practice") {
+                throw ModuleRebuild.Failure.notRebuildable(.quiz, "practice", "age_groups_json")
+            }
+        }
+        let slow = SlowStore(server: server, delay: .read, delayedFolder: review) {
+            budget.advance(45)
+            throw URLError(.timedOut)
+        }
+        for seconds in [300, 600] {
+            var errors: [String] = []
+            job.logDeferred = { errors.append($0.publicText) }
+            let pause = await job.run(.init(source: source, storage: slow, manifest: online.manifest))
+            XCTAssertEqual(pause, .timeout)
+            XCTAssertEqual(try savedItems(store, .quiz).count, 1)
+            XCTAssertTrue(errors.last?.hasSuffix(" retryAfter=\(seconds)") == true)
+            budget.advance(seconds)
         }
     }
 

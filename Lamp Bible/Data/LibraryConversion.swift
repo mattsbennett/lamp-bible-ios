@@ -144,11 +144,14 @@ struct LibraryConversion {
             let endpoint: String?
         }
 
+        enum Attempt { case listing, revision, fetch, device, collision, other }
+
         private struct Rest {
             let until: ContinuousClock.Instant
             let pause: Pause
             let failedStarts: Int
             var failedListings: Int
+            var interruption: Attempt?
 
             func secondsLeft(at now: ContinuousClock.Instant) -> Int64 {
                 let left = now.duration(to: until).components
@@ -205,31 +208,45 @@ struct LibraryConversion {
             state.withLock { $0.rests[Key(kind: kind, endpoint: endpoint)] = nil }
         }
 
-        func listed(_ kind: ModuleType, endpoint: String) {
-            state.withLock { $0.rests[Key(kind: kind, endpoint: endpoint)]?.failedListings = 0 }
+        func succeeded(_ attempt: Attempt, kind: ModuleType, endpoint: String?) {
+            let key = Key(kind: kind, endpoint: endpoint)
+            state.withLock {
+                if attempt == .listing { $0.rests[key]?.failedListings = 0 }
+                // A fresh listing also precedes every retry of an interrupted fetch.
+                if $0.rests[key]?.interruption == attempt { $0.rests[key]?.interruption = nil }
+            }
         }
 
         func clearRests() { state.withLock { $0.rests.removeAll() } }
 
         func failed(
             _ kind: ModuleType, endpoint: String?, from start: ContinuousClock.Instant? = nil,
-            to now: ContinuousClock.Instant, finalMode: Bool, listing: Bool = false, device: Bool = false,
-            fetch: Bool = false, pause: Pause = .failed
+            to now: ContinuousClock.Instant, finalMode: Bool, attempt: Attempt = .other, pause: Pause = .failed
         ) throws -> Int64 {
             try state.withLock {
                 try Task.checkCancellation()
-                // A deadline can elapse while the app is suspended.
-                if finalMode, $0.interrupted, pause == .timeout { throw CancellationError() }
                 let key = Key(kind: kind, endpoint: endpoint)
                 let starts = $0.rests[key]?.failedStarts ?? 0
                 let listings = $0.rests[key]?.failedListings ?? 0
+                // Suspension can break a connection as well as expire its deadline.
+                // Neither that nor a concurrent edit should grow the failure count.
+                let listing = attempt == .listing
+                let interrupted = $0.interrupted && (listing || attempt == .revision || attempt == .fetch)
+                if finalMode, interrupted || attempt == .collision {
+                    let delay = interrupted && $0.rests[key]?.interruption == nil ? 0 : 60
+                    $0.rests[key] = Rest(until: now + .seconds(delay), pause: pause,
+                                         failedStarts: starts, failedListings: listings,
+                                         interruption: interrupted ? attempt : nil)
+                    if delay == 0 { throw CancellationError() }
+                    return Int64(delay)
+                }
                 let previous = listing ? listings : starts
                 let cap = Duration.seconds(3600)
-                let costly = device || (fetch && pause == .timeout)
+                let costly = attempt == .device || (attempt == .fetch && pause == .timeout)
                 let first = finalMode ? Duration.seconds(costly ? 300 : 60) : cap
                 // A planning blocker has no timed request. Skip at least the next poll.
                 var delay = first
-                if let start, !device { delay = min(first, start.duration(to: now) * 10) }
+                if let start, attempt != .device { delay = min(first, start.duration(to: now) * 10) }
                 // Even a one-attosecond attempt reaches the cap within 72 doublings.
                 for _ in 0..<previous where delay > .zero && delay < cap {
                     delay = min(cap, delay * 2)
@@ -479,6 +496,14 @@ struct LibraryConversion {
     private final class Progress {
         typealias Line = LibraryConversionPreflight.LogLine
         var retryAfter: Int64?
+        enum Phase { case preparing, revision, verifying }
+        var phase = Phase.preparing
+
+        func attempt(for error: Error) -> Gate.Attempt {
+            if error is ClaimChange || (phase == .verifying && (error as? Failure) == .changed) { return .collision }
+            return phase == .revision ? .revision : .other
+        }
+
         var suffix: String { retryAfter.map { " retryAfter=\($0)" } ?? "" }
 
         // A listing or start may set a rest after preparation or picture
@@ -561,12 +586,12 @@ struct LibraryConversion {
         for kind in kinds where !database.isClaimed(kind) {
             guard !Task.isCancelled else { return pause }
             let progress = Progress()
-            func stop(_ reason: Pause) {
+            func stop(_ reason: Pause, attempt: Gate.Attempt = .other) {
                 pause = pause ?? reason
                 guard finalMode, progress.retryAfter == nil, !database.isClaimed(kind) else { return }
                 progress.retryAfter = try? database.conversionGate.failed(
                     kind, endpoint: (server?.source ?? offlineSource).map(endpoint), to: clock(),
-                    finalMode: true, pause: reason
+                    finalMode: true, attempt: attempt, pause: reason
                 )
             }
             do {
@@ -576,7 +601,7 @@ struct LibraryConversion {
             } catch Failure.blocked {
                 if finalMode { stop(.failed) }
             } catch let change as ClaimChange {
-                if finalMode { stop(.failed) }
+                if finalMode { stop(.failed, attempt: .collision) }
                 logDeferred(.init(publicText: "Library conversion \(kind.rawValue) deferred: changed \(change.rawValue)\(progress.suffix)"))
             } catch let refusal as Refusal {
                 stop(Pause(reason: refusal.rawValue, moduleID: progress.moduleID))
@@ -602,7 +627,7 @@ struct LibraryConversion {
                     switch error {
                     case SyncError.alreadyRunning, is CancellationError: break
                     case let url as URLError where url.code == .cancelled: break
-                    default: stop(.failure(error))
+                    default: stop(.failure(error), attempt: progress.attempt(for: error))
                     }
                 }
                 let reason = PhoneLibrary.errorCase(Task.isCancelled ? CancellationError() : error)
@@ -680,13 +705,13 @@ struct LibraryConversion {
                 guard key == LampExactID(path) else { throw Failure.changed }
                 files[key] = item
             }
-            database.conversionGate.listed(kind, endpoint: endpoint)
+            database.conversionGate.succeeded(.listing, kind: kind, endpoint: endpoint)
             return files
         } catch {
             try checkCancellation(error)
             let now = clock()
             progress.retryAfter = try database.conversionGate.failed(
-                kind, endpoint: endpoint, from: start, to: now, finalMode: finalMode, listing: true, pause: .failure(error)
+                kind, endpoint: endpoint, from: start, to: now, finalMode: finalMode, attempt: .listing, pause: .failure(error)
             )
             guard case Failure.expired = error else { throw error }
             let seconds = start.duration(to: now).components.seconds
@@ -745,7 +770,7 @@ struct LibraryConversion {
                 try checkCancellation(error)
                 progress.retryAfter = try database.conversionGate.failed(
                     kind, endpoint: key, from: preparing, to: clock(), finalMode: finalMode,
-                    pause: .failure(error, moduleID: progress.moduleID)
+                    attempt: progress.attempt(for: error), pause: .failure(error, moduleID: progress.moduleID)
                 )
                 throw error
             }
@@ -876,9 +901,12 @@ struct LibraryConversion {
                 // consume every pass's start budget ahead of the next file.
                 if let remote, remote.revision == nil,
                    listed == nil || (rebuilt.contains(LampExactID(path)) && LampSyncConditionalWrite.namesSameRevision(listed, revision)) {
+                    progress.phase = .revision
                     listed = try await makeDeadline(from: clock(), after: .seconds(60)).remote {
                         try await server.storage.revision(path: path)
                     }
+                    progress.phase = .preparing
+                    database.conversionGate.succeeded(.revision, kind: kind, endpoint: key)
                     guard listed != nil else { throw Failure.waitingForRevision }
                 }
                 // No local file may become an offer in either agreement gap.
@@ -1041,7 +1069,6 @@ struct LibraryConversion {
             } catch where finalMode && Self.permanentShape(error) {
                 try checkCancellation(error)
                 try raw(entry.id, path: entry.path, editableBook: (error as? Refusal) == .editableBook)
-                database.conversionGate.staged(kind, endpoint: key)
                 continue
             }
             budget.staged = true
@@ -1071,6 +1098,7 @@ struct LibraryConversion {
             }
         }
         // Once everything is staged the claim must be able to finish this pass.
+        progress.phase = .verifying
         try Task.checkCancellation()
         // Core records plan removals in the library's UserData.sqlite.
         // The phone reads and syncs selection and progress from UserData/user.db.
@@ -1245,11 +1273,13 @@ struct LibraryConversion {
             let now = clock()
             // Bad bytes and permanent refusals belong to this revision.
             // Device work (including saving either note) gets the full rest.
-            let contentFailure = failure is Refusal || failure is LampZlib.DecompressionError
+            let attempt: Gate.Attempt
+            if failure is Refusal || failure is LampZlib.DecompressionError { attempt = .other }
+            else if accepted { attempt = .device }
+            else { attempt = entry.method == .fetched ? .fetch : .other }
             progress.retryAfter = try database.conversionGate.failed(
                 kind, endpoint: entry.endpoint, from: start, to: now, finalMode: finalMode,
-                device: accepted && !contentFailure, fetch: entry.method == .fetched,
-                pause: .failure(failure, moduleID: entry.id)
+                attempt: attempt, pause: .failure(failure, moduleID: entry.id)
             )
             guard case Failure.expired = failure, !accepted, entry.method == .fetched else { throw failure }
             let elapsed = start.duration(to: now)
@@ -1865,6 +1895,7 @@ private extension LibraryConversion {
         scan.modules.removeAll { omitted.contains(LampExactID($0.id)) }
         move.finalMode = finalMode
         move.withheldLedger = withheldLedger
+        progress.phase = .verifying
         let (report, fingerprint) = try await LampSyncScratchFile.with { file in
             try await move.compare(scan, exporter: .forPass(in: database),
                                    folder: file.deletingLastPathComponent(), snapshot: snapshot)

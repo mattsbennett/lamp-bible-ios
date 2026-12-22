@@ -836,18 +836,31 @@ extension LibrarySyncPass {
 
     /// A pass a few seconds from now, after a burst of edits settles.
     static func schedule(on storage: any LibraryEndpoint, after delay: TimeInterval = 3) {
+        schedule(after: delay, modules: .shared) { try await runIfMigrated(storage: storage) }
+    }
+
+    @discardableResult
+    static func schedule(
+        after delay: TimeInterval, modules: ModuleSyncManager, run: @escaping @MainActor () async throws -> Void
+    ) -> Task<Void, Never>? {
+        // Cancelling the scheduled task here would restart an in-flight download on every save.
+        if modules.isSyncing, !modules.database.isSyncClaimed {
+            passAgain = true
+            return nil
+        }
         scheduled?.cancel()
         scheduled = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
             do {
-                try await runIfMigrated(storage: storage)
+                try await run()
             } catch {
                 // The poll comes round again; a pass already running has
                 // the edit in hand or the next one will.
                 print("[LibrarySync] scheduled pass did not run: \(error)")
             }
         }
+        return scheduled
     }
 }
 

@@ -228,26 +228,15 @@ class UserSettingsSyncManager {
     func pollForRemoteChanges(storage: ModuleStorage) async {
         // The settings bundle: one HEAD says whether anyone else wrote, and
         // a pass runs only then or with something of this device's to send.
-        if let endpoint = libraryEndpoint(for: storage),
-           let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource) {
-            // Or deck files a pull couldn't fetch, on their own delays.
-            var due = await LibrarySyncPass.hasLocalWork(at: endpoint)
+        if let endpoint = libraryEndpoint(for: storage) {
+            let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource)
+            let localWork = if revision != nil { await LibrarySyncPass.hasLocalWork(at: endpoint) } else { false }
             // Not once polling stopped, as the app left the foreground (its
             // own flush sends what's waiting), nor for a server no longer
             // synced with: either can happen while a check here waits.
             guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
-            // A refused claim itself flags the library. The folder probe
-            // would turn that flag back into a pass every two minutes.
-            let pinned = LibrarySyncPass.needsRelaunch(.shared)
-            if !pinned { due = due || PresentationDeckSync.claimRetry() }
-            if !due {
-                due = (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true
-            }
-            if !due && !pinned {
-                // The bundle has not moved, but a module file can still have.
-                due = await listedFoldersHaveWork(at: endpoint)
-            }
-            guard due, !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
+            guard await pollDue(at: endpoint, since: revision, localWork: localWork, database: .shared, checks: .shared),
+                  !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
             do {
                 try await LibrarySyncPass.runIfMigrated(storage: endpoint)
             } catch {
@@ -255,6 +244,20 @@ class UserSettingsSyncManager {
             }
             return
         }
+    }
+
+    func pollDue(at endpoint: any LibraryEndpoint, since revision: String?, localWork: Bool,
+                 database: ModuleDatabase, checks: SyncCoordinator) async -> Bool {
+        // The last kinds can be claimed offline, without a pass to report the pinned roots.
+        if LibrarySyncPass.needsRelaunch(database) {
+            checks.libraryMoving(source: endpoint.librarySource, name: nil, reason: "rootsInUse")
+            return false
+        }
+        guard let revision else { return false }
+        if localWork || PresentationDeckSync.claimRetry() { return true }
+        if (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true { return true }
+        // The bundle has not moved, but a module file can still have.
+        return await listedFoldersHaveWork(at: endpoint)
     }
 
     /// Whether the module and deck folders hold anything this device has not
