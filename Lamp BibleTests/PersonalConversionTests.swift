@@ -20,7 +20,7 @@ final class PersonalConversionTests: XCTestCase {
 
     private func job(_ store: ModuleDatabase, _ kind: ModuleType) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
-                          kinds: [kind])
+                          kinds: [kind], finalMode: false)
     }
 
     private func backups(_ store: ModuleDatabase, _ kind: ModuleType) throws -> [URL] {
@@ -1231,7 +1231,8 @@ final class PersonalConversionTests: XCTestCase {
         foreign.recordDeletion(.note, "foreign", at: 42)
         try await replacement.phone.library.mergePersonalDeletionLedger(foreign)
         let reopened = try ModuleDatabase(at: store.fileURL)
-        var retry = LibraryConversion(database: reopened, phone: replacement.phone, support: conversion.support, kinds: [.notes])
+        var retry = LibraryConversion(database: reopened, phone: replacement.phone, support: conversion.support,
+                                      kinds: [.notes], finalMode: false)
         var blocked: [String] = []
         retry.logBlocker = { blocked.append($0.publicText) }
         await retry.run(nil)

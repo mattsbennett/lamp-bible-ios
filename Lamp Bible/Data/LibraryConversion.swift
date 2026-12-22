@@ -7,9 +7,9 @@ import os
 /// Only a file still matching our staging note can be pruned. Only usermodules.db
 /// decides which store owns a kind, including on the first launch after a kill.
 ///
-/// The settled pass waits for the recorded revision. Final conversion can
-/// rebuild against a different revision, keeping the agreement so core can
-/// decide the change. An undated rebuild is never a new local choice.
+/// Final conversion can rebuild against a different revision, keeping the
+/// agreement so core can decide the change. An undated rebuild is never
+/// a new local choice.
 ///
 /// Only staging a module can make a later start wait for the next run.
 /// A started module is staged or named in a diagnostic. A fully staged kind
@@ -22,7 +22,9 @@ struct LibraryConversion {
     }
 
     static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)
-    static let finalEnabled = false
+    // Live sync waits for all nine collections and the sync claim before
+    // running core's pass. Only fixtures still use the old phone pass.
+    static let finalEnabled = true
     static let live = LibraryConversion(
         database: .shared, phone: .shared,
         support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],

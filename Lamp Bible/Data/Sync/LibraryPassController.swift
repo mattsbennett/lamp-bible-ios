@@ -380,9 +380,9 @@ extension LibrarySyncPass {
         return state.revision
     }
 
-    /// The whole pass, once the server holds the settings bundle. While it
-    /// still holds the archive this answers `.notMigrated`, touching nothing,
-    /// and the archive pass runs as before.
+    /// An unclaimed device reads the endpoint first and finishes conversion
+    /// before syncing. An earlier library waits for the Mac or for consent
+    /// to move a library kept only by this device.
     @discardableResult
     static func runIfMigrated(storage: any LibraryEndpoint) async throws -> Outcome {
         // A one-time search index rebuild may be running on its own

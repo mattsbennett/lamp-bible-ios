@@ -387,7 +387,8 @@ final class TranslationReadsTests: XCTestCase {
         let bundle = await server.file(LampSyncSettingsStore.path)
         let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
         let conversion = LibraryConversion(database: store, phone: store.phone,
-            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.translation], availableBytes: { _ in .max })
+            support: store.documentsURL.appendingPathComponent("Support"),
+            kinds: [.translation], finalMode: false, availableBytes: { _ in .max })
         await conversion.run(.init(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
                                    manifest: manifest))
         let fetches = await server.fetches

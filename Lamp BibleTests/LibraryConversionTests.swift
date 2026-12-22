@@ -22,7 +22,7 @@ final class LibraryConversionTests: XCTestCase {
 
     private func conversion(_ store: ModuleDatabase, kind: ModuleType = .quiz) -> LibraryConversion {
         let support = store.documentsURL.appendingPathComponent("Support")
-        return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [kind],
+        return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [kind], finalMode: false,
                                  exceptionDefaults: exceptionSuite.defaults, availableBytes: { _ in .max })
     }
 
@@ -41,7 +41,7 @@ final class LibraryConversionTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: endpoint ?? source,
-                                   database: store, defaults: defaults)
+                                   database: store, defaults: defaults, finalMode: false)
         guard case .synced(_, let report) = try await pass.run() else { throw Stop() }
         return report
     }
@@ -124,7 +124,7 @@ final class LibraryConversionTests: XCTestCase {
             in: self, editableBook: false, notes: .myNotesOnly, editableWriting: true
         )
         let support = store.documentsURL.appendingPathComponent("Support")
-        let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
+        let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds, finalMode: false,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         XCTAssertFalse(store.isClaimed(.highlights))
@@ -369,7 +369,8 @@ final class LibraryConversionTests: XCTestCase {
             )
             var job = LibraryConversion(database: store, phone: store.phone,
                                         support: store.documentsURL.appendingPathComponent("Support"),
-                                        kinds: LibraryConversion.productionKinds(in: [:]), availableBytes: { _ in .max })
+                                        kinds: LibraryConversion.productionKinds(in: [:]), finalMode: false,
+                                        availableBytes: { _ in .max })
             var blocked: [LibraryConversionPreflight.LogLine] = []
             job.logBlocker = { blocked.append($0) }
             if differs {
@@ -1087,7 +1088,8 @@ final class LibraryConversionTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let pass = await LibrarySyncPass(storage: storage, source: storage.librarySource, database: store, defaults: defaults)
+        let pass = await LibrarySyncPass(storage: storage, source: storage.librarySource,
+                                         database: store, defaults: defaults, finalMode: false)
         for _ in 0..<2 {
             guard case .synced(_, let report) = try await pass.run() else { throw Stop() }
             XCTAssertEqual(report.missing, [review: .unrecordedTombstone])
@@ -1111,7 +1113,8 @@ final class LibraryConversionTests: XCTestCase {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let pass = await LibrarySyncPass(storage: storage, source: storage.librarySource, database: store, defaults: defaults)
+        let pass = await LibrarySyncPass(storage: storage, source: storage.librarySource,
+                                         database: store, defaults: defaults, finalMode: false)
 
         // A matching revision in the bundle alone proves nothing.
         guard case .synced(_, let absent) = try await pass.run() else { throw Stop() }
@@ -2188,7 +2191,7 @@ final class LibraryConversionTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                   database: job.database, defaults: defaults)
+                                   database: job.database, defaults: defaults, finalMode: false)
         if fail { await server.failNextRevision(of: LampSyncSettingsStore.path) }
         do {
             let outcome = try await pass.runIfMigrated(conversion: job, knownArchiveRevision: fail ? "\"old\"" : nil)
@@ -2224,7 +2227,7 @@ final class LibraryConversionTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                   database: store, defaults: defaults)
+                                   database: store, defaults: defaults, finalMode: false)
 
         // A failed import leaves the quizzes eligible, but the pass incomplete.
         let path = "Plans/start.lamp"

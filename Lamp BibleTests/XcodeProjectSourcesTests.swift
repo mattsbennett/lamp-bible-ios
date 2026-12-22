@@ -598,12 +598,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
                       "The K26 agreement map must cover Writing/")
     }
 
-    func testFinalConversionStaysOff() throws {
+    func testFinalConversionStaysOn() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
         let enabled = try capture(#"\bstatic\s+let\s+finalEnabled\s*=\s*([^\n]*)"#, in: code)
-        XCTAssertEqual(enabled.map { $0[1].trimmingCharacters(in: .whitespaces) }, ["false"])
-        XCTAssertTrue(code.filter { !$0.isWhitespace }.contains("varfinalMode=finalEnabled"))
+        XCTAssertEqual(enabled.map { $0[1].trimmingCharacters(in: .whitespaces) }, ["true"])
+        let mode = try capture(#"\bvar\s+finalMode\s*=\s*([^\n]*)"#, in: code)
+        XCTAssertEqual(mode.map { $0[1].trimmingCharacters(in: .whitespaces) }, ["finalEnabled"])
     }
 
     func testProductionKindsSourceIncludesHighlightsNotesAndWriting() throws {

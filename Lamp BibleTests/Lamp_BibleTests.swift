@@ -5632,6 +5632,15 @@ struct LibraryServerStorage: LibraryEndpoint {
     func getSyncStatus(type: ModuleType, fileName: String) async -> ModuleSyncStatus { .notAvailable }
 }
 
+extension LibrarySyncPass {
+    // Direct pass fixtures choose the queue handover behaviour too.
+    init(storage: Store, source: String, database: ModuleDatabase = .shared,
+         defaults: UserDefaults = .standard, finalMode: Bool) {
+        self.init(storage: storage, source: source, database: database, defaults: defaults)
+        self.finalMode = finalMode
+    }
+}
+
 extension UserModulesFixture {
     enum AgreedNotes { case all, myNotesOnly, withReadOnlyClass }
 
@@ -5702,7 +5711,8 @@ extension UserModulesFixture {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         test.addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let pass = LibrarySyncPass(
-            storage: LibraryServerStorage(server: server), source: source, database: store, defaults: defaults
+            storage: LibraryServerStorage(server: server), source: source,
+            database: store, defaults: defaults, finalMode: false
         )
         guard case .synced(_, let seed) = try await pass.run() else {
             throw LibrarySyncError.incomplete(["Expected a migrated library"])
@@ -5946,7 +5956,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
         let conversion = LibraryConversion(
             database: store, phone: store.phone,
-            support: store.documentsURL.appendingPathComponent("Support"), kinds: kinds
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: kinds, finalMode: false
         )
         await conversion.synced(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
                                 manifest: manifest)
@@ -6933,7 +6943,8 @@ final class SettledLibraryPassTests: XCTestCase {
         try await store.phone.library.install(from: file)
         let manager = ModuleSyncManager.forPass(in: store)
         let job = LibraryConversion(database: store, phone: store.phone,
-            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes], isSyncOff: { true })
+            support: store.documentsURL.appendingPathComponent("Support"),
+            kinds: [.notes], finalMode: false, isSyncOff: { true })
         await LampLibrary.$beforeRemovingAdoptedInstall.withValue({ _ in
             XCTAssertTrue(manager.isSyncing)
         }) {
@@ -7937,7 +7948,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let bundle = await server.file(LampSyncSettingsStore.path)
         let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
         let conversion = LibraryConversion(database: store, phone: store.phone,
-            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes])
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes], finalMode: false)
         await conversion.synced(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
                                 manifest: manifest)
         XCTAssertTrue(store.isClaimed(.notes))
@@ -8248,7 +8259,7 @@ final class SettledLibraryPassTests: XCTestCase {
         // Publish a known snapshot even if launch hasn't finished publishing yet.
         try await phone.refreshEditableNotes { [] }
         let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
-                                   database: store, defaults: fixturePass.defaults)
+                                   database: store, defaults: fixturePass.defaults, finalMode: false)
         let report = try await synced(pass)
         XCTAssertEqual(report.sent, [])
         XCTAssertEqual(attempts.withLock { $0 }, 2)
@@ -8480,7 +8491,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let store = try await Task.detached { try UserModulesFixture.empty(in: self) }.value
         let conversion = LibraryConversion(
             database: store, phone: store.phone,
-            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes]
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes], finalMode: false
         )
         await conversion.run(nil)
         XCTAssertTrue(store.isClaimed(.notes))
@@ -8708,7 +8719,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         var pass = LibrarySyncPass(storage: ICloudLibraryStorage(store: cloud), source: suite,
-                                   database: store, defaults: defaults)
+                                   database: store, defaults: defaults, finalMode: false)
         pass.makeParticipants = { opened, versions in
             XCTAssertNil(opened?.personalDeletions)
             XCTAssertEqual(versions.count, 1)
@@ -8768,13 +8779,13 @@ final class SettledLibraryPassTests: XCTestCase {
         let store = try await Task.detached { try UserModulesFixture.empty(in: self) }.value
         await LibraryConversion(database: store, phone: store.phone,
                                 support: store.documentsURL.appendingPathComponent("Support"),
-                                kinds: [.highlights, .notes]).run(nil)
+                                kinds: [.highlights, .notes], finalMode: false).run(nil)
         XCTAssertTrue(store.isClaimed(.highlights))
         let suite = "highlight-phone-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
-                                   database: store, defaults: defaults)
+                                   database: store, defaults: defaults, finalMode: false)
         return (store, pass)
     }
 
@@ -9798,7 +9809,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let source = UserModulesFixture.source
         let key = LibrarySyncPass.rejectedHighlightsKey
         let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                   database: store, defaults: defaults)
+                                   database: store, defaults: defaults, finalMode: false)
         let path = try await putHighlights(server, setID: "dead", id: "gone", ref: 1_001_006, written: 1_730_000_003_000)
         var ledger = LampPersonalDeletionLedger()
         ledger.recordDeletion(.highlightSet, "dead", at: 1_730_000_002_000)
@@ -9890,7 +9901,7 @@ final class SettledLibraryPassTests: XCTestCase {
                 XCTAssertEqual(user.getSyncSettings()?.backend, .webdav)
             }.value
             let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                       database: reopened, defaults: original.defaults)
+                                       database: reopened, defaults: original.defaults, finalMode: false)
             let report = try await synced(pass)
             XCTAssertEqual(report.deletionsSent, [])
             let after = await server.files.filter { LibrarySyncPass.moduleType(of: $0.key) != nil }.mapValues(\.data)
@@ -10047,7 +10058,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let store = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
         let conversion = LibraryConversion(
             database: store, phone: store.phone,
-            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes]
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes], finalMode: false
         )
         await conversion.run(nil)
         XCTAssertTrue(store.isClaimed(.notes))
@@ -10323,7 +10334,8 @@ final class SettledLibraryPassTests: XCTestCase {
         try await Task.detached { try store.forceResetDatabase() }.value
         let support = store.documentsURL.appendingPathComponent("Support")
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        var conversion = LibraryConversion(database: store, phone: store.phone, support: support, kinds: [.highlights])
+        var conversion = LibraryConversion(database: store, phone: store.phone, support: support,
+                                           kinds: [.highlights], finalMode: false)
         let broken = Data("{".utf8)
         try broken.write(to: conversion.noteURL)
         var deferred = [String]()
@@ -10343,7 +10355,8 @@ final class SettledLibraryPassTests: XCTestCase {
             try store.markPendingModulePublication(moduleId: "notes", type: .notes)
         }.value
         let conversion = LibraryConversion(database: store, phone: store.phone,
-                                           support: store.documentsURL.appendingPathComponent("Support"), kinds: [.highlights])
+                                           support: store.documentsURL.appendingPathComponent("Support"),
+                                           kinds: [.highlights], finalMode: false)
         _ = try await pass.runIfMigrated(conversion: conversion)
         XCTAssertTrue(store.isClaimed(.highlights))
         let old = try await Task.detached { try store.getHighlightSet(id: "verbs") }.value
@@ -10417,7 +10430,8 @@ final class SettledLibraryPassTests: XCTestCase {
     func testFailedHighlightsStillProtectInstalledModuleIDs() async throws {
         let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
         let conversion = LibraryConversion(database: store, phone: store.phone,
-                                           support: store.documentsURL.appendingPathComponent("Support"), kinds: [.quiz])
+                                           support: store.documentsURL.appendingPathComponent("Support"),
+                                           kinds: [.quiz], finalMode: false)
         _ = try await pass.runIfMigrated(conversion: conversion)
         XCTAssertTrue(store.isClaimed(.quiz))
         try await Task.detached { try store.write { try store.recordClaim(.highlights, in: $0) } }.value
@@ -10637,9 +10651,9 @@ final class LibrarySyncPassTests: XCTestCase {
         var pass: LibrarySyncPass
         if let pictureDatabase {
             pass = LibrarySyncPass(storage: storage, source: source, database: pictureDatabase,
-                                   defaults: UserDefaults(suiteName: moduleId)!)
+                                   defaults: UserDefaults(suiteName: moduleId)!, finalMode: false)
         } else {
-            pass = LibrarySyncPass(storage: storage, source: source)
+            pass = LibrarySyncPass(storage: storage, source: source, finalMode: false)
         }
         pass.patience = .immediate
         return pass
@@ -12393,7 +12407,7 @@ final class LibrarySyncPassTests: XCTestCase {
     }
 
     private func settingsPass() -> LibrarySyncPass {
-        var pass = LibrarySyncPass(storage: storage, source: source)
+        var pass = LibrarySyncPass(storage: storage, source: source, finalMode: false)
         let storage = self.storage!
         pass.makeParticipants = { bundle, versions in
             try UserSettingsSyncManager.shared.bundleParticipants(
@@ -12519,7 +12533,7 @@ final class LibrarySyncPassTests: XCTestCase {
             )
         )
         let iCloud = ICloudLibraryStorage(store: store)
-        var pass = LibrarySyncPass(storage: iCloud, source: "icloud:test-\(UUID().uuidString)")
+        var pass = LibrarySyncPass(storage: iCloud, source: "icloud:test-\(UUID().uuidString)", finalMode: false)
         pass.makeParticipants = { bundle, versions in
             try UserSettingsSyncManager.shared.bundleParticipants(
                 for: bundle, versions: versions.map(\.bundle), storage: iCloud
@@ -12554,7 +12568,7 @@ final class LibrarySyncPassTests: XCTestCase {
         )
         final class Count { var value = 0 }
         let prepared = Count()
-        var pass = LibrarySyncPass(storage: storage, source: source)
+        var pass = LibrarySyncPass(storage: storage, source: source, finalMode: false)
         pass.makeParticipants = { bundle, _ in
             prepared.value += 1
             return [ExpectingParticipant(expected: bundle?.macSettings)]
@@ -13039,9 +13053,22 @@ final class ICloudLibraryPassTests: XCTestCase {
         try Data("settings".utf8).write(to: userData.appendingPathComponent("user-settings.db"))
     }
 
+    // These notes live in the hosted app's old store. XCTest disables
+    // conversion there, so use the same pass before and after consent.
+    private func fixturePass() -> LibrarySyncPass {
+        LibrarySyncPass(storage: storage, source: storage.librarySource, finalMode: false)
+    }
+
+    @discardableResult
+    private func movePhoneLibrary() async throws -> LibrarySyncPass.Outcome {
+        try await LibrarySyncPass.movePhoneLibrary(storage: storage, sync: { _ in
+            try await self.fixturePass().run()
+        })
+    }
+
     func testALibraryOnlyThisDeviceKeptIsOfferedNotMoved() async throws {
         try seedPhoneLibrary()
-        let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+        let pass = fixturePass()
 
         let outcome = try await pass.run()
         XCTAssertEqual(outcome, .phoneLibrary)
@@ -13053,12 +13080,12 @@ final class ICloudLibraryPassTests: XCTestCase {
     func testALibraryTheMacKeptWaitsForTheMac() async throws {
         try seedPhoneLibrary()
         try Data("{}".utf8).write(to: root.appendingPathComponent("lamp-sync-snapshot.json"))
-        let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+        let pass = fixturePass()
 
         let outcome = try await pass.run()
         XCTAssertEqual(outcome, .notMigrated(archiveRevision: nil))
         do {
-            try await LibrarySyncPass.movePhoneLibrary(storage: storage)
+            try await movePhoneLibrary()
             XCTFail("the phone must not move a library the Mac kept")
         } catch LampSyncSettingsStore.StoreError.notMigrated {}
         XCTAssertFalse(FileManager.default.fileExists(
@@ -13069,7 +13096,7 @@ final class ICloudLibraryPassTests: XCTestCase {
     func testMovingALibraryOnlyThisDeviceKeptKeepsItsNotes() async throws {
         try seedPhoneLibrary()
 
-        guard case .synced = try await LibrarySyncPass.movePhoneLibrary(storage: storage) else {
+        guard case .synced = try await movePhoneLibrary() else {
             return XCTFail("expected the moved library to sync")
         }
 
@@ -13098,7 +13125,7 @@ final class ICloudLibraryPassTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: root.appendingPathComponent(LampSyncSettingsStore.path).path
         ))
-        let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+        let pass = fixturePass()
         guard case .synced = try await pass.run() else { return XCTFail("expected the next sync to run") }
     }
 
@@ -13122,8 +13149,8 @@ final class ICloudLibraryPassTests: XCTestCase {
         try seedPhoneLibrary()
         SyncCoordinator.shared.olderDeviceSyncing = false
         defer { SyncCoordinator.shared.olderDeviceSyncing = false }
-        try await LibrarySyncPass.movePhoneLibrary(storage: storage)
-        let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+        try await movePhoneLibrary()
+        let pass = fixturePass()
         _ = try await pass.run()
         XCTAssertFalse(SyncCoordinator.shared.olderDeviceSyncing)
 
@@ -13142,7 +13169,7 @@ final class ICloudLibraryPassTests: XCTestCase {
             id: "a", moduleId: moduleId, verseId: 43_001_001, title: nil, content: "In the beginning",
             verseRefs: nil, lastModified: 1_788_132_249, footnotes: nil
         ))
-        let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+        let pass = fixturePass()
 
         guard case .synced(let first, _) = try await pass.run() else { return XCTFail("expected a synced pass") }
 
@@ -24448,7 +24475,8 @@ private func attemptRecordsMove(
     let manager = ModuleSyncManager.forPass(in: store)
     await manager.initialConflictLoad?.value
     try await LibrarySyncPass.withPassGate(manager, schedule: {}) {
-        _ = await LibraryRecordsMove.run(manager: manager, source: source, checks: checks, after: after, log: log)
+        _ = await LibraryRecordsMove.run(manager: manager, source: source, checks: checks, finalMode: false,
+                                         after: after, log: log)
     }
     return checks
 }
@@ -24472,7 +24500,8 @@ final class LibraryPassControllerTests: XCTestCase {
         var root: URL { library.rootURL }
         var conversion: LibraryConversion {
             LibraryConversion(database: store, phone: store.phone,
-                              support: store.documentsURL.appendingPathComponent("Support"), kinds: ModuleType.allCases)
+                              support: store.documentsURL.appendingPathComponent("Support"),
+                              kinds: ModuleType.allCases, finalMode: false)
         }
 
         func tally() throws -> ClaimedPassTally {
@@ -24537,7 +24566,7 @@ final class LibraryPassControllerTests: XCTestCase {
     private func session(_ store: ModuleDatabase, server: LibraryServer, suite: TemporaryDefaults,
                          at endpoint: String? = nil) -> Fixture {
         var pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: endpoint ?? source,
-                                   database: store, defaults: suite.defaults)
+                                   database: store, defaults: suite.defaults, finalMode: false)
         pass.patience = .immediate
         return Fixture(store: store, server: server, suite: suite, pass: pass)
     }
@@ -25582,7 +25611,7 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertNotNil(relaunched.uncheckedLibraries[source])
         let manager = ModuleSyncManager.forPass(in: database)
         try await LibrarySyncPass.withPassGate(manager, schedule: {}) {
-            _ = await LibraryRecordsMove.run(manager: manager, source: source, checks: relaunched)
+            _ = await LibraryRecordsMove.run(manager: manager, source: source, checks: relaunched, finalMode: false)
         }
         XCTAssertTrue(database.isSyncClaimed)
         XCTAssertNil(relaunched.uncheckedLibraries[source])
@@ -26433,7 +26462,8 @@ final class FinalConversionTests: XCTestCase {
         func atOtherSource(_ server: LibraryServer) -> Fixture {
             let other = UserModulesFixture.otherSource
             let storage = LibraryServerStorage(librarySource: other, server: server)
-            var otherPass = LibrarySyncPass(storage: storage, source: other, database: store, defaults: suite.defaults)
+            var otherPass = LibrarySyncPass(storage: storage, source: other,
+                                            database: store, defaults: suite.defaults, finalMode: true)
             otherPass.coordinator = checks
             otherPass.noticeManager = manager
             otherPass.patience = .immediate
@@ -26479,7 +26509,8 @@ final class FinalConversionTests: XCTestCase {
     }
 
     private func fixture(claims: [ModuleType] = [], server: LibraryServer = LibraryServer(),
-                         existing: ModuleDatabase? = nil, listed: Bool = true) async throws -> Fixture {
+                         existing: ModuleDatabase? = nil, listed: Bool = true,
+                         passFinalMode: Bool = true) async throws -> Fixture {
         let store = try await Task.detached { [self] in
             if let existing { return existing }
             let store = try UserModulesFixture.empty(in: self)
@@ -26497,7 +26528,7 @@ final class FinalConversionTests: XCTestCase {
         let manager = ModuleSyncManager.forPass(in: store)
         await manager.initialConflictLoad?.value
         var pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                   database: store, defaults: suite.defaults)
+                                   database: store, defaults: suite.defaults, finalMode: passFinalMode)
         pass.coordinator = checks
         pass.noticeManager = manager
         pass.patience = .immediate
@@ -26967,7 +26998,8 @@ extension FinalConversionTests {
     func testFlagOffRunsOldPass() async throws {
         let (f, _) = try await quizFixture()
         try await f.seed(.init())
-        let job = LibraryConversion(database: f.store, phone: f.store.phone, support: f.job.support, kinds: [.quiz])
+        let job = LibraryConversion(database: f.store, phone: f.store.phone, support: f.job.support,
+                                    kinds: [.quiz], finalMode: false)
         let outcome = try await f.run(job)
         guard case .synced = outcome else { return XCTFail("\(outcome)") }
         XCTAssertFalse(f.store.isSyncClaimed)
@@ -26999,7 +27031,7 @@ extension FinalConversionTests {
 
     @discardableResult
     private func remove(_ shape: Removal, core: Bool = true) async throws -> ResultAtServer {
-        let f = try await fixture(claims: ModuleType.allCases)
+        let f = try await fixture(claims: ModuleType.allCases, passFinalMode: core)
         let path = try shape.path()
         let data = Data("Outline".utf8)
         let revision = await f.server.seed(path, data)
@@ -27083,7 +27115,7 @@ extension FinalConversionTests {
     }
 
     func testDeletedDuringUpload() async throws {
-        let old = try await fixture(claims: ModuleType.allCases)
+        let old = try await fixture(claims: ModuleType.allCases, passFinalMode: false)
         let path = try Removal.document.path()
         let data = Data("Draft".utf8)
         let store = old.store, source = source
@@ -27652,7 +27684,7 @@ final class CollectionMatrixTests: XCTestCase {
     @MainActor private func firstPass(_ store: ModuleDatabase, _ label: String, server: LibraryServer = LibraryServer()) async throws {
         let suite = TemporaryDefaults()
         var pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                   database: store, defaults: suite.defaults)
+                                   database: store, defaults: suite.defaults, finalMode: true)
         pass.patience = .immediate
         await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
         await server.resetLog()
@@ -28466,7 +28498,7 @@ extension CollectionMatrixTests {
         bundle.manifest = try bundle.manifest.recordingWrite(path, revision: revision, replacing: nil, at: 1)
         await server.seed(LampSyncSettingsStore.path, try bundle.encoded())
         let pass = await LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
-                                         database: store, defaults: suite.defaults)
+                                         database: store, defaults: suite.defaults, finalMode: true)
         guard case .synced(_, let report) = try await pass.runCore() else { return XCTFail("Expected a pass") }
         XCTAssertTrue(report.broughtDown.contains(path))
         let files = try await store.phone.library.installedModuleFiles()

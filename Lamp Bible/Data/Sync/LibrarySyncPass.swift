@@ -5,9 +5,8 @@
 //  Design B's pass. Each module is its own file on the server, and those files
 //  are the truth. A small settings bundle beside them carries the settings,
 //  the preference and deletion ledgers, and the manifest saying which files
-//  belong to the library. What a pass does with each file is decided in core
-//  (`LampSyncFilePlan`), so this side only gathers what it holds and carries
-//  the decisions out.
+//  belong to the library. Once conversion claims sync, core runs the pass
+//  against the phone's library.
 //
 
 import CryptoKit
@@ -49,8 +48,7 @@ func libraryEndpoint(for storage: ModuleStorage?) -> (any LibraryEndpoint)? {
     case let webDAV as WebDAVModuleStorage:
         return webDAV
     case let iCloud as ICloudModuleStorage:
-        // Until the Mac migrates the folder, core reads it as not migrated
-        // and iCloud Drive syncs as before.
+        // An earlier folder waits for the Mac or for consent to move it here.
         return iCloud.libraryEndpoint()
     default:
         return nil
@@ -100,17 +98,13 @@ enum LibrarySyncError: LocalizedError, Equatable {
     }
 }
 
-/// A Design B pass on this device. The pass itself is core's
-/// (`LampSyncBundlePass`), the same one the Mac runs: it orders the work and
-/// keeps the records. What is this device's own is around it: whether the
-/// library has moved yet, the settings and deletion ledger that share its
-/// bundle, the decks it mirrors, and `PhonePassLibrary`, which says what the
-/// phone holds and takes in what arrives.
+/// The controller finishes conversion before handing live sync to
+/// `LampSyncLibraryPass`. Fixtures also exercise the old phone pass
+/// with `PhonePassLibrary` and SQLite records.
 @MainActor
 struct LibrarySyncPass {
     enum Outcome: Equatable {
-        /// The server still holds the archive: the Mac has not migrated, so
-        /// the archive pass runs instead. The phone never migrates.
+        /// The library waits for the Mac to move it to the settings bundle.
         case notMigrated(archiveRevision: String?)
         /// Nothing migrated, and only this device ever kept the library: the
         /// person may move it, after updating their other devices. Nothing

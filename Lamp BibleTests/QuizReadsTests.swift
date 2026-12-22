@@ -55,7 +55,7 @@ final class QuizReadsTests: XCTestCase {
     private func convert(_ store: ModuleDatabase, fetching server: LibraryServer?) async throws {
         let job = LibraryConversion(database: store, phone: store.phone,
                                     support: store.documentsURL.appendingPathComponent("Support"),
-                                    kinds: [.quiz], availableBytes: { _ in .max })
+                                    kinds: [.quiz], finalMode: false, availableBytes: { _ in .max })
         if let server {
             let bundle = await server.file(LampSyncSettingsStore.path)
             let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest

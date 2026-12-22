@@ -53,7 +53,7 @@ final class DictionaryReadsTests: XCTestCase {
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone,
                           support: store.documentsURL.appendingPathComponent("Support"),
-                          kinds: [.dictionary], availableBytes: { _ in .max })
+                          kinds: [.dictionary], finalMode: false, availableBytes: { _ in .max })
     }
 
     private func convert(_ store: ModuleDatabase, fetching server: LibraryServer? = nil) async throws {

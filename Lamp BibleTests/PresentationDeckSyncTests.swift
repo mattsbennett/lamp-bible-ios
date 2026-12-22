@@ -430,7 +430,7 @@ final class PresentationDeckSyncTests: XCTestCase {
         for entry in try videoArchive().entries { await server.seed(entry.path, entry.data) }
         let storage = LibraryServerStorage(server: server, listingDate: Date(timeIntervalSince1970: 100))
         let pass = LibrarySyncPass(
-            storage: storage, source: UserModulesFixture.source, database: database, defaults: defaults
+            storage: storage, source: UserModulesFixture.source, database: database, defaults: defaults, finalMode: false
         )
         let observer = NotificationCenter.default.addObserver(
             forName: .presentationDecksDidChange, object: nil, queue: nil

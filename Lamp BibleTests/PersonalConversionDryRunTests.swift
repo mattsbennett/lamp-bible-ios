@@ -528,7 +528,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertTrue((differences[.picture] ?? 0) > 0 || (differences[.refused] ?? 0) > 0)
         var job = LibraryConversion(database: store, phone: store.phone,
                                     support: store.documentsURL.appendingPathComponent("Support"),
-                                    kinds: [.devotional], availableBytes: { _ in .max })
+                                    kinds: [.devotional], finalMode: false, availableBytes: { _ in .max })
         let start = ContinuousClock.now
         job.clock = { start }
         await job.run(nil)

@@ -8,7 +8,7 @@ import XCTest
 final class CommentaryReadsTests: XCTestCase {
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
-                          kinds: [.commentary], availableBytes: { _ in .max })
+                          kinds: [.commentary], finalMode: false, availableBytes: { _ in .max })
     }
 
     private func convert(_ store: ModuleDatabase, fetching server: LibraryServer? = nil) async throws {
