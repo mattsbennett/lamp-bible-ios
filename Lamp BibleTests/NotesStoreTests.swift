@@ -678,11 +678,12 @@ final class NotesStoreTests: XCTestCase {
 
     @MainActor func testAnEditorsReplyAfterARefreshIsForTheNoteItShowed() async throws {
         // Its own words or title changed elsewhere, or only another note did.
-        for (words, title, reply, left) in [
-            ("Changed", nil, "", "Changed"), ("Words", "Title", "", "Words"), ("Words", nil, "Words!", "Words!")
+        for (shown, words, title, reply, left) in [
+            ("Words", "Changed", nil, "", "Changed"), ("Caf\u{e9}", "Cafe\u{301}", nil, "", "Cafe\u{301}"),
+            ("Words", "Words", "Title", "", "Words"), ("Words", "Words", nil, "Words!", "Words!")
         ] {
             let store = try await claimedNotes()
-            try await store.saveChapter([.verse(3, content: "Words")], base: [], in: scope)
+            try await store.saveChapter([.verse(3, content: shown)], base: [], in: scope)
             let pane = try await pane(on: store)
             let held = pane.sections[0]
             let load = pane.load.number
@@ -754,6 +755,145 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(kept, before)
         try await refresh(pane, from: store)
         XCTAssertEqual(pane.sections.map(\.content), ["Words", "Arrived"])
+    }
+
+    @MainActor func testAMoveOntoAnArrivalIsRefusedWhereverItsRowIs() async throws {
+        let moves: [(String, Int, [Int], [Int])] = [
+            ("typed here", 3, [], [5]), ("moved before", 4, [4], [5]), ("moved twice", 3, [], [4, 5])
+        ]
+        for (name, row, saved, unsaved) in moves {
+            let store = try await claimedNotes()
+            let library = store.database.phone.library
+            if name != "typed here" {
+                try await library.setPersonalVerseNote(reference: scope.verseId(3), title: "A", content: "Words")
+            }
+            let pane = try await pane(on: store)
+            if name == "typed here" { pane.sections = [.verse(3, content: "Words")] }
+            for verse in saved { pane.sections[0] = pane.sections[0].changingVerses(start: verse, end: verse) }
+            await save(pane, to: store)
+            try await library.setPersonalVerseNote(reference: scope.verseId(5), content: "Arrived")
+            let before = try await library.verseNotes()
+            XCTAssertEqual(before.map(\.verseNumber), [row, 5], name)
+            for verse in unsaved { pane.sections[0] = pane.sections[0].changingVerses(start: verse, end: verse) }
+            await save(pane, to: store)
+            let rows = try await library.verseNotes()
+            XCTAssertEqual(rows, before, name)
+            XCTAssertEqual(pane.unseenNotes, 1, name)
+        }
+    }
+
+    @MainActor func testARefusedMoveLosesNothingWhenAnotherNoteWasDeletedOnItsWay() async throws {
+        for savedOnTheWay in [true, false] {
+            let store = try await claimedNotes()
+            let library = store.database.phone.library
+            try await library.setPersonalVerseNote(reference: scope.verseId(3), content: "Words")
+            if !savedOnTheWay {
+                try await library.setPersonalVerseNote(reference: scope.verseId(4), content: "Other")
+            }
+            let pane = try await pane(on: store)
+            if savedOnTheWay {
+                // The verse it left has a note of its own by the next move.
+                pane.sections[0] = pane.sections[0].changingVerses(start: 4, end: 4)
+                await save(pane, to: store)
+                pane.sections.insert(.verse(3, content: "Other"), at: 0)
+                await save(pane, to: store)
+                pane.sections.removeFirst()
+            } else {
+                pane.sections.removeLast()
+                pane.sections[0] = pane.sections[0].changingVerses(start: 4, end: 4)
+            }
+            try await library.setPersonalVerseNote(reference: scope.verseId(5), content: "Arrived")
+            let before = try await library.verseNotes()
+            XCTAssertEqual(before.count, 3)
+            pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
+            await save(pane, to: store)
+            let rows = try await library.verseNotes()
+            XCTAssertEqual(rows, before, "saved on the way: \(savedOnTheWay)")
+        }
+    }
+
+    @MainActor func testMovingIntoThePlaceOfAMovedNoteIsCheckedToo() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: scope.verseId(3), content: "First")
+        let pane = try await pane(on: store)
+        pane.sections[0] = pane.sections[0].changingVerses(start: 4, end: 4)
+        await save(pane, to: store)
+        pane.sections.insert(.verse(3, content: "Second"), at: 0)
+        await save(pane, to: store)
+        for verse in [5, 6] {
+            try await library.setPersonalVerseNote(reference: scope.verseId(verse), content: "Arrived")
+        }
+        let before = try await library.verseNotes()
+        pane.sections = [pane.sections[1].changingVerses(start: 5, end: 5),
+                         pane.sections[0].changingVerses(start: 6, end: 6)]
+        await save(pane, to: store)
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows, before)
+    }
+
+    @MainActor func testEditingWordsKeepsAFootnoteThatArrived() async throws {
+        for late in [false, true] {
+            let store = try await claimedNotes()
+            let library = store.database.phone.library
+            try await library.setPersonalVerseNote(reference: scope.verseId(3), content: "Words")
+            let pane = try await pane(on: store)
+            let added = [LampVerseFootnote(id: "1", content: "Added")]
+            try await library.setPersonalVerseNote(reference: scope.verseId(3), content: "Words", footnotes: added)
+            if late {
+                await pane.save(in: scope, store: store, lateEdit: (pane.sections[0], "Words!")).value
+                pane.sections[0].content = "Words!"
+            } else {
+                pane.sections[0].content = "Words!"
+                await save(pane, to: store)
+            }
+            let edited = try await library.verseNotes()
+            XCTAssertEqual(edited.map(\.content), ["Words!"])
+            XCTAssertEqual(edited.first?.footnotes, added, "late: \(late)")
+
+            // Deleted before the pane has shown the footnote, it stays once.
+            for left in [1, 0] {
+                pane.sections.removeAll()
+                await save(pane, to: store)
+                let rows = try await library.verseNotes()
+                XCTAssertEqual(rows.count, left)
+                if left > 0 { try await refresh(pane, from: store) }
+            }
+        }
+    }
+
+    @MainActor func testFootnotesChangedHereAreStoredAsTheyStand() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        let one = [LampVerseFootnote(id: "1", content: "Aside")]
+        try await library.setPersonalVerseNote(reference: scope.verseId(3), content: "Words[^1]", footnotes: one)
+        let pane = try await pane(on: store)
+        // Its words cleared here and its footnote deleted elsewhere: what is
+        // left here is stored, not taken for a deletion.
+        try await library.setPersonalVerseNote(reference: scope.verseId(3), content: "Words", footnotes: [])
+        pane.sections[0].content = ""
+        await save(pane, to: store)
+        var rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.footnotes), [one])
+        pane.sections[0].content = "Words[^1]"
+        await save(pane, to: store)
+        pane.deleteFootnote(id: "1", fromSectionAt: 0)
+        await save(pane, to: store)
+        rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.content), ["Words"])
+        XCTAssertEqual(rows.map(\.footnotes), [[]])
+    }
+
+    @MainActor func testATitleNamingTheVerseItsNoteWasMovedToDoesNotKeepIt() async throws {
+        let store = try await titledNotes([3: "v.5"])
+        let pane = try await pane(on: store)
+        pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
+        await save(pane, to: store)
+        pane.sections.removeAll()
+        await save(pane, to: store)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertTrue(rows.isEmpty)
+        XCTAssertEqual(pane.unseenNotes, 0)
     }
 
     @MainActor func testARefusedMoveIsShownAsItWasByTheRefresh() async throws {

@@ -1507,11 +1507,12 @@ struct NotesLoad {
     }
 }
 
-/// What a chapter's notes say, to tell whether a synced copy differs.
-private func noteFingerprint(_ sections: [NoteSection]) -> [String] {
+/// What a chapter's notes say, to tell whether a synced copy differs, byte
+/// for byte as the store does.
+private func noteFingerprint(_ sections: [NoteSection]) -> [LampExactID] {
     sections.map { section in
-        [section.id, section.content, section.mediaJson ?? "", String(describing: section.footnotes ?? [])]
-            .joined(separator: "\u{1F}")
+        LampExactID([section.id, section.content, section.mediaJson ?? "", String(describing: section.footnotes ?? [])]
+            .joined(separator: "\u{1F}"))
     }
 }
 
@@ -1544,7 +1545,7 @@ final class NotesPane {
     var hasEditsNotYetStored: Bool {
         // An empty note, as the chapter's blank general note or a verse note
         // opened and left untyped, isn't an edit. White space is as empty.
-        func edits(_ sections: [NoteSection]) -> [String] {
+        func edits(_ sections: [NoteSection]) -> [LampExactID] {
             noteFingerprint(sections.filter { $0.holdsText || !($0.mediaJson ?? "").isEmpty }.map { section in
                 var section = section
                 if !section.holdsText { section.content = "" }

@@ -480,7 +480,8 @@ struct NotesStore {
     /// - A note that arrived where the pane showed none is written over by
     ///   words typed there, but a move onto it is refused. Words typed before
     ///   that move was saved go with it, and copies of the moved note's
-    ///   pictures stay at the destination.
+    ///   pictures stay at the destination. Another change to its verses
+    ///   before the pane has read the chapter again writes over that note.
     /// - A change made between the read here and core's write is not seen.
     /// - An editor's reply that arrives after a delete, a footnote's deletion
     ///   or a move can bring back or lose the last text typed in it.
@@ -526,19 +527,24 @@ struct NotesStore {
         for (section, entry) in zip(base, original) {
             // Only an empty section's row can be at other verses than its own.
             guard let row = section.holdsText ? entry.verseId : section.stored?.reference else { continue }
-            shown[row] = entry.shown
+            // Its title is judged there too, as one that only names its verses.
+            shown[row] = NoteEntry(moduleId: entry.moduleId, verseId: row, title: entry.title, content: entry.content,
+                                   verseRefs: entry.verseRefs, footnotes: entry.footnotes).shown
         }
         let drafts = Dictionary(sections.map { (scope.verseId($0.verseStart ?? 0), $0) },
                                 uniquingKeysWith: { first, _ in first })
-        var held = NoteSection.rowsHeld(by: sections, of: base, in: scope)
+        let drafted = NoteSection.rowsHeld(by: sections, of: base, in: scope)
+        var held = drafted
         var kept: [Int] = []
         for var note in changes.saved where drafts[note.verseId]?.holdsText == true {
             let current = stored[note.verseId]
             let section = drafts[note.verseId]?.stored
-            // Moved onto a note the pane didn't show there: both stay.
-            if current != nil, shown[note.verseId] == nil,
-               let from = section?.reference, shown[from] != nil, !held.contains(from) {
-                held.insert(from)
+            // Moved onto a note the pane didn't show there: both stay. Any of
+            // the verses it left may have its row, so none is deleted.
+            let sources = (drafts[note.verseId]?.movedFrom ?? []).map(scope.verseId)
+                .filter { shown[$0] != nil && !drafted.contains($0) }
+            if current != nil, shown[note.verseId] == nil, !sources.isEmpty {
+                held.formUnion(sources)
                 kept.append(note.verseId)
                 continue
             }
@@ -552,6 +558,12 @@ struct NotesStore {
             }
             if let current {
                 note.keepRange(of: current, unlessChangedFrom: before[note.verseId])
+                // So do its footnotes, but never without words: a save with
+                // neither is a deletion.
+                if note.shown.footnotes == before[note.verseId]?.shown.footnotes,
+                   !note.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    note.footnotesJson = current.footnotesJson
+                }
             }
             // The claim may also have landed during the pane's debounce,
             // after savePicture wrote the file but before this call began.

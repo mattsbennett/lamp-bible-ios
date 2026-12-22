@@ -200,12 +200,16 @@ struct NoteSection: Identifiable {
         var chapterReference: Int { reference / 1_000 * 1_000 }
     }
     var stored: Stored?
+    /// The verses it was moved from since it was read, first to last. Its row
+    /// is at one of them until a save moves it.
+    var movedFrom: [Int] = []
 
     func changingVerses(start: Int, end: Int) -> NoteSection {
         var section: NoteSection = end > start
             ? .verseRange(start: start, end: end, content: content, footnotes: footnotes, mediaJson: mediaJson)
             : .verse(start, content: content, footnotes: footnotes, mediaJson: mediaJson)
         section.stored = stored
+        section.movedFrom = movedFrom + [verseStart].compactMap(\.self)
         if section.id != id, let chapter = stored?.chapterReference {
             section.stored?.references = NoteRange.references(from: chapter + start, through: end)
         }
