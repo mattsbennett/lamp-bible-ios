@@ -666,13 +666,6 @@ class ModuleSyncManager: ObservableObject {
         }
     }
 
-    /// Imports module bytes through the same compatibility path regardless of
-    /// whether they came from remote storage or a user-selected local file.
-    /// A highlight set already here takes the module's highlights in with its
-    /// own (`mergeHighlightSet`), unless `mergingHighlights` is off: a sync
-    /// pass turns it off when the set here is as it last agreed, so has no
-    /// edits to keep, and is replaced. `forSync` is off for a file taken in
-    /// by hand. Library paths distinguish modules with colliding media folders.
     @discardableResult
     private func importModuleFromSQLite(
         fileInfo: ModuleFileInfo,
@@ -898,9 +891,7 @@ class ModuleSyncManager: ObservableObject {
     /// device's: an editable module reconciled with the copy here, any other
     /// replacing it in one transaction.
     ///
-    /// Returns true when a highlight set to be replaced had changed since
-    /// `replacingUnchangedSince` and was merged instead: an edit made here
-    /// while the pass looked at it, which replacing would erase.
+    /// Returns true if a concurrent edit forced a merge instead of replacement.
     @discardableResult
     private func copyModuleRows(
         fromDatabaseAt tempURL: URL,
@@ -1053,9 +1044,7 @@ class ModuleSyncManager: ObservableObject {
         // the move copies it. An independent import must pin its destination.
         let media = conversionCache ?? moduleMedia
         let destination: (String) -> URL?
-        // A commentary's picture whose name another file in its folder holds
-        // in another case is refused, as its pass refuses to fetch it there
-        // (`mediaNameTaken`): its reader shows neither as the other.
+        // A case-only collision would let the reader show the wrong picture.
         let isNameTaken: (URL) -> Bool = type == .commentary
             ? { Self.otherSpelling(of: $0) != nil } : { _ in false }
         switch type {

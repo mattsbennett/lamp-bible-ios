@@ -899,10 +899,8 @@ extension LibrarySyncPass {
         }
     }
 
-    /// Each collection's export digest, with the change count it was taken
-    /// at and which database that count came from, as `collectionExports`
-    /// keeps them: asked again with nothing changed, the collection isn't
-    /// exported.
+    /// Before conversion, reuse a collection's digest while the database
+    /// generation and the collection's change count still match.
     nonisolated private static let collectionDigests = NSLock()
     nonisolated(unsafe) private static var collectionDigestsByID:
         [String: (generation: UUID, changes: Int64, digest: String)] = [:]

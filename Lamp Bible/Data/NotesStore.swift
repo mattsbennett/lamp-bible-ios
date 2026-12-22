@@ -72,8 +72,7 @@ extension ModuleDatabase {
     @TaskLocal static var beforeNotesAdoption: (@Sendable () throws -> Void)?
     #endif
 
-    // The caller has applied pendingErasure to every source. A hand import
-    // includes its destination so the queue snapshot predates the install.
+    // Include a hand import's destination before installing the archive.
     @concurrent func notesSnapshot(
         passSource: String? = nil, importing path: LampExactID? = nil, kinds: Set<ModuleType> = [.notes]
     ) async throws -> (notes: NotesSyncSnapshot, pass: LampSyncFileRecords) {
@@ -157,7 +156,6 @@ extension ModuleDatabase {
         }
     }
 
-    // The pass supplies the snapshot it also uses for noteInstalledArchive.
     @discardableResult
     @concurrent func adoptInstalledNotes(
         _ snapshot: NotesSyncSnapshot, source: String

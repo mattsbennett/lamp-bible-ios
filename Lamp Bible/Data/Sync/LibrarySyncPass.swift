@@ -146,8 +146,7 @@ struct LibrarySyncPass {
     /// before for a while after.
     var patience: LampSyncConditionalWrite.Patience = .standard
 
-    /// A participant prepared against one bundle met a newer one at the
-    /// write: prepare again against what is there now.
+    /// The bundle changed before the write. Retry with the newer copy.
     struct BundleMoved: Error {}
 
     let database: ModuleDatabase
