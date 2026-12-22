@@ -1,167 +1,220 @@
-//
-//  RealmMigrationTests.swift
-//  Lamp BibleTests
-//
-//  Guards the one-time Realm -> GRDB migration against Realm SDK upgrades.
-//
-//  Scope: these tests write a legacy Realm with the Legacy* models and read it
-//  back through RealmMigrator, so they catch the SDK breaking on the legacy
-//  schema - object types, @Persisted properties, List handling, optional
-//  relationships and field mapping.
-//
-//  They deliberately cannot cover opening an older on-disk *file format*
-//  (e.g. format 22 written by realm-core 14). The installed SDK only writes the
-//  current format, so no test here can produce one. That compatibility rests on
-//  realm-core's accepted file format list, {24, 23, 22, 21, 20, 11, 10}, which is
-//  unchanged between the version CocoaPods shipped and the current one.
-//
-
 import XCTest
+import GRDB
 import RealmSwift
 @testable import Lamp_Bible
 
 final class RealmMigrationTests: XCTestCase {
-    private var temporaryDirectory: URL!
+    private var folder: URL!
+    private var database: UserDatabase!
+    private var file: URL { folder.appendingPathComponent("v4.realm") }
+    private let companion = "the_bible_companion"
+    private let junior = "the_childrens_bible_companion_junior_7_9_yrs"
+    private let intermediate = "the_childrens_bible_companion_intermediate_10_12_yrs"
 
     override func setUpWithError() throws {
-        temporaryDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: temporaryDirectory,
-            withIntermediateDirectories: true
-        )
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        database = UserDatabase(directory: folder)
     }
 
     override func tearDownWithError() throws {
-        try? FileManager.default.removeItem(at: temporaryDirectory)
-        temporaryDirectory = nil
+        database = nil
+        try FileManager.default.removeItem(at: folder)
     }
 
-    // MARK: - Helpers
-
-    private var legacyObjectTypes: [Object.Type] {
-        [LegacyUser.self, LegacyTranslation.self, LegacyPlan.self, LegacyCompletedReading.self]
-    }
-
-    private func realmURL(_ name: String = "v4.realm") -> URL {
-        temporaryDirectory.appendingPathComponent(name)
-    }
-
-    /// Build a legacy Realm file at `url`, populated by `populate`.
-    @discardableResult
-    private func makeLegacyRealm(
-        at url: URL,
-        schemaVersion: UInt64 = 2,
-        populate: (Realm) -> Void
-    ) throws -> URL {
-        let config = Realm.Configuration(
-            fileURL: url,
-            schemaVersion: schemaVersion,
-            objectTypes: legacyObjectTypes
-        )
-        let realm = try Realm(configuration: config)
-        try realm.write {
-            populate(realm)
+    private func writeRealm(
+        name: String = "v4.realm", plans: [Int] = [1, 3],
+        ticks: [String] = ["1_10_0_2025", "1_10_1_2025", "3_2_0_2025", "3_3_0_2025", "1_1_0_2026"],
+        hasUser: Bool = true, translationID: String? = "KJV"
+    ) throws {
+        try autoreleasepool {
+            let realm = try Realm(configuration: .init(
+                fileURL: folder.appendingPathComponent(name),
+                schemaVersion: name == "default.realm" ? 1 : 2,
+                objectTypes: [
+                    StoreGenre.self, StoreBook.self, StoreTranslation.self, StoreCrossReference.self,
+                    StoreVerse.self, StorePlan.self, StorePlanDay.self, StoreReading.self,
+                    StoreReadingRange.self, StoreCompletedReading.self, StoreUser.self
+                ]
+            ))
+            guard hasUser else { return }
+            let user = StoreUser()
+            user.planInAppBible = false
+            user.planExternalBible = "com.example.bible"
+            user.planWpm = 220.5
+            user.planNotification = true
+            user.planNotificationDate = try XCTUnwrap(Calendar.current.date(
+                from: DateComponents(year: 2025, month: 1, day: 10, hour: 7, minute: 45)
+            ))
+            user.readerCrossReferenceSort = "v"
+            user.readerFontSize = 22
+            if let translationID {
+                let translation = StoreTranslation()
+                translation.id = 7
+                translation.abbreviation = translationID
+                user.readerTranslation = translation
+            }
+            for id in plans {
+                let plan = StorePlan()
+                plan.id = id
+                user.plans.append(plan)
+            }
+            for id in ticks {
+                let reading = StoreCompletedReading()
+                reading.id = id
+                user.completedReadings.append(reading)
+            }
+            try realm.write { realm.add(user) }
         }
-        // Close the file before it is read back
-        realm.invalidate()
-        return url
     }
 
-    /// A fully populated legacy user, matching what the old app wrote
-    private func makeFullUser() -> LegacyUser {
-        let user = LegacyUser()
-        user.planInAppBible = false
-        user.planExternalBible = "com.example.bible"
-        user.planWpm = 220.5
-        user.planNotification = true
-
-        var components = DateComponents()
-        components.hour = 7
-        components.minute = 45
-        user.planNotificationDate = Calendar.current.date(from: components) ?? Date()
-
-        let translation = LegacyTranslation()
-        translation.id = 7
-        translation.abbreviation = "ESV"
-        user.readerTranslation = translation
-
-        user.readerCrossReferenceSort = "v"
-        user.readerFontSize = 22
-
-        for id in [11, 22, 33] {
-            let plan = LegacyPlan()
-            plan.id = id
-            user.plans.append(plan)
-        }
-
-        for id in ["1-1-1", "1-1-2", "2-5-9"] {
-            let reading = LegacyCompletedReading()
-            reading.id = id
-            user.completedReadings.append(reading)
-        }
-
-        return user
+    private func migrate() {
+        RealmMigrator.migrateIfNeeded(in: folder, database: database)
     }
 
-    // MARK: - Reading the legacy schema
-
-    func testReadsFullyPopulatedLegacyUser() throws {
-        let url = try makeLegacyRealm(at: realmURL()) { realm in
-            realm.add(self.makeFullUser())
+    func testStoreUpgrade() throws {
+        try writeRealm()
+        let queue = try DatabaseQueue(path: folder.appendingPathComponent("user.db").path)
+        try queue.write { db in
+            try db.execute(sql: "UPDATE user_settings SET updated_at = ?", arguments: [Date(timeIntervalSince1970: 0)])
         }
-
-        let data = try XCTUnwrap(
-            RealmMigrator.readLegacyData(at: url, schemaVersion: 2),
-            "Realm SDK could not read the legacy schema"
-        )
-
-        XCTAssertEqual(data.planInAppBible, false)
-        XCTAssertEqual(data.planExternalBible, "com.example.bible")
-        XCTAssertEqual(data.planWpm, 220.5)
-        XCTAssertEqual(data.planNotification, true)
-        XCTAssertEqual(data.planNotificationHour, 7)
-        XCTAssertEqual(data.planNotificationMinute, 45)
-        XCTAssertEqual(data.readerTranslationId, "ESV")
-        XCTAssertEqual(data.readerCrossReferenceSort, "v")
-        XCTAssertEqual(data.readerFontSize, 22)
+        let before = database.getSettings()
+        migrate()
+        let settings = database.getSettings()
+        XCTAssertEqual(settings.planIds, [companion, intermediate])
+        XCTAssertFalse(settings.planInAppBible)
+        XCTAssertEqual(settings.planExternalBible, "com.example.bible")
+        XCTAssertEqual(settings.planWpm, 220.5)
+        XCTAssertTrue(settings.planNotification)
+        XCTAssertEqual(settings.planNotificationHour, 7)
+        XCTAssertEqual(settings.planNotificationMinute, 45)
+        XCTAssertEqual(settings.readerFontSize, 22)
+        XCTAssertEqual(settings.readerCrossReferenceSort, "v")
+        XCTAssertEqual(settings.readerTranslationId, try RealmMigrator.resolveMigratedTranslationId("KJV", in: .shared))
+        XCTAssertNotEqual(settings.updatedAt, before.updatedAt)
+        let expected: Set<String> = [
+            "\(companion)_10_0_2025", "\(companion)_10_1_2025", "\(intermediate)_2_0_2025",
+            "\(intermediate)_3_0_2025", "\(companion)_1_0_2026"
+        ]
+        XCTAssertEqual(database.getCompletedReadingIds(), expected)
+        XCTAssertEqual(database.getCompletedReadings(year: 2025).filter { $0.id.hasPrefix(companion + "_") }.count, 2)
+        let progress = try XCTUnwrap(database.planProgress())
+        XCTAssertEqual(Set(progress.selections.keys), Set(settings.planIds))
+        XCTAssertEqual(Set(progress.readings.keys), expected)
+        for row in try database.syncSnapshot().readings {
+            XCTAssertEqual(progress.readings[row.id]?.presentSince, UserDatabase.milliseconds(row.completedAt))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
-    /// Ordered `List` contents must survive as a comma-separated ID string
-    func testPlanListBecomesCommaSeparatedIds() throws {
-        let url = try makeLegacyRealm(at: realmURL()) { realm in
-            realm.add(self.makeFullUser())
+    private func failImport(on event: String) throws {
+        let queue = try DatabaseQueue(path: folder.appendingPathComponent("user.db").path)
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER reject_import BEFORE \(event)
+                BEGIN SELECT RAISE(ABORT, 'forced import failure'); END
+                """)
         }
-
-        let data = try XCTUnwrap(RealmMigrator.readLegacyData(at: url, schemaVersion: 2))
-
-        XCTAssertEqual(data.planIds, "11,22,33")
+        migrate()
+        try queue.write { try $0.execute(sql: "DROP TRIGGER reject_import") }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
-    func testCompletedReadingsAreAllPreserved() throws {
-        let url = try makeLegacyRealm(at: realmURL()) { realm in
-            realm.add(self.makeFullUser())
-        }
-
-        let data = try XCTUnwrap(RealmMigrator.readLegacyData(at: url, schemaVersion: 2))
-
-        XCTAssertEqual(data.completedReadingIds, ["1-1-1", "1-1-2", "2-5-9"])
+    func testLaterTickFailureRollsBackAndRetries() throws {
+        try writeRealm()
+        let original = try database.syncSnapshot().settings
+        let ledger = try database.planProgress()
+        try failImport(on: "INSERT ON completed_readings WHEN NEW.id = '\(intermediate)_2_0_2025'")
+        let failed = try database.syncSnapshot()
+        XCTAssertEqual(failed.settings, original)
+        XCTAssertTrue(failed.readings.isEmpty)
+        XCTAssertEqual(try database.planProgress(), ledger)
+        migrate()
+        XCTAssertEqual(database.getSettings().planIds, [companion, intermediate])
+        XCTAssertEqual(database.getCompletedReadingIds().count, 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
-    // MARK: - Edge cases
-
-    /// `readerTranslation` is an optional relationship; a nil one must fall back
-    /// rather than crash or produce an empty translation ID.
-    func testMissingTranslationFallsBackToDefault() throws {
-        let url = try makeLegacyRealm(at: realmURL()) { realm in
-            let user = LegacyUser()
-            user.readerTranslation = nil
-            realm.add(user)
+    func testSettingsFailureThenRetryKeepsInterveningChoices() throws {
+        try writeRealm()
+        let original = try database.syncSnapshot().settings
+        try failImport(on: "UPDATE ON user_settings")
+        XCTAssertTrue(try database.syncSnapshot().readings.isEmpty)
+        XCTAssertEqual(try database.syncSnapshot().settings, original)
+        try database.updateSettings {
+            $0.addPlan(junior)
+            $0.addPlan(companion)
+            $0.readerFontSize = 26
+            $0.planNotificationHour = 9
+            $0.readerTranslationId = "chosen"
         }
+        let duplicate = "\(companion)_10_0_2025"
+        let added = "\(junior)_8_0_2026"
+        try database.addCompletedReading(duplicate)
+        try database.addCompletedReading(added)
+        let previous = try database.syncSnapshot().readings
+        migrate()
+        let result = try database.syncSnapshot()
+        XCTAssertEqual(result.settings.planIds, [junior, companion, intermediate])
+        XCTAssertEqual(result.settings.readerFontSize, 26)
+        XCTAssertEqual(result.settings.readerTranslationId, "chosen")
+        XCTAssertEqual(result.settings.planNotificationHour, 9)
+        XCTAssertEqual(result.settings.planNotificationMinute, original.planNotificationMinute)
+        XCTAssertEqual(result.settings.planWpm, 220.5)
+        XCTAssertEqual(result.readings.count, 6)
+        for row in previous { XCTAssertTrue(result.readings.contains(row)) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
 
-        let data = try XCTUnwrap(RealmMigrator.readLegacyData(at: url, schemaVersion: 2))
+    func testUnreadableFileSurvives() throws {
+        let bytes = Data("invalid Realm".utf8)
+        try bytes.write(to: file)
+        migrate()
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
 
-        XCTAssertEqual(data.readerTranslationId, RealmMigrator.fallbackTranslationId)
+    func testEmptyRealmIsRemovedWithoutWriting() throws {
+        try writeRealm(hasUser: false)
+        let original = try database.syncSnapshot().settings
+        migrate()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(try database.syncSnapshot().settings, original)
+    }
+
+    func testUnknownPlanAndUnexpectedIDs() throws {
+        let odd = ["99_1_0_2025", "1_2", "1__0_2025", "1_day_0_2025", "1_2_0_2025_extra"]
+        try writeRealm(plans: [99, 2], ticks: odd + ["2_7_0_2025"])
+        migrate()
+        XCTAssertEqual(database.getSettings().planIds, [junior])
+        XCTAssertEqual(database.getCompletedReadingIds(), Set(odd + ["\(junior)_7_0_2025"]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testEarlierFiles() throws {
+        for (index, name) in ["default.realm", "v1.realm", "v2.realm", "v3.realm"].enumerated() {
+            try writeRealm(name: name, ticks: ["1_10_0_\(2020 + index)"])
+            migrate()
+            XCTAssertTrue(database.isReadingCompleted("\(companion)_10_0_\(2020 + index)"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path))
+        }
+    }
+
+    func testStoredNames() {
+        XCTAssertEqual(LegacyUser._realmObjectName(), "User")
+        XCTAssertEqual(LegacyTranslation._realmObjectName(), "Translation")
+        XCTAssertEqual(LegacyPlan._realmObjectName(), "Plan")
+        XCTAssertEqual(LegacyCompletedReading._realmObjectName(), "CompletedReading")
+    }
+
+    func testUserWithoutPlansOrTranslation() throws {
+        try writeRealm(plans: [], ticks: [], translationID: nil)
+        migrate()
+        let result = try database.syncSnapshot()
+        XCTAssertTrue(result.settings.planIds.isEmpty)
+        XCTAssertTrue(result.readings.isEmpty)
+        XCTAssertEqual(result.settings.readerFontSize, 22)
+        XCTAssertEqual(result.settings.readerTranslationId, try RealmMigrator.resolveMigratedTranslationId("BSBs", in: .shared))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     func testRetiredLegacyTranslationSelectionFallsBackToBSB() throws {
@@ -177,53 +230,100 @@ final class RealmMigrationTests: XCTestCase {
         let resolved = try RealmMigrator.resolveMigratedTranslationId("YLT", in: TranslationDatabase(userDb: store))
         XCTAssertEqual(resolved, "YLT")
     }
+}
 
-    func testUserWithNoPlansOrReadingsReadsCleanly() throws {
-        let url = try makeLegacyRealm(at: realmURL()) { realm in
-            realm.add(LegacyUser())
-        }
+// The full 1.0.13 schema, independent of the reader's projection.
+// The installed SDK still writes its own Realm file format.
+class StoreGenre: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "Genre" }
+    @Persisted(primaryKey: true) var id: Int
+    @Persisted var name: String
+}
 
-        let data = try XCTUnwrap(RealmMigrator.readLegacyData(at: url, schemaVersion: 2))
+class StoreBook: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "Book" }
+    @Persisted(primaryKey: true) var id: Int
+    @Persisted var genre: Int
+    @Persisted var name: String
+    @Persisted var osisId: String
+    @Persisted var osisParatextAbbreviation: String
+    @Persisted var testament: String
+}
 
-        XCTAssertEqual(data.planIds, "")
-        XCTAssertTrue(data.completedReadingIds.isEmpty)
-    }
+class StoreTranslation: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "Translation" }
+    @Persisted(primaryKey: true) var id: Int
+    @Persisted var abbreviation: String
+    @Persisted var language: String
+    @Persisted var name: String
+    @Persisted var url: String
+    @Persisted var license: String
+    @Persisted var fullDescription: String
+    @Persisted var verses: RealmSwift.List<StoreVerse>
+}
 
-    /// default.realm was written at schema version 1, the others at 2
-    func testReadsSchemaVersionOneFile() throws {
-        let url = try makeLegacyRealm(at: realmURL("default.realm"), schemaVersion: 1) { realm in
-            realm.add(self.makeFullUser())
-        }
+class StoreCrossReference: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "CrossReference" }
+    @Persisted(indexed: true) var id: Int
+    @Persisted var r: Int
+    @Persisted var sv: Int
+    @Persisted var ev: Int?
+}
 
-        let data = try XCTUnwrap(
-            RealmMigrator.readLegacyData(at: url, schemaVersion: 1),
-            "Could not read a schema version 1 file"
-        )
+class StoreVerse: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "Verse" }
+    @Persisted(indexed: true) var id: Int
+    @Persisted var b: Int
+    @Persisted var c: Int
+    @Persisted var v: Int
+    @Persisted var t: String
+    @Persisted(indexed: true) var tr: Int
+}
 
-        XCTAssertEqual(data.readerTranslationId, "ESV")
-        XCTAssertEqual(data.planIds, "11,22,33")
-    }
+class StorePlan: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "Plan" }
+    @Persisted(primaryKey: true) var id: Int
+    @Persisted var author: String
+    @Persisted var name: String
+    @Persisted var shortDescription: String
+    @Persisted var fullDescription: String
+    @Persisted var plan: RealmSwift.List<StorePlanDay>
+}
 
-    // MARK: - Failure handling
+class StorePlanDay: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "PlanDay" }
+    @Persisted(indexed: true) var day: Int
+    @Persisted var readings: RealmSwift.List<StoreReading>
+}
 
-    func testEmptyRealmYieldsNoData() throws {
-        let url = try makeLegacyRealm(at: realmURL()) { _ in }
+class StoreReading: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "Reading" }
+    @Persisted var book: StoreReadingRange?
+    @Persisted var chapter: StoreReadingRange?
+    @Persisted var verse: StoreReadingRange?
+}
 
-        XCTAssertNil(RealmMigrator.readLegacyData(at: url, schemaVersion: 2))
-    }
+class StoreReadingRange: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "ReadingRange" }
+    @Persisted var start: Int?
+    @Persisted var end: Int?
+}
 
-    func testMissingFileYieldsNoDataRatherThanCrashing() {
-        let missing = temporaryDirectory.appendingPathComponent("does-not-exist.realm")
+class StoreCompletedReading: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "CompletedReading" }
+    @Persisted(primaryKey: true) var id: String
+}
 
-        // Opening a non-existent Realm creates an empty one, so the result is "no
-        // user" either way - the contract is that it never traps.
-        XCTAssertNil(RealmMigrator.readLegacyData(at: missing, schemaVersion: 2))
-    }
-
-    func testUnreadableFileYieldsNoDataRatherThanCrashing() throws {
-        let url = realmURL("corrupt.realm")
-        try Data("this is not a realm file".utf8).write(to: url)
-
-        XCTAssertNil(RealmMigrator.readLegacyData(at: url, schemaVersion: 2))
-    }
+class StoreUser: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "User" }
+    @Persisted var plans: RealmSwift.List<StorePlan>
+    @Persisted var planInAppBible = true
+    @Persisted var planExternalBible: String?
+    @Persisted var planWpm: Double = 183
+    @Persisted var planNotification = false
+    @Persisted var planNotificationDate: Date = Date()
+    @Persisted var readerTranslation: StoreTranslation?
+    @Persisted var readerCrossReferenceSort = "r"
+    @Persisted var readerFontSize: Float = 16
+    @Persisted var completedReadings: RealmSwift.List<StoreCompletedReading>
 }

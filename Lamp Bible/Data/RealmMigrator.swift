@@ -44,63 +44,69 @@ class RealmMigrator {
         ("default.realm", 1)
     ]
 
-    /// Performs migration if any Realm database exists.
-    /// Should be called early in app lifecycle, after UserDatabase is initialized.
-    static func migrateIfNeeded() {
-        let fileManager = FileManager.default
-        let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
+    private static let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    private static let planNames = [
+        "1": "the_bible_companion",
+        "2": "the_childrens_bible_companion_junior_7_9_yrs",
+        "3": "the_childrens_bible_companion_intermediate_10_12_yrs"
+    ]
 
-        // Find the first existing Realm database (check newest versions first)
-        var foundRealmURL: URL?
-        var foundSchemaVersion: UInt64 = 0
+    static var hasLegacyFile: Bool {
+        realmFiles.contains { FileManager.default.fileExists(atPath: documents.appendingPathComponent($0.name).path) }
+    }
 
-        for (fileName, schemaVersion) in realmFiles {
-            let url = documentsURL.appendingPathComponent(fileName)
-            if fileManager.fileExists(atPath: url.path) {
-                foundRealmURL = url
-                foundSchemaVersion = schemaVersion
-                print("RealmMigrator: Found \(fileName) (schema version \(schemaVersion))")
-                break
-            }
-        }
+    private static func readingID(_ id: String) -> String {
+        let parts = id.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count == 4, let plan = planNames[String(parts[0])],
+              parts.dropFirst().allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } })
+        else { return id }
+        return plan + id.dropFirst(parts[0].count)
+    }
 
-        // Check if any Realm database exists
-        guard let realmURL = foundRealmURL else {
-            print("RealmMigrator: No Realm database found, skipping migration")
-            cleanupAllRealmFiles()
-            return
-        }
-
-        print("RealmMigrator: Starting migration from \(realmURL.lastPathComponent)...")
-
-        guard let legacy = readLegacyData(at: realmURL, schemaVersion: foundSchemaVersion) else {
-            cleanupAllRealmFiles()
-            return
-        }
-
-        do {
-            try UserDatabase.shared.updateSettings(settingsUpdate(from: legacy, translations: .shared))
-            print("RealmMigrator: Migrated user settings (plans: \(legacy.planIds))")
-        } catch {
-            print("RealmMigrator: Failed to migrate user settings: \(error)")
-        }
-
-        // Migrate completed readings
-        var migratedCount = 0
-        for readingId in legacy.completedReadingIds {
+    static func migrateIfNeeded(in folder: URL = documents, database: UserDatabase = .shared) {
+        for (name, version) in realmFiles {
+            let url = folder.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
             do {
-                try UserDatabase.shared.addCompletedReading(readingId)
-                migratedCount += 1
+                // Release thread-confined objects before removing the file.
+                let data = try autoreleasepool { try readLegacyData(at: url, schemaVersion: version) }
+                if let data {
+                    let defaults = try database.factorySettings()
+                    var imported = defaults
+                    settingsUpdate(from: data, translations: .shared)(&imported)
+                    try database.importRealm(readings: data.completedReadingIds) { settings in
+                        merge(imported, into: &settings, defaults: defaults)
+                    }
+                }
+                try removeRealm(at: url)
             } catch {
-                // Ignore duplicate key errors (reading already exists)
+                print("RealmMigrator: Keeping \(name) for retry: \(error)")
+                return
             }
         }
-        print("RealmMigrator: Migrated \(migratedCount) completed readings")
+    }
 
-        // Clean up all old Realm files
-        cleanupAllRealmFiles()
-
-        print("RealmMigrator: Migration complete!")
+    // A retry can find preferences the reader changed since the failed launch.
+    private static func merge(_ old: UserSettings, into current: inout UserSettings, defaults: UserSettings) {
+        for id in old.planIds { current.addPlan(id) }
+        func restore<T: Equatable>(_ key: WritableKeyPath<UserSettings, T>) {
+            if current[keyPath: key] == defaults[keyPath: key] {
+                current[keyPath: key] = old[keyPath: key]
+            }
+        }
+        restore(\.planInAppBible)
+        restore(\.planExternalBible)
+        restore(\.planWpm)
+        restore(\.planNotification)
+        // The time picker edits one value, even when only the hour changed.
+        if current.planNotificationHour == defaults.planNotificationHour,
+           current.planNotificationMinute == defaults.planNotificationMinute {
+            current.planNotificationHour = old.planNotificationHour
+            current.planNotificationMinute = old.planNotificationMinute
+        }
+        restore(\.readerTranslationId)
+        restore(\.readerCrossReferenceSort)
+        restore(\.readerFontSize)
     }
 
     /// A failed lookup leaves just the reader preference alone. A listed
@@ -133,31 +139,21 @@ class RealmMigrator {
             ?? translations.getAllTranslations().map(\.id).sorted().first ?? fallbackTranslationId
     }
 
-    /// Read a legacy Realm file into plain values.
-    ///
-    /// Split out from `migrateIfNeeded()` so the legacy schema can be exercised
-    /// without touching the shared UserDatabase or the app's Documents directory.
-    /// Realm objects are thread-confined, so everything is copied out eagerly.
-    static func readLegacyData(at realmURL: URL, schemaVersion: UInt64) -> LegacyRealmData? {
+    /// The projection omits columns, so a writable open would require a schema migration.
+    private static func readLegacyData(at realmURL: URL, schemaVersion: UInt64) throws -> LegacyRealmData? {
         let config = Realm.Configuration(
             fileURL: realmURL,
+            readOnly: true,
             schemaVersion: schemaVersion,
             objectTypes: [LegacyUser.self, LegacyTranslation.self, LegacyPlan.self, LegacyCompletedReading.self]
         )
 
-        guard let oldRealm = try? Realm(configuration: config) else {
-            print("RealmMigrator: Failed to open Realm database")
-            return nil
-        }
-
-        guard let oldUser = oldRealm.objects(LegacyUser.self).first else {
-            print("RealmMigrator: No user found in Realm database")
-            return nil
-        }
+        let oldRealm = try Realm(configuration: config)
+        guard let oldUser = oldRealm.objects(LegacyUser.self).first else { return nil }
 
         return LegacyRealmData(
             // Plans become a comma-separated string of IDs
-            planIds: oldUser.plans.map { String($0.id) }.joined(separator: ","),
+            planIds: oldUser.plans.compactMap { planNames[String($0.id)] }.joined(separator: ","),
             planInAppBible: oldUser.planInAppBible,
             planExternalBible: oldUser.planExternalBible,
             planWpm: oldUser.planWpm,
@@ -168,34 +164,17 @@ class RealmMigrator {
             readerTranslationId: oldUser.readerTranslation?.abbreviation ?? fallbackTranslationId,
             readerCrossReferenceSort: oldUser.readerCrossReferenceSort,
             readerFontSize: oldUser.readerFontSize,
-            completedReadingIds: oldUser.completedReadings.map { $0.id }
+            completedReadingIds: oldUser.completedReadings.map { readingID($0.id) }
         )
     }
 
-    /// Remove all Realm database files (all versions)
-    private static func cleanupAllRealmFiles() {
-        let fileManager = FileManager.default
-        let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
-
-        // All possible Realm file base names
-        let realmBases = ["default", "v1", "v2", "v3", "v4"]
-
-        // Extensions/suffixes for each Realm database
-        let realmSuffixes = [".realm", ".realm.lock", ".realm.note", ".realm.management"]
-
-        for base in realmBases {
-            for suffix in realmSuffixes {
-                let fileName = base + suffix
-                let url = documentsURL.appendingPathComponent(fileName)
-
-                if fileManager.fileExists(atPath: url.path) {
-                    do {
-                        try fileManager.removeItem(at: url)
-                        print("RealmMigrator: Deleted \(fileName)")
-                    } catch {
-                        print("RealmMigrator: Failed to delete \(fileName): \(error)")
-                    }
-                }
+    private static func removeRealm(at url: URL) throws {
+        let files = FileManager.default
+        try files.removeItem(at: url)
+        for suffix in ["lock", "note", "management"] {
+            let sidecar = url.appendingPathExtension(suffix)
+            if files.fileExists(atPath: sidecar.path) {
+                try? files.removeItem(at: sidecar)
             }
         }
     }
@@ -206,6 +185,8 @@ class RealmMigrator {
 /// Legacy User model from old Realm schema
 /// Properties match the old User class that was in DataModel.swift
 class LegacyUser: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "User" }
+
     @Persisted var planInAppBible = true
     @Persisted var planExternalBible: String? = nil
     @Persisted var planWpm: Double = 183.0
@@ -225,16 +206,22 @@ class LegacyUser: RealmSwift.Object {
 
 /// Legacy Translation model (only need id for migration)
 class LegacyTranslation: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "Translation" }
+
     @Persisted(primaryKey: true) var id: Int = 0
     @Persisted var abbreviation: String = ""
 }
 
 /// Legacy Plan model (only need id for migration)
 class LegacyPlan: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "Plan" }
+
     @Persisted(primaryKey: true) var id: Int = 0
 }
 
 /// Legacy CompletedReading model from Realm schema
 class LegacyCompletedReading: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "CompletedReading" }
+
     @Persisted(primaryKey: true) var id: String
 }

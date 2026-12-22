@@ -580,6 +580,30 @@ class UserDatabase {
         }
     }
 
+    /// Use the settings transaction so the cache and observers see only the committed import.
+    func importRealm(readings: [String], update: (inout UserSettings) -> Void) throws {
+        try updateSettings { settings, db in
+            update(&settings)
+            var progress = try Self.planProgress(in: db)
+            for id in readings {
+                guard try CompletedReading.fetchOne(db, key: id) == nil else { continue }
+                try Self.insertCompletion(id, progress: &progress, in: db)
+            }
+            if let progress { try Self.save(progress, in: db) }
+        }
+    }
+
+    private static func insertCompletion(
+        _ id: String, progress: inout LampSyncPlanProgress?, in db: Database
+    ) throws {
+        let now = milliseconds(Date())
+        progress?.recordCompletion(id, at: now)
+        // The ledger can advance the tick past a previous untick.
+        let at = progress?.readings[id]?.presentSince ?? now
+        let reading = CompletedReading(id: id, completedAt: date(milliseconds: at))
+        try reading.insert(db)
+    }
+
     /// Add a completed reading
     func addCompletedReading(_ id: String) throws {
         guard let dbQueue = dbQueue else {
@@ -587,16 +611,9 @@ class UserDatabase {
         }
 
         try dbQueue.write { db in
-            var at = Self.milliseconds(Date())
-            if var progress = try Self.planProgress(in: db) {
-                progress.recordCompletion(id, at: at)
-                // The ledger stamps a tick after any untick it undoes; the
-                // row keeps the same time, so applying it changes nothing.
-                at = progress.readings[id]?.presentSince ?? at
-                try Self.save(progress, in: db)
-            }
-            let reading = CompletedReading(id: id, completedAt: Self.date(milliseconds: at))
-            try reading.insert(db)
+            var progress = try Self.planProgress(in: db)
+            try Self.insertCompletion(id, progress: &progress, in: db)
+            if let progress { try Self.save(progress, in: db) }
             // Bump updated_at so sync detects the change
             try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [Date()])
         }

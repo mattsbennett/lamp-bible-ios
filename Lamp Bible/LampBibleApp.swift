@@ -340,6 +340,16 @@ enum LibraryOpening {
 /// seconds after an update; the sync once this device's own are open; and
 /// the one-time data migration.
 private struct ContentBootstrapView: View {
+    // All windows share one import. Only upgrades need the translation catalog before sync.
+    private static let realmMigration = Task.detached(priority: .userInitiated) {
+        guard RealmMigrator.hasLegacyFile else { return }
+        _ = BundledModuleDatabase.shared
+        if ModuleDatabase.shared.isClaimed(.translation) {
+            await PhoneLibrary.waitForLaunch()
+        }
+        RealmMigrator.migrateIfNeeded()
+    }
+
     @State private var isReady = false
     @State private var didBootstrap = false
     /// Links and files opened while the library is still opening. Handled
@@ -418,6 +428,7 @@ private struct ContentBootstrapView: View {
                 return DispatchTime.now().uptimeNanoseconds - start
             }
             let personalNS = await personal.value
+            await Self.realmMigration.value
             // Sync needs only this device's own: it, and the foreground's or
             // background's work held meanwhile, needn't wait on the bundle.
             await SyncCoordinator.shared.launchTask?.value
@@ -433,7 +444,6 @@ private struct ContentBootstrapView: View {
             LibraryOpening.prepareTranslationIndexes(afterTimeout: pendingListing) {
                 StrongsIndex.shared.prepare(readerTranslationId: UserDatabase.shared.getSettings().readerTranslationId)
             }
-            RealmMigrator.migrateIfNeeded()
             WidgetDataService.shared.writeAll()
             withAnimation { isReady = true }
             let readyMS = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
