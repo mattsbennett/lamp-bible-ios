@@ -24003,6 +24003,43 @@ extension FinalConversionTests {
         }
     }
 
+    func testAReadOnlyModuleTheServerNamesButHasLostKeepsACopyAndCanReturn() async throws {
+        let f = try await fixture()
+        let path = "Notes/class.lamp"
+        let bytes = try await Task.detached { [store = f.store] in
+            try store.saveModule(Module(id: "class", type: .notes, name: "Class",
+                                        filePath: "class.lamp", isEditable: false))
+            return try UserModulesFixture.readOnlyNotes()
+        }.value
+        let revision = await f.server.seed(path, bytes)
+        try await f.server.delete(path, condition: .unconditional)
+        try await f.agree(path, revision: revision)
+        let manifest = try LampSyncLibraryManifest().recordingWrite(path, revision: revision, replacing: nil, at: when)
+        var job = f.job
+        job.kinds = [.notes]
+        let pause = await job.run(.init(source: source, storage: LibraryServerStorage(server: f.server), manifest: manifest))
+        XCTAssertNil(pause)
+        XCTAssertTrue(f.store.isClaimed(.notes))
+        let state = try LibraryExceptions.load(f.suite.defaults)
+        XCTAssertTrue(state.withheld.isEmpty)
+        XCTAssertEqual(state.items.map(\.name), ["Class"])
+        let item = try XCTUnwrap(state.items.first)
+        XCTAssertNil(item.path)
+        let copy = try f.store.setAsideParent().appendingPathComponent("Not moved/notes")
+            .appendingPathComponent(item.folder).appendingPathComponent("class.lamp")
+        XCTAssertTrue(try LampZlib.decompress(Data(contentsOf: copy)).starts(with: Data("SQLite format 3".utf8)))
+        let records = try await Task.detached { [store = f.store, source] in
+            try store.libraryRecords(source: source)
+        }.value
+        XCTAssertEqual(records.record(path, in: source)?.effectiveRevision, revision)
+        await f.server.restore(path, .init(data: bytes, revision: revision))
+        try await f.seed(manifest)
+        let report = try await f.sync()
+        XCTAssertTrue(report.broughtDown.contains(path))
+        let files = try await f.library.installedModuleFiles()
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(files.first { $0.module.id == "class" }).fileURL), bytes)
+    }
+
     func testFetchedKindConflictSetsAsideReadOnlyNotesAndClaimsKind() async throws {
         let f = try await fixture()
         let path = "Notes/class.lamp"

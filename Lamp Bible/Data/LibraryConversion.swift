@@ -1723,7 +1723,10 @@ private extension LibraryConversion {
                     let path = paths[index]
                     let member = server.manifest.entry(at: path)
                     guard member?.isMember != false, let remote = files[LampExactID(path)] else {
-                        try omit(index, exportCopy: member?.isMember != true)
+                        // Still a member, so its file can come back: keep the
+                        // rows without holding that file's revision out.
+                        if member?.isMember == true { try unconfirmed(index) }
+                        else { try omit(index, exportCopy: true) }
                         continue
                     }
                     let recorded = recordedRevision(inputs.records?.record(path, in: server.source))
