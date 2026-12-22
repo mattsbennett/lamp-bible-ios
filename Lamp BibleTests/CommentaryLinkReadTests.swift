@@ -398,9 +398,6 @@ final class CommentaryLinkReadTests: XCTestCase {
         XCTAssertTrue(holds(DevotionalView.self))
         XCTAssertTrue(holds(ToolPanelView.self))
         XCTAssertTrue(holds(PhonePinnedWriting.self))
-        XCTAssertTrue(holds(WritingDocumentPage.self))
-        XCTAssertTrue(holds(WritingFileView.self))
-        XCTAssertTrue(holds(WritingDocumentEditor.self))
         XCTAssertFalse(holds(LinkedWritingSheet.self))
     }
 

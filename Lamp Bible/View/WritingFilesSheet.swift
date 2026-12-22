@@ -50,7 +50,9 @@ enum WritingDocuments {
     @MainActor
     static func load(writingID: String, store: WritingStore = .shared) async -> [WritingFile] {
         let files = await Task.detached(priority: .userInitiated) {
-            (try? store.database.readRoots.documentStore.documents(writingID: writingID).map(WritingFile.init)) ?? []
+            let files = (try? store.database.readRoots.documentStore.documents(writingID: writingID).map(WritingFile.init)) ?? []
+            await store.afterRead()
+            return files
         }.value
         for file in files {
             if let text = file.contents.decoded?.text {
@@ -227,60 +229,17 @@ struct WritingFilesSheet: View {
     let fontSize: CGFloat
     var store: WritingStore = .shared
     @Environment(\.dismiss) private var dismiss
-    @State private var listings = Listings()
+    @State private var files: [WritingFile] = []
+    @State private var loaded = false
     @State private var editing: WritingDocumentEditing?
-    @State private var deleting: Deleting?
+    @State private var deleting: WritingDocument?
     @State private var notice: String?
-
-    /// The files by the ID they were read for. A recovery gives the writing
-    /// a new ID, and a file open from before stays with the one it was opened
-    /// under. A read that ends late goes to its own, or nowhere.
-    struct Listings {
-        struct Listing {
-            fileprivate(set) var files: [WritingFile] = []
-            fileprivate(set) var loaded = false
-            /// How many of the assistant's changes each file holds still to read.
-            fileprivate(set) var toReview: [String: Int] = [:]
-            fileprivate var reads = 0
-        }
-        struct Read { fileprivate let id: String, number: Int }
-        private var byID: [String: Listing] = [:]
-
-        subscript(id: String) -> Listing { byID[id] ?? Listing() }
-        func others(than id: String) -> [String] { byID.keys.filter { $0 != id } }
-
-        mutating func start(_ id: String) -> Read {
-            byID[id, default: Listing()].reads += 1
-            return Read(id: id, number: self[id].reads)
-        }
-
-        func isLatest(_ read: Read) -> Bool { self[read.id].reads == read.number }
-
-        mutating func finish(_ read: Read, _ files: [WritingFile]) {
-            guard isLatest(read) else { return }
-            byID[read.id]?.files = files
-            byID[read.id]?.loaded = true
-        }
-
-        mutating func count(_ read: Read, _ toReview: [String: Int]) {
-            guard isLatest(read), self[read.id].toReview != toReview else { return }
-            byID[read.id]?.toReview = toReview
-        }
-    }
-
-    private struct OpenedFile: Hashable {
-        let writingID: String
-        let name: String
-    }
-
-    private struct Deleting {
-        let writingID: String
-        let document: WritingDocument
-    }
-
-    private var files: [WritingFile] { listings[writingID].files }
-    private var loaded: Bool { listings[writingID].loaded }
-    private var toReview: [String: Int] { listings[writingID].toReview }
+    /// How many of the assistant's changes each file holds still to read.
+    @State private var toReview: [String: Int] = [:]
+    @State private var countReads = 0
+    /// The ID the files were last asked for. A recovery gives the writing a
+    /// new one, and a read for the one before is dropped.
+    @State private var askedID: String?
 
     var body: some View {
         NavigationStack {
@@ -312,12 +271,12 @@ struct WritingFilesSheet: View {
                 Section {
                     ForEach(files) { file in
                         let document = file.document
-                        NavigationLink(value: OpenedFile(writingID: writingID, name: document.name)) {
+                        NavigationLink(value: document.name) {
                             fileRow(file)
                         }
                         .swipeActions {
                             if canEdit {
-                                Button(role: .destructive) { deleting = Deleting(writingID: writingID, document: document) } label: {
+                                Button(role: .destructive) { deleting = document } label: {
                                     Label("Delete", systemImage: "trash")
                                 }
                             }
@@ -348,12 +307,12 @@ struct WritingFilesSheet: View {
                         .accessibilityLabel("Close")
                 }
             }
-            .navigationDestination(for: OpenedFile.self) { opened in
-                let file = listings[opened.writingID].files.first { $0.id == opened.name }
-                if WritingDocumentText.isMarkdown(opened.name) {
+            .navigationDestination(for: String.self) { name in
+                let file = files.first { $0.id == name }
+                if WritingDocumentText.isMarkdown(name) {
                     WritingDocumentPage(
-                        writingID: opened.writingID,
-                        name: opened.name,
+                        writingID: writingID,
+                        name: name,
                         file: file,
                         canEdit: canEdit,
                         showsMarks: showsMarks,
@@ -362,20 +321,23 @@ struct WritingFilesSheet: View {
                     )
                 } else {
                     WritingFileView(
-                        writingID: opened.writingID,
-                        name: opened.name,
+                        writingID: writingID,
+                        name: name,
                         file: file,
                         canEdit: canEdit,
                         showsMarks: showsMarks,
                         fontSize: fontSize,
                         store: store,
-                        onEdit: { editing = WritingDocumentEditing(writingID: opened.writingID, file: $0) },
-                        onDelete: { deleting = Deleting(writingID: opened.writingID, document: $0) }
+                        onEdit: { editing = WritingDocumentEditing(writingID: writingID, file: $0) },
+                        onDelete: { deleting = $0 }
                     )
                 }
             }
         }
-        .task(id: writingID) { await reload() }
+        .task(id: writingID) {
+            askedID = writingID
+            await reload()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .writingDocumentsDidChange)) { _ in
             Task { await reload() }
         }
@@ -384,18 +346,18 @@ struct WritingFilesSheet: View {
         }
         .onChange(of: showsMarks) { Task { await reload() } }
         .sheet(item: $editing) { editing in
-            let current = listings[editing.writingID].files.first { $0.id == editing.document?.name }
+            let current = files.first { $0.id == editing.document?.name }
             WritingDocumentEditor(editing: editing, current: current, store: store) {
                 Task { await reload() }
             }
         }
         .confirmationDialog(
-            "Delete \(deleting?.document.name ?? "this file")?",
+            "Delete \(deleting?.name ?? "this file")?",
             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
             titleVisibility: .visible,
             presenting: deleting
-        ) { deleting in
-            Button("Delete File", role: .destructive) { Task { await delete(deleting) } }
+        ) { document in
+            Button("Delete File", role: .destructive) { Task { await delete(document) } }
         } message: { _ in
             Text("It's deleted on your other devices too.")
         }
@@ -449,17 +411,18 @@ struct WritingFilesSheet: View {
         }
     }
 
-    /// The list's writing, and any a file is still open from.
     private func reload() async {
-        for id in [writingID] + listings.others(than: writingID) { await reload(id) }
-    }
-
-    private func reload(_ writingID: String) async {
-        let read = listings.start(writingID)
+        let writingID = askedID ?? writingID
+        countReads += 1
+        let read = countReads
         let loaded = await WritingDocuments.load(writingID: writingID, store: store)
-        guard listings.isLatest(read), !Task.isCancelled else { return }
-        listings.finish(read, loaded)
-        guard showsMarks else { return listings.count(read, [:]) }
+        guard read == countReads, !Task.isCancelled else { return }
+        files = loaded
+        self.loaded = true
+        guard showsMarks else {
+            toReview = [:]
+            return
+        }
         let known = Dictionary(uniqueKeysWithValues: loaded.map {
             ($0.id, WritingReviewTexts.shared.known(for: writingID, document: $0.id))
         })
@@ -472,14 +435,15 @@ struct WritingFilesSheet: View {
                 )?.count ?? 0)
             })
         }.value
-        listings.count(read, counts)
+        guard read == countReads else { return }
+        if toReview != counts { toReview = counts }
     }
 
-    private func delete(_ deleting: Deleting) async {
+    private func delete(_ document: WritingDocument) async {
         do {
             // A copy sync brought in since it was shown is kept.
             if let kept = try await WritingDocuments.delete(
-                writingID: deleting.writingID, name: deleting.document.name, seen: deleting.document.data, store: store
+                writingID: writingID, name: document.name, seen: document.data, store: store
             ) {
                 notice = "It changed on another device meanwhile, so that version is kept as \(kept)."
             }
@@ -636,8 +600,6 @@ struct WritingDocumentPage: View {
                 ScrollView { WritingFilePreview(data: opened, fontSize: fontSize) }
             }
         }
-        // Under the ID it was opened with, whatever the writing's is by now.
-        .holdsOpenFiles { [writingID] in .init(writings: [writingID]) }
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
         // Left only once what was typed is saved: the page reports typing a
@@ -1226,8 +1188,6 @@ struct WritingFileView: View {
                 WritingFilePreview(data: file.document.data, fontSize: fontSize)
             }
         }
-        // Under the ID it was opened with, whatever the writing's is by now.
-        .holdsOpenFiles { [writingID] in .init(writings: [writingID]) }
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1906,7 +1866,6 @@ struct WritingDocumentEditor: View {
                 Text("This file changed while you were editing it. Your text can be kept beside it as a copy.")
             }
         }
-        .holdsOpenFiles { [id = editing.writingID] in .init(writings: [id]) }
         .interactiveDismissDisabled(isEdited)
         .onAppear { text = editing.source?.text ?? "" }
         .onChange(of: current?.document.data) { _, _ in

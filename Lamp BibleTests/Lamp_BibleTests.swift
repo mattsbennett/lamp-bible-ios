@@ -6815,35 +6815,9 @@ final class PersonalLibraryTests: XCTestCase {
         open.end()
     }
 
-    private final class Shown: ObservableObject {
-        @Published var id: String
-        init(_ id: String) { self.id = id }
-    }
-
-    /// The sheet as a writing's view presents it, whose ID a recovery changes.
-    private struct Host: View {
-        @ObservedObject var shown: Shown
-        let store: WritingStore
-        var body: some View {
-            WritingFilesSheet(writingID: shown.id, writingTitle: "Writing", canEdit: true, fontSize: 16, store: store)
-        }
-    }
-
-    private func find<V: UIView>(_ type: V.Type, in view: UIView) -> V? {
-        (view as? V) ?? view.subviews.lazy.compactMap { self.find(type, in: $0) }.first
-    }
-
-    private func eventually(_ what: String, _ condition: () async throws -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(20)
-        while try await !condition() {
-            if Date() > deadline { return XCTFail("timed out waiting for \(what)") }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-    }
-
-    /// Through the real Files sheet and its editor: a document open while
-    /// its writing is recovered stays with the ID it was opened under.
-    func testADocumentOpenAcrossARecoveryKeepsItsIDAndItsFiles() async throws {
+    /// Through the real Files sheet and its editor. The writing is recovered
+    /// with a document open, and typed in after.
+    func testWordsTypedAfterARecoveryAreKeptUnderTheNewID() async throws {
         let (store, server, pass) = try await settledNotes()
         try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
         _ = try workspace(store, "Paged")
@@ -6851,30 +6825,14 @@ final class PersonalLibraryTests: XCTestCase {
         let writings = await writings(store)
         let line = WritingSaveLine(moduleId: "journal", writingID: "Paged", store: writings)
         let view = OpenFiles.Hold { line.openFiles }
-        let shown = Shown("Paged")
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        window.rootViewController = UIHostingController(rootView: Host(shown: shown, store: writings))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil }
-        let row = IndexPath(item: 0, section: 1)
-        try await eventually("the list") {
-            guard let list = find(UICollectionView.self, in: window), list.numberOfSections > 1 else { return false }
-            return list.numberOfItems(inSection: 1) == 2 && list.cellForItem(at: row) != nil
-        }
-        let list = try XCTUnwrap(find(UICollectionView.self, in: window))
-        list.delegate?.collectionView?(list, didSelectItemAt: row)
-        list.delegate?.collectionView?(list, performPrimaryActionForItemAt: row)
-        func page() -> WKWebView? { find(WKWebView.self, in: window) }
-        try await eventually("the editor") {
-            guard let page = page() else { return false }
-            let text = try? await page.evaluateJavaScript("window.editorAPI.getContent()") as? String
-            return text?.contains("Draft") == true
-        }
+        defer { view.end() }
+        let writing = ShownWriting("Paged")
+        let shown = Hosted(FilesHost(shown: writing, store: writings))
+        defer { shown.close() }
+        try await shown.openFile(0, of: 1)
+        try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
 
-        // Deleted elsewhere, the writing and its module, so a pass would
-        // clear the folder if nothing held it.
+        // Deleted elsewhere, the writing and its module.
         var ledger = LampPersonalDeletionLedger()
         ledger.recordDeletion(.devotional, "Paged", at: ModuleDatabase.nowMilliseconds())
         let incoming = try ledger.encoded()
@@ -6882,58 +6840,20 @@ final class PersonalLibraryTests: XCTestCase {
         try await removeModuleElsewhere(journal, server, pass)
         _ = try await synced(pass)
         let copy = try await recover("Paged", line, writings)
-        XCTAssertFalse(line.openFiles.writings.contains("Paged"))
-        shown.id = copy
-        try await Task.sleep(for: .milliseconds(300))
-
         let documents = store.readRoots.documentStore
-        _ = try await XCTUnwrap(page()).evaluateJavaScript("window.editorAPI.insertFootnoteRef('9'); true")
-        try await eventually("the save") {
-            try documents.documents(writingID: "Paged").first?.text?.contains("[^9]") == true
-                || !documents.documents(writingID: copy).isEmpty
-        }
-        XCTAssertEqual(try documents.documents(writingID: copy).count, 0)
-        // Read again after the save, with the list on the new ID, it is
-        // still there to edit.
-        _ = try await synced(pass)
-        XCTAssertNotNil(page(), "The page closed")
-        XCTAssertEqual(try documents.documents(writingID: "Paged").count, 1)
-        // And a copy brought in since is shown.
-        let stored = try XCTUnwrap(documents.documents(writingID: "Paged").first)
-        XCTAssertTrue(try documents.write(Data("From elsewhere".utf8), writingID: "Paged", name: "outline.md", replacing: stored.data))
-        NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
-        try await eventually("the copy brought in") {
-            let text = try? await page()?.evaluateJavaScript("window.editorAPI.getContent()") as? String
-            return text?.contains("From elsewhere") == true
-        }
-
-        window.rootViewController = nil
-        try await eventually("the page's hold to end") { !OpenFiles.writings.contains("Paged") }
+        let old = try documents.documents(writingID: "Paged").map(\.data)
+        writing.id = copy
+        try await shown.typeOnPage(9)
+        try await shown.choose("Keep Mine as a Copy")
+        try await shown.eventually("the copy") { try !documents.documents(writingID: copy).isEmpty }
+        let kept = try documents.documents(writingID: copy).compactMap(\.text)
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertTrue(kept[0].contains("[^9]") && kept[0].contains("Draft"), kept[0])
+        XCTAssertEqual(try documents.documents(writingID: "Paged").map(\.data), old)
+        // Nothing here writes to the old folder any more, and a pass can clear it.
         _ = try await synced(pass)
         XCTAssertEqual(try documents.documents(writingID: "Paged").count, 0)
-        view.end()
-    }
-
-    func testALateReadOfTheFilesNeverLandsUnderAnotherID() throws {
-        func file(_ name: String) throws -> WritingFile {
-            let store = LampWritingDocumentStore(rootURL: FileManager.default.temporaryDirectory
-                .appendingPathComponent(UUID().uuidString))
-            defer { try? FileManager.default.removeItem(at: store.rootURL) }
-            XCTAssertTrue(try store.write(Data("Words".utf8), writingID: "a", name: name, replacing: nil))
-            return WritingFile(try XCTUnwrap(store.documents(writingID: "a").first))
-        }
-        var listings = WritingFilesSheet.Listings()
-        let early = listings.start("old")
-        let new = listings.start("new")
-        let old = listings.start("old")
-        listings.finish(new, [try file("new.md")])
-        listings.finish(old, [try file("old.md")])
-        listings.finish(early, [])
-        listings.count(early, ["old.md": 3])
-        XCTAssertEqual(listings["new"].files.map(\.id), ["new.md"])
-        XCTAssertEqual(listings["old"].files.map(\.id), ["old.md"])
-        XCTAssertEqual(listings["old"].toReview, [:])
-        XCTAssertFalse(listings["other"].loaded)
+        XCTAssertEqual(try documents.documents(writingID: copy).compactMap(\.text), kept)
     }
 
     // MARK: - What deleted writing and notes leave
