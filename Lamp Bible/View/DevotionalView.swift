@@ -1240,6 +1240,15 @@ struct DevotionalView: View {
                 pageBackground: Self.pageUIColor,
                 onCoordinatorReady: { coordinator in
                     tiptapCoordinator = coordinator
+                    // Editing began before the page could say how it writes
+                    // the text. Asked in the turn that gave the page its
+                    // text, so ahead of any typing sent to it.
+                    if mode == .edit, editBaseline == nil {
+                        let generation = documentGeneration
+                        coordinator.getContent { text in
+                            if generation == documentGeneration, mode == .edit, editBaseline == nil { editBaseline = text }
+                        }
+                    }
                     connectReviewMarks(to: coordinator)
                     // A newer copy that came while the editor was loading.
                     Task { await takeInNewerStoredCopy() }

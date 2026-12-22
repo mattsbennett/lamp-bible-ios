@@ -16,11 +16,9 @@ class PlanMetaData {
     /// The day shown on both cards, for plans that run the year. The reading
     /// index reserves February 29 every year.
     var displayDay: Int? { yearPosition?.day }
-    /// That day, and how many its year has.
-    var yearPosition: (day: Int, days: Int)? {
-        guard let duration = plan.duration, duration >= 365 else { return nil }
-        return Calendar.planYearPosition(of: date)
-    }
+    /// That day, and how many its year has, in the time zone the readings
+    /// were chosen in.
+    let yearPosition: (day: Int, days: Int)?
     let description: String
     let readingTime: Int
     var readingMetaData: [ReadingMetaData] = []
@@ -44,6 +42,7 @@ class PlanMetaData {
         self.id = id
         self.plan = plan
         self.date = date
+        self.yearPosition = (plan.duration ?? 0) >= 365 ? Calendar.planYearPosition(of: date) : nil
         let dayNum = plan.getPlanDay(date: date)
 
         // From the bundled database, or the user's for a plan they added or made.

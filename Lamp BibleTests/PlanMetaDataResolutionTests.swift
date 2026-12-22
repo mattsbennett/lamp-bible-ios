@@ -51,4 +51,23 @@ final class PlanMetaDataResolutionTests: XCTestCase {
         let reused = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings)
         XCTAssertTrue(resolved === reused, "Resolved metadata should be cached, including genuinely empty readings")
     }
+
+    func testACachedCardKeepsTheDayItsReadingsWereChosenFor() throws {
+        let before = NSTimeZone.default
+        defer { NSTimeZone.default = before }
+        NSTimeZone.default = try XCTUnwrap(TimeZone(identifier: "Asia/Tokyo"))
+        let plan = try XCTUnwrap(PlanReads.bundled.getAllPlans().first { ($0.duration ?? 0) >= 365 })
+        let date = try XCTUnwrap(Calendar.iso8601.date(from:
+            DateComponents(year: 2026, month: 3, day: 10, hour: 0, minute: 30)))
+        var settings = UserSettings()
+        settings.readerTranslationId = translationID
+        let card = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings)
+        XCTAssertTrue(card.isFullyResolved)
+        XCTAssertEqual(card.displayDay, 69)
+
+        NSTimeZone.default = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        XCTAssertEqual(Calendar.planYearPosition(of: date)?.day, 68, "the test's own way of moving west")
+        XCTAssertEqual(card.displayDay, 69)
+        XCTAssertEqual(card.yearPosition?.days, 365)
+    }
 }
