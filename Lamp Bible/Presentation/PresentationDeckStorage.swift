@@ -153,7 +153,9 @@ struct PresentationDeckStorage: Sendable {
     }
 
     /// Stored copies with the bytes and dates a merge decision needs. A deck
-    /// this build cannot validate is skipped rather than failing the listing.
+    /// this build cannot validate is skipped rather than failing the listing,
+    /// and so is a copy made in Files where the deck's own file is there: a
+    /// later date on it would hold off a newer deck from the server.
     func revisions(in store: LampPresentationDeckStore) -> [LampPresentationDeckRevision] {
         let fileManager = FileManager.default
         let directory = store.decksDirectoryURL
@@ -163,7 +165,7 @@ struct PresentationDeckStorage: Sendable {
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
-        return contents.compactMap { url in
+        let held = contents.compactMap { url -> (file: String, revision: LampPresentationDeckRevision)? in
             guard url.pathExtension.lowercased()
                     == LampPresentationDeckPortableLayout.deckExtension,
                   (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
@@ -173,12 +175,17 @@ struct PresentationDeckStorage: Sendable {
             let modified = try? url
                 .resourceValues(forKeys: [.contentModificationDateKey])
                 .contentModificationDate
-            return LampPresentationDeckRevision(
+            return (url.lastPathComponent, LampPresentationDeckRevision(
                 deck: deck,
                 data: data,
                 modifiedAt: modified ?? .distantPast
-            )
+            ))
         }
+        func isOwn(_ held: (file: String, revision: LampPresentationDeckRevision)) -> Bool {
+            LampExactID.same(held.file, store.deckFileURL(for: held.revision.id).lastPathComponent)
+        }
+        let own = Set(held.filter(isOwn).map { LampExactID($0.revision.id) })
+        return held.filter { isOwn($0) || !own.contains(LampExactID($0.revision.id)) }.map(\.revision)
     }
 
     // MARK: - Import

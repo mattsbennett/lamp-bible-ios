@@ -1235,6 +1235,27 @@ final class PresentationDeckSyncTests: XCTestCase {
         XCTAssertEqual(try recorded(source), [])
     }
 
+    /// Whatever order the folder is read in, so a copy on either side.
+    func testACopyMadeInFilesNeverHoldsOffANewerDeck() async throws {
+        let (storage, _) = try library([(deck(id: "m", title: "Sunday"), 100)])
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        let own = decks.syncedStore.deckFileURL(for: "m")
+        for name in ["a", "m 2", "z"] {
+            let copy = own.deletingLastPathComponent().appendingPathComponent("\(name).lampdeck")
+            try FileManager.default.copyItem(at: own, to: copy)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: 300)], ofItemAtPath: copy.path
+            )
+        }
+        let newer = try library([(deck(id: "m", title: "Advent"), 200)])
+        try await PresentationDeckSync.pull(from: newer.storage, source: source, into: decks)
+        XCTAssertEqual(decks.entries().map(\.title), ["Advent"])
+
+        // With only a copy left, its deck still counts as held.
+        try FileManager.default.removeItem(at: own)
+        XCTAssertEqual(Set(decks.revisions(in: decks.syncedStore).map(\.id)), ["m"])
+    }
+
     func testACopyOpenedAfterTheDeletionStays() async throws {
         for source in [source, nil] {
             let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100)])
