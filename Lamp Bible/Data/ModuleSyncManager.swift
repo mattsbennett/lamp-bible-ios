@@ -722,7 +722,7 @@ class ModuleSyncManager: ObservableObject {
     /// is dropped from `tempURL`. `integrityChecked`: core's inspection
     /// already ran `quick_check` on this same file.
     ///
-    /// A book's or commentary's carried pictures are placed where this
+    /// A book's, commentary's or dictionary's carried pictures are placed where this
     /// device's sync pass would put the same files, never over anything,
     /// before the rows go in, so the next pass sends them as the module's.
     /// If the rows then fail, what was placed is removed, each file only
@@ -1030,7 +1030,7 @@ class ModuleSyncManager: ObservableObject {
     }
 
     /// Place carried media only in an unambiguous folder for this module.
-    /// Include the library's names when checking for other commentaries.
+    /// Include the library's names when checking for other modules of the kind.
     func placeCarriedMedia(
         _ prepared: LampModuleMedia.Prepared,
         of id: String,
@@ -1046,7 +1046,7 @@ class ModuleSyncManager: ObservableObject {
         let media = conversionCache ?? moduleMedia
         let destination: (String) -> URL?
         // A case-only collision would let the reader show the wrong picture.
-        let isNameTaken: (URL) -> Bool = type == .commentary
+        let isNameTaken: (URL) -> Bool = type == .commentary || type == .dictionary
             ? { Self.otherSpelling(of: $0) != nil } : { _ in false }
         switch type {
         case .book:
@@ -1071,6 +1071,21 @@ class ModuleSyncManager: ObservableObject {
                 return LampBookMediaFiles.installURL(
                     forCommentaryRemotePath: remotePath, ids: ids,
                     folders: media.commentaryFolders(for:among:)
+                )
+            }
+        case .dictionary:
+            let reads = DictionaryReads(store: database, claimed: (claims ?? database.claimedKinds).contains(.dictionary))
+            let dictionaries = try reads.dictionaryIDs()
+            let ids = LampBookMediaFiles.DictionaryIDs(
+                dictionaries: dictionaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? dictionaries : dictionaries + [id],
+                remotePaths: libraryPaths
+            )
+            destination = { path in
+                guard let remotePath = try? LampSyncFolderLayout.dictionaryMediaPath(moduleID: id, filename: path)
+                else { return nil }
+                return LampBookMediaFiles.installURL(
+                    forDictionaryRemotePath: remotePath, ids: ids,
+                    folders: media.dictionaryFolders(for:among:)
                 )
             }
         default:

@@ -3929,6 +3929,47 @@ final class CompiledModuleLandingTests: XCTestCase {
         XCTAssertEqual(toast.message, "C\n2 media files added.")
     }
 
+    /// A dictionary's pictures go in its own folder, where its articles
+    /// look, and never over another case of the same name.
+    func testADictionaryCarryingItsPicturesPlacesThemInItsOwnFolder() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        // The same bytes under the other spelling: only the name refuses it.
+        for (held, outcome) in [(nil, LampModuleMediaReport.Outcome.placed), ("Map.png", .leftAlone(.otherBytes))] as [(String?, LampModuleMediaReport.Outcome)] {
+            let id = "words-landing\(UUID().uuidString.prefix(8).lowercased())"
+            let json = #"""
+                {"meta":{"schemaVersion":"3.1","id":"\#(id)","name":"Words","type":"dictionary","keyType":"headword","language":"english"},
+                 "entries":[{"key":"map","lemma":"Map","blocks":[{"type":"image","mediaId":"one"}]}],
+                 "media":[{"id":"one","type":"image","filename":"map.png","mimeType":"image/png"}]}
+                """#
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            defer { remove(.dictionary, id: id) }
+            let dictionaries = try database.dictionaries.dictionaryIDs() + [id]
+            let folders = ModuleMediaStorage.shared.dictionaryFolders(for: id, among: dictionaries)
+            // Only its own folder is ever removed below.
+            guard folders.install.lastPathComponent == id else { return XCTFail("No folder of its own") }
+            defer { try? FileManager.default.removeItem(at: folders.install) }
+            if let held {
+                try FileManager.default.createDirectory(at: folders.install, withIntermediateDirectories: true)
+                try Self.firstPicture.write(to: folders.install.appendingPathComponent(held))
+            }
+            let source = try Self.carrying(json, id: id, files: [("map.png", Self.firstPicture)], in: folder)
+
+            let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+
+            XCTAssertEqual(report.files.map(\.outcome), [outcome])
+            XCTAssertEqual(report.skippedForKind, 0)
+            if held == nil {
+                let map = try XCTUnwrap(LampBookMediaFiles.url(for: "map.png", in: folders))
+                XCTAssertEqual(try Data(contentsOf: map), Self.firstPicture)
+            } else {
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folders.install.path), ["Map.png"])
+            }
+        }
+    }
+
     /// A commentary's picture whose name its folder already holds in
     /// another case is not added, even with the same bytes: its pass
     /// refuses the same, and its reader shows neither as the other.
