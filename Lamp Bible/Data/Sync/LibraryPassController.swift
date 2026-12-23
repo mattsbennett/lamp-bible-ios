@@ -596,9 +596,14 @@ extension LibrarySyncPass {
         defaults.set(revisions, forKey: revisionsKey)
     }
 
-    @concurrent nonisolated static func activeSource(for storage: ModuleStorage?) async -> String? {
-        guard let endpoint = libraryEndpoint(for: storage), await isInUse(at: endpoint) else { return nil }
-        return endpoint.librarySource
+    /// The server a deletion is recorded for. iCloud's stays known while its
+    /// folder isn't there, so the deletion waits like any other made offline.
+    @concurrent nonisolated static func activeSource(
+        for storage: ModuleStorage?, defaults: UserDefaults = .standard
+    ) async -> String? {
+        guard let source = librarySource(for: storage),
+              await bundleRevision(for: source, defaults: defaults) != nil else { return nil }
+        return source
     }
 
     static func isInUse(at storage: any LibraryEndpoint) -> Bool {
@@ -1109,6 +1114,7 @@ extension LibrarySyncPass {
     @TaskLocal nonisolated static var readingRecords: (@Sendable () -> Void)?
     /// Holds a removal between its deletion and its record.
     @TaskLocal nonisolated static var beforeRecordingRemoval: (@Sendable () async -> Void)?
+    @TaskLocal nonisolated static var afterRecordingRemoval: (@Sendable () async -> Void)?
     #endif
 
     // Core can start fresh on an unreadable file. The phone must stop

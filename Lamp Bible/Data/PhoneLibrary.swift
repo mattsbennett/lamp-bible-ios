@@ -473,17 +473,15 @@ final class PhoneLibrary: Sendable {
         // Whatever happens below, the module may have gone.
         defer { if kind == .translation { planMetadata.invalidate(translationID: moduleID) } }
         let published = state.withLock { $0.published }
-        if queuingForSync {
-            do {
-                try await library.removeQueuingForSync(module)
-            } catch {
-                // It may have been made editable since it was listed.
-                await refreshAfterChange()
-                if case LampLibraryError.moduleNotFound = error { throw error }
-                try await settle(error, removing: module)
-            }
-        } else {
-            try await library.remove(moduleID: moduleID)
+        let database = library.installedDatabaseURL(moduleID: module.id)
+        do {
+            if queuingForSync { try await library.removeQueuingForSync(module) }
+            else { try await library.remove(moduleID: moduleID) }
+        } catch {
+            // It may have been made editable since it was listed.
+            await refreshAfterChange()
+            if case LampLibraryError.moduleNotFound = error { throw error }
+            try settle(error, removing: module, from: database, queued: queuingForSync)
         }
         // Core applies deletions after finishInstalling. Drop just this
         // entry instead of listing every module again per deletion. If
@@ -507,11 +505,21 @@ final class PhoneLibrary: Sendable {
 
     /// Core removes the database, then the archive, so an error can leave the
     /// module gone, which is a deletion that worked. Throws what to say of any
-    /// other. Asks core for the list: this one leaves out a module whose files
-    /// can't be checked.
-    private func settle(_ error: Error, removing module: LampInstalledModule) async throws {
-        let listed = try? await library.installedModules()
-        let stays = listed?.contains { $0.kind == module.kind && LampExactID.same($0.id, module.id) }
+    /// other. Asks for the file itself: a list leaves out a module it can't
+    /// read. `queued` is whether core was to queue it, not the caller.
+    private func settle(
+        _ error: Error, removing module: LampInstalledModule, from database: URL?, queued byCore: Bool
+    ) throws {
+        // Nil where it can't be told.
+        let stays: Bool?
+        do {
+            stays = try database.map { try FileManager.default.attributesOfItem(atPath: $0.path) }.map { _ in true }
+        } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile { stays = false } catch { stays = nil }
+        guard byCore else {
+            guard stays == false else { throw error }
+            Self.logger.error("Module removed, but not all its files: \(Self.errorCase(error), privacy: .public)")
+            return
+        }
         let queue = try? LampSyncRemovedModules.read(fromLibraryAt: library.rootURL)
         // Nil for one core never queues, having no path of its own to delete.
         let path = (try? LampSyncFolderLayout.modulePath(kind: .init(module.kind), moduleID: module.id))

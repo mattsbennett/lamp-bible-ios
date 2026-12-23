@@ -34,8 +34,9 @@ class DeepLinkManager: ObservableObject {
     @Published var pendingVerseId: Int? = nil
     @Published var pendingTranslationId: String? = nil
     @Published var pendingPlanMode: Bool = false
-    // All scenes claim work from the same queue. Only a delivery needs to
-    // wake the view. The import itself drives the queue until it must wait.
+    // All scenes claim work from the same queue. Only a delivery, or an answer
+    // given in any of them, needs to wake the view. The import itself drives
+    // the queue until it must wait.
     var moduleImports = ModuleImportQueue<HeldModuleImport>()
     @Published private(set) var moduleFileDelivery = 0
     let moduleImportsFinished = PassthroughSubject<Void, Never>()
@@ -113,6 +114,12 @@ class DeepLinkManager: ObservableObject {
     func reserveLaunchFile(_ url: URL) -> Int? {
         guard Self.isModuleFile(url) else { return nil }
         return moduleImports.reserve(url)
+    }
+
+    /// The window that asked may have closed since.
+    func answerImport(_ answer: ModuleImportQueue<HeldModuleImport>.Answer) {
+        moduleImports.answer(answer)
+        moduleFileDelivery += 1
     }
 
     /// Hands on what was opened during the splash, `apart` seconds apart,

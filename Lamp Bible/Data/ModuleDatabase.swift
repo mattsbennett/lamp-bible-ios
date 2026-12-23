@@ -323,6 +323,11 @@ class ModuleDatabase {
 
     var isSyncClaimed: Bool { ownership.withLock { $0.syncClaimed } }
 
+    /// When sync was claimed, for a transaction to go by.
+    static func syncClaimed(in db: Database) throws -> Int64? {
+        try Int64.fetchOne(db, sql: "SELECT claimed_at FROM library_claims WHERE kind = 'sync'")
+    }
+
     /// Whether a save may still look for a picture in the old folders in
     /// Documents. The claims copy those that a stored note or writing names.
     /// One added just before them, and not saved with its text yet, is only
@@ -4666,13 +4671,23 @@ class ModuleDatabase {
                     try db.execute(sql: "UPDATE modules SET file_hash = NULL, last_synced = NULL WHERE type = ?",
                                    arguments: [kind.rawValue])
                 }
-                if !isSyncClaimed { try Self.forgetPersonalRecords(in: db) }
+                if !isSyncClaimed {
+                    try Self.forgetPersonalRecords(in: db)
+                    // What is on a server stays.
+                    for row in try SyncPendingManifestChange.fetchAll(db)
+                    where row.change == .delete && LibraryRecordsMove.isPersonal(row) {
+                        try db.execute(sql: "DELETE FROM sync_pending_manifest_changes WHERE source = ? AND path = ?",
+                                       arguments: [row.source, row.path])
+                    }
+                }
             }
         }
         try await hook(.clearedLocalRows)
         await removingCopies()
         try await hook(.removedCopies)
-        try Self.retryingOnce("clearedJournal") { try journal.clearPendingBackendTransition() }
+        // One that can't be read holds up no wipe.
+        let claimed = try? read(Self.syncClaimed)
+        try Self.retryingOnce("clearedJournal") { try journal.clearPendingBackendTransition(since: claimed) }
         try await hook(.clearedJournal)
         await committed()
 
@@ -4749,6 +4764,10 @@ struct SyncFileRecord: Codable, Equatable, FetchableRecord, PersistableRecord {
         case pendingRevision = "pending_revision"
     }
 
+    func isFor(_ moduleID: String, type: ModuleType) -> Bool {
+        LampPath.removingPrefix(type.libraryFolder + "/", from: path) != nil
+            && LampExactID.same(LampSyncFolderLayout.remoteModuleID(of: path), moduleID)
+    }
 }
 
 /// A change to the library's membership made here, kept until a settings
@@ -4795,11 +4814,7 @@ extension ModuleDatabase {
     /// The files synced for one module. IDs that differ only in Unicode
     /// form are distinct in the database and on the server.
     func syncFileRecords(source: String, type: ModuleType, moduleID: String) throws -> [SyncFileRecord] {
-        let prefix = type.libraryFolder + "/"
-        return try syncFileRecords(source: source).filter {
-            LampPath.removingPrefix(prefix, from: $0.path) != nil
-                && LampExactID.same(LampSyncFolderLayout.remoteModuleID(of: $0.path), moduleID)
-        }
+        try syncFileRecords(source: source).filter { $0.isFor(moduleID, type: type) }
     }
 
     /// After uploading this device's export: recorded here, and queued for
@@ -4857,17 +4872,17 @@ extension ModuleDatabase {
 
     // Only the active endpoint can receive the phone's tombstone. No
     // endpoint still describes a local copy after a successful removal.
-    func forgetPersonalModuleRecords(_ path: String, queuingAt source: String? = nil, stamp: Int64? = nil) throws {
+    func forgetPersonalModuleRecords(
+        _ path: String, queuingAt source: String? = nil, stamp: Int64? = nil, in db: Database
+    ) throws {
         guard let kind = LibrarySyncPass.moduleType(of: path), [.notes, .devotional].contains(kind), isClaimed(kind),
               LampSyncFolderLayout.kind(of: path) == .module(.init(kind)),
               LampSyncLocalDeletion.target(of: path).isAllowed else { return }
-        try write { db in
-            if let source {
-                try recordSyncLocalDeletion(source: source, path: path, milliseconds: stamp ?? Self.nowMilliseconds(),
-                                            in: db, onlyIfRecorded: true)
-            }
-            try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ?", arguments: [path])
+        if let source {
+            try recordSyncLocalDeletion(source: source, path: path, milliseconds: stamp ?? Self.nowMilliseconds(),
+                                        in: db, onlyIfRecorded: true)
         }
+        try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ?", arguments: [path])
     }
 
     /// A file this device deleted. The tombstone records which copy it

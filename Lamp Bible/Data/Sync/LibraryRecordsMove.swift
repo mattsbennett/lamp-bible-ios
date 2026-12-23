@@ -571,15 +571,19 @@ enum LibraryRecordsMove {
     }
 
     /// The deletions the old store holds for this server. What is on it stays
-    /// when this device is wiped, so the person's own go only if they were
-    /// made after the last one. A module's removal still goes.
+    /// when this device is wiped. A wipe before the claim took the person's own
+    /// rows with it, and one since finds them all older, whatever their dates.
+    /// A module's removal still goes.
     static func deletions(in db: Database, source: String, wiped: Int64?) throws -> [SyncPendingManifestChange] {
-        try SyncPendingManifestChange.filter(Column("source") == source)
-            .order(Column("at"), Column("path")).fetchAll(db).filter { row in
-                guard row.change == .delete else { return false }
-                guard let wiped, row.at <= wiped else { return true }
-                return !LibrarySyncPass.isPersonal(NotesSyncSnapshot.currentPath(row.path).string)
-            }
+        let claimed = try ModuleDatabase.syncClaimed(in: db)
+        let over = if let wiped, let claimed { wiped >= claimed } else { false }
+        return try SyncPendingManifestChange.filter(Column("source") == source)
+            .order(Column("at"), Column("path")).fetchAll(db)
+            .filter { $0.change == .delete && !(over && isPersonal($0)) }
+    }
+
+    static func isPersonal(_ row: SyncPendingManifestChange) -> Bool {
+        LibrarySyncPass.isPersonal(NotesSyncSnapshot.currentPath(row.path).string)
     }
 
     private struct Snapshot {

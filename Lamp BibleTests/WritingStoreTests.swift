@@ -106,20 +106,29 @@ final class Hosted {
             return controller as? UIAlertController ?? alert(controller.presentedViewController)
                 ?? controller.children.lazy.compactMap(alert).first
         }
-        // One over everything has a window of its own.
-        let over = window.windowScene?.windows.lazy.compactMap { $0.rootViewController?.presentedViewController as? TopAlert }.first
-        return over ?? alert(window.rootViewController)
+        return alertOverAll ?? alert(window.rootViewController)
+    }
+
+    /// One over everything has a window of its own.
+    var alertOverAll: UIAlertController? { alertsOverAll.first }
+    var alertsOverAll: [UIAlertController] {
+        (window.windowScene?.windows ?? []).filter { $0.windowLevel == .alert && !$0.isHidden }
+            .compactMap { $0.rootViewController?.presentedViewController as? UIAlertController }
     }
 
     /// Chooses from the alert that is up.
     func choose(_ title: String, justBefore: @MainActor () async throws -> Void = {}) async throws {
         try await eventually("the alert offering \(title)") { alert?.actions.contains { $0.title == title } == true }
         let shown = try XCTUnwrap(alert)
-        let action = try XCTUnwrap(shown.actions.first { $0.title == title })
-        typealias Handler = @convention(block) (UIAlertAction) -> Void
-        let handler = try XCTUnwrap(action.value(forKey: "handler"))
         try await justBefore()
         shown.dismiss(animated: false)
+        try Self.press(title, in: shown)
+    }
+
+    static func press(_ title: String, in alert: UIAlertController) throws {
+        let action = try XCTUnwrap(alert.actions.first { $0.title == title })
+        typealias Handler = @convention(block) (UIAlertAction) -> Void
+        let handler = try XCTUnwrap(action.value(forKey: "handler"))
         unsafeBitCast(handler as AnyObject, to: Handler.self)(action)
     }
 
@@ -226,6 +235,56 @@ final class NoticeTests: XCTestCase {
             try await Task.sleep(for: .seconds(1))
             XCTAssertNil(shown.alert, "closing \(closing)")
         }
+    }
+
+    /// Shown again when its own scene has closed, once another is in front,
+    /// and answered once. A question and a notice take turns.
+    func testAnAlertWhoseSceneClosesIsShownOnTheNext() async throws {
+        let shown = Hosted(Text("Under"))
+        defer { shown.close() }
+        let scene = try XCTUnwrap(shown.window.windowScene)
+        var answers: [String] = []
+        TopAlert(title: "Replace?", message: "Question", buttons: [
+            ("Replace", .default, { answers.append("replace") }), ("Keep", .cancel, { answers.append("keep") })
+        ]).show()
+        Notice.say("One", "First")
+        try await shown.eventually("the question") { shown.alert?.view.window != nil }
+        let first = try XCTUnwrap(shown.alert), itsWindow = try XCTUnwrap(first.view.window)
+        XCTAssertEqual(first.title, "Replace?")
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(shown.alertsOverAll.count, 1)
+
+        NotificationCenter.default.post(name: UIScene.didDisconnectNotification, object: scene)
+        XCTAssertEqual(shown.alertsOverAll, [], "Its scene has closed, with no other in front")
+        NotificationCenter.default.post(name: UIScene.didActivateNotification, object: scene)
+        try await shown.eventually("the question again") { shown.alert?.view.window != nil }
+        XCTAssertFalse(shown.alert === first)
+        XCTAssertEqual(shown.alert?.title, "Replace?")
+        // Another scene coming forward leaves one still in sight.
+        try Hosted.press("Replace", in: first)
+        XCTAssertEqual(answers, [], "Left behind in \(itsWindow)")
+        let again = shown.alert
+        NotificationCenter.default.post(name: UIScene.didActivateNotification, object: scene)
+        XCTAssertTrue(shown.alert === again)
+
+        try await Task.sleep(for: .seconds(1))
+        try await shown.choose("Keep")
+        try await shown.eventually("the notice") { shown.alert?.title == "One" }
+        XCTAssertEqual(answers, ["keep"])
+        XCTAssertEqual(shown.alertsOverAll.count, 1)
+        try await Task.sleep(for: .seconds(1))
+        try await shown.choose("OK")
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertNil(shown.alert)
+        XCTAssertEqual(answers, ["keep"])
+    }
+
+    /// The window that asked may have closed, so its answer wakes them all.
+    func testAnImportsAnswerWakesEveryWindow() throws {
+        let links = DeepLinkManager()
+        let deliveries = links.moduleFileDelivery
+        links.answerImport(.keep)
+        XCTAssertEqual(links.moduleFileDelivery, deliveries + 1)
     }
 }
 

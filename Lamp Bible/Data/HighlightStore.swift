@@ -253,9 +253,10 @@ struct HighlightStore {
         for id in folded {
             do {
                 // A local fold alone says nothing about a file another
-                // phone may have published at this path.
+                // phone may have published at this path, nor does a record
+                // at another server.
                 let path = try LampSyncFolderLayout.modulePath(kind: .highlights, moduleID: id)
-                guard try !database.syncSources(recording: path).isEmpty,
+                guard let source, try database.syncSources(recording: path).contains(source),
                       try await owner(of: id) == nil else { continue }
                 recordedAndUnowned.append(id)
             } catch {

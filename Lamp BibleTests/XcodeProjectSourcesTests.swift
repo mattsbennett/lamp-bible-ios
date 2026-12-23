@@ -1345,7 +1345,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try allow("func wipeAllSyncableData", [
                 "DELETE FROM sync_pending_module_conflicts", "DELETE FROM sync_pending_module_publications",
                 "DELETE FROM note_entries", "DELETE FROM devotional_entries", "DELETE FROM highlights",
-                "DELETE FROM highlight_themes", "DELETE FROM highlight_sets", "UPDATE modules"
+                "DELETE FROM highlight_themes", "DELETE FROM highlight_sets", "UPDATE modules",
+                // Frozen, with their triggers, once sync is claimed.
+                "DELETE FROM sync_pending_manifest_changes"
             ], after: "try Self.requireUnclaimed(kind, in: db)")
             try allow("func mergePersonalDeletionLedger", [
                 "INSERT INTO personal_sync_ledger"

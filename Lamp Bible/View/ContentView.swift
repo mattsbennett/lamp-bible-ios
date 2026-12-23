@@ -338,27 +338,22 @@ struct ContentView: View {
             return
         }
         // The confirmation's timer shouldn't run behind the alert.
-        let alert = TopAlert(title: "Import", message: message)
-        alert.add("OK") { if let toast { importToast = toast } }
-        alert.show { if let toast { importToast = toast } }
+        TopAlert(title: "Import", message: message, buttons: [
+            ("OK", .default, { if let toast { importToast = toast } })
+        ]).show()
     }
 
     private func askToReplace(_ question: ModuleReplacementQuestion) {
-        let alert = TopAlert(title: question.title, message: question.message)
-        func add(_ title: String, _ style: UIAlertAction.Style, _ choice: ModuleImportQueue<HeldModuleImport>.Answer) {
-            alert.add(title, style) {
-                deepLinkManager.moduleImports.answer(choice)
-                Task { await drainImports() }
-            }
+        let imports = deepLinkManager
+        func button(
+            _ title: String, _ style: UIAlertAction.Style, _ choice: ModuleImportQueue<HeldModuleImport>.Answer
+        ) -> TopAlert.Button {
+            (title, style, { imports.answerImport(choice) })
         }
-        add(question.replaceTitle, .default, .replace)
-        if question.multiple { add("Choose Each", .default, .chooseEach) }
-        add("Keep Current", .cancel, .keep)
-        alert.show {
-            // Nowhere to ask: what is installed stays.
-            deepLinkManager.moduleImports.answer(.keep)
-            Task { await drainImports() }
-        }
+        var buttons = [button(question.replaceTitle, .default, .replace)]
+        if question.multiple { buttons.append(button("Choose Each", .default, .chooseEach)) }
+        buttons.append(button("Keep Current", .cancel, .keep))
+        TopAlert(title: question.title, message: question.message, buttons: buttons).show()
     }
 
     // MARK: - Devotional Import
@@ -435,44 +430,70 @@ struct ContentView: View {
 /// view that asks can't show while another screen's sheet is up, and goes when
 /// that view closes. Presented over a sheet that then closes, it goes too, and
 /// UIKit traps if it was still coming in.
-final class TopAlert: UIAlertController {
-    // Held here until it's answered: a scene doesn't keep its windows.
-    private var window: UIWindow?
+@MainActor
+struct TopAlert {
+    typealias Button = (title: String, style: UIAlertAction.Style, action: () -> Void)
 
-    convenience init(title: String, message: String) {
-        self.init(title: title, message: message, preferredStyle: .alert)
-    }
+    let title: String
+    let message: String
+    let buttons: [Button]
 
-    func add(_ title: String, _ style: UIAlertAction.Style = .default, _ action: @escaping () -> Void) {
-        addAction(UIAlertAction(title: title, style: style) { [weak self] _ in
-            self?.window?.isHidden = true
-            self?.window = nil
-            action()
-        })
-    }
-
-    /// `unshown` is told where there is no screen to show it on.
-    func show(unshown: () -> Void) {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
-            return unshown()
+    /// In turn, the first of them on screen, until one of its buttons is
+    /// tapped or Lamp quits.
+    fileprivate static var waiting: [TopAlert] = []
+    // Held here while it's up: a scene doesn't keep its windows.
+    private static var window: UIWindow?
+    private static let watching = [
+        UIScene.didActivateNotification, UIScene.didEnterBackgroundNotification, UIScene.didDisconnectNotification
+    ].map {
+        NotificationCenter.default.addObserver(forName: $0, object: nil, queue: nil) { note in
+            let closed = note.name == UIScene.didDisconnectNotification ? note.object as? UIScene : nil
+            MainActor.assumeIsolated { showNext(closed: closed) }
         }
-        let root = UIViewController(), window = UIWindow(windowScene: scene)
+    }
+
+    func show() {
+        _ = Self.watching
+        Self.waiting.append(self)
+        Self.showNext()
+    }
+
+    /// One whose scene closed is shown again on the one in front, or on the
+    /// next to come there. So is one left behind another scene.
+    private static func showNext(closed: UIScene? = nil) {
+        let front = UIApplication.shared.connectedScenes.lazy.compactMap { $0 as? UIWindowScene }
+            .first { $0 !== closed && $0.activationState == .foregroundActive }
+        if let window {
+            if let scene = window.windowScene, scene !== closed,
+               front == nil || [.foregroundActive, .foregroundInactive].contains(scene.activationState) { return }
+            window.isHidden = true
+            Self.window = nil
+        }
+        guard let next = waiting.first, let front else { return }
+        let root = UIViewController(), window = UIWindow(windowScene: front)
         window.windowLevel = .alert
         window.rootViewController = root
         // Not the key one, which sharing presents over.
         window.isHidden = false
-        self.window = window
-        root.present(self, animated: true)
+        Self.window = window
+        let alert = UIAlertController(title: next.title, message: next.message, preferredStyle: .alert)
+        for button in next.buttons {
+            alert.addAction(UIAlertAction(title: button.title, style: button.style) { [weak window] _ in
+                guard let window, window === Self.window else { return }
+                window.isHidden = true
+                Self.window = nil
+                waiting.removeFirst()
+                button.action()
+                showNext()
+            })
+        }
+        root.present(alert, animated: true)
     }
 }
 
 /// Something to tell the person whatever screen they are on by then.
 @MainActor
 enum Notice {
-    /// In turn, the first of them on screen.
-    private static var waiting: [(title: String, message: String)] = []
-
     #if DEBUG
     /// For a test to hear what is said, with nothing shown.
     @TaskLocal nonisolated static var heard: (@Sendable (_ title: String, _ message: String) -> Void)?
@@ -484,20 +505,9 @@ enum Notice {
         if let heard { return heard(title, message) }
         #endif
         Task { @MainActor in
-            guard !waiting.contains(where: { $0 == (title, message) }) else { return }
-            waiting.append((title, message))
-            if waiting.count == 1 { showNext() }
+            guard !TopAlert.waiting.contains(where: { ($0.title, $0.message) == (title, message) }) else { return }
+            TopAlert(title: title, message: message, buttons: [("OK", .default, {})]).show()
         }
-    }
-
-    private static func showNext() {
-        guard let next = waiting.first else { return }
-        let alert = TopAlert(title: next.title, message: next.message)
-        alert.add("OK") {
-            waiting.removeFirst()
-            showNext()
-        }
-        alert.show { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { showNext() } }
     }
 
     /// What the person deleted has gone from this device, but sync's queue of

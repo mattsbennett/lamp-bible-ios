@@ -522,11 +522,11 @@ extension ModuleDatabase {
             #if DEBUG
             LibrarySyncPass.readingRecords?()
             #endif
-            let recorded = try await recordingBeforeSyncClaim {
+            let recorded = try await recordingBeforeSyncClaim { db in
                 if [.notes, .devotional].contains(type), isClaimed(type) {
-                    try forgetPersonalModuleRecords(path, queuingAt: source, stamp: stamp)
+                    try forgetPersonalModuleRecords(path, queuingAt: source, stamp: stamp, in: db)
                 } else if let source {
-                    try ModuleSyncManager.recordModuleRemoval(type: type, moduleId: moduleID, source: source, database: self)
+                    try recordModuleRemoval(type: type, moduleId: moduleID, source: source, in: db)
                 }
             }
             guard !recorded else { return }
@@ -544,23 +544,40 @@ extension ModuleDatabase {
         }
     }
 
-    /// Runs `record` where the old rows still hold what this device syncs, and
-    /// says whether it stands. False says the library's queue has to hold it.
+    /// Runs `record` where the old rows still hold what this device syncs.
+    /// False says it didn't, and the library's queue has to hold it.
     ///
-    /// The sync claim can land between asking and writing. From then on the
-    /// old rows refuse the write, but `record` may have had none to make, so
-    /// it is asked again. One made before the claim is handed over with the
-    /// rest, and the queue holds one entry for a path however often it's told.
-    @concurrent nonisolated fileprivate func recordingBeforeSyncClaim(_ record: () throws -> Void) async throws -> Bool {
+    /// The sync claim can land while this waits, so the write itself asks. One
+    /// made before the claim is handed over with the rest, and may have been
+    /// sent by the time this returns: queued again, it would have a later
+    /// date, and delete what replaced it.
+    @concurrent nonisolated fileprivate func recordingBeforeSyncClaim(
+        _ record: (Database) throws -> Void
+    ) async throws -> Bool {
         let claimed = isSyncClaimed
         #if DEBUG
         await LibrarySyncPass.beforeRecordingRemoval?()
         #endif
         guard !claimed else { return false }
-        do { try record() } catch {
-            guard isSyncClaimed else { throw error }
+        let recorded = try write { db in
+            guard try Self.syncClaimed(in: db) == nil else { return false }
+            try record(db)
+            return true
         }
-        return !isSyncClaimed
+        #if DEBUG
+        await LibrarySyncPass.afterRecordingRemoval?()
+        #endif
+        return recorded
+    }
+
+    /// Only what this device synced: a path it never had a record of
+    /// is not its to tombstone.
+    nonisolated func recordModuleRemoval(type: ModuleType, moduleId: String, source: String, in db: Database) throws {
+        for record in try SyncFileRecord.filter(Column("source") == source).order(Column("path")).fetchAll(db)
+        where record.isFor(moduleId, type: type) && LampSyncLocalDeletion.target(of: record.path).isAllowed {
+            try recordSyncLocalDeletion(source: source, path: record.path, milliseconds: Self.nowMilliseconds(),
+                                        in: db, onlyIfRecorded: true)
+        }
     }
 
     /// Drops what waits to be told of removals a wipe makes meaningless. The
@@ -584,13 +601,17 @@ extension ModuleDatabase {
         // erased. Removing a link leaves what it points to.
         let names: [String]
         do { names = try files.contentsOfDirectory(atPath: root.path) } catch CocoaError.fileReadNoSuchFile { return }
-        for name in names where name.hasPrefix(Self.damagedQueuePrefix) {
+        for name in names where Self.isDamagedQueue(name) {
             try files.removeItem(at: root.appendingPathComponent(name))
         }
     }
 
     /// As core names a queue it sets aside.
-    static let damagedQueuePrefix = ".lamp-sync-removed-modules-damaged-"
+    private static func isDamagedQueue(_ name: String) -> Bool {
+        let prefix = ".lamp-sync-removed-modules-damaged-", suffix = ".json"
+        return name.hasPrefix(prefix) && name.hasSuffix(suffix)
+            && UUID(uuidString: String(name.dropFirst(prefix.count).dropLast(suffix.count))) != nil
+    }
 
     #if DEBUG
     /// For a test to have core denied the queue.
@@ -625,9 +646,9 @@ extension ModuleSyncManager {
         guard let path = try? LampSyncFolderLayout.modulePath(kind: .init(type), moduleID: moduleId),
               LampSyncLocalDeletion.target(of: path).isAllowed else { return }
         do {
-            let recorded = try await database.recordingBeforeSyncClaim {
+            let recorded = try await database.recordingBeforeSyncClaim { db in
                 guard let source else { return }
-                try Self.recordModuleRemoval(type: type, moduleId: moduleId, source: source, database: database)
+                try database.recordModuleRemoval(type: type, moduleId: moduleId, source: source, in: db)
             }
             if !recorded { await recordClaimedRemoval(path) }
         } catch {
@@ -655,17 +676,6 @@ extension ModuleSyncManager {
         } catch {
             libraryPassLogger.error("Could not queue module removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
             Notice.deletionNotRecorded()
-        }
-    }
-
-    /// Only what this device synced: a path it never had a record of
-    /// is not its to tombstone.
-    static func recordModuleRemoval(
-        type: ModuleType, moduleId: String, source: String, database: ModuleDatabase
-    ) throws {
-        for record in try database.syncFileRecords(source: source, type: type, moduleID: moduleId)
-        where LampSyncLocalDeletion.target(of: record.path).isAllowed {
-            try database.recordSyncLocalDeletion(source: source, path: record.path)
         }
     }
 }

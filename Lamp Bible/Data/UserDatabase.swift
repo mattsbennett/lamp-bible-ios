@@ -1142,10 +1142,11 @@ class UserDatabase {
 
     /// Restoration and retirement commit together. A launch interrupted
     /// during recovery can never replay an already committed restoration.
-    /// Without one the wipe is finished, and leaves its date as it goes.
-    func clearPendingBackendTransition(restoring: Bool = false) throws {
+    /// Without one the wipe is finished, and leaves its date as it goes, no
+    /// earlier than `since`: the clock may have been set back.
+    func clearPendingBackendTransition(restoring: Bool = false, since: Int64? = nil) throws {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
-        let now = ModuleDatabase.nowMilliseconds()
+        let now = max(ModuleDatabase.nowMilliseconds(), since ?? 0)
         try dbQueue.write { db in
             if restoring {
                 try db.execute(sql: """
