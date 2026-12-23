@@ -394,14 +394,16 @@ final class WritingSaveLine {
         writing.meta.title = recovery.updatingLinks(in: writing.meta.title)
         writing.meta.subtitle = writing.meta.subtitle.map(recovery.updatingLinks)
         let text = recovery.updatingLinks(in: edit.markdown)
-        if writing.markdownContent != nil {
-            writing.markdownContent = text
-            writing.content = .blocks(MarkdownDevotionalConverter.markdownToBlocks(text))
-        } else if let recovered = try? WritingStore.entry(recovery.writing).toDevotional() {
-            writing.content = (try? MarkdownDevotionalConverter.revisingContent(recovered.content, with: text))
-                ?? recovered.content
+        if let field = writing.footnotesText.map(recovery.updatingLinks) {
+            writing.footnotesText = field
+            writing.footnotes = Devotional.footnotes(in: field)
         }
-        writing.footnotes = MarkdownDevotionalConverter.parseFootnotes(from: text)
+        let keepsBlocks = writing.markdownContent == nil
+        if keepsBlocks, let recovered = try? WritingStore.entry(recovery.writing).toDevotional() {
+            writing.content = recovered.content
+        }
+        // Text the blocks can't take leaves them as they were recovered.
+        try? writing.takeEditorText(text, keepingBlocks: keepsBlocks)
         writing.media = DevotionalMediaReference.list(fromJSON: recovery.writing.mediaJSON)
         return Edit(writing: writing, markdown: text)
     }
@@ -1511,23 +1513,13 @@ struct DevotionalView: View {
 
     @discardableResult
     private func syncBlocksFromMarkdown() -> Bool {
-        if preservesRichContentJSON {
-            guard let decoded = try? MarkdownDevotionalConverter.revisingContent(
-                devotional.content, with: markdownContent
-            ) else {
-                saveState = .error
-                return false
-            }
-            devotional.content = decoded
-            devotional.markdownContent = nil
-        } else {
-            devotional.content = .blocks(
-                MarkdownDevotionalConverter.markdownToBlocks(markdownContent)
-            )
-            devotional.markdownContent = markdownContent
+        do {
+            try devotional.takeEditorText(markdownContent, keepingBlocks: preservesRichContentJSON)
+            return true
+        } catch {
+            saveState = .error
+            return false
         }
-        devotional.footnotes = MarkdownDevotionalConverter.parseFootnotes(from: markdownContent)
-        return true
     }
 
     /// Sync markdown from visual editor - TipTap handles this via contentChanged messages,
@@ -1888,23 +1880,7 @@ struct DevotionalView: View {
     }
 
     private func getNextFootnoteId() -> String {
-        // Count existing footnotes in the markdown content
-        let pattern = "\\[\\^(\\d+)\\]"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return "1"
-        }
-
-        let matches = regex.matches(in: markdownContent, range: NSRange(markdownContent.startIndex..., in: markdownContent))
-        var maxId = 0
-
-        for match in matches {
-            if let range = Range(match.range(at: 1), in: markdownContent),
-               let id = Int(markdownContent[range]) {
-                maxId = max(maxId, id)
-            }
-        }
-
-        return String(maxId + 1)
+        String(devotional.nextFootnoteNumber(in: markdownContent))
     }
 
     private func insertScriptureQuote(citation: String, quotation: String) {

@@ -214,6 +214,7 @@ struct MarkdownConverter {
                 footnotes: footnoteDefinitions.sorted { $0.key < $1.key }.map {
                     DevotionalFootnote(id: $0.key, content: .plain($0.value))
                 },
+                footnotesText: footnoteDefinitions.isEmpty ? nil : draft.footnotes,
                 markdownContent: body
             )
             try await store.saveNew(devotional, moduleId: moduleId, publishing: false, since: since)

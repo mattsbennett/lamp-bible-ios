@@ -490,6 +490,304 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
+    // MARK: Footnotes in a field of their own
+
+    private static let macBlocks = #"[{"content":{"annotations":[{"data":{"style":"italic"},"end":7,"start":0,"type":"emphasis"}],"footnote_refs":[{"id":"one","offset":14}],"text":"Opening words."},"type":"paragraph"},{"content":{"text":"Second part."},"type":"paragraph"}]"#
+    private static let macBlocksText = "Opening words.\n\nSecond part."
+
+    /// A writing as the Mac stores one made with its Footnotes field.
+    @concurrent private func storeFromMac(
+        _ footnotes: String?, body: String = "Opening words.[^one]", blocks: String? = nil, id: String = "mac",
+        in store: WritingStore
+    ) async throws {
+        _ = try await store.database.phone.library.savePersonalDevotional(LampDevotional(
+            id: id, moduleID: "journal", moduleName: "Journal", title: "From the Mac", content: body,
+            contentJSON: blocks, footnotes: footnotes, isEditable: true
+        ))
+    }
+
+    /// Opened, edited and saved as the writing's editor does it.
+    @concurrent private func edit(
+        _ id: String = "mac", in store: WritingStore, title: String? = nil, _ change: @Sendable (String) -> String = { $0 }
+    ) async throws {
+        let entry = try await store.writing(id: id, in: "journal")
+        var writing = try XCTUnwrap(entry?.toDevotional())
+        let base = writing.meta.lastModified
+        let text = writing.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(writing)
+        if let title { writing.meta.title = title }
+        try writing.takeEditorText(change(text), keepingBlocks: MarkdownDevotionalConverter.shouldRetainContentJSON(writing))
+        guard case .saved = try await store.saveHeld(writing, moduleId: "journal", over: base) else {
+            return XCTFail("Not saved")
+        }
+    }
+
+    @concurrent private func held(_ id: String = "mac", in store: WritingStore) async throws -> LampDevotional {
+        let writing = try await store.database.phone.library.heldWriting(id: id)
+        return try XCTUnwrap(writing)
+    }
+
+    /// The forms the Mac's field takes.
+    private static let macFootnotes = [
+        "[^one]: A footnote.",
+        "[^one]: First.\n\n    Its second paragraph.\n[^two]: Second.\n\n[^b/3]: Third, on\nanother line.",
+        "Just a remark.",
+        "Some remarks.\n\nAnd more.\n\n[^one]: A footnote.",
+    ]
+
+    func testAnEditKeepsTheFootnotesInAFieldOfTheirOwn() async throws {
+        for field in Self.macFootnotes {
+            let store = try await claimedStore()
+            try await storeFromMac(field, in: store)
+            try await edit(in: store) { $0.replacingOccurrences(of: "words", with: "lines") }
+            let worded = try await held(in: store)
+            XCTAssertEqual(worded.content, "Opening lines.[^one]")
+            XCTAssertEqual(worded.footnotes, field)
+            try await edit(in: store, title: "Renamed")
+            let renamed = try await held(in: store)
+            XCTAssertEqual(renamed.title, "Renamed")
+            XCTAssertEqual(renamed.footnotes, field)
+        }
+    }
+
+    func testABodysDefinitionIsUsedOverTheFieldsOfItsLabel() async throws {
+        let store = try await claimedStore()
+        let rest = "[^two]: Second.\n\n    More.\n[^three]: Third."
+        try await storeFromMac("[^one]: Old.\n" + rest, in: store)
+        try await edit(in: store) { $0 + "\n\n[^one]: New." }
+        let defined = try await held(in: store)
+        XCTAssertEqual(defined.content, "Opening words.[^one]\n\n[^one]: New.")
+        // The field's own words weren't on the page, so they aren't dropped.
+        XCTAssertEqual(defined.footnotes, "[^one]: Old.\n" + rest)
+        // Deleted from the body, only the body's goes.
+        try await edit(in: store) { $0.replacingOccurrences(of: "\n\n[^one]: New.", with: "") }
+        let deleted = try await held(in: store)
+        XCTAssertEqual(deleted.content, "Opening words.[^one]")
+        XCTAssertEqual(deleted.footnotes, "[^one]: Old.\n" + rest)
+
+        // Where the field only repeated the body's, it's gone from both.
+        try await storeFromMac("[^one]: Same.\n" + rest, body: "Read.[^one]\n\n[^one]: Same.", id: "both", in: store)
+        try await edit("both", in: store) { $0.replacingOccurrences(of: "\n\n[^one]: Same.", with: "") }
+        let both = try await held("both", in: store)
+        XCTAssertEqual(both.footnotes, rest)
+    }
+
+    /// Words before a colon after a marker aren't a definition.
+    func testAMarkerBeforeAColonDefinesNothing() async throws {
+        let store = try await claimedStore()
+        try await storeFromMac("[^one]: A footnote.", body: "As he said[^one]: never.", in: store)
+        try await edit(in: store) { $0 + " Again." }
+        let saved = try await held(in: store)
+        XCTAssertEqual(saved.footnotes, "[^one]: A footnote.")
+    }
+
+    func testFootnotesTheBodyDefinesStayInItAlone() async throws {
+        let store = try await claimedStore()
+        let body = "Read.[^1] And.[^2]\n\n[^1]: First.\n\n    Its second paragraph.\n\n[^2]: Second."
+        var writing = draft(id: "mac")
+        try writing.takeEditorText(body, keepingBlocks: false)
+        try await store.saveNew(writing, moduleId: "journal", publishing: false)
+        let new = try await held(in: store)
+        XCTAssertEqual(new.content, body)
+        XCTAssertNil(new.footnotes)
+        try await edit(in: store) { $0.replacingOccurrences(of: "\n\n[^2]: Second.", with: "") }
+        let deleted = try await held(in: store)
+        XCTAssertFalse(deleted.content.contains("Second."))
+        XCTAssertNil(deleted.footnotes)
+        // A copy of the words this app read out of the body is no more than that.
+        try await storeFromMac("First.\n\nSecond.", body: body, id: "copied", in: store)
+        try await edit("copied", in: store) { $0 + "\n" }
+        let copied = try await held("copied", in: store)
+        XCTAssertNil(copied.footnotes)
+    }
+
+    /// The field of a writing kept as blocks is shown beneath them, and goes back.
+    func testAWritingKeptAsBlocksPutsItsFootnotesBackInTheField() async throws {
+        for field in Self.macFootnotes {
+            let store = try await claimedStore()
+            try await storeFromMac(field, body: Self.macBlocksText, blocks: Self.macBlocks, in: store)
+            try await edit(in: store) { $0.replacingOccurrences(of: "Second part", with: "Later part") }
+            let saved = try await held(in: store)
+            XCTAssertEqual(saved.footnotes, field)
+            XCTAssertTrue(LampSyncJSONComparison.sameValue(
+                saved.contentJSON, Self.macBlocks.replacingOccurrences(of: "Second part", with: "Later part")
+            ), saved.contentJSON ?? "")
+        }
+
+        let store = try await claimedStore()
+        let field = "[^one]: First.\n\n    More.\n[^two]: Second."
+        func fresh() async throws {
+            try await storeFromMac(field, body: Self.macBlocksText, blocks: Self.macBlocks, in: store)
+        }
+        try await fresh()
+        try await edit(in: store) { $0.replacingOccurrences(of: "Second.", with: "Another.") }
+        var saved = try await held(in: store)
+        XCTAssertEqual(saved.footnotes, "[^one]: First.\n\n    More.\n[^two]: Another.")
+        XCTAssertTrue(LampSyncJSONComparison.sameValue(saved.contentJSON, Self.macBlocks), saved.contentJSON ?? "")
+        try await edit(in: store) { $0 + "\n\n[^3]: Added." }
+        saved = try await held(in: store)
+        XCTAssertEqual(saved.footnotes, "[^one]: First.\n\n    More.\n[^two]: Another.\n\n[^3]: Added.")
+        try await fresh()
+        try await edit(in: store) { $0.replacingOccurrences(of: "\n\n[^two]: Second.", with: "") }
+        saved = try await held(in: store)
+        XCTAssertEqual(saved.footnotes, "[^one]: First.\n\n    More.")
+        try await edit(in: store) { String($0[..<($0.range(of: "\n\n---")!.lowerBound)]) }
+        saved = try await held(in: store)
+        XCTAssertNil(saved.footnotes)
+        XCTAssertTrue(LampSyncJSONComparison.sameValue(saved.contentJSON, Self.macBlocks), saved.contentJSON ?? "")
+
+        // Words written under them are the text's.
+        try await fresh()
+        try await edit(in: store) { $0 + "\n\nAfterword." }
+        saved = try await held(in: store)
+        XCTAssertEqual(saved.footnotes, field)
+        XCTAssertEqual(saved.content, "Opening words.\n\nSecond part.\n\nAfterword.")
+
+        // One with no footnotes yet takes its first.
+        try await storeFromMac(nil, body: Self.macBlocksText, blocks: Self.macBlocks, id: "first", in: store)
+        try await edit("first", in: store) { $0 + "\n\n[^one]: Added.\n\n    More." }
+        saved = try await held("first", in: store)
+        XCTAssertEqual(saved.footnotes, "[^one]: Added.\n    \n    More.")
+        XCTAssertTrue(LampSyncJSONComparison.sameValue(saved.contentJSON, Self.macBlocks), saved.contentJSON ?? "")
+    }
+
+    @MainActor func testARecoveredWritingAndAKeptCopyHaveTheFieldsFootnotes() async throws {
+        let field = "[^one]: First.\n\n    More."
+        for blocks in [nil, Self.macBlocks] {
+            let store = try await claimedStore()
+            let library = store.database.phone.library
+            try await storeFromMac(field, body: blocks == nil ? "Opening words.[^one]" : Self.macBlocksText,
+                                   blocks: blocks, in: store)
+            let entry = try await store.writing(id: "mac", in: "journal")
+            var writing = try XCTUnwrap(entry?.toDevotional())
+            let text = (writing.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(writing))
+                .replacingOccurrences(of: "words", with: "lines")
+            try writing.takeEditorText(text, keepingBlocks: blocks != nil)
+
+            let kept = await DevotionalView.keepAsCopy(writing, moduleId: "journal", publishing: false, store: store)
+            let copy = try await held(XCTUnwrap(kept).id, in: store)
+            XCTAssertEqual(copy.footnotes, field)
+
+            let line = WritingSaveLine(moduleId: "journal", writingID: "mac", store: store)
+            try await library.deleteEditableModule(id: "journal", recordingRemoval: false)
+            let edit = WritingSaveLine.Edit(writing: writing, markdown: text)
+            for _ in 0..<2 {
+                // The second was in line, under the ID it had.
+                _ = try await line.saveHeld(edit, moduleId: "journal", over: writing.meta.lastModified,
+                                            snapshot: line.takeSnapshot(), store: store)
+                let recovered = try await held(XCTUnwrap(line.recovery).writing.id, in: store)
+                XCTAssertTrue(recovered.content.hasPrefix("Opening lines."), recovered.content)
+                XCTAssertFalse(recovered.content.contains("First."), recovered.content)
+                XCTAssertEqual(recovered.footnotes, field)
+            }
+        }
+    }
+
+    /// Before the library holds writing, the old table keeps the field as the file had it.
+    func testTheOldTableKeepsTheFieldsFootnotes() async throws {
+        let list = #"[{"content":"A footnote.","id":"one"}]"#
+        for field in try Self.macFootnotes.map({ try XCTUnwrap(LampPersonalFile.jsonFragment($0)) }) + [list] {
+            let store = try fixture()
+            await store.manager.initialConflictLoad?.value
+            var row = try insert("mac", in: store)
+            row.contentJson = "Opening words.[^one]"
+            row.footnotesJson = field
+            try store.database.write { [row] in try row.update($0) }
+            try await edit(in: store) { $0 + " More." }
+            let saved = try XCTUnwrap(store.database.getDevotionalEntry(id: "mac"))
+            XCTAssertEqual(saved.contentJson, "Opening words.[^one] More.")
+            XCTAssertEqual(saved.footnotesJson, field)
+        }
+    }
+
+    /// Sent to another device, put aside as a conflict, or brought in as
+    /// Markdown, they arrive as they were written.
+    func testSharedAndImportedFootnotesKeepTheirForm() async throws {
+        let store = try await claimedStore()
+        for (i, field) in Self.macFootnotes.enumerated() {
+            try await storeFromMac(field, id: "mac\(i)", in: store)
+            let entry = try await store.writing(id: "mac\(i)", in: "journal")
+            let writing = try XCTUnwrap(entry?.toDevotional())
+            let data = try JSONEncoder().encode(writing)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(json["footnotes"] as? [String], [field], "as the Mac shares them")
+            var received = try JSONDecoder().decode(Devotional.self, from: data)
+            XCTAssertEqual(received, writing)
+            received.meta.id = "shared\(i)"
+            try await store.saveNew(received, moduleId: "journal", publishing: false)
+            let shared = try await held("shared\(i)", in: store)
+            XCTAssertEqual(shared.footnotes, field)
+        }
+        // This app's own list, which the library would keep as words alone.
+        var listed = draft(id: "listed")
+        listed.markdownContent = "Read.[^one]"
+        listed.footnotes = [DevotionalFootnote(id: "one", content: .plain("A footnote."))]
+        try await store.saveNew(listed, moduleId: "journal", publishing: false)
+        let saved = try await held("listed", in: store)
+        XCTAssertEqual(saved.footnotes, "[^one]: A footnote.")
+
+        let markdown = "# Writing\n\n## Imported\n\nRead.[^1] And.[^2]\n\n### Footnotes\n\n[^2]: Second.\n\n[^1]: First.\n    More."
+        _ = try await MarkdownConverter.importDevotionalsFromMarkdown(markdown, moduleId: "journal", store: store)
+        let all = try await store.all(moduleId: "journal")
+        let imported = try await held(XCTUnwrap(all.first { $0.title == "Imported" }).id, in: store)
+        XCTAssertEqual(imported.footnotes, "[^2]: Second.\n\n[^1]: First.\n    More.")
+    }
+
+    /// The page writes the text its own way, as it does for each edit made on it.
+    @MainActor func testAFootnoteAddedOnThePageLeavesTheFieldsAsTheyWere() async throws {
+        let store = try await claimedStore()
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        bridge.setMode("edit")
+        let field = "[^one]: First.\n\n    More.\n[^2]: Second."
+        for blocks in [nil, Self.macBlocks] {
+            try await storeFromMac(field, body: blocks == nil ? "Opening words.[^one]" : Self.macBlocksText, blocks: blocks, in: store)
+            let entry = try await store.writing(id: "mac", in: "journal")
+            let writing = try XCTUnwrap(entry?.toDevotional())
+            let text = writing.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(writing)
+            bridge.load(text)
+            let number = writing.nextFootnoteNumber(in: text)
+            XCTAssertEqual(number, 3)
+            _ = try await web.evaluateJavaScript("window.editorAPI.insertFootnote('\(number)', 'Added.'); true")
+            let read = try await web.evaluateJavaScript("window.editorAPI.getContent()") as? String
+            let page = try XCTUnwrap(read)
+            XCTAssertTrue(page.contains("[^3]: Added."), page)
+            try await edit(in: store) { _ in page }
+            let saved = try await held(in: store)
+            XCTAssertEqual(saved.footnotes, blocks == nil ? field : field + "\n\n[^3]: Added.")
+            XCTAssertEqual(saved.content.contains("[^3]: Added."), blocks == nil, saved.content)
+            XCTAssertFalse(saved.content.contains("---"), saved.content)
+        }
+    }
+
+    /// A Markdown file is read as blocks, which hold no definitions.
+    func testAMarkdownFilesFootnotesAreKeptWhole() throws {
+        for top in ["", "---\ntitle: \"Read\"\n---\n\n"] {
+            let read = try XCTUnwrap(MarkdownDevotionalConverter.parseMarkdown(
+                top + "Read.[^1]\n\n---\n\n[^1]: First.\n\n    More."
+            ))
+            XCTAssertEqual(read.footnotes, [DevotionalFootnote(id: "1", content: .plain("First.\n\nMore."))])
+            XCTAssertEqual(read.content.allBlocks.map { $0.content?.text }, ["Read."])
+        }
+    }
+
+    /// A new footnote never takes the label, and so the place, of one the editor doesn't show.
+    func testANewFootnoteTakesNoLabelOfTheFields() {
+        var writing = draft()
+        XCTAssertEqual(writing.nextFootnoteNumber(in: "One.[^2]"), 3)
+        writing.footnotesText = "[^1]: First.\n[^4]: Fourth."
+        XCTAssertEqual(writing.nextFootnoteNumber(in: "One.[^2]"), 5)
+    }
+
+    /// The editor's text decides the footnotes in one place.
+    func testOnlyOnePlaceSettlesAnEditsFootnotes() throws {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Lamp Bible/View")
+        let code = try String(contentsOf: app.appendingPathComponent("DevotionalView.swift"), encoding: .utf8)
+        XCTAssertFalse(code.contains("parseFootnotes"))
+        XCTAssertFalse(code.contains("devotional.footnotes = "))
+        XCTAssertEqual(code.components(separatedBy: ".takeEditorText(").count, 3)
+    }
+
     func testClaimedListMatchesOldCollations() async throws {
         let store = try fixture()
         let library = store.database.phone.library

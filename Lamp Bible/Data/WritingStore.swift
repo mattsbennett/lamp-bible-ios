@@ -147,6 +147,14 @@ struct WritingStore {
         }
         if row.footnotesRepeatBody {
             row.footnotesJSON = nil
+        } else if let field = row.footnotesJSON,
+                  let list = try? JSONDecoder().decode([DevotionalFootnote].self, from: Data(field.utf8)) {
+            // The library reads a list as its words alone. As definitions
+            // it keeps their labels, and what the body defines stays there.
+            let body = writing.markdownContent
+                ?? LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) ?? ""
+            let own = Devotional.footnotes(list, notIn: body, or: Devotional.labels(definedIn: body))
+            row.footnotesJSON = MarkdownDevotionalConverter.footnotesToMarkdown(own).flatMap { StoredJSON.string($0) }
         }
         return LampPersonalWritingFile.writing(from: row, moduleName: moduleName, moduleID: id)
     }

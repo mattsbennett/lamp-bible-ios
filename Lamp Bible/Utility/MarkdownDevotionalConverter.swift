@@ -19,13 +19,15 @@ struct MarkdownDevotionalConverter {
         // Check for YAML frontmatter
         guard markdown.hasPrefix("---") else {
             // No frontmatter - create minimal devotional
-            let blocks = markdownToBlocks(markdown)
+            let (body, notes) = FootnoteDefinitions.apart(from: markdown, beneathRule: true)
+            let blocks = markdownToBlocks(body)
             return Devotional(
                 meta: DevotionalMeta(
                     id: UUID().uuidString,
                     title: extractTitle(from: blocks) ?? "Untitled"
                 ),
-                content: .blocks(blocks)
+                content: .blocks(blocks),
+                footnotes: notes.list
             )
         }
 
@@ -52,7 +54,10 @@ struct MarkdownDevotionalConverter {
 
         // Parse content
         let contentLines = Array(lines[(endIndex + 1)...])
-        let contentMarkdown = contentLines.joined(separator: "\n")
+        // Blocks hold no footnote definitions, so they're kept beside them.
+        let (contentMarkdown, notes) = FootnoteDefinitions.apart(
+            from: contentLines.joined(separator: "\n"), beneathRule: true
+        )
         let blocks = markdownToBlocks(contentMarkdown)
 
         // Extract summary if present (first paragraph before content)
@@ -73,7 +78,7 @@ struct MarkdownDevotionalConverter {
             meta: meta,
             summary: summary,
             content: .blocks(contentBlocks),
-            footnotes: parseFootnotes(from: markdown)
+            footnotes: notes.list
         )
     }
 
