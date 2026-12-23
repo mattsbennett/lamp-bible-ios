@@ -153,6 +153,9 @@ struct ClaimedPassTally: Codable {
     var sent = 0
     var broughtDown = 0
     var deletedHere = 0
+    /// The notes, writings and highlights passes removed because another
+    /// device deleted them, beyond the paths in `deletedHere`.
+    var removedItems = 0
     var deletionsSent = 0
     // Tripwire counts come only from passes that produced a report.
     var fetchedAgain = 0
@@ -187,6 +190,7 @@ struct ClaimedPassTally: Codable {
         sent = try values.decodeIfPresent(Int.self, forKey: .sent) ?? 0
         broughtDown = try values.decodeIfPresent(Int.self, forKey: .broughtDown) ?? 0
         deletedHere = try values.decodeIfPresent(Int.self, forKey: .deletedHere) ?? 0
+        removedItems = try values.decodeIfPresent(Int.self, forKey: .removedItems) ?? 0
         deletionsSent = try values.decodeIfPresent(Int.self, forKey: .deletionsSent) ?? 0
         fetchedAgain = try values.decodeIfPresent(Int.self, forKey: .fetchedAgain) ?? 0
         notCarriedOut = try values.decodeIfPresent(Int.self, forKey: .notCarriedOut) ?? 0
@@ -275,6 +279,9 @@ struct ClaimedPassTally: Codable {
             if let report {
                 tally.fetchedAgain += report.fetchedAgain.count
                 tally.notCarriedOut += report.deletionsNotCarriedOut.count
+                // Told by one report only, so counted even where the pass
+                // was cancelled after it.
+                tally.removedItems += report.removedItems.count + report.removedItemsEarlier.count
             }
             if cancelled {
                 tally.cancelled += 1
@@ -391,8 +398,8 @@ struct ClaimedPassTally: Codable {
         if recordsUnreadable { flags.append("recordsUnreadable") }
         return "LIBRARY SOAK sync passes=\(passes) succeeded=\(succeeded) moved=\(moved) cancelled=\(cancelled)"
             + " last=\(lastOutcome?.rawValue ?? "none") quiet=\(quiet) sent=\(sent) down=\(broughtDown)"
-            + " deletedHere=\(deletedHere) deletionsSent=\(deletionsSent) fetchedAgain=\(fetchedAgain)"
-            + " notCarriedOut=\(notCarriedOut) failed=\(failed) tables=\(tables)"
+            + " deletedHere=\(deletedHere) removedItems=\(removedItems)"
+            + " deletionsSent=\(deletionsSent) fetchedAgain=\(fetchedAgain) notCarriedOut=\(notCarriedOut) failed=\(failed) tables=\(tables)"
             + " flags=\(flags.isEmpty ? "none" : flags.joined(separator: ","))"
     }
 }
@@ -875,7 +882,7 @@ extension LibrarySyncPass {
 
     func hasLocalWork() async -> Bool {
         if await hasPersonalWork() { return true }
-        let marks = await Self.localMarks(database)
+        let marks = await localMarks()
         return (defaults.dictionary(forKey: Self.marksKey)?[source] as? [String: Int64]) != marks
     }
 
@@ -1112,8 +1119,23 @@ extension LibrarySyncPass {
         _ = try LampSyncFileRecords.readIfPresent(fromLibraryAt: database.phone.library.rootURL)
     }
 
-    @concurrent private static func localMarks(_ database: ModuleDatabase) async -> [String: Int64] {
-        LampSyncLocalWork.marks(inLibraryAt: database.phone.library.rootURL, includingWorkspaceFiles: false)
+    private func localMarks() async -> [String: Int64] {
+        await Self.localMarks(database, decks: decks, source: source)
+    }
+
+    /// A deck deleted here is work to send, which its record's date shows.
+    @concurrent private static func localMarks(
+        _ database: ModuleDatabase, decks: PresentationDeckStorage, source: String
+    ) async -> [String: Int64] {
+        LampSyncLocalWork.marks(
+            inLibraryAt: database.phone.library.rootURL, includingWorkspaceFiles: false,
+            mirroredDecks: (root: decks.syncedStore.rootURL, source: source)
+        )
+    }
+
+    /// Where this device mirrors the decks.
+    private var decks: PresentationDeckStorage {
+        database.isAppDatabase ? .shared : PresentationDeckStorage(documentsURL: database.documentsURL, defaults: defaults)
     }
 
     /// The writings' documents and review marks here, by their paths in sync.
@@ -1230,7 +1252,7 @@ extension LibrarySyncPass {
     func runCore(started: ContinuousClock.Instant = .now) async throws -> Outcome {
         let library = database.phone.library
         let stamp = try await library.personalChangeStamp()
-        let marks = await Self.localMarks(database)
+        let marks = await localMarks()
         let translations = database.phone.translationFiles
         let writing = await Self.writingFiles(database)
         let reading = BookReadingState.store(defaults: defaults)
@@ -1271,7 +1293,7 @@ extension LibrarySyncPass {
             library: library, store: storage, source: source, preferenceSource: preferenceSource,
             workspace: FileManager.default.temporaryDirectory, defaults: defaults, defaultsDomain: nil,
             readingState: reading, deviceName: Self.deviceName, syncsWorkspaceFiles: false,
-            syncsDecks: false, adoptsEditableModules: true,
+            syncsDecks: false, mirroredDecksRoot: decks.syncedStore.rootURL, adoptsEditableModules: true,
             openWritings: { OpenFiles.writings }, openNotes: { OpenFiles.notes }, here: Self.here,
             settings: .client(part), confirmByReading: Self.confirmsByReading, patience: patience,
             digests: Self.digestCache(forLibraryAt: library.rootURL),
@@ -1292,6 +1314,8 @@ extension LibrarySyncPass {
         let result: LampSyncLibraryPass.Result
         do {
             result = try await pass.run()
+            // Core tells what went only once, so keep it whatever fails next.
+            claimedAttempt?.report = Report(result)
             try exceptions.record(result, source: source, defaults: defaults)
         } catch {
             try? await part.finish()
@@ -1301,8 +1325,7 @@ extension LibrarySyncPass {
         }
         await refreshAfterCorePass(result, translations: translations, writing: writing)
         let outcome = result.outcome
-        let report = Report(outcome, preferred: Set(result.keptLocal))
-        claimedAttempt?.report = report
+        let report = Report(result)
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
         if let checks {
             checks.recordMissingModules(report.missing, source: source, checked: result.refusals.isEmpty)
@@ -1372,21 +1395,20 @@ extension LibrarySyncPass {
     func mirrorDecks(_ written: LampSyncSettingsStore.Snapshot, failures: inout [String]) async {
         do {
             let manifest = written.bundle.manifest
-            let decks = try await PresentationDeckSync.pull(
+            let pulled = try await PresentationDeckSync.pull(
                 from: storage,
+                source: source,
                 deletions: written.bundle.deckDeletions,
                 libraryHas: { manifest.entry(at: $0)?.isMember == true },
-                into: database.isAppDatabase ? .shared : PresentationDeckStorage(
-                    documentsURL: database.documentsURL, defaults: defaults
-                ),
+                into: decks,
                 isAppDatabase: database.isAppDatabase
             )
             // Files a deck wanted that couldn't be fetched don't fail the
             // pass, which would leave its revision unremembered and the poll
             // running it again every 30 seconds: they're retried on their own.
-            if database.isAppDatabase { PresentationDeckSync.recordUnfetched(decks.unfetched) }
-            if !decks.unfetched.isEmpty {
-                print("[LibrarySync] decks: \(decks.unfetched.count) file(s) not fetched, tried again later: \(decks.unfetched.sorted().joined(separator: ", "))")
+            if database.isAppDatabase { PresentationDeckSync.recordUnfetched(pulled.unfetched) }
+            if !pulled.unfetched.isEmpty {
+                print("[LibrarySync] decks: \(pulled.unfetched.count) file(s) not fetched, tried again later: \(pulled.unfetched.sorted().joined(separator: ", "))")
             }
         } catch {
             failures.append("mirroring decks: \(error.localizedDescription)")

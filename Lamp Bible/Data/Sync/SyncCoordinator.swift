@@ -1337,6 +1337,15 @@ class SyncCoordinator: ObservableObject {
         backendTransitionInProgress ? nil : storage
     }
 
+    /// The server this device's library syncs with, as a pass names it, or
+    /// nil with sync off. Throws while the saved choice can't be read, when
+    /// `settings` says off without anyone having turned it off.
+    func chosenSource() async throws -> String? {
+        await launchTask?.value
+        guard showsProvider else { throw backendRecoveryError ?? SyncError.notConfigured }
+        return LibraryConversionPreflight.librarySource(for: settings)
+    }
+
     var activeSession: SyncSession? {
         guard let activeStorage else { return nil }
         return SyncSession(storage: activeStorage, backend: settings.backend)

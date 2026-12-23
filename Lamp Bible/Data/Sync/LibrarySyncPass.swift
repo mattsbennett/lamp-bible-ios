@@ -109,6 +109,23 @@ struct LibrarySyncPass {
         /// without saying so, so this pass leaves them: why something
         /// deleted elsewhere is still on this phone pass after pass.
         var deletionsNotCarriedOut: [String] = []
+        /// The notes, writings and highlights that went from here because
+        /// another device deleted them, by kind and ID. They're in none of
+        /// the paths above, and the files and decks that went with them, or
+        /// a deck deleted on its own, aren't told.
+        var removedItems: [String] = []
+        /// The same, from passes before this one that stopped partway and
+        /// so had no report. Told once, by the next pass that has one.
+        var removedItemsEarlier: [String] = []
+
+        init(_ result: LampSyncLibraryPass.Result) {
+            self.init(result.outcome, preferred: Set(result.keptLocal))
+            func names(_ removals: LampSyncLibraryPass.Removals) -> [String] {
+                removals.items.map { "\($0.kind.rawValue) \($0.id.string)" }
+            }
+            removedItems = names(result.removed)
+            removedItemsEarlier = names(result.removedByFailedPasses)
+        }
 
         init(_ outcome: LampSyncBundlePass.Outcome, preferred: Set<String>) {
             missing = outcome.missing.mapValues(MissingModule.Cause.init)
@@ -126,15 +143,20 @@ struct LibrarySyncPass {
         var movedFiles: Bool {
             !deletedHere.isEmpty || !broughtDown.isEmpty || !sent.isEmpty
                 || !deletionsSent.isEmpty || !fetchedAgain.isEmpty
+                || !removedItems.isEmpty
         }
 
         var isQuiet: Bool {
             !movedFiles && changedDuringPass.isEmpty && deletionsNotCarriedOut.isEmpty && missing.isEmpty
+                && removedItemsEarlier.isEmpty
         }
 
         var categories: [(String, [String])] {
             [
-                ("deleted here", deletedHere), ("brought down", broughtDown), ("sent", sent),
+                ("deleted here", deletedHere),
+                ("items deleted elsewhere, removed here", removedItems),
+                ("items removed by a pass that stopped", removedItemsEarlier),
+                ("brought down", broughtDown), ("sent", sent),
                 ("deletions sent", deletionsSent), ("changed during the pass", changedDuringPass),
                 ("fetched again, though held here", fetchedAgain),
                 ("deleted elsewhere, but kept here", deletionsNotCarriedOut),

@@ -2,9 +2,10 @@
 //  PresentationDeckSyncTests.swift
 //  Lamp BibleTests
 //
-//  Decks are read-only on iOS. They arrive as files in the library's deck
-//  folder on either provider; these cover that mirror, its images and
-//  deletions, and the local import that keeps a device's own decks apart.
+//  iOS authors no decks. They arrive as files in the library's deck folder on
+//  either provider; these cover that mirror, its images and deletions, the
+//  deletions made here, and the local import that keeps a device's own decks
+//  apart.
 //
 
 import LampCore
@@ -86,7 +87,7 @@ final class PresentationDeckSyncTests: XCTestCase {
     // MARK: - Published decks
 
     /// A Mac keeps a deck whose writing has gone, and a starter nobody wrote
-    /// in, until someone deletes it there. The list leaves them out, and they
+    /// in, until someone deletes it. The list leaves them out, and they
     /// stay stored, so a pull neither brings them back nor counts them as new.
     func testTheListLeavesOutDecksWithNothingBehindThem() throws {
         var linked = LampPresentationDeck.starter(title: "Linked", source: .init(kind: .devotional, id: "abc-1"))
@@ -781,6 +782,402 @@ final class PresentationDeckSyncTests: XCTestCase {
         XCTAssertTrue(decks.entries().isEmpty)
     }
 
+    // MARK: - Deleting a synced deck
+
+    private let source = "https://decks.example/dav|reader"
+
+    /// Decks as a server holds them, in a folder of their own.
+    private func library(_ held: [(deck: LampPresentationDeck, at: TimeInterval)]) throws -> (storage: FolderBackedStorage, root: URL) {
+        let folder = root.appendingPathComponent("server-\(UUID().uuidString)", isDirectory: true)
+        let directory = folder.appendingPathComponent(LampPresentationDeckPortableLayout.directoryPath)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (deck, at) in held {
+            let url = directory.appendingPathComponent(decks.syncedStore.deckFileURL(for: deck.id).lastPathComponent)
+            try encoded(deck).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: at)], ofItemAtPath: url.path)
+        }
+        return (FolderBackedStorage(root: folder), folder)
+    }
+
+    private func serve(_ name: String, in root: URL) throws {
+        let assets = root.appendingPathComponent(LampPresentationDeckPortableLayout.assetsDirectoryPath)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+        try Data(name.utf8).write(to: assets.appendingPathComponent(name))
+    }
+
+    private func delete(_ id: String, source: String?, at now: Date = Date()) throws {
+        try decks.deleteSyncedDeck(id: id, source: source, at: now) { _ in }
+    }
+
+    private func recorded(_ source: String) throws -> [String] {
+        try LampPresentationDeckSync.deletions(in: root, mirroring: source).deletedAt.keys.sorted()
+    }
+
+    @MainActor private func deckPass() async throws -> (pass: LibrarySyncPass, server: LibraryServer) {
+        let database = try ModuleDatabase(at: root.appendingPathComponent("usermodules.db"))
+        let server = LibraryServer()
+        await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
+        try claimCollections(database)
+        try await database.phone.load()
+        let suite = TemporaryDefaults()
+        try await attemptRecordsMove(database, source: UserModulesFixture.source, suite: suite)
+        let storage = LibraryServerStorage(server: server, listingDate: Date(timeIntervalSince1970: 100))
+        return (LibrarySyncPass(storage: storage, source: UserModulesFixture.source, database: database, defaults: defaults), server)
+    }
+
+    private func published(_ server: LibraryServer) async throws -> [String] {
+        let file = await server.file(LampSyncSettingsStore.path)
+        let bundle = try LampSyncSettingsBundle.decode(XCTUnwrap(file).data)
+        return bundle.deckDeletions.map { LampPresentationDeckDeletionLedger.decoded(from: $0).deletedAt.keys.sorted() } ?? []
+    }
+
+    @MainActor
+    func testADeckDeletedHereIsPublishedByTheNextPass() async throws {
+        let (pass, server) = try await deckPass()
+        let path = "\(LampPresentationDeckPortableLayout.directoryPath)/a.lampdeck"
+        await server.seed(path, try encoded(deck(id: "a", title: "Living Hope")))
+        _ = try await pass.run()
+        XCTAssertEqual(decks.entries().map(\.id), ["a"])
+
+        try delete("a", source: UserModulesFixture.source)
+        // Made at a server this pass isn't for, so it stays home.
+        try decks.syncedStore.save(deck(id: "elsewhere", title: "Elsewhere"))
+        XCTAssertTrue(try LampPresentationDeckSync.deleteDeck("elsewhere", in: root, mirroring: "another server"))
+        XCTAssertEqual(decks.entries().map(\.id), [])
+        _ = try await pass.run()
+
+        let deletions = try await published(server)
+        XCTAssertEqual(deletions, ["a"])
+        XCTAssertEqual(decks.entries().map(\.id), [])
+        let held = await server.file(path)
+        XCTAssertNotNil(held, "A Mac takes the file away")
+    }
+
+    @MainActor
+    func testAnOfflineDeletionCountsAsLocalWork() async throws {
+        let (pass, server) = try await deckPass()
+        await server.seed("\(LampPresentationDeckPortableLayout.directoryPath)/a.lampdeck", try encoded(deck(id: "a", title: "Living Hope")))
+        for _ in 0..<2 { _ = try await pass.run() }
+        let before = await pass.hasLocalWork()
+        XCTAssertFalse(before)
+
+        try delete("a", source: UserModulesFixture.source)
+        let waiting = await pass.hasLocalWork()
+        XCTAssertTrue(waiting)
+        _ = try await pass.run()
+        let after = await pass.hasLocalWork()
+        XCTAssertFalse(after)
+    }
+
+    func testADeckDeletedHereStaysGoneWhenThePullHasOnlyTheServersCopy() async throws {
+        let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100), (deck(id: "b", title: "Advent"), 100)])
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        try delete("a", source: source)
+
+        let outcome = try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+
+        XCTAssertEqual(decks.entries().map(\.id), ["b"])
+        XCTAssertFalse(outcome.changed)
+        // The record is this server's alone.
+        try await PresentationDeckSync.pull(from: storage, source: "another server", into: decks)
+        XCTAssertEqual(decks.entries().map(\.id), ["b", "a"])
+    }
+
+    func testADeckDeletedWhileAPullFetchesIsNotWrittenBack() async throws {
+        let (storage, folder) = try library([(imageDeck(id: "a", assetName: "photo.jpg"), 100)])
+        try serve("photo.jpg", in: folder)
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        // A newer copy, so this pull means to write the deck.
+        let newer = try library([(imageDeck(id: "a", assetName: "new.jpg"), 200)])
+        try serve("new.jpg", in: newer.root)
+        newer.storage.whileReading["\(LampPresentationDeckPortableLayout.assetsDirectoryPath)/new.jpg"] = {
+            do { try self.delete("a", source: self.source) } catch { XCTFail("\(error)") }
+        }
+
+        try await PresentationDeckSync.pull(from: newer.storage, source: source, into: decks)
+
+        XCTAssertTrue(newer.storage.whileReading.isEmpty)
+        XCTAssertEqual(decks.entries().map(\.id), [])
+        XCTAssertNil(storedAsset("new.jpg"), "fetched for a deck that went")
+    }
+
+    func testADeckEditedAfterItsDeletionHereComesBack() async throws {
+        let (storage, _) = try library([(deck(id: "a", title: "First"), 100)])
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        try delete("a", source: source, at: Date(timeIntervalSince1970: 500))
+        let edited = try library([(deck(id: "a", title: "Edited"), 501)])
+
+        try await PresentationDeckSync.pull(from: edited.storage, source: source, into: decks)
+
+        XCTAssertEqual(decks.entries().map(\.title), ["Edited"])
+    }
+
+    func testDeletingADeckClearsItsVideoChoiceItsVideosAndTheCopyOpenedHere() async throws {
+        let writing = Data("The writing".utf8)
+        try writing.write(to: root.appendingPathComponent("writing.md"))
+        var gone = videoDeck(id: "gone", video: "drift.mov", clip: "talk.mp4")
+        gone.source = .init(kind: .writing, id: "w")
+        // Another deck keeps the clip and one picture.
+        var kept = videoDeck(id: "kept", video: "own.mov", clip: "talk.mp4")
+        kept.slides.removeAll { $0.blocks.contains { $0.assetPath?.hasSuffix("still.jpg") == true } }
+        let (storage, folder) = try library([(gone, 100), (kept, 100)])
+        for name in ["still.jpg", "poster.jpg", "drift.mov", "talk.mp4"] { try serve(name, in: folder) }
+        for id in ["gone", "kept"] { decks.setDownloadsLargeFiles(true, forDeck: id) }
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        XCTAssertEqual(decks.syncedAssetCount(), 4)
+        try decks.importedStore.save(gone)
+
+        let told = expectation(forNotification: .presentationDecksDidChange, object: nil)
+        told.assertForOverFulfill = false
+        var evicted: Set<String> = []
+        try decks.deleteSyncedDeck(id: "gone", source: source) { evicted = $0 }
+
+        XCTAssertEqual(decks.entries().map(\.id), ["kept"], "the copy opened here goes too")
+        XCTAssertEqual(decks.decksDownloadingLarge, ["kept"])
+        XCTAssertEqual(evicted, ["drift.mov"], "iCloud's copy of a file another deck wants stays")
+        XCTAssertNil(storedAsset("drift.mov"))
+        XCTAssertNil(storedAsset("still.jpg"))
+        XCTAssertEqual(storedAsset("talk.mp4"), "talk.mp4")
+        XCTAssertEqual(storedAsset("poster.jpg"), "poster.jpg")
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("writing.md")), writing)
+        XCTAssertEqual(try recorded(source), ["gone"])
+        await fulfillment(of: [told], timeout: 5)
+    }
+
+    func testWithSyncOffADeckIsRemovedHereAndNothingIsRecorded() async throws {
+        let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100)])
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        try decks.importedStore.save(deck(id: "a", title: "Opened here"))
+        let before = try FileManager.default.contentsOfDirectory(atPath: decks.syncedStore.decksDirectoryURL.path)
+        XCTAssertEqual(before, ["a.lampdeck"])
+
+        try delete("a", source: nil)
+
+        XCTAssertEqual(decks.entries().map(\.id), [])
+        let after = try FileManager.default.contentsOfDirectory(atPath: decks.syncedStore.decksDirectoryURL.path)
+        XCTAssertEqual(after, [])
+        // Sync on again: the server's copy comes back.
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        XCTAssertEqual(decks.entries().map(\.title), ["Living Hope"])
+    }
+
+    /// Recorded, and stopped before the deck went. The server can't be
+    /// reached, so nothing but the finish can take it away.
+    func testAStoppedDeletionIsFinishedAtTheNextPull() async throws {
+        let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100)])
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        try decks.importedStore.save(deck(id: "a", title: "Opened here"))
+        let copy = decks.syncedStore.deckFileURL(for: "a")
+        let bytes = try Data(contentsOf: copy)
+        try LampPresentationDeckSync.deleteDeck("a", in: root, mirroring: source)
+        try bytes.write(to: copy)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: copy.path)
+        XCTAssertEqual(decks.entries().map(\.origin), [.synced])
+        storage.failingLists = [LampPresentationDeckPortableLayout.directoryPath]
+
+        do {
+            try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+            XCTFail("The server couldn't be reached")
+        } catch { }
+        XCTAssertEqual(decks.entries().map(\.id), [])
+
+        // The same again, with a copy opened here since the deletion.
+        try bytes.write(to: copy)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: copy.path)
+        try decks.importedStore.save(deck(id: "a", title: "Opened since"))
+        XCTAssertTrue(try decks.finishDeletions(mirroring: source))
+        XCTAssertEqual(decks.entries().map(\.title), ["Opened since"])
+    }
+
+    /// A deletion that can't be recorded leaves all of it undone.
+    func testADeletionThatCantBeRecordedChangesNothing() async throws {
+        let (storage, folder) = try library([(videoDeck(id: "a", video: "drift.mov", clip: "talk.mp4"), 100)])
+        for name in ["drift.mov", "talk.mp4"] { try serve(name, in: folder) }
+        decks.setDownloadsLargeFiles(true, forDeck: "a")
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        try decks.importedStore.save(deck(id: "a", title: "Opened here"))
+        let folderPath = decks.syncedStore.decksDirectoryURL.path
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folderPath)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folderPath) }
+
+        XCTAssertThrowsError(try decks.deleteSyncedDeck(id: "a", source: source) { _ in XCTFail("evicted") })
+
+        XCTAssertEqual(decks.entries().map(\.origin), [.synced])
+        XCTAssertNotNil(try decks.importedStore.deck(id: "a"))
+        XCTAssertEqual(decks.decksDownloadingLarge, ["a"])
+        XCTAssertEqual(storedAsset("drift.mov"), "drift.mov")
+    }
+
+    /// Each reason core won't delete a deck leaves it, all that goes with it
+    /// and the record of deletions as they were.
+    func testEachRefusalKeepsTheDeckAndSaysWhy() async throws {
+        typealias Refusal = LampPresentationDeckSync.MirrorDeletionRefusal
+        let (storage, folder) = try library([
+            (videoDeck(id: "a", video: "drift.mov", clip: "talk.mp4"), 100), (deck(id: "b", title: "Gone"), 100),
+        ])
+        for name in ["drift.mov", "talk.mp4"] { try serve(name, in: folder) }
+        decks.setDownloadsLargeFiles(true, forDeck: "a")
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        try decks.importedStore.save(deck(id: "a", title: "Opened here"))
+        try delete("b", source: source)
+        let copy = decks.syncedStore.deckFileURL(for: "a"), bytes = try Data(contentsOf: copy)
+        let record = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: decks.syncedStore.decksDirectoryURL, includingPropertiesForKeys: nil
+        ).first { $0.lastPathComponent.hasPrefix("deleted-decks-") })
+        let kept = try Data(contentsOf: record), now = Date()
+
+        for (stored, saved, deletions, refusal, sentence) in [
+            (try encoded(deck(id: "other", title: "Another")), 100, kept, Refusal.unconfirmedFile,
+             "Lamp couldn’t confirm which presentation is stored here, so nothing was deleted."),
+            (bytes, now.timeIntervalSince1970 + 60, kept, .datedAhead,
+             "This presentation was saved with a date later than this device’s clock, so it can’t be deleted yet."),
+            (bytes, 100, Data("not a record".utf8), .unreadableRecord,
+             "Lamp couldn’t read its list of deleted presentations, so nothing was deleted."),
+            (bytes, 100, Data(#"{"schemaVersion": 99}"#.utf8), .unreadableRecord,
+             "Lamp couldn’t read its list of deleted presentations, so nothing was deleted."),
+        ] {
+            try stored.write(to: copy)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: saved)], ofItemAtPath: copy.path)
+            try deletions.write(to: record)
+
+            XCTAssertThrowsError(try decks.deleteSyncedDeck(id: "a", source: source, at: now) { _ in XCTFail("evicted") }) {
+                XCTAssertEqual($0 as? Refusal, refusal)
+                XCTAssertEqual(DeckProblem.notDeleted("Advent", $0), DeckProblem(title: "Couldn’t Delete “Advent”", message: sentence))
+            }
+
+            XCTAssertEqual(try Data(contentsOf: copy), stored, sentence)
+            XCTAssertEqual(try Data(contentsOf: record), deletions, sentence)
+            XCTAssertNotNil(try decks.importedStore.deck(id: "a"), sentence)
+            XCTAssertEqual(decks.decksDownloadingLarge, ["a"], sentence)
+            XCTAssertEqual(storedAsset("drift.mov"), "drift.mov", sentence)
+        }
+    }
+
+    /// Another deck's file can have the name each of these would.
+    func testADeckThatCantBeDeletedHereIsRefusedWithSyncOnOrOff() throws {
+        let sentence = "This presentation can’t be deleted on this device."
+        for id in ["a/b", "a_b", "deck", "café", String(repeating: "a", count: 96)] {
+            for store in [decks.syncedStore, decks.importedStore] { try store.save(deck(id: id, title: "Advent")) }
+            decks.setDownloadsLargeFiles(true, forDeck: id)
+            let before = try [decks.syncedStore, decks.importedStore].map { try Data(contentsOf: $0.deckFileURL(for: id)) }
+
+            XCTAssertEqual(
+                DeckProblem.refusal(toDelete: id, titled: "Advent"),
+                DeckProblem(title: "Couldn’t Delete “Advent”", message: sentence), "said in place of the question"
+            )
+            for source in [source, nil] {
+                XCTAssertThrowsError(try delete(id, source: source), id) {
+                    XCTAssertEqual(DeckProblem.notDeleted("Advent", $0).message, sentence)
+                }
+            }
+
+            let after = try [decks.syncedStore, decks.importedStore].map { try Data(contentsOf: $0.deckFileURL(for: id)) }
+            XCTAssertEqual(after, before, id)
+            XCTAssertEqual(decks.decksDownloadingLarge, [id])
+            let files = try FileManager.default.contentsOfDirectory(atPath: decks.syncedStore.decksDirectoryURL.path)
+            XCTAssertEqual(files, [decks.syncedStore.deckFileURL(for: id).lastPathComponent], "nothing recorded")
+            for store in [decks.syncedStore, decks.importedStore] { try FileManager.default.removeItem(at: store.deckFileURL(for: id)) }
+            decks.setDownloadsLargeFiles(false, forDeck: id)
+        }
+        XCTAssertNil(DeckProblem.refusal(toDelete: "0FAF4E83-a", titled: "Advent"))
+    }
+
+    /// Another device's deletion, or anything else, took it while it was
+    /// still listed.
+    func testDeletingADeckThatHasGoneRecordsNothingAndClearsWhatWasKeptForIt() async throws {
+        let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100)])
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        try decks.importedStore.save(deck(id: "a", title: "Opened here"))
+        decks.setDownloadsLargeFiles(true, forDeck: "a")
+        try FileManager.default.removeItem(at: decks.syncedStore.deckFileURL(for: "a"))
+
+        let ended = try decks.deleteSyncedDeck(id: "a", source: source) { _ in }
+
+        XCTAssertNil(DeckProblem.unfinished("Advent", ended, device: "iPhone"))
+        XCTAssertEqual(try recorded(source), [])
+        XCTAssertEqual(decks.entries().map(\.id), [])
+        XCTAssertEqual(decks.decksDownloadingLarge, [])
+    }
+
+    /// Recorded, so it's sent and it goes: the person isn't told it was kept.
+    func testADeckWhoseFileCantBeRemovedYetIsSaidToGoLater() async throws {
+        let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100)])
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        try decks.importedStore.save(deck(id: "a", title: "Opened here"))
+        decks.setDownloadsLargeFiles(true, forDeck: "a")
+        let copy = decks.syncedStore.deckFileURL(for: "a").path
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: copy)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: copy) }
+
+        let ended = try decks.deleteSyncedDeck(id: "a", source: source) { _ in }
+
+        XCTAssertEqual(DeckProblem.unfinished("Advent", ended, device: "iPhone"), DeckProblem(
+            title: "“Advent” Will Be Removed Later",
+            message: "Your other devices delete it when they sync. Lamp couldn’t remove it from this iPhone yet, and will try again."
+        ))
+        XCTAssertEqual(try recorded(source), ["a"])
+        XCTAssertEqual(decks.entries().map(\.origin), [.synced])
+
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: copy)
+        XCTAssertTrue(try decks.finishDeletions(mirroring: source))
+        XCTAssertEqual(decks.entries().map(\.id), [])
+        XCTAssertEqual(decks.decksDownloadingLarge, [])
+    }
+
+    func testACopyOpenedHereThatCantBeRemovedIsSaidToStay() async throws {
+        let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100)])
+        for source in [source, nil] {
+            try await PresentationDeckSync.pull(from: storage, source: "another server", into: decks)
+            try decks.importedStore.save(deck(id: "a", title: "Opened here"))
+            let copy = decks.importedStore.deckFileURL(for: "a").path
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: copy)
+            defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: copy) }
+
+            let ended = try decks.deleteSyncedDeck(id: "a", source: source) { _ in }
+
+            let said = DeckProblem.unfinished("Advent", ended, device: "iPhone")
+            XCTAssertEqual(said?.title, "“Advent” Is Still on This iPhone")
+            XCTAssertEqual(said?.message.hasPrefix("The synced deck was removed, but not the copy opened on this iPhone. "), true)
+            XCTAssertEqual(decks.entries().map(\.origin), [.imported])
+        }
+    }
+
+    func testAPullKeepsADeckSavedOverADeletedOnesFile() async throws {
+        let first = try library([(deck(id: "a/b", title: "Slash"), 100)])
+        try await PresentationDeckSync.pull(from: first.storage, source: source, into: decks)
+        var ledger = LampPresentationDeckDeletionLedger()
+        ledger.record("a/b", at: Date(timeIntervalSince1970: 500))
+        let second = try library([(deck(id: "a_b", title: "Underscore"), 200)])
+
+        try await PresentationDeckSync.pull(from: second.storage, source: source, deletions: ledger.encoded(), into: decks)
+
+        XCTAssertEqual(decks.entries().map(\.id), ["a_b"])
+    }
+
+    func testTheConfirmationNamesTheWritingThatIsKept() {
+        func asked(_ fromWriting: Bool, _ writing: String?) -> DeckDeletionWording {
+            DeckDeletionWording(deck: "Advent", isFromWriting: fromWriting, writing: writing, isSynced: true, device: "iPhone")
+        }
+        let all = "It’s deleted on your other devices too. This can’t be undone."
+        XCTAssertEqual(asked(false, nil).title, "Delete “Advent”?")
+        XCTAssertEqual(asked(false, nil).button, "Delete Deck")
+        XCTAssertEqual(asked(false, nil).message, all)
+        XCTAssertEqual(asked(true, "Hope").message, all + " The writing it was made from, “Hope”, is kept.")
+        for unreadable in [nil, " "] {
+            XCTAssertEqual(asked(true, unreadable).message, all + " The writing it was made from is kept.")
+        }
+    }
+
+    func testWithSyncOffTheConfirmationSaysOnlyThisDevice() {
+        let asked = DeckDeletionWording(deck: "Advent", isFromWriting: true, writing: "Hope", isSynced: false, device: "iPad")
+        XCTAssertEqual(asked.title, "Remove “Advent”?")
+        XCTAssertEqual(asked.button, "Remove It")
+        XCTAssertEqual(
+            asked.message,
+            "Sync is off, so it’s only removed from this iPad. It comes back if sync is turned on again."
+        )
+    }
+
     // MARK: - Decks made from a writing
 
     private func publish(_ decks: [LampPresentationDeck]) async throws {
@@ -865,6 +1262,8 @@ private final class FolderBackedStorage: ModuleStorage {
     var failingLists: Set<String> = []
     /// Lists without dates, as a listing that can't date its files.
     var listsUndated = false
+    /// What the person does while a file is read, once.
+    var whileReading: [String: () -> Void] = [:]
 
     init(root: URL) {
         self.root = root
@@ -895,6 +1294,7 @@ private final class FolderBackedStorage: ModuleStorage {
 
     func readFile(path: String) async throws -> Data {
         if failingReads.contains(path) { throw ModuleStorageError.fileCoordinationFailed }
+        whileReading.removeValue(forKey: path)?()
         return try Data(contentsOf: root.appendingPathComponent(path))
     }
 

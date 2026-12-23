@@ -22962,6 +22962,8 @@ final class LibraryPassControllerTests: XCTestCase {
         guard case .synced(_, var report) = try await f.pass.run() else { return XCTFail("Expected a pass") }
         report.fetchedAgain = [notes]
         report.deletionsNotCarriedOut = ["one", "two"]
+        report.removedItems = ["note one"]
+        report.removedItemsEarlier = ["note two", "note three"]
         let attempt = ClaimedPassTally.Attempt()
         attempt.report = report
         let task = Task { @MainActor in await attempt.finish(f.pass, error: CancellationError()) }
@@ -22973,6 +22975,7 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertEqual(tally.succeeded, 0)
         XCTAssertEqual(tally.fetchedAgain, 1)
         XCTAssertEqual(tally.notCarriedOut, 2)
+        XCTAssertEqual(tally.removedItems, 3)
     }
 
     func testClaimedTallyHasFingerprintImmediatelyAfterMove() async throws {
@@ -23025,6 +23028,8 @@ final class LibraryPassControllerTests: XCTestCase {
         let older: [String: Any] = [
             "since": 42, "passes": 53, "quiet": 41, "failed": 3, "sent": 17,
             "claimsRestored": true, "tablesChanged": true,
+            // A count that's no longer kept.
+            "removedFiles": 2,
             "recent": [["time": 43, "line": "sent 1: old"]]
         ]
         f.suite.defaults.set(try JSONSerialization.data(withJSONObject: older), forKey: ClaimedPassTally.key)
@@ -23032,6 +23037,7 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertEqual(old.succeeded, 0)
         XCTAssertEqual(old.moved, 0)
         XCTAssertEqual(old.cancelled, 0)
+        XCTAssertEqual(old.removedItems, 0)
         XCTAssertNil(old.lastOutcome)
         XCTAssertNil(old.lastAt)
         XCTAssertFalse(old.markerRepairFailed)
@@ -23339,8 +23345,94 @@ final class LibraryPassControllerTests: XCTestCase {
         await ClaimedPassTally.atLaunch(f.store, defaults: f.suite.defaults, log: { lines.append($0) })
         XCTAssertEqual(lines, [.init(publicText:
             "LIBRARY SOAK sync passes=1 succeeded=1 moved=1 cancelled=0 last=ok"
-            + " quiet=0 sent=\(report.sent.count) down=0 deletedHere=0 deletionsSent=0"
+            + " quiet=0 sent=\(report.sent.count) down=0 deletedHere=0 removedItems=0 deletionsSent=0"
             + " fetchedAgain=0 notCarriedOut=0 failed=0 tables=unchanged flags=none")])
+    }
+
+    /// Another device's deletions, as its bundle carries them.
+    private func deleteElsewhere(_ kind: LampPersonalItemKind, _ id: String, _ f: Fixture) async throws {
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(kind, id, at: ModuleDatabase.nowMilliseconds() + 1_000)
+        let incoming = try ledger.encoded()
+        _ = try await LampSyncSettingsStore.update(in: f.pass.storage) { $0.personalDeletions = incoming }
+    }
+
+    func testANoteDeletedElsewhereIsToldAndCountedOnce() async throws {
+        let f = try await fixture()
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Held")
+        try await f.run()
+        try await f.quiet()
+        let id = try await f.library.verseNotes().map(\.id).first
+        try await deleteElsewhere(.note, XCTUnwrap(id), f)
+
+        let report = try await f.run()
+        let left = try await f.library.verseNotes()
+        XCTAssertEqual(left, [])
+        XCTAssertEqual(report.removedItems, ["note personal-notes:1001001"])
+        XCTAssertEqual(report.deletedHere, [])
+        XCTAssertFalse(report.isQuiet)
+        XCTAssertTrue(report.line.contains("items deleted elsewhere, removed here 1: note personal-notes:1001001"), report.line)
+        let tally = try f.tally()
+        XCTAssertEqual(tally.recent.last?.line, report.line)
+        XCTAssertEqual([tally.removedItems, tally.deletedHere], [1, 0])
+
+        // Told once, and no reason for a pass of its own.
+        for _ in 0..<2 { _ = try await f.run() }
+        try await f.quiet()
+        XCTAssertEqual(try f.tally().removedItems, 1)
+        let pending = await f.pass.hasLocalWork()
+        XCTAssertFalse(pending)
+    }
+
+    func testAPassThatOnlyRemovedIsNeverQuiet() async throws {
+        let f = try await fixture()
+        _ = try await f.pass.run()
+        guard case .synced(_, let quiet) = try await f.pass.run() else { return XCTFail("Expected a pass") }
+        XCTAssertTrue(quiet.isQuiet)
+        // A pass before it did the removing, so this one moved nothing.
+        for (field, moved) in [
+            (\LibrarySyncPass.Report.removedItems, true), (\.removedItemsEarlier, false)
+        ] {
+            var report = quiet
+            report[keyPath: field] = ["one", "two"]
+            XCTAssertFalse(report.isQuiet)
+            XCTAssertEqual(report.movedFiles, moved)
+            XCTAssertTrue(report.line.hasSuffix(" 2: one, two"), report.line)
+            let attempt = ClaimedPassTally.Attempt()
+            attempt.report = report
+            await attempt.finish(f.pass)
+            XCTAssertEqual(try f.tally().recent.last?.line, report.line)
+        }
+        let tally = try f.tally()
+        XCTAssertEqual([tally.removedItems, tally.deletedHere], [4, 0])
+        XCTAssertEqual([tally.passes, tally.quiet, tally.moved], [2, 0, 1])
+    }
+
+    /// A pass that stops has no report of its own, so the next one tells it.
+    func testWhatAStoppedPassRemovedIsToldByTheNext() async throws {
+        let f = try await fixture()
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Held")
+        try await f.run()
+        try await f.quiet()
+        let id = try await f.library.verseNotes().map(\.id).first
+        try await deleteElsewhere(.note, XCTUnwrap(id), f)
+        await f.server.failNextWrite(of: bundlePath)
+        try await f.library.setPersonalVerseNote(reference: 1_001_002, content: "New")
+        do {
+            try await f.run()
+            XCTFail("The bundle was refused")
+        } catch { }
+        XCTAssertEqual(try f.tally().removedItems, 0)
+
+        let report = try await f.run()
+        XCTAssertEqual(report.removedItems, [])
+        XCTAssertEqual(report.removedItemsEarlier, ["note personal-notes:1001001"])
+        XCTAssertFalse(report.isQuiet)
+        XCTAssertTrue(report.line.contains("items removed by a pass that stopped 1: note personal-notes:1001001"), report.line)
+        XCTAssertEqual(try f.tally().removedItems, 1)
+        let next = try await f.run()
+        XCTAssertEqual(next.removedItemsEarlier, [])
+        XCTAssertEqual(try f.tally().removedItems, 1)
     }
 
     func testClaimedTallyKeepsRepairsAcrossCleanReopen() async throws {

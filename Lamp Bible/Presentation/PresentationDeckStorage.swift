@@ -1,12 +1,12 @@
 import Foundation
 import LampCore
+import LampModuleKit
 
 /// Where a deck on this device came from.
 ///
-/// Synced decks are a mirror of what a Mac published: sync owns them, so the
-/// viewer never offers to delete one — the next pull would simply bring it
-/// back. Imported decks were opened on this device and are the user's to
-/// remove.
+/// Synced decks are a mirror of what a Mac published, and deleting one
+/// deletes it on every device (`deleteSyncedDeck`). Imported decks were
+/// opened on this device, and removing one touches nothing else.
 enum PresentationDeckOrigin: String, Sendable {
     case synced
     case imported
@@ -36,7 +36,7 @@ struct PresentationDeckEntry: Identifiable, Sendable {
 
     /// A deck published from a Mac with nothing behind it: made from a writing
     /// that has gone, or a starter nobody wrote in. A Mac keeps both until
-    /// someone deletes them there. A deck kept on this device is the user's
+    /// someone deletes them. A deck kept on this device is the user's
     /// own, whatever it links to.
     func isLeftover(hasWriting: (String) -> Bool) -> Bool {
         guard origin == .synced else { return false }
@@ -62,9 +62,10 @@ private extension LampPresentationDeck {
 /// The device's deck files, kept in two directories so sync and the user never
 /// fight over the same copy.
 ///
-/// Nothing here publishes. iOS shows decks authored on a Mac and decks the user
-/// opened locally; authoring a deck on a phone would make iOS a writer, which
-/// would oblige it to carry deck merge and deletion records of its own.
+/// iOS shows decks authored on a Mac and decks the user opened locally, and
+/// publishes neither. All it sends is the record of a synced deck deleted
+/// here, which core keeps beside the mirror, one for each server, and the
+/// sync pass publishes.
 struct PresentationDeckStorage: Sendable {
     static let shared = PresentationDeckStorage()
 
@@ -126,8 +127,9 @@ struct PresentationDeckStorage: Sendable {
     }
 
     /// The decks to list, given the writings held here, include
-    /// all but the leftovers. Those stay stored, since this device can't remove
-    /// a published deck and the next pull would bring it back.
+    /// all but the leftovers. Those stay stored: a writing missing here may
+    /// only not have arrived yet, and deleting its deck would delete it on
+    /// every device.
     func listedEntries(hasWriting: (String) -> Bool) -> [PresentationDeckEntry] {
         entries().filter { !$0.isLeftover(hasWriting: hasWriting) }
     }
@@ -219,8 +221,123 @@ struct PresentationDeckStorage: Sendable {
             )
         }
         for id in plan.deckIDsToDelete {
+            // Several IDs can share a filename, so the file may hold another
+            // deck, one just saved over it even.
+            let url = syncedStore.deckFileURL(for: id)
+            if let held = deckID(at: url), !LampExactID.same(held, id) { continue }
             try syncedStore.delete(id: id)
         }
+    }
+
+    // MARK: - Deleting a synced deck
+
+    /// How a deletion that wasn't refused ended.
+    enum SyncedDeletion: Equatable, Sendable {
+        case done
+        /// Recorded, so it's sent, but the deck's file couldn't be removed.
+        /// `finishDeletions` removes it, and what goes with it, later.
+        case removalPending
+        /// The deck went, and a copy opened on this device couldn't be
+        /// removed, for the reason given. Nothing tries that again.
+        case openedCopyStays(String)
+    }
+
+    /// Deletes a synced deck, and any copy of it opened on this device.
+    /// `source` names the server these decks mirror, as the sync pass does:
+    /// the deletion is recorded for it, and the next pass there publishes it.
+    /// Nil, for sync turned off, removes this device's copies and records
+    /// nothing. The writing it was made from is never touched.
+    ///
+    /// Throws only where nothing of the deletion was done, the deck and all
+    /// that goes with it still here: most often one of core's refusals, with
+    /// a sentence for the person. An ID core can't delete from a mirror is
+    /// refused with sync off too, since another deck's file can have the name
+    /// its own would.
+    ///
+    /// Reads every deck and can wait on iCloud, so call it off the main actor.
+    @discardableResult
+    func deleteSyncedDeck(
+        id: String, source: String?, at now: Date = Date(),
+        evicting: (Set<String>) -> Void = PresentationDeckSync.evictICloudCopies
+    ) throws -> SyncedDeletion {
+        guard LampPresentationDeckSync.mirrorCanDelete(id) else {
+            throw LampPresentationDeckSync.MirrorDeletionRefusal.unsupportedID
+        }
+        let (ended, videos) = try PresentationDeckSync.withDecksToItself { () throws -> (SyncedDeletion, Set<String>) in
+            let before = revisions(in: syncedStore).map(\.deck)
+            if let source {
+                do {
+                    // False says the deck had already gone, and what was kept
+                    // for it goes all the same.
+                    try LampPresentationDeckSync.deleteDeck(id, in: syncedStore.rootURL, mirroring: source, at: now)
+                } catch where !(error is LampPresentationDeckSync.MirrorDeletionRefusal) && isRecorded(id, mirroring: source) {
+                    return (.removalPending, [])
+                }
+            } else {
+                try removeCopy(of: id, in: syncedStore)
+            }
+            let ended: SyncedDeletion
+            do { try clearAfterDeleting(id); ended = .done } catch { ended = .openedCopyStays(error.localizedDescription) }
+            let videos = LampPresentationLargeAssets.largeNames(in: before.filter { LampExactID.same($0.id, id) })
+            guard !videos.isEmpty else { return (ended, []) }
+            return (ended, videos.subtracting(wantedSyncedAssets(of: revisions(in: syncedStore).map(\.deck))))
+        }
+        guard ended != .removalPending else { return ended }
+        if !videos.isEmpty { evicting(videos) }
+        // Files a failed prune leaves are pruned by the next pull.
+        try? PresentationDeckSync.pruneAfterDownloadChange(self)
+        Task { @MainActor in
+            NotificationCenter.default.post(name: .presentationDecksDidChange, object: nil)
+        }
+        return ended
+    }
+
+    /// Whether a deletion kept for `source` covers the copy stored here, so
+    /// `finishDeletions` will remove it.
+    private func isRecorded(_ id: String, mirroring source: String) -> Bool {
+        guard let deletions = try? LampPresentationDeckSync.deletions(in: syncedStore.rootURL, mirroring: source),
+              let saved = modificationDate(of: syncedStore.deckFileURL(for: id)) else { return false }
+        return deletions.deletes(id, modifiedAt: saved)
+    }
+
+    /// Removes the decks whose deletion was recorded here for `source` and
+    /// stopped before the deck went, as when the app was closed between the
+    /// two or the file couldn't be removed. Whether any did.
+    @discardableResult
+    func finishDeletions(mirroring source: String) throws -> Bool {
+        try PresentationDeckSync.withDecksToItself {
+            let finished = try LampPresentationDeckSync.finishDeletions(in: syncedStore.rootURL, mirroring: source)
+            guard !finished.isEmpty else { return false }
+            let deletions = try LampPresentationDeckSync.deletions(in: syncedStore.rootURL, mirroring: source)
+            // A copy opened here since is kept.
+            for id in finished { try? clearAfterDeleting(id, at: deletions.deletedAt[id] ?? .distantPast) }
+            return true
+        }
+    }
+
+    /// What goes with a deleted deck: the choice to download its videos, and
+    /// a copy opened here, which would otherwise take its place in the list.
+    private func clearAfterDeleting(_ id: String, at deletedAt: Date = .distantFuture) throws {
+        if decksDownloadingLarge.contains(id) { setDownloadsLargeFiles(false, forDeck: id) }
+        try removeCopy(of: id, in: importedStore, savedBy: deletedAt)
+    }
+
+    /// Removes the file `store` keeps the deck `id` in, if it holds that deck
+    /// and was saved by then.
+    private func removeCopy(
+        of id: String, in store: LampPresentationDeckStore, savedBy date: Date = .distantFuture
+    ) throws {
+        let url = store.deckFileURL(for: id)
+        guard let saved = modificationDate(of: url), saved <= date, LampExactID.same(deckID(at: url), id) else { return }
+        try FileManager.default.removeItem(at: url)
+    }
+
+    private func modificationDate(of url: URL) -> Date? {
+        try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+    }
+
+    private func deckID(at url: URL) -> String? {
+        (try? Data(contentsOf: url)).flatMap { try? LampPresentationDeckStore.decodeUnvalidated($0).id }
     }
 
     /// Mirrors an image or video published alongside the decks, written

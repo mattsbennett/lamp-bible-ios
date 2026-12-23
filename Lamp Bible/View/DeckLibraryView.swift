@@ -7,7 +7,8 @@ import UniformTypeIdentifiers
 ///
 /// Decks are authored in Slide Studio on a Mac; this is a reader. Sync mirrors
 /// published decks onto the device, and a `.lampdeck` opened from Files, Mail,
-/// or AirDrop is kept alongside them.
+/// or AirDrop is kept alongside them. A synced deck deleted here is deleted on
+/// every device.
 struct DeckLibraryView: View {
     var inSheet = true
 
@@ -23,7 +24,8 @@ struct DeckLibraryView: View {
     @State private var loadGeneration = 0
     @State private var isImporting = false
     @State private var showingRemote = false
-    @State private var importError: String?
+    @State private var problem: DeckProblem?
+    @State private var deleting: DeckDeletion?
     @State private var pendingDeckID: String?
     /// The slide to open the deck at, from its outline.
     @State private var pendingSlideIndex = 0
@@ -74,7 +76,10 @@ struct DeckLibraryView: View {
         .fullScreenCover(isPresented: $showingRemote) {
             PresentationRemoteView()
         }
-        .task { await reload() }
+        .task {
+            await reload()
+            if await finishDeletions() { await reload() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
             Task { await reload() }
         }
@@ -96,15 +101,15 @@ struct DeckLibraryView: View {
             handleImport(result)
         }
         .alert(
-            "Deck Unavailable",
+            problem?.title ?? "",
             isPresented: Binding(
-                get: { importError != nil },
-                set: { if !$0 { importError = nil } }
+                get: { problem != nil },
+                set: { if !$0 { problem = nil } }
             )
         ) {
-            Button("OK", role: .cancel) { importError = nil }
+            Button("OK", role: .cancel) { problem = nil }
         } message: {
-            Text(importError ?? "")
+            Text(problem?.message ?? "")
         }
     }
 
@@ -146,16 +151,41 @@ struct DeckLibraryView: View {
                     // to ask.
                     if !downloadsAllLargeFiles, let files = largeFiles[entry.id] {
                         largeFilesMenu(entry, files)
+                        Divider()
+                    }
+                    if entry.origin == .synced {
+                        Button("Delete Deck", systemImage: "trash", role: .destructive) {
+                            askToDelete(entry, writingTitle: deck.writingTitle)
+                        }
                     }
                 }
-                .swipeActions(edge: .trailing) {
-                    // Sync owns a published deck, so removing it here would
-                    // only invite the next pull to bring it back.
+                // No full swipe: a synced deck goes from every device.
+                .swipeActions(edge: .trailing, allowsFullSwipe: entry.origin == .imported) {
                     if entry.origin == .imported {
                         Button("Remove", systemImage: "trash", role: .destructive) {
                             remove(entry)
                         }
+                    } else {
+                        // Red, but not the destructive role: the list takes
+                        // that row out at the tap, and the question with it.
+                        Button("Delete", systemImage: "trash") {
+                            askToDelete(entry, writingTitle: deck.writingTitle)
+                        }
+                        .tint(.red)
                     }
+                }
+                .confirmationDialog(
+                    deleting?.wording.title ?? "",
+                    isPresented: Binding(
+                        get: { deleting?.deckID == entry.id },
+                        set: { if !$0, deleting?.deckID == entry.id { deleting = nil } }
+                    ),
+                    titleVisibility: .visible,
+                    presenting: deleting
+                ) { deletion in
+                    Button(deletion.wording.button, role: .destructive) { delete(deletion) }
+                } message: { deletion in
+                    Text(deletion.wording.message)
                 }
                 .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 12, trailing: 20))
                 .listRowSeparator(.hidden)
@@ -319,7 +349,7 @@ struct DeckLibraryView: View {
                             return error.localizedDescription
                         }
                     }.value
-                    if let failure { importError = failure }
+                    if let failure { problem = .unavailable(failure) }
                 }
             } label: {
                 Label(
@@ -331,6 +361,56 @@ struct DeckLibraryView: View {
     }
 
     // MARK: - Actions
+
+    /// The server is read once, so what's said and what's done are the same.
+    /// A deck that can't be deleted here says so in place of the question.
+    private func askToDelete(_ entry: PresentationDeckEntry, writingTitle: String?) {
+        if let refusal = DeckProblem.refusal(toDelete: entry.id, titled: entry.title) {
+            problem = refusal
+            return
+        }
+        Task {
+            do {
+                let source = try await SyncCoordinator.shared.chosenSource()
+                deleting = DeckDeletion(
+                    deckID: entry.id, title: entry.title, source: source,
+                    wording: DeckDeletionWording(
+                        deck: entry.title, isFromWriting: entry.linkedWritingID != nil, writing: writingTitle,
+                        isSynced: source != nil, device: UIDevice.current.kindName
+                    )
+                )
+            } catch {
+                problem = .notDeleted(entry.title, error)
+            }
+        }
+    }
+
+    private func delete(_ deletion: DeckDeletion) {
+        Task {
+            // Off the main actor: it reads every deck and can wait on iCloud.
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try PresentationDeckStorage.shared.deleteSyncedDeck(id: deletion.deckID, source: deletion.source) }
+            }.value
+            switch result {
+            case .success(let ended):
+                // The poll sends it too, should this pass not run.
+                if deletion.source != nil { SyncCoordinator.shared.syncAfterChange() }
+                problem = .unfinished(deletion.title, ended, device: UIDevice.current.kindName)
+            case .failure(let error):
+                problem = .notDeleted(deletion.title, error)
+            }
+            await reload()
+        }
+    }
+
+    /// Carries out what was recorded before the app last closed, so a deck
+    /// already deleted isn't listed. Whether any was.
+    private func finishDeletions() async -> Bool {
+        guard let source = try? await SyncCoordinator.shared.chosenSource() else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            (try? PresentationDeckStorage.shared.finishDeletions(mirroring: source)) == true
+        }.value
+    }
 
     @concurrent nonisolated static func listing(
         _ decks: PresentationDeckStorage, store: WritingStore
@@ -399,20 +479,88 @@ struct DeckLibraryView: View {
                 try PresentationDeckStorage.shared.importDeck(from: url)
                 Task { await reload() }
             } catch {
-                importError = error.localizedDescription
+                problem = .unavailable(error.localizedDescription)
             }
         case .failure(let error):
-            importError = error.localizedDescription
+            problem = .unavailable(error.localizedDescription)
         }
     }
 
     private func remove(_ entry: PresentationDeckEntry) {
-        do {
-            try PresentationDeckStorage.shared.removeImportedDeck(id: entry.id)
-            Task { await reload() }
-        } catch {
-            importError = error.localizedDescription
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try PresentationDeckStorage.shared.removeImportedDeck(id: entry.id) }
+            }.value
+            if case .failure(let error) = result { problem = .notDeleted(entry.title, error) }
+            await reload()
         }
+    }
+}
+
+struct DeckProblem: Equatable {
+    let title: String
+    let message: String
+
+    static func unavailable(_ message: String) -> Self { .init(title: "Deck Unavailable", message: message) }
+    static func notDeleted(_ deck: String, _ error: any Error) -> Self {
+        .init(title: "Couldn’t Delete “\(deck)”", message: error.localizedDescription)
+    }
+
+    /// Why this deck can't be deleted here, where that's known unasked.
+    static func refusal(toDelete id: String, titled title: String) -> Self? {
+        guard !LampPresentationDeckSync.mirrorCanDelete(id) else { return nil }
+        return .notDeleted(title, LampPresentationDeckSync.MirrorDeletionRefusal.unsupportedID)
+    }
+
+    /// What a deletion that went ahead left behind, if anything.
+    static func unfinished(_ deck: String, _ ended: PresentationDeckStorage.SyncedDeletion, device: String) -> Self? {
+        switch ended {
+        case .done: nil
+        case .removalPending: .init(
+            title: "“\(deck)” Will Be Removed Later",
+            message: "Your other devices delete it when they sync. Lamp couldn’t remove it from this \(device) yet, and will try again."
+        )
+        case .openedCopyStays(let reason): .init(
+            title: "“\(deck)” Is Still on This \(device)",
+            message: "The synced deck was removed, but not the copy opened on this \(device). \(reason)"
+        )
+        }
+    }
+}
+
+/// A synced deck someone asked to delete, and the server it's deleted from,
+/// or nil with sync off.
+private struct DeckDeletion: Sendable {
+    let deckID: String
+    let title: String
+    let source: String?
+    let wording: DeckDeletionWording
+}
+
+/// What someone is asked before a synced deck is deleted.
+struct DeckDeletionWording: Equatable, Sendable {
+    let title: String
+    let button: String
+    let message: String
+
+    init(deck: String, isFromWriting: Bool, writing: String?, isSynced: Bool, device: String) {
+        guard isSynced else {
+            title = "Remove “\(deck)”?"
+            // At the largest text, a longer button, or a single long word, gets a
+            // narrow popover that cuts the message off.
+            button = "Remove It"
+            message = "Sync is off, so it’s only removed from this \(device). It comes back if sync is turned on again."
+            return
+        }
+        title = "Delete “\(deck)”?"
+        button = "Delete Deck"
+        var message = "It’s deleted on your other devices too. This can’t be undone."
+        if isFromWriting {
+            let name = writing?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            message += name.isEmpty ? " The writing it was made from is kept."
+                : " The writing it was made from, “\(name)”, is kept."
+        }
+        self.message = message
     }
 }
 

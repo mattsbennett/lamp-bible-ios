@@ -11,13 +11,22 @@ import LampModuleKit
 /// has already downloaded, and iCloud reads the same paths as loose files, and
 /// both hand the result to the one merge decision in `LampCore`.
 ///
-/// This pull never publishes. Decks are a read-only mirror on iOS.
+/// This pull never publishes. A deck deleted here is recorded beside the
+/// mirror, the sync pass publishes that record, and the pull reads it too, so
+/// the server's copy can't bring the deck back before it's published.
 enum PresentationDeckSync {
     /// Pulls running, and whether a prune waits for them. A pull writes a
     /// deck's files before the deck, so a prune between the two would take
     /// files its deck is about to want.
     private struct Pulls { var running = 0; var pruneWaiting = false }
     private static let pulls = OSAllocatedUnfairLock(initialState: Pulls())
+
+    /// Runs `change` to the stored decks with no pull writing decks, no prune
+    /// and no other deletion beside it. It can't await anything: a pull takes
+    /// this only to write, not while it fetches.
+    static func withDecksToItself<Result: Sendable>(_ change: @Sendable () throws -> Result) rethrows -> Result {
+        try pulls.withLock { _ in try change() }
+    }
 
     /// Prunes the synced files after a change to what this device downloads,
     /// or, while a pull runs, once the last one ends, however it ends. Held
@@ -39,8 +48,19 @@ enum PresentationDeckSync {
         let stored = decks.revisions(in: decks.syncedStore).map(\.deck)
         let unwanted = LampPresentationLargeAssets.largeNames(in: stored)
             .subtracting(decks.wantedSyncedAssets(of: stored))
+        evictICloudCopies(of: unwanted, root: root)
+    }
+
+    /// The same for the files `names`, wherever iCloud kept copies, whatever
+    /// syncs now.
+    static func evictICloudCopies(_ names: Set<String>) {
+        guard let icloud = ICloudModuleStorage.shared.libraryEndpoint() else { return }
+        evictICloudCopies(of: names, root: icloud.store.root)
+    }
+
+    private static func evictICloudCopies(of names: Set<String>, root: URL) {
         let folder = root.appendingPathComponent(LampPresentationDeckPortableLayout.assetsDirectoryPath)
-        for name in unwanted {
+        for name in names {
             try? FileManager.default.evictUbiquitousItem(at: folder.appendingPathComponent(name))
         }
     }
@@ -75,10 +95,12 @@ enum PresentationDeckSync {
     /// on either provider; this device mirrors them. `libraryHas` says
     /// whether the library's manifest records a path, so a file it has that
     /// the folder doesn't list yet is waited for, and one no one ever had is
-    /// not.
+    /// not. `source` names the server as the pass does, for the deletions
+    /// made on this device: they count here from the moment they're made.
     @discardableResult
     static func pull(
         from storage: ModuleStorage,
+        source: String? = nil,
         deletions bundleDeletions: Data? = nil,
         libraryHas: (String) -> Bool = { _ in false },
         into decks: PresentationDeckStorage = .shared,
@@ -89,6 +111,12 @@ enum PresentationDeckSync {
         if isAppDatabase { pulls.withLock { $0.running += 1 } }
         defer { if isAppDatabase { endPull(decks) } }
         var outcome = Outcome()
+        // What can't be finished now is in the plan below too.
+        if let source, (try? decks.finishDeletions(mirroring: source)) == true {
+            outcome.changed = true
+            // Told now, since a pull that can't reach the server stops here.
+            if isAppDatabase { NotificationCenter.default.post(name: .presentationDecksDidChange, object: nil) }
+        }
         let directory = LampPresentationDeckPortableLayout.directoryPath
         let listings = try await storage.listFiles(path: directory)
 
@@ -125,9 +153,10 @@ enum PresentationDeckSync {
         // What the pull will leave stored, so the files those decks want can
         // be fetched before the decks are written.
         let local = decks.revisions(in: decks.syncedStore)
+        let deletedHere = try deletionsMadeHere(for: source, in: decks)
         let plan = LampPresentationDeckPortablePull.plan(
             incoming: incoming,
-            deletions: deletions,
+            deletions: deletions.merging(deletedHere),
             local: local
         )
         var stored = Dictionary(local.map { ($0.id, $0.deck) }, uniquingKeysWith: { first, _ in first })
@@ -188,23 +217,32 @@ enum PresentationDeckSync {
 
         // Decks after their images, so a deck isn't shown before what it
         // draws has arrived.
-        if !plan.isEmpty {
-            try decks.applySyncPlan(plan)
-            outcome.changed = true
+        let changedSoFar = outcome.changed
+        let (changed, pruned) = try withDecksToItself { [incoming, deletions] () throws -> (Bool, Bool) in
+            // A deck deleted here while this fetched isn't written back.
+            let latest = try deletionsMadeHere(for: source, in: decks)
+            let plan = latest == deletedHere ? plan : LampPresentationDeckPortablePull.plan(
+                incoming: incoming,
+                deletions: deletions.merging(latest),
+                local: decks.revisions(in: decks.syncedStore)
+            )
+            if !plan.isEmpty { try decks.applySyncPlan(plan) }
+            let changed = changedSoFar || !plan.isEmpty
+            // Images are kept only for as long as a stored deck references
+            // them. Pruned on every pull, so one left behind by a pull cut
+            // short goes on the next; a deck that can't be read keeps them
+            // all. Only a pull that changed something reports a failed prune.
+            let heldBefore = decks.syncedAssetCount()
+            if changed {
+                try decks.pruneSyncedAssets()
+            } else {
+                try? decks.pruneSyncedAssets()
+            }
+            // A prune alone, of videos no longer asked for, changes what the
+            // deck list says is here.
+            return (changed, decks.syncedAssetCount() < heldBefore)
         }
-        // Images are kept only for as long as a stored deck references them.
-        // Pruned on every pull, so one left behind by a pull cut short goes on
-        // the next; a deck that can't be read keeps them all. Only a pull that
-        // changed something reports a failed prune, as it always has.
-        let heldBefore = decks.syncedAssetCount()
-        if outcome.changed {
-            try decks.pruneSyncedAssets()
-        } else {
-            try? decks.pruneSyncedAssets()
-        }
-        // A prune alone, of videos no longer asked for, changes what the deck
-        // list says is here.
-        let pruned = decks.syncedAssetCount() < heldBefore
+        outcome.changed = changed
         if let icloud = storage as? ICloudLibraryStorage {
             evictUnwantedICloudCopies(root: icloud.store.root, decks: decks)
         }
@@ -213,6 +251,13 @@ enum PresentationDeckSync {
             NotificationCenter.default.post(name: .presentationDecksDidChange, object: nil)
         }
         return outcome
+    }
+
+    private static func deletionsMadeHere(
+        for source: String?, in decks: PresentationDeckStorage
+    ) throws -> LampPresentationDeckDeletionLedger {
+        guard let source else { return .init() }
+        return try LampPresentationDeckSync.deletions(in: decks.syncedStore.rootURL, mirroring: source)
     }
 
     // MARK: - Retrying what a pull couldn't fetch
@@ -275,5 +320,13 @@ enum PresentationDeckSync {
 
     static func resetRetry(now: Date = Date()) {
         retry.withLock { $0.reset(now: now) }
+    }
+}
+
+private extension LampPresentationDeckDeletionLedger {
+    func merging(_ other: Self) -> Self {
+        var merged = self
+        merged.merge(other)
+        return merged
     }
 }
