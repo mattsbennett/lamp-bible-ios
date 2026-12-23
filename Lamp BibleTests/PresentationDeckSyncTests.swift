@@ -1208,6 +1208,61 @@ final class PresentationDeckSyncTests: XCTestCase {
         XCTAssertFalse(asked.isAboutOne(of: decks.entries()), "opened here")
     }
 
+    /// A copy made in Files holds the same ID, and can be listed after the
+    /// deck's own file.
+    func testACopyMadeInFilesIsNeverTheDeckAskedAbout() async throws {
+        let (storage, _) = try library([(deck(id: "a", title: "Sunday"), 100)])
+        try await PresentationDeckSync.pull(from: storage, source: source, into: decks)
+        let own = decks.syncedStore.deckFileURL(for: "a")
+        let copy = own.deletingLastPathComponent().appendingPathComponent("a 2.lampdeck")
+        try FileManager.default.copyItem(at: own, to: copy)
+        let asked = deletion(of: try XCTUnwrap(decks.entries().first), source: source)
+        let newer = try library([(deck(id: "a", title: "Advent"), 200)])
+        try await PresentationDeckSync.pull(from: newer.storage, source: source, into: decks)
+
+        XCTAssertEqual(decks.entries().map(\.title), ["Advent"])
+        XCTAssertFalse(asked.isAboutOne(of: decks.entries()))
+
+        // Where its own file can't be read, what's listed has no date, so
+        // nothing is deleted.
+        try Data(#"{"id":"a"}"#.utf8).write(to: own)
+        let left = try XCTUnwrap(decks.entries().first)
+        XCTAssertEqual(left.title, "Sunday")
+        XCTAssertNil(left.modifiedAt)
+        XCTAssertThrowsError(try decks.deleteSyncedDeck(id: "a", savedAt: left.modifiedAt, source: source)) {
+            XCTAssertEqual($0 as? DeckDeletionStopped, .deckChanged)
+        }
+        XCTAssertEqual(try recorded(source), [])
+    }
+
+    func testACopyOpenedAfterTheDeletionStays() async throws {
+        for source in [source, nil] {
+            let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100)])
+            try await PresentationDeckSync.pull(from: storage, into: decks)
+            try decks.importedStore.save(deck(id: "a", title: "Opened since"))
+            try decks.deleteSyncedDeck(
+                id: "a", savedAt: savedDate("a"), source: source, at: Date().addingTimeInterval(-60)
+            )
+            XCTAssertEqual(decks.entries().map(\.title), ["Opened since"], "\(source ?? "sync off")")
+        }
+    }
+
+    func testOpeningADeckWaitsForADeletionToFinish() throws {
+        let file = root.appendingPathComponent("shared.lampdeck")
+        try encoded(deck(id: "a", title: "Borrowed")).write(to: file)
+        let decks = try XCTUnwrap(decks), done = expectation(description: "opened")
+        PresentationDeckSync.withDecksToItself {
+            Thread.detachNewThread {
+                _ = try? decks.importDeck(from: file)
+                done.fulfill()
+            }
+            Thread.sleep(forTimeInterval: 0.3)
+            XCTAssertTrue(decks.entries().isEmpty, "Written beside the deletion")
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(decks.entries().map(\.title), ["Borrowed"])
+    }
+
     @MainActor
     func testADeletionStopsWhereTheServerIsNoLongerTheOneAskedAbout() async throws {
         let (storage, _) = try library([(deck(id: "a", title: "Living Hope"), 100)])

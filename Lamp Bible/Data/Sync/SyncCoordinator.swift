@@ -1347,6 +1347,14 @@ class SyncCoordinator: ObservableObject {
         if let backendRecoveryError { throw backendRecoveryError }
         guard showsProvider else { throw SyncError.notConfigured }
         guard settings.backend != .none else { return nil }
+        if settings.backend == .webdav {
+            // Settings saves whatever was typed, and `URL` reads an address
+            // with no scheme as a path.
+            let address = settings.webdavURL.flatMap(URL.init(string:))
+            guard ["http", "https"].contains(address?.scheme?.lowercased()), address?.host()?.isEmpty == false else {
+                throw SyncError.notConfigured
+            }
+        }
         guard let source = LibraryConversionPreflight.librarySource(for: settings) else { throw SyncError.notConfigured }
         return source
     }

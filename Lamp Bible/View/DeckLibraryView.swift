@@ -478,11 +478,15 @@ struct DeckLibraryView: View {
     private func handleImport(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            do {
-                try PresentationDeckStorage.shared.importDeck(from: url)
-                Task { await reload() }
-            } catch {
-                problem = .unavailable(error.localizedDescription)
+            Task {
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        _ = try PresentationDeckStorage.shared.importDeck(from: url)
+                    }.value
+                    await reload()
+                } catch {
+                    problem = .unavailable(error.localizedDescription)
+                }
             }
         case .failure(let error):
             problem = .unavailable(error.localizedDescription)

@@ -116,11 +116,16 @@ struct PresentationDeckStorage: Sendable {
             // Dated before it's read: a deck replaced in between then has an
             // older date here than its file, and `deleteSyncedDeck` refuses it.
             let dates = savedDates(in: store)
-            for deck in (try? store.decks()) ?? [] {
+            for listed in (try? store.decks()) ?? [] {
+                // A copy of the file made in Files holds the same ID, and
+                // only the deck's own file is ever saved or deleted. So that
+                // one is shown, with its date. Without it, there is no date.
+                let own = (try? store.deck(id: listed.id)).flatMap { LampExactID.same($0.id, listed.id) ? $0 : nil }
+                let deck = own ?? listed
                 byID[deck.id] = PresentationDeckEntry(
                     deck: deck,
                     origin: origin,
-                    modifiedAt: dates[store.deckFileURL(for: deck.id).lastPathComponent]
+                    modifiedAt: own.flatMap { dates[store.deckFileURL(for: $0.id).lastPathComponent] }
                 )
             }
         }
@@ -181,7 +186,8 @@ struct PresentationDeckStorage: Sendable {
     /// Validates a `.lampdeck` document and keeps it on this device.
     ///
     /// The file may be outside the app's container — a Files pick, an AirDrop,
-    /// a share sheet — so the read is security scoped.
+    /// a share sheet — so the read is security scoped. It waits for a pull or
+    /// a deletion to finish with the decks, so call it off the main actor.
     @discardableResult
     func importDeck(from url: URL) throws -> LampPresentationDeck {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -189,12 +195,12 @@ struct PresentationDeckStorage: Sendable {
 
         let data = try Data(contentsOf: url)
         let deck = try LampPresentationDeckStore.decode(data)
-        try importedStore.save(deck)
+        try PresentationDeckSync.withDecksToItself { _ = try importedStore.save(deck) }
         return deck
     }
 
     func removeImportedDeck(id: String) throws {
-        try importedStore.delete(id: id)
+        try PresentationDeckSync.withDecksToItself { try importedStore.delete(id: id) }
     }
 
     // MARK: - Sync
@@ -253,7 +259,7 @@ struct PresentationDeckStorage: Sendable {
         case openedCopyStays(String)
     }
 
-    /// Deletes a synced deck, and any copy of it opened on this device.
+    /// Deletes a synced deck, and any copy of it opened on this device by `now`.
     /// `shown` is the date the person saw it saved (`modifiedAt` of its
     /// entry): a copy saved at any other time isn't the one they chose.
     /// `source` names the server these decks mirror, as the sync pass does:
@@ -295,7 +301,7 @@ struct PresentationDeckStorage: Sendable {
                 try FileManager.default.removeItem(at: url)
             }
             let ended: SyncedDeletion
-            do { try clearAfterDeleting(id); ended = .done } catch { ended = .openedCopyStays(error.localizedDescription) }
+            do { try clearAfterDeleting(id, at: now); ended = .done } catch { ended = .openedCopyStays(error.localizedDescription) }
             let videos = LampPresentationLargeAssets.largeNames(in: before.filter { LampExactID.same($0.id, id) })
             guard !videos.isEmpty else { return (ended, []) }
             return (ended, videos.subtracting(wantedSyncedAssets(of: revisions(in: syncedStore).map(\.deck))))
@@ -367,7 +373,7 @@ struct PresentationDeckStorage: Sendable {
     /// a copy opened here by then, which would otherwise take its place in
     /// the list. Whether there was either. Throws where the copy stays.
     @discardableResult
-    private func clearAfterDeleting(_ id: String, at deletedAt: Date = .distantFuture) throws -> Bool {
+    private func clearAfterDeleting(_ id: String, at deletedAt: Date) throws -> Bool {
         let hadChoice = decksDownloadingLarge.contains(id)
         if hadChoice { setDownloadsLargeFiles(false, forDeck: id) }
         let url = importedStore.deckFileURL(for: id)

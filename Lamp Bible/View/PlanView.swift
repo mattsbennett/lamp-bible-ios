@@ -162,15 +162,19 @@ struct PlanView: View {
             .onChange(of: deepLinkManager.pendingDeckImportURL) { _, url in
                 guard let url else { return }
                 deepLinkManager.clearPendingDeckImport()
-                do {
-                    try PresentationDeckStorage.shared.importDeck(from: url)
-                    NotificationCenter.default.post(
-                        name: .presentationDecksDidChange,
-                        object: nil
-                    )
-                    navigator.present(.importedDecks)
-                } catch {
-                    deckImportError = error.localizedDescription
+                Task {
+                    do {
+                        try await Task.detached(priority: .userInitiated) {
+                            _ = try PresentationDeckStorage.shared.importDeck(from: url)
+                        }.value
+                        NotificationCenter.default.post(
+                            name: .presentationDecksDidChange,
+                            object: nil
+                        )
+                        navigator.present(.importedDecks)
+                    } catch {
+                        deckImportError = error.localizedDescription
+                    }
                 }
             }
             .alert(

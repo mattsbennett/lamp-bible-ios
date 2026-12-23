@@ -6030,7 +6030,7 @@ final class BackendJournalTests: XCTestCase {
         let webdav = SyncSettings(backend: .webdav, webdavURL: "https://fixture.invalid/Lamp",
                                   webdavUsername: "reader", backendSelectionWasExplicit: true)
         let source = try XCTUnwrap(LibraryConversionPreflight.librarySource(for: webdav))
-        for address in [nil, ""] {
+        for address in [nil, "", "fixture.invalid/Lamp", "https:///Lamp", "file:///Lamp"] {
             var unusable = webdav
             unusable.webdavURL = address
             try user.saveSyncSettings(unusable)
