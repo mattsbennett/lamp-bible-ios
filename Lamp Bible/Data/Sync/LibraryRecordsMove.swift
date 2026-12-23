@@ -348,9 +348,10 @@ enum LibraryRecordsMove {
         if !store.isSyncClaimed {
             guard !store.rootsResolved else { throw Stop.rootsInUse }
             let generation = store.generation
+            let wiped = try store.userDatabase.lastWipe()
             let snapshot = try store.read { db in
                 try check(db, source: source, documents: store.documentsURL)
-                return try Snapshot(db, active: source)
+                return try Snapshot(db, active: source, wiped: wiped)
             }
             try after(.checked)
 
@@ -569,9 +570,16 @@ enum LibraryRecordsMove {
         }
     }
 
-    static func deletions(in db: Database, source: String) throws -> [SyncPendingManifestChange] {
+    /// The deletions the old store holds for this server. What is on it stays
+    /// when this device is wiped, so the person's own go only if they were
+    /// made after the last one. A module's removal still goes.
+    static func deletions(in db: Database, source: String, wiped: Int64?) throws -> [SyncPendingManifestChange] {
         try SyncPendingManifestChange.filter(Column("source") == source)
-            .order(Column("at"), Column("path")).fetchAll(db).filter { $0.change == .delete }
+            .order(Column("at"), Column("path")).fetchAll(db).filter { row in
+                guard row.change == .delete else { return false }
+                guard let wiped, row.at <= wiped else { return true }
+                return !LibrarySyncPass.isPersonal(NotesSyncSnapshot.currentPath(row.path).string)
+            }
     }
 
     private struct Snapshot {
@@ -581,10 +589,10 @@ enum LibraryRecordsMove {
         let queue: [Row]
         let deletions: [SyncPendingManifestChange]
 
-        init(_ db: Database, active: String?) throws {
+        init(_ db: Database, active: String?, wiped: Int64?) throws {
             queue = try Self.queue(in: db)
             if let active {
-                deletions = try LibraryRecordsMove.deletions(in: db, source: active)
+                deletions = try LibraryRecordsMove.deletions(in: db, source: active, wiped: wiped)
             } else {
                 deletions = []
             }

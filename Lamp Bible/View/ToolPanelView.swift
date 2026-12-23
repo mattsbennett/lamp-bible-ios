@@ -1589,9 +1589,9 @@ final class NotesPane {
     }
     private(set) var recovery: RecoveryNotice?
 
-    /// The note a picture is asked for, as its picker opened. A photo still
-    /// coming down from iCloud arrives long after that picker has closed, when
-    /// the note open under the same ID can be another chapter's.
+    /// The note a picture is asked for, as its picker opened. A photo can take
+    /// long to come down from iCloud, and by then the note open under the same
+    /// ID can be another chapter's.
     struct PictureRequest: Equatable {
         let id = UUID()
         let since: Int

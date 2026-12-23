@@ -984,6 +984,7 @@ struct NotesStore {
         for filename in try LampPortableDevotionalMedia.filenames(in: json) {
             let target = folder.appendingPathComponent(filename)
             let source = old.appendingPathComponent(filename)
+            guard database.mayCopyOldPicture(source) else { continue }
             try PersonalConversion.copyMissingPicture(from: source, to: target)
         }
     }

@@ -38,6 +38,9 @@ class UserDatabase {
     private var cachedSettings: UserSettings?
     private let cacheLock = NSLock()
 
+    /// Memoised as well: a picture is saved where nothing can wait for a read.
+    private var cachedLastWipe: Result<Int64?, Error> = .failure(DatabaseError(message: "Database not initialized"))
+
     /// Timestamp of the most recent write we made ourselves. The file monitor
     /// sees those writes too and would otherwise re-post a notification we have
     /// already sent directly — doubling every downstream refresh.
@@ -99,6 +102,9 @@ class UserDatabase {
             }
             try Self.migrator(upgrading: upgrading).migrate(queue)
             dbQueue = queue
+            cachedLastWipe = Result {
+                try queue.read { try Int64.fetchOne($0, sql: "SELECT at FROM last_wipe WHERE id = 1") }
+            }
             if upgrading && announceUpgrade {
                 UserDefaults.standard.set(true, forKey: Self.libraryNoteKey)
             }
@@ -411,6 +417,14 @@ class UserDatabase {
             }
             try db.alter(table: "sync_backend_transition") { t in
                 t.add(column: "phase", .text)
+            }
+        }
+
+        // When this device was last wiped (`lastWipe`): one row, or none.
+        migrator.registerMigration("v16_last_wipe") { db in
+            try db.create(table: "last_wipe") { t in
+                t.column("id", .integer).primaryKey()
+                t.column("at", .integer).notNull()
             }
         }
 
@@ -1117,10 +1131,21 @@ class UserDatabase {
         return try JSONDecoder().decode(SyncSettings.self, from: Data(value.utf8))
     }
 
+    /// When the last wipe finished here, in milliseconds, nil with none.
+    /// Nothing of the person's from before it may go into the library or be
+    /// told to a server, and the old store and folders can still hold some.
+    func lastWipe() throws -> Int64? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return try cachedLastWipe.get()
+    }
+
     /// Restoration and retirement commit together. A launch interrupted
     /// during recovery can never replay an already committed restoration.
+    /// Without one the wipe is finished, and leaves its date as it goes.
     func clearPendingBackendTransition(restoring: Bool = false) throws {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        let now = ModuleDatabase.nowMilliseconds()
         try dbQueue.write { db in
             if restoring {
                 try db.execute(sql: """
@@ -1129,10 +1154,18 @@ class UserDatabase {
                     ) WHERE id = 1 AND EXISTS (SELECT 1 FROM sync_backend_transition WHERE id = 1)
                     """)
                 guard db.changesCount == 1 else { throw DatabaseError(message: "Missing provider switch or settings") }
+            } else {
+                try db.execute(sql: "INSERT OR REPLACE INTO last_wipe (id, at) VALUES (1, ?)", arguments: [now])
             }
             try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
         }
-        if restoring { invalidateSettingsCache() }
+        if restoring {
+            invalidateSettingsCache()
+        } else {
+            cacheLock.lock()
+            cachedLastWipe = .success(now)
+            cacheLock.unlock()
+        }
         markLocalWrite()
     }
 

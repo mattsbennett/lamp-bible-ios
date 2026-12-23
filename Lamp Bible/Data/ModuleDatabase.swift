@@ -323,15 +323,25 @@ class ModuleDatabase {
 
     var isSyncClaimed: Bool { ownership.withLock { $0.syncClaimed } }
 
-    /// Whether a save may still bring a picture over from the old folders in
+    /// Whether a save may still look for a picture in the old folders in
     /// Documents. The claims copy those that a stored note or writing names.
     /// One added just before them, and not saved with its text yet, is only
     /// there, so a save later in that launch still looks. No unsaved text
-    /// outlives the launch, and what a wipe leaves there must never reach the
-    /// next library.
+    /// outlives the launch.
     var mayCopyOldPictures: Bool {
-        let (claimed, thisLaunch) = ownership.withLock { ($0.syncClaimed, $0.claimedSyncThisLaunch) }
-        return !claimed || (thisLaunch && personalWrites.count == 0)
+        ownership.withLock { !$0.syncClaimed || $0.claimedSyncThisLaunch }
+    }
+
+    /// Whether it may bring over this one. What a wipe leaves there must never
+    /// reach the next library, so only one made since the last, and none whose
+    /// date can't be read.
+    func mayCopyOldPicture(_ file: URL) -> Bool {
+        guard mayCopyOldPictures else { return false }
+        do {
+            guard let wiped = try userDatabase.lastWipe() else { return true }
+            let made = try file.resourceValues(forKeys: [.creationDateKey]).creationDate
+            return made.map { Self.nowMilliseconds($0) > wiped } ?? false
+        } catch { return false }
     }
 
     // Fixtures must never record their repairs in the owner's tally.

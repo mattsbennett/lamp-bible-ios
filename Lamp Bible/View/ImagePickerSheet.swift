@@ -9,15 +9,46 @@ import SwiftUI
 import PhotosUI
 import UIKit
 
+/// A chosen photo on its way. It can take long to come down from iCloud, and
+/// goes nowhere once the person has cancelled, closed the sheet or chosen again.
+@MainActor @Observable
+final class PhotoLoad {
+    private(set) var isLoading = false
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    /// `finish` has the picture, or nil where there is none to show.
+    func start(_ load: @escaping () async throws -> Data?, finish: @escaping (UIImage?) -> Void) {
+        cancel()
+        isLoading = true
+        task = Task {
+            var image: UIImage?
+            do {
+                image = try await load().flatMap(UIImage.init(data:))
+                if image == nil { print("[ImagePickerSheet] No image in the chosen photo") }
+            } catch {
+                print("[ImagePickerSheet] Error loading image: \(error)")
+            }
+            guard !Task.isCancelled else { return }
+            isLoading = false
+            finish(image)
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        isLoading = false
+    }
+}
+
 /// Sheet for selecting or capturing images for devotionals
 struct ImagePickerSheet: View {
     @Binding var isPresented: Bool
     let onImageSelected: (UIImage) -> Void
+    @State var photo = PhotoLoad()
 
     @State private var showCamera = false
     @State private var showFilePicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
-    @State private var isLoadingImage = false
 
     var body: some View {
         NavigationStack {
@@ -43,7 +74,7 @@ struct ImagePickerSheet: View {
                     }
                 }
 
-                if isLoadingImage {
+                if photo.isLoading {
                     Section {
                         HStack {
                             ProgressView()
@@ -58,11 +89,13 @@ struct ImagePickerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        photo.cancel()
                         isPresented = false
                     }
                 }
             }
         }
+        .onDisappear { photo.cancel() }
         .onChange(of: selectedPhotoItem) { _, newItem in
             print("[ImagePickerSheet] selectedPhotoItem changed: \(newItem != nil ? "has item" : "nil")")
             if let item = newItem {
@@ -87,39 +120,16 @@ struct ImagePickerSheet: View {
     }
 
     private func loadImage(from item: PhotosPickerItem) {
-        print("[ImagePickerSheet] loadImage called")
-        isLoadingImage = true
-        Task {
-            do {
-                if let data = try await item.loadTransferable(type: Data.self) {
-                    print("[ImagePickerSheet] Got data, size: \(data.count) bytes")
-                    if let image = UIImage(data: data) {
-                        print("[ImagePickerSheet] Image created, size: \(image.size)")
-                        await MainActor.run {
-                            isLoadingImage = false
-                            print("[ImagePickerSheet] Calling onImageSelected callback")
-                            onImageSelected(image)
-                            // Small delay to ensure callback completes before dismissing
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                isPresented = false
-                            }
-                        }
-                    } else {
-                        print("[ImagePickerSheet] Failed to create UIImage from data")
-                        await MainActor.run { isLoadingImage = false }
-                    }
-                } else {
-                    print("[ImagePickerSheet] Failed to load data from PhotosPickerItem")
-                    await MainActor.run { isLoadingImage = false }
+        photo.start { try await item.loadTransferable(type: Data.self) } finish: { image in
+            if let image {
+                onImageSelected(image)
+                // Small delay to ensure callback completes before dismissing
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    isPresented = false
                 }
-            } catch {
-                print("[ImagePickerSheet] Error loading image: \(error)")
-                await MainActor.run { isLoadingImage = false }
             }
             // Clear selection to allow selecting same image again
-            await MainActor.run {
-                selectedPhotoItem = nil
-            }
+            selectedPhotoItem = nil
         }
     }
 

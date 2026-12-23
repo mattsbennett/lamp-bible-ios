@@ -265,6 +265,9 @@ class DevotionalMediaStorage {
             try fileManager.removeItem(at: destURL)
         }
         try fileManager.copyItem(at: sourceURL, to: destURL)
+        // A copy keeps its file's own date, which can be from before a wipe
+        // (`ModuleDatabase.mayCopyOldPicture`).
+        try fileManager.setAttributes([.creationDate: Date()], ofItemAtPath: destURL.path)
 
         // Get file size
         let attributes = try fileManager.attributesOfItem(atPath: destURL.path)

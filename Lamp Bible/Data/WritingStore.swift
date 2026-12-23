@@ -105,6 +105,7 @@ struct WritingStore {
         for name in listed + linked.map(\.filename) {
             let source = old.appendingPathComponent(name)
             let target = folder.appendingPathComponent(name)
+            guard database.mayCopyOldPicture(source) else { continue }
             try PersonalConversion.copyMissingPicture(from: source, to: target)
         }
     }

@@ -5989,6 +5989,17 @@ final class BackendJournalTests: XCTestCase {
         }
     }
 
+    func testTheLastWipeIsKnownWithoutOpeningSettingsAgain() throws {
+        let store = try UserModulesFixture.empty(in: self), user = store.userDatabase
+        try user.prepareBackendTransition(previousSettings: .default)
+        try user.clearPendingBackendTransition(restoring: true)
+        XCTAssertNil(try user.lastWipe())
+        try user.prepareBackendTransition(previousSettings: .default)
+        try user.clearPendingBackendTransition()
+        XCTAssertNotNil(try user.lastWipe())
+        XCTAssertEqual(try user.lastWipe(), try store.userDatabase.lastWipe())
+    }
+
     func testOpeningSettingsDuringPassKeepsProviderEdits() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let user = store.userDatabase
@@ -8423,7 +8434,7 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertFalse(undone)
         } catch is Interrupted { XCTAssertTrue(undone) }
         try await Task.detached { [undone] in
-            if undone { try store.userDatabase.clearPendingBackendTransition() }
+            if undone { try store.userDatabase.clearPendingBackendTransition(restoring: true) }
         }.value
     }
 
@@ -9206,7 +9217,7 @@ final class PersonalLibraryTests: XCTestCase {
         door.commit()
     }
 
-    /// A photo can come down from iCloud long after its picker has closed.
+    /// A photo can come down from iCloud long after it was asked for.
     func testALatePhotoGoesOnlyInTheNoteItWasAskedFor() async throws {
         enum Meanwhile: CaseIterable { case nothing, wiped, moved, openedElsewhere, closed, backAgain, askedAgain }
         let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
@@ -10174,9 +10185,28 @@ final class PersonalLibraryTests: XCTestCase {
         for folder in folders { XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path), folder.lastPathComponent) }
     }
 
+    private enum Wiped: CaseIterable { case never, thisLaunch, earlierLaunch }
+
+    /// A device whose old folders are still in use.
+    private func beforeTheClaims(wiped: Wiped) async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+        var (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true, claimingWriting: true)
+        if wiped != .never {
+            try await provider(store, defaults: pass.defaults).switchBackend(to: .none, migrateData: false)
+        }
+        if wiped == .earlierLaunch { (store, _) = try await relaunch(store.fileURL, defaults: pass.defaults) }
+        let date = try await lastWipe(store)
+        XCTAssertEqual(date == nil, wiped == .never)
+        XCTAssertFalse(store.isSyncClaimed)
+        return (store, server, pass)
+    }
+
     /// Both claims can land while a note holds a picture its row doesn't name.
     func testANotesPictureAddedBeforeTheClaimsIsInTheLibraryOnceSaved() async throws {
-        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true, claimingWriting: true)
+        for wiped in Wiped.allCases { try await checkANotesPicture(wiped: wiped) }
+    }
+
+    private func checkANotesPicture(wiped: Wiped) async throws {
+        let (store, server, pass) = try await beforeTheClaims(wiped: wiped)
         let manager = QuietManager(database: store)
         await manager.initialConflictLoad?.value
         let notes = NotesStore(database: store, manager: manager), pane = NotesPane()
@@ -10196,24 +10226,41 @@ final class PersonalLibraryTests: XCTestCase {
         await pane.waitForSaves()
         XCTAssertFalse(pane.hasUnsavedNotes)
         let saved = try await store.phone.library.verseNotes().first { $0.reference == scope.verseId(0) }
-        XCTAssertNotNil(notes.pictures(try XCTUnwrap(saved).mediaJSON, moduleId: "notes", verseId: scope.verseId(0))[id])
+        XCTAssertNotNil(notes.pictures(try XCTUnwrap(saved).mediaJSON, moduleId: "notes", verseId: scope.verseId(0))[id], "\(wiped)")
     }
 
     func testANewWritingsPictureAddedBeforeTheClaimsIsInTheLibraryOnceSaved() async throws {
-        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true, claimingWriting: true)
+        for wiped in Wiped.allCases { try await checkANewWritingsPicture(wiped: wiped) }
+    }
+
+    private func checkANewWritingsPicture(wiped: Wiped) async throws {
+        let (store, server, pass) = try await beforeTheClaims(wiped: wiped)
         let writings = await writings(store)
         let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
         let picture = try store.personalWrites.now {
             try writings.saveImage(image, id: "map", writingId: "late", moduleId: WritingCollection.id, in: $0)
         }
+        // A recording made long ago, and added now.
+        let source = store.documentsURL.appendingPathComponent("memo.m4a")
+        try Data("Recording".utf8).write(to: source)
+        try date(source, Date(timeIntervalSince1970: 1_000_000_000))
+        let audio = try writings.saveAudio(from: source, id: "memo", writingId: "late", moduleId: WritingCollection.id)
+        let recording = DevotionalMediaReference(
+            id: "memo", type: .audio, filename: audio.url.lastPathComponent, mimeType: audio.mimeType
+        )
         try await claimEverything(store, server, pass)
-        try await saveWriting("late", naming: picture, in: writings)
-        XCTAssertNotNil(try writings.mediaURL(for: picture, writingId: "late", moduleId: WritingCollection.id))
+        try await saveWriting("late", naming: picture, recording, in: writings)
+        for media in [picture, recording] {
+            let url = try writings.mediaURL(for: media, writingId: "late", moduleId: WritingCollection.id)
+            XCTAssertNotNil(url, "\(media.id) \(wiped)")
+        }
     }
 
-    private func saveWriting(_ id: String, naming picture: DevotionalMediaReference, in writings: WritingStore) async throws {
+    private func saveWriting(
+        _ id: String, naming picture: DevotionalMediaReference, _ others: DevotionalMediaReference..., in writings: WritingStore
+    ) async throws {
         var draft = Devotional(meta: DevotionalMeta(id: id, title: id), content: .blocks([]))
-        draft.media = [picture]
+        draft.media = [picture] + others
         draft.markdownContent = "![](media/\(picture.id))"
         _ = try await writings.saveNew(draft, moduleId: WritingCollection.id, since: writings.database.personalWrites.count)
     }
@@ -10221,11 +10268,17 @@ final class PersonalLibraryTests: XCTestCase {
     /// An old folder a wipe left can hold a picture with the name of one
     /// that hasn't come down yet from the library in use now.
     func testNoSaveTakesAPictureAWipeOrAnEarlierLaunchLeft() async throws {
-        enum Case: CaseIterable { case wiped, laterLaunch, wipeFinishedAtLaunch }
-        let verse = NotesScope(moduleId: "notes", book: 31, chapter: 1).verseId(4)
+        enum Case: CaseIterable { case wiped, laterLaunch, wipeFinishedAtLaunch, wipedBeforeTheClaim }
+        let scope = NotesScope(moduleId: "notes", book: 31, chapter: 1)
         for which in Case.allCases {
             var store: ModuleDatabase, defaults = wipeDefaults.defaults
-            if which == .wipeFinishedAtLaunch {
+            if which == .wipedBeforeTheClaim {
+                store = try await markedWriting(claimed: false)
+                // An editor's, so the claim waits for a launch.
+                _ = store.roots
+                try await attemptRecordsMove(store, source: UserModulesFixture.source, suite: wipeDefaults)
+                XCTAssertFalse(store.isSyncClaimed)
+            } else if which == .wipeFinishedAtLaunch {
                 store = try await markedWriting(claimed: false)
                 try await prepareSwitch(in: store)
                 do {
@@ -10238,8 +10291,8 @@ final class PersonalLibraryTests: XCTestCase {
                 let (settled, _, pass) = try await settledNotes()
                 (store, defaults) = (settled, pass.defaults)
             }
-            let left = [NoteMedia.folder(moduleId: "notes", verseId: verse, documents: store.documentsURL),
-                        store.documentsURL.appendingPathComponent("WritingMedia/writing/new")]
+            let left = [4, 5].map { NoteMedia.folder(moduleId: "notes", verseId: scope.verseId($0), documents: store.documentsURL) }
+                + ["new", "early"].map { store.documentsURL.appendingPathComponent("WritingMedia/writing/\($0)") }
             for folder in left { try leavePicture(in: folder) }
             // As a restore dates them, so a wipe leaves them.
             for name in ["NoteMedia", "WritingMedia"] { try date(store.documentsURL.appendingPathComponent(name), Date()) }
@@ -10249,26 +10302,155 @@ final class PersonalLibraryTests: XCTestCase {
             case .wipeFinishedAtLaunch:
                 (store, _) = try await relaunch(store.fileURL, defaults: defaults)
                 try await attemptRecordsMove(store, source: UserModulesFixture.source, suite: wipeDefaults)
+            case .wipedBeforeTheClaim:
+                try await provider(store, defaults: defaults).switchBackend(to: .none, migrateData: false)
+                (store, _) = try await relaunch(store.fileURL, defaults: defaults)
+                XCTAssertFalse(store.isSyncClaimed)
+                try await expectNoOldPicture(in: store, verse: 5, writing: "early", "before the claim")
+                (store, _) = try await relaunch(store.fileURL, defaults: defaults)
+                try await attemptRecordsMove(store, source: UserModulesFixture.source, suite: wipeDefaults)
+                XCTAssertEqual(store.personalWrites.count, 0)
             }
             XCTAssertTrue(store.isSyncClaimed, "\(which)")
-            XCTAssertEqual(store.personalWrites.count, which == .laterLaunch ? 0 : 1, "\(which)")
             for folder in left {
                 XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("map.png").path), "\(which)")
             }
+            try await expectNoOldPicture(in: store, verse: 4, writing: "new", "\(which)")
+        }
+    }
 
-            let manager = QuietManager(database: store)
-            await manager.initialConflictLoad?.value
-            let notes = NotesStore(database: store, manager: manager), writings = await writings(store)
-            let picture = DevotionalMediaReference(id: "map", type: .image, filename: "map.png", mimeType: "image/png")
-            var section = NoteSection.verse(4, content: "![](media/map)")
-            section.mediaJson = try NoteMedia.appending(picture, to: nil)
-            try await notes.saveChapter([section], base: [], in: .init(moduleId: "notes", book: 31, chapter: 1),
-                                        since: store.personalWrites.count)
-            let saved = try await store.phone.library.verseNotes().first { $0.reference == verse }
-            XCTAssertTrue(try XCTUnwrap(saved).mediaJSON?.contains("map.png") == true, "\(which)")
-            XCTAssertNil(notes.pictures(section.mediaJson, moduleId: "notes", verseId: verse)["map"], "note \(which)")
-            try await saveWriting("new", naming: picture, in: writings)
-            XCTAssertNil(try writings.mediaURL(for: picture, writingId: "new", moduleId: WritingCollection.id), "writing \(which)")
+    private func expectNoOldPicture(in store: ModuleDatabase, verse: Int, writing: String, _ label: String) async throws {
+        let manager = QuietManager(database: store)
+        await manager.initialConflictLoad?.value
+        let notes = NotesStore(database: store, manager: manager), writings = await writings(store)
+        let picture = DevotionalMediaReference(id: "map", type: .image, filename: "map.png", mimeType: "image/png")
+        let scope = NotesScope(moduleId: "notes", book: 31, chapter: 1), reference = scope.verseId(verse)
+        var section = NoteSection.verse(verse, content: "![](media/map)")
+        section.mediaJson = try NoteMedia.appending(picture, to: nil)
+        let base = try await notes.chapter(scope, creatingMyNotes: true)
+        try await notes.saveChapter(base + [section], base: base, in: scope, since: store.personalWrites.count)
+        let saved = try await store.phone.library.verseNotes().first { $0.reference == reference }
+        XCTAssertTrue(try XCTUnwrap(saved).mediaJSON?.contains("map.png") == true, label)
+        XCTAssertNil(notes.pictures(section.mediaJson, moduleId: "notes", verseId: reference)["map"], "note \(label)")
+        try await saveWriting(writing, naming: picture, in: writings)
+        XCTAssertNil(try writings.mediaURL(for: picture, writingId: writing, moduleId: WritingCollection.id), "writing \(label)")
+    }
+
+    // MARK: The last wipe's date
+
+    private func lastWipe(_ store: ModuleDatabase) async throws -> Int64? {
+        try await Task.detached { try store.userDatabase.lastWipe() }.value
+    }
+
+    /// Killed at any step, a device has the wipe's record or its date.
+    func testAFinishedWipeLeavesItsDateAndAnUndoneOneNone() async throws {
+        for stop in ModuleDatabase.WipeStep.allCases where stop != .removedSetAsides {
+            let store = try await markedWriting(claimed: true)
+            let before = ModuleDatabase.nowMilliseconds()
+            try await prepareSwitch(in: store)
+            do {
+                try await store.wipeAllSyncableData { if $0 == stop { throw Interrupted() } }
+                XCTFail("Missed wipe hook \(stop)")
+            } catch is Interrupted {}
+            var date = try await lastWipe(store)
+            let phase = try await phase(store)
+            XCTAssertEqual(date != nil, stop == .clearedJournal, "\(stop)")
+            XCTAssertEqual(phase == nil, stop == .clearedJournal, "\(stop)")
+            let recovered = try await recoverWipe(store)
+            XCTAssertTrue(recovered, "\(stop)")
+            date = try await lastWipe(store)
+            guard stop != .forgotRecords else {
+                XCTAssertNil(date)
+                continue
+            }
+            let first = try XCTUnwrap(date, "\(stop)")
+            XCTAssertTrue((before...ModuleDatabase.nowMilliseconds()).contains(first), "\(stop)")
+
+            let (reopened, _) = try await relaunch(store.fileURL, defaults: wipeDefaults.defaults)
+            try await wipe(reopened, undone: true)
+            date = try await lastWipe(reopened)
+            XCTAssertEqual(date, first, "\(stop)")
+            try await wipe(reopened)
+            date = try await lastWipe(reopened)
+            XCTAssertGreaterThan(try XCTUnwrap(date), first, "\(stop)")
+        }
+    }
+
+    func testTheDateGoesInOnlyAsTheRecordComesOut() async throws {
+        let store = try await markedWriting(claimed: true)
+        try await prepareSwitch(in: store)
+        let file = store.documentsURL.appendingPathComponent("UserData/user.db").path
+        func run(_ sql: String) async throws {
+            try await Task.detached { try DatabaseQueue(path: file).write { try $0.execute(sql: sql) } }.value
+        }
+        try await run("""
+            CREATE TRIGGER refuse BEFORE DELETE ON sync_backend_transition
+            BEGIN SELECT RAISE(ABORT, 'refused'); END
+            """)
+        do {
+            try await store.wipeAllSyncableData()
+            XCTFail("Finished with its record there")
+        } catch {}
+        var date = try await lastWipe(store)
+        XCTAssertNil(date)
+        try await run("DROP TRIGGER refuse")
+        let recovered = try await recoverWipe(store)
+        XCTAssertTrue(recovered)
+        date = try await lastWipe(store)
+        XCTAssertNotNil(date)
+    }
+
+    func testAFileWithNoReadableDateIsOldOnlyOnceThereHasBeenAWipe() async throws {
+        let store = try await markedWriting(claimed: false)
+        let file = store.documentsURL.appendingPathComponent("missing.png")
+        XCTAssertTrue(store.mayCopyOldPicture(file))
+        try await wipe(store)
+        XCTAssertFalse(store.mayCopyOldPicture(file))
+        try Data([7]).write(to: file)
+        XCTAssertTrue(store.mayCopyOldPicture(URL(fileURLWithPath: file.path)))
+    }
+
+    // MARK: A photo still coming
+
+    func testAPhotoGoesNowhereOnceItsSheetHasClosed() async throws {
+        enum Ending: CaseIterable { case arrived, cancelled, closed, choseAgain }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
+        let bytes = try XCTUnwrap(image.pngData())
+        for ending in Ending.allCases {
+            let photo = PhotoLoad(), (arrival, coming) = AsyncStream<Data>.makeStream()
+            var delivered = 0
+            let sheet = ImagePickerSheet(isPresented: .constant(true), onImageSelected: { _ in }, photo: photo)
+            let host = UIHostingController(rootView: AnyView(sheet))
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(300))
+
+            let loaded = expectation(description: "The photo came down")
+            photo.start({
+                // Not one that stops when it is cancelled.
+                let data = await Task.detached { await arrival.first { _ in true } }.value
+                loaded.fulfill()
+                return data
+            }, finish: { _ in delivered += 1 })
+            XCTAssertTrue(photo.isLoading)
+            switch ending {
+            case .arrived: break
+            case .cancelled: photo.cancel()
+            case .closed:
+                host.rootView = AnyView(EmptyView())
+                for _ in 0..<100 where photo.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+            case .choseAgain: photo.start({ bytes }, finish: { _ in delivered += 10 })
+            }
+            coming.yield(bytes)
+            await fulfillment(of: [loaded], timeout: 10)
+            for _ in 0..<100 where photo.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertFalse(photo.isLoading, "\(ending)")
+            XCTAssertEqual(delivered, ending == .arrived ? 1 : ending == .choseAgain ? 10 : 0, "\(ending)")
         }
     }
 
@@ -26342,7 +26524,9 @@ extension FinalConversionTests {
         }.value
     }
 
-    private func offlineQueue() async throws -> (Fixture, [String: Data]) {
+    /// At `date`, and `claimed` or left for the test to claim.
+    private func offlineQueue(at date: Int64? = nil, claimed: Bool = true) async throws -> (Fixture, [String: Data]) {
+        let when = date ?? when
         let f = try await fixture(claims: ModuleType.allCases)
         let bytes = try await bookBytes(in: f)
         let notes = try await Task.detached { try UserModulesFixture.readOnlyNotes(id: "group") }.value
@@ -26355,8 +26539,89 @@ extension FinalConversionTests {
             try await f.queue(path, revision: revision, at: when)
         }
         try await f.seed(manifest)
-        await f.claimOffline()
+        if claimed { await f.claimOffline() }
         return (f, copies)
+    }
+
+    /// Wipes the device, and opens it again at the same server.
+    private func wipedAndReopened(_ f: Fixture) async throws -> Fixture {
+        try await Task.detached { [store = f.store] in
+            try store.userDatabase.prepareBackendTransition(previousSettings: .default)
+        }.value
+        try await SyncCoordinator.wipePersonalData(in: f.store, manager: f.manager, schedule: {})
+        return try await reopened(f)
+    }
+
+    private func reopened(_ f: Fixture) async throws -> Fixture {
+        let store = try await Task.detached { [file = f.store.fileURL] in try ModuleDatabase(at: file) }.value
+        return try await fixture(server: f.server, existing: store, suite: f.suite)
+    }
+
+    /// The person's own deletions from before a wipe stay here, though the
+    /// server they were made for is only now reached. A module's removal goes.
+    func testAFrozenDeletionFromBeforeAWipeIsNotHandedOver() async throws {
+        let (first, copies) = try await offlineQueue(at: 1_000, claimed: false)
+        // As a build that wrote format 3 left it.
+        let earlier = "Devotionals/journal.lamp"
+        XCTAssertEqual(NotesSyncSnapshot.currentPath(earlier).string, "Writing/journal.lamp")
+        try await first.queue(earlier, revision: nil, at: 1_000)
+        await first.claimOffline()
+        let f = try await wipedAndReopened(first)
+        let (left, handed) = try await Task.detached { [store = f.store] in
+            let wiped = try store.userDatabase.lastWipe()
+            return try store.read { db in
+                func paths(_ wiped: Int64?) throws -> [String] {
+                    try LibraryRecordsMove.deletions(in: db, source: UserModulesFixture.source, wiped: wiped).map(\.path).sorted()
+                }
+                return try (paths(nil), paths(wiped))
+            }
+        }.value
+        XCTAssertEqual(left, (copies.keys + [earlier]).sorted())
+        XCTAssertEqual(handed, [book])
+        try await expectOnlyDeleted([book], of: copies, by: f)
+        // The date is this device's.
+        let bundled = await f.server.file(bundle)
+        let settings = try XCTUnwrap(LampSyncSettingsBundle.decode(XCTUnwrap(bundled).data).userSettings)
+        let copy = f.store.documentsURL.appendingPathComponent("portable.db")
+        try settings.write(to: copy)
+        let dates = try await DatabaseQueue(path: copy.path).read { try Int.fetchOne($0, sql: "SELECT count(*) FROM last_wipe") }
+        XCTAssertEqual(dates, 0)
+    }
+
+    /// Wiped before the claim, which hands over what the old store holds if
+    /// it knows the server, and leaves it for the first pass there if not.
+    func testOnlyADeletionMadeAfterAWipeIsHandedOverByTheClaim() async throws {
+        for online in [true, false] {
+            let (first, seeded) = try await offlineQueue(at: 1_000, claimed: false)
+            var copies = seeded
+            var f = try await wipedAndReopened(first)
+            let later = try LampWritingWorkspaceLayout.documentPath(writingID: "writer", name: "later.md")
+            copies[later] = Data("Later".utf8)
+            let revision = await f.server.seed(later, copies[later]!)
+            try await f.seed(f.manifest().recordingWrite(later, revision: revision, replacing: nil, at: 999))
+            try await f.queue(later, revision: revision, at: ModuleDatabase.nowMilliseconds())
+            f = try await reopened(f)
+            if online {
+                try await f.move()
+                XCTAssertTrue(f.store.isSyncClaimed)
+                let removed = LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt
+                XCTAssertEqual(removed.keys.sorted(), [book, later].sorted())
+            } else {
+                await f.claimOffline()
+                f = try await reopened(f)
+            }
+            try await expectOnlyDeleted([book, later], of: copies, by: f)
+        }
+    }
+
+    private func expectOnlyDeleted(_ paths: Set<String>, of copies: [String: Data], by f: Fixture) async throws {
+        let report = try await f.sync()
+        XCTAssertEqual(report.deletionsSent.sorted(), paths.sorted())
+        let manifest = try await f.manifest(), files = await f.server.files
+        for (path, data) in copies {
+            XCTAssertEqual(manifest.entry(at: path)?.deletedAt != nil, paths.contains(path), path)
+            XCTAssertEqual(files[path]?.data, paths.contains(path) ? nil : data, path)
+        }
     }
 
     func testOfflineQueueTransfersOnceAtItsSource() async throws {

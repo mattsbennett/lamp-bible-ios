@@ -561,6 +561,9 @@ class UserSettingsSyncManager {
                 // A switch and the provider it can restore belong to this device.
                 try db.execute(sql: "DROP TABLE IF EXISTS sync_backend_transition")
                 try db.execute(sql: "DROP TABLE IF EXISTS local_flags")
+                // So does the date of its last wipe. Its table stays: a wipe
+                // couldn't finish without it.
+                try db.execute(sql: "DELETE FROM last_wipe")
                 // The plan ledger travels in the bundle's own part.
                 try db.execute(sql: "DROP TABLE IF EXISTS plan_progress")
                 try db.checkpoint(.truncate)
