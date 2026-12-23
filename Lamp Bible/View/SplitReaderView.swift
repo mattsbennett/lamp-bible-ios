@@ -54,6 +54,9 @@ struct SplitReaderView: View {
     @AppStorage("notesPanelOrientation") private var notesPanelOrientation: String = "bottom"
     private let pane = PhoneStudyPane.shared
     @State private var verseSource = PhoneVerseSource()
+    /// This reader's own highlights, which both panes draw. Another window,
+    /// or a reader beneath this one, has another.
+    @StateObject private var highlightManager = HighlightManager(writes: .shared)
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @State private var localStudy = AppNavigator()
     @AppStorage("toolFontSize") private var toolFontSize: Int = 16
@@ -547,6 +550,7 @@ struct SplitReaderView: View {
     private var readerContent: some View {
         ReaderView(
             verseSource: verseSource,
+            highlightManager: highlightManager,
             date: $date,
             readingMetaData: readingMetaData,
             translationId: initialTranslationId,
@@ -584,6 +588,7 @@ struct SplitReaderView: View {
     private var toolPanelContent: some View {
         ToolPanelView(
             verseSource: verseSource,
+            highlightManager: highlightManager,
             book: currentBook,
             chapter: currentChapter,
             currentVerse: currentVerse,
@@ -617,7 +622,7 @@ struct SplitReaderView: View {
             pendingAddNoteVerse = verse
         case .highlight:
             // Highlight the verse with the current/default color
-            HighlightManager.shared.highlightEntireVerse(verse) {
+            highlightManager.highlightEntireVerse(verse) {
                 if $0 as? PersonalWriteEnded != .wiped { highlightError = $0.localizedDescription }
             }
         }

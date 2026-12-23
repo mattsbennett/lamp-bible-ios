@@ -842,10 +842,10 @@ class ModuleSyncManager: ObservableObject {
         try database.conversionGate.beginEdit(type)
         defer { database.conversionGate.endEdit(type) }
         defer {
-            // The reader's highlights are cached by chapter: what this
+            // Each reader's highlights are cached by chapter: what this
             // wrote isn't in them.
             if type == .highlights, database.isAppDatabase {
-                Task { @MainActor in await HighlightManager.shared.reloadAfterExternalChange() }
+                Task { @MainActor in await HighlightWrites.shared.externalChange() }
             }
             // A writing open now may have a newer copy: the assistant's
             // change, or another device's.

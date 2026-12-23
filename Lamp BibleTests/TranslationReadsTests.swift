@@ -1116,7 +1116,8 @@ final class TranslationReadsTests: XCTestCase {
     }
 
     /// A reader opened from a book, over another in the window, when the KJV
-    /// comes and one of them, or the window, takes it up first.
+    /// comes and one of them, or the window, takes it up first. Each has marks
+    /// of its own, in its own passage.
     @MainActor
     func testEveryReaderInTheWindowReadsTheTranslationThatCame() async throws {
         let store = try UserModulesFixture.empty(in: self)
@@ -1126,14 +1127,15 @@ final class TranslationReadsTests: XCTestCase {
         let verse = 1_001_003, beneath = 1_003_002
         try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
         try store.saveHighlightSet(HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV"))
-        let manager = HighlightManager(database: store)
-        try manager.addHighlight(
+        let writes = HighlightWrites(database: store)
+        let managers = [HighlightManager(writes: writes), HighlightManager(writes: writes)]
+        try managers[0].addHighlight(
             ref: verse, startChar: 0, endChar: 4, style: .highlight, color: .yellow,
-            to: .init(setId: "marks", translationId: "KJV", since: manager.since)
+            to: .init(setId: "marks", translationId: "KJV", since: writes.since)
         )
-        try manager.addHighlight(
+        try managers[0].addHighlight(
             ref: beneath, startChar: 0, endChar: 3, style: .highlight, color: .yellow,
-            to: .init(setId: "marks", translationId: "KJV", since: manager.since)
+            to: .init(setId: "marks", translationId: "KJV", since: writes.since)
         )
         var states = [ReaderView.LoadState(), ReaderView.LoadState()]
         var shown = "BSB"
@@ -1144,7 +1146,7 @@ final class TranslationReadsTests: XCTestCase {
             let published = await ReaderView.publish(
                 await fetch.read(refreshTranslation: false, database: api), generation: generation, navigation: navigation,
                 state: Binding(get: { states[reader] }, set: { states[reader] = $0 }), translationId: shown,
-                currentVerseId: verse, highlightManager: manager
+                currentVerseId: verse, highlightManager: managers[reader]
             )
             XCTAssertTrue(published)
         }
@@ -1162,13 +1164,13 @@ final class TranslationReadsTests: XCTestCase {
         shown = "KJV"
         XCTAssertTrue(states[0].passage(for: shown).verses.isEmpty)
 
-        // It isn't in this one's passage, which keeps to its own verse. Its
-        // marks stand until those of the reader in front are read.
+        // It isn't in this one's passage, which keeps to its own verse.
         let under = try XCTUnwrap(mismatch(1, onScreen: beneath)?.passage)
         XCTAssertEqual(under.landing, .inPlace(verse: beneath))
-        XCTAssertEqual(manager.currentTranslationId, "BSB")
         try await load(1, under.fetch, under.landing)
         XCTAssertEqual(states[1].passage(for: shown).verses.map(\.text), ["Water"])
+        XCTAssertEqual(managers[1].getHighlights(for: beneath).map(\.sc), [0])
+        XCTAssertEqual(managers.map(\.currentTranslationId), ["BSB", "KJV"], "The other still shows what it has")
         XCTAssertNil(mismatch(1, onScreen: beneath))
 
         // It is in this one's.
@@ -1176,13 +1178,12 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(above.landing, .inPlace(verse: verse))
         try await load(0, above.fetch, above.landing)
         XCTAssertEqual(states[0].passage(for: shown).verses.last?.text, "Made earth again")
-        XCTAssertEqual(manager.getHighlights(for: verse).map(\.sc), [0])
+        XCTAssertEqual(managers[0].getHighlights(for: verse).map(\.sc), [0])
         XCTAssertNil(mismatch(0, onScreen: verse))
 
-        // Read after that one, it leaves the marks in front alone.
+        // Whichever is read last, each has the marks of its own passage.
         try await load(1, under.fetch, under.landing)
-        XCTAssertEqual(manager.getHighlights(for: verse).map(\.sc), [0])
-        XCTAssertTrue(manager.getHighlights(for: beneath).isEmpty)
+        XCTAssertEqual(managers.map { $0.highlightsByVerse.keys.sorted() }, [[verse], [beneath]])
 
         // Changed again while that is read, it still lands there.
         _ = states[1].begin(under.fetch, navigation: under.landing)
@@ -1197,8 +1198,8 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual([1_001_001, 1_001_002, 1_002_009, 1_003_002, 1_003_003].map(reading.takesIn), [false, true, true, true, false])
     }
 
-    /// The reader over it has closed, and left the window's place and marks
-    /// in another chapter, in the translation read until now.
+    /// The reader over it has closed, and left the window's place in another
+    /// chapter. That one's marks were its own.
     @MainActor
     func testAReaderInFrontAgainTakesItsMarksInTheTranslationThatCame() async throws {
         let store = try UserModulesFixture.empty(in: self)
@@ -1227,7 +1228,8 @@ final class TranslationReadsTests: XCTestCase {
             XCTAssertTrue(published)
         }
         try await load(.chapter(translationId: "BSB", book: 1, chapter: 3), .chapterOrRange("current", nil))
-        await manager.loadHighlights(forChapters: [.init(book: 1, chapter: 1)], translation: "BSB")
+        let closed = HighlightManager(writes: manager.writes)
+        await closed.loadHighlights(forChapters: [.init(book: 1, chapter: 1)], translation: "BSB")
 
         try await ModuleSyncManager(database: store)
             .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)

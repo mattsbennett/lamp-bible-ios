@@ -2611,6 +2611,8 @@ enum FootnoteInsertMode: String, CaseIterable {
 
 struct ToolPanelView: View {
     let verseSource: PhoneVerseSource
+    /// The reader's, whose highlights of the chapter head its notes.
+    @ObservedObject var highlightManager: HighlightManager
     let book: Int
     let chapter: Int
     let currentVerse: Int
@@ -2758,7 +2760,6 @@ struct ToolPanelView: View {
     @State private var scrollToVerseTarget: Int? = nil
 
     // The chapter's highlights, listed at the head of its notes
-    @ObservedObject private var highlightManager = HighlightManager.shared
     @State private var chapterHighlights: [ChapterHighlightRow] = []
 
     // Module storage
@@ -6763,6 +6764,7 @@ private struct StrongsSheetContent: View {
 #Preview {
     ToolPanelView(
         verseSource: PhoneVerseSource(),
+        highlightManager: HighlightManager(writes: .shared),
         book: 43,
         chapter: 3,
         currentVerse: 16,

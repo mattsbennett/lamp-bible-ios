@@ -349,7 +349,8 @@ final class CommentaryLinkReadTests: XCTestCase {
         window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         window.windowLevel = .alert + 1
         window.rootViewController = UIHostingController(rootView: ToolPanelView(
-            verseSource: PhoneVerseSource(), book: 43, chapter: 1, currentVerse: 1, readerTranslationId: translation,
+            verseSource: PhoneVerseSource(), highlightManager: HighlightManager(writes: .shared), book: 43, chapter: 1,
+            currentVerse: 1, readerTranslationId: translation,
             toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
             requestAddNoteForVerse: .constant(nil), pane: pane
         ))

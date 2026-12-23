@@ -140,6 +140,97 @@ final class HighlightStoreTests: XCTestCase {
         }
     }
 
+    /// Marks for every chapter of the words shown, and, once a translation is
+    /// renamed under the reader, under its new name.
+    func testAPassagesMarksAreOfItsWords() async throws {
+        let store = try fixture()
+        try await Task.detached {
+            try store.saveModule(Module(id: "c", type: .highlights, name: "c", filePath: "c.lamp", isEditable: true))
+            try store.saveHighlightSet(HighlightSet(id: "c", moduleId: "c", name: "c", translationId: "BSBs"))
+            for ref in [1001001, 1002001] { try store.saveHighlight(HighlightEntry(setId: "c", ref: ref, sc: 0, ec: 2)) }
+        }.value
+        let manager = HighlightManager(database: store)
+        var state = ReaderView.LoadState()
+        func load(_ id: String, _ navigation: ReaderView.Navigation) async throws {
+            let rows = [1, 2].map {
+                TranslationVerse(translationId: id, ref: 1_000_001 + $0 * 1000, book: 1, chapter: $0, verse: 1, text: "Beginning")
+            }
+            let fetch = ReaderView.VerseFetch.range(translationId: id, startRef: rows[0].ref, endRef: rows[1].ref)
+            guard case let .read(_, generation) = state.begin(fetch, navigation: navigation) else {
+                return XCTFail("Expected a passage read")
+            }
+            manager.beginTranslation(id)
+            let loaded = try await ReaderView.LoadedVerses(rows, translationId: id)
+            let published = await ReaderView.publish(
+                .passage(loaded, missingBook: nil, translation: nil), generation: generation, navigation: navigation,
+                state: Binding(get: { state }, set: { state = $0 }), translationId: id,
+                currentVerseId: rows[0].ref, highlightManager: manager
+            )
+            XCTAssertTrue(published)
+        }
+        try await load("BSBs", .chapterOrRange("current", nil))
+        XCTAssertEqual(manager.highlightsByVerse.keys.sorted(), [1001001, 1002001])
+        let reads = store.reads
+        try await load("BSBs", .refresh)
+        XCTAssertEqual(store.reads, reads, "A refresh keeps the marks it has")
+        try await load("BSB", .refresh)
+        XCTAssertEqual(manager.highlightsByVerse.keys.sorted(), [1001001, 1002001])
+        XCTAssertNotNil(manager.target(in: "BSB", chapters: [first, second]))
+    }
+
+    /// The panel's set and marks are those of the reader it opens over, and
+    /// its changes go through that one. It doesn't open once that reader is on
+    /// its way to another translation.
+    func testThePanelIsItsOwnReaders() async throws {
+        let store = try fixture()
+        let writes = HighlightWrites(database: store)
+        let reader = HighlightManager(writes: writes), other = HighlightManager(writes: writes)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        await other.loadHighlights(forChapters: [first], translation: "DEMO")
+        reader.selectSet("b")
+        let verse = TranslationVerse(translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning")
+        let view = ChapterTextView(
+            verses: [verse], headings: [], fontSize: 22, bookName: "Genesis", translationId: "DEMO", chapter: 1,
+            showBookTitle: false, showStrongsHints: false, highlightsByVerse: reader.highlightsByVerse,
+            highlightManager: reader, onAddNote: { _ in }, onShowStrongs: { _ in },
+            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
+            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
+        )
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        let hosting = UIHostingController(rootView: view.frame(width: 390, height: 600))
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        hosting.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
+        let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
+        let range = try XCTUnwrap(coordinator.verseTextRanges[verse.ref])
+        let menu = coordinator.textView(textView, editMenuForTextIn: range, suggestedActions: [])
+        let highlight = try XCTUnwrap(menu?.children.first { $0.title == "Highlight" } as? UIAction)
+        func settled(_ done: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !done(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertTrue(done())
+        }
+
+        highlight.performWithSender(nil, target: nil)
+        let panel = try XCTUnwrap(hosting.presentedViewController as? UIHostingController<HighlightPanel>)
+        let model = panel.rootView.model
+        XCTAssertEqual(model.target.setId, "b")
+        XCTAssertEqual(model.current.map(\.setId), ["b"])
+        try await settled { !panel.isBeingPresented }
+        model.remove()
+        try await settled { !reader.hasHighlights(for: verse.ref) && hosting.presentedViewController == nil }
+        XCTAssertEqual(other.getHighlights(for: verse.ref).map(\.setId), ["a"])
+
+        reader.beginTranslation("OTHER")
+        highlight.performWithSender(nil, target: nil)
+        XCTAssertNil(hosting.presentedViewController)
+    }
+
     /// Interleave imports and edits after the snapshot, before publication.
     /// Keep the number of changes finite even if the retry bound regresses.
     @MainActor private final class Reads {

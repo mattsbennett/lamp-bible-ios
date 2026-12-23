@@ -15,6 +15,8 @@ struct ReaderNavigationToolbarView: View {
     /// The More menu is showing its view settings page.
     @State private var showingViewOptions = false
     @State private var titleNames: (id: LampExactID, names: [Int: String])?
+    /// The reader's, for the set its highlights go in and whether they show.
+    @ObservedObject var highlightManager: HighlightManager
     @Binding var userSettings: UserSettings
     @Binding var readingMetaData: [ReadingMetaData]?
     @Binding var translationId: String
@@ -67,6 +69,7 @@ struct ReaderNavigationToolbarView: View {
     @State private var planSheetFollowUp: PlanSheetFollowUp?
 
     init(
+        highlightManager: HighlightManager,
         userSettings: Binding<UserSettings>,
         readingMetaData: Binding<[ReadingMetaData]?>,
         translationId: Binding<String>,
@@ -88,6 +91,7 @@ struct ReaderNavigationToolbarView: View {
         commentarySeries: [String] = [],
         planContext: PlanHeaderContext? = nil
     ) {
+        self.highlightManager = highlightManager
         _userSettings = userSettings
         _readingMetaData = readingMetaData
         _translationId = translationId
@@ -542,13 +546,13 @@ struct ReaderNavigationToolbarView: View {
             // panel; here, the set they go in and whether they show.
 
             // Highlight set chooser
-            if !HighlightManager.shared.availableSets.isEmpty {
+            if !highlightManager.availableSets.isEmpty {
                 Menu {
-                    ForEach(HighlightManager.shared.availableSets, id: \.exactID) { set in
+                    ForEach(highlightManager.availableSets, id: \.exactID) { set in
                         Button {
-                            HighlightManager.shared.selectSet(set.id)
+                            highlightManager.selectSet(set.id)
                         } label: {
-                            if LampExactID.same(HighlightManager.shared.activeSetId, set.id) {
+                            if LampExactID.same(highlightManager.activeSetId, set.id) {
                                 Label(set.name, systemImage: "checkmark")
                             } else {
                                 Text(set.name)
@@ -560,7 +564,7 @@ struct ReaderNavigationToolbarView: View {
                         Image(systemName: "folder")
                             .font(.system(size: 17))
                             .frame(width: 24)
-                        Text(HighlightManager.shared.availableSets.first { LampExactID.same($0.id, HighlightManager.shared.activeSetId) }?.name ?? "Select Set")
+                        Text(highlightManager.availableSets.first { LampExactID.same($0.id, highlightManager.activeSetId) }?.name ?? "Select Set")
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.up.chevron.down")
@@ -581,11 +585,11 @@ struct ReaderNavigationToolbarView: View {
 
             // Show/Hide Highlights
             Button {
-                HighlightManager.shared.highlightsHidden.toggle()
+                highlightManager.highlightsHidden.toggle()
             } label: {
                 HStack(spacing: 14) {
                     Group {
-                        if HighlightManager.shared.highlightsHidden {
+                        if highlightManager.highlightsHidden {
                             Image(systemName: "highlighter")
                         } else {
                             Image("highlighter.slash")
@@ -593,7 +597,7 @@ struct ReaderNavigationToolbarView: View {
                     }
                     .font(.system(size: 17))
                     .frame(width: 24)
-                    Text(HighlightManager.shared.highlightsHidden ? "Show Highlights" : "Hide Highlights")
+                    Text(highlightManager.highlightsHidden ? "Show Highlights" : "Hide Highlights")
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(Color.primary)

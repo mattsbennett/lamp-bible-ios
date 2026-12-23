@@ -1188,6 +1188,39 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    /// Highlights are one reader's, and each `SplitReaderView` is a reader. A
+    /// second made for part of one would draw, or mark, another set.
+    func testOnlyASplitReaderMakesAReadersHighlights() throws {
+        var made: [String: Int] = [:]
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.contains("HighlightManager") else { continue }
+            let code = try strippingTrivia(text)
+                .replacingOccurrences(of: #"(?s)#Preview\b[^{]*\{.*?\n\}"#, with: "", options: .regularExpression)
+            let count = try capture(#"\bHighlightManager\s*(?:\.\s*init\s*)?\(|:\s*HighlightManager\??\s*=\s*\.\s*init\s*\("#, in: code).count
+            if count > 0 { made[file.lastPathComponent] = count }
+        }
+        // The other is `shared`, which only the highlight panel still uses.
+        XCTAssertEqual(made, ["SplitReaderView.swift": 1, "HighlightManager.swift": 1])
+
+        // `ChapterTextView` does without one in a test, and then marks nothing.
+        let text = try XCTUnwrap(capture(#"\bChapterTextView\(\s*verses:.*?scrollToVerseId:"#,
+                                         in: strippingTrivia(viewSource("ReaderView")), acrossLines: true).first?[0])
+        XCTAssertTrue(text.contains("highlightManager: highlightManager,"))
+    }
+
+    /// What Module Manager does to a set goes straight to the store, so it
+    /// tells the open readers.
+    func testModuleManagerTellsReadersOfASetsNewNameAndDeletion() throws {
+        let source = try strippingTrivia(viewSource("ModuleManagerView"))
+        for (function, write) in [("func save\\(_ module: Module, in", "store.rename("),
+                                  ("fileprivate func perform\\(\\)", "try await perform(in: .shared")] {
+            let body = try XCTUnwrap(capture(function + #".*?\n    \}"#, in: source, acrossLines: true).first?[0])
+            let written = try XCTUnwrap(body.range(of: write))
+            XCTAssertTrue(body[written.upperBound...].contains("await HighlightWrites.shared.externalChange()"), function)
+        }
+    }
+
     /// Publishing the passage before asking for its marks lets SwiftUI
     /// draw the words once without them. Both sorts of navigation wait.
     func testReaderWaitsForMarksBeforePublishingThePassage() throws {
@@ -1196,6 +1229,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
                                          in: source, acrossLines: true).first?[0])
         XCTAssertTrue(load.contains("await Self.publish("))
         XCTAssertFalse(load.contains("loadState.finish("))
+        // Whichever reader the window's place is, its marks are its own.
+        XCTAssertTrue(load.contains("\n        highlightManager.beginTranslation(fetch.place.translationId)"))
         let publish = try XCTUnwrap(capture(#"static func publish\(.*?\n    \}"#,
                                             in: source, acrossLines: true).first?[0])
         let marks = try XCTUnwrap(publish.range(of: "await highlightManager.loadHighlights("))

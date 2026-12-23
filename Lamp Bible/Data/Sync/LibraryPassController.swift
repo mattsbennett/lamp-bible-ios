@@ -1371,8 +1371,8 @@ extension LibrarySyncPass {
             changed.formUnion(paths.compactMap(Self.moduleType(of:)))
             changed.formUnion(result.adoption.filter { $0.verdict.madeEditable }.map(\.kind))
             if !result.foldedHighlightSets.isEmpty {
-                let manager = highlightManager ?? (database.isAppDatabase ? .shared : nil)
-                await manager?.applyFolds(result.foldedHighlightSets, defaults: defaults)
+                let writes = highlightManager?.writes ?? (database.isAppDatabase ? .shared : nil)
+                await writes?.applyFolds(result.foldedHighlightSets, defaults: defaults)
                 changed.insert(.highlights)
             }
         } else {

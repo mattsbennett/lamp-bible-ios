@@ -525,6 +525,8 @@ struct ModuleMetadataEdit: Identifiable {
         if module.type == .highlights {
             let store = HighlightStore(database: database)
             try await store.rename(module, librarySetID: librarySetID, since: since)
+            // An open reader lists the set by its name.
+            if database.isAppDatabase { await HighlightWrites.shared.externalChange() }
             try await store.sync(moduleID: module.id, using: manager)
         } else if module.type == .devotional {
             let store = WritingStore(database: database, manager: manager)
@@ -593,6 +595,8 @@ struct ModuleDeletion: Sendable {
                 await sync.recordInstalledRemoval(type: type, moduleId: moduleID, source: source)
             })
         } catch let error as RemovalUnfinished { unfinished = error }
+        // An open reader can be showing the set.
+        if type == .highlights { await HighlightWrites.shared.externalChange() }
         // A plan's deletion sends its own.
         if type != .plan { await sync.scheduleRemoval(at: storage) }
         if let unfinished { throw unfinished }
@@ -3511,7 +3515,7 @@ struct CreateModuleView: View {
         let request = draft
         do {
             if request.type == .highlights {
-                let set = try await HighlightManager.shared.createHighlightSet(
+                let set = try await HighlightWrites.shared.makeSet(
                     name: request.name, description: request.description.isEmpty ? nil : request.description,
                     translationId: selectedTranslationId, since: since
                 )

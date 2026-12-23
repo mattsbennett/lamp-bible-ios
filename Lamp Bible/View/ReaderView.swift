@@ -436,6 +436,8 @@ struct ChapterTextView: UIViewRepresentable {
     let showBookTitle: Bool
     let showStrongsHints: Bool
     let highlightsByVerse: [Int: [HighlightEntry]]  // Highlights keyed by verse ref
+    /// The reader's, which new marks and changed ones go through.
+    var highlightManager: HighlightManager? = nil
     let onAddNote: (TranslationVerse) -> Void
     let onShowStrongs: (PhoneWordLookup) -> Void
     var onSearchText: ((String) -> Void)?
@@ -1646,12 +1648,11 @@ struct ChapterTextView: UIViewRepresentable {
 
         func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration, suggestedActions: [UIMenuElement]) -> UIMenu? {
             guard let verse = currentVerse else { return nil }
-            let target = HighlightManager.shared.target
 
             let actions: [UIAction] = [
                 UIAction(title: "Highlight", image: UIImage(systemName: "highlighter")) { [weak self] _ in
                     guard let range = self?.verseTextRanges[verse.ref] else { return }
-                    self?.showHighlightPanel(for: range, to: target)
+                    self?.showHighlightPanel(for: range)
                 },
                 UIAction(title: "Add Note", image: UIImage(systemName: "note.text.badge.plus")) { [weak self] _ in
                     self?.parent.onAddNote(verse)
@@ -1698,12 +1699,11 @@ struct ChapterTextView: UIViewRepresentable {
             }
 
             if selectionOverlapsVerseText {
-                // The highlight panel, for the set shown as the words were
-                // chosen: its styles, colours and themes, and Remove where the
-                // words have a highlight already
-                let target = HighlightManager.shared.target
+                // The highlight panel, for the set shown: its styles, colours
+                // and themes, and Remove where the words have a highlight
+                // already
                 let highlightAction = UIAction(title: "Highlight", image: UIImage(systemName: "highlighter")) { [weak self] _ in
-                    self?.showHighlightPanel(for: range, to: target)
+                    self?.showHighlightPanel(for: range)
                 }
                 actions.insert(highlightAction, at: 0)
             }
@@ -1764,6 +1764,7 @@ struct ChapterTextView: UIViewRepresentable {
         /// the panel showed when it opened, and no other beneath or beside
         /// them, whichever set the reader shows by now
         private func removeHighlights(in selections: [(ref: Int, text: [Character], sc: Int, ec: Int)], of shown: [HighlightEntry], since: Int) {
+            guard let manager = parent.highlightManager else { return }
             Task { @MainActor in
                 for selection in selections {
                     let verseText = selection.text
@@ -1776,7 +1777,7 @@ struct ChapterTextView: UIViewRepresentable {
 
                         guard let highlightId = highlight.id else {
                             print("[Highlight] WARNING: Highlight has no ID - reloading...")
-                            await HighlightManager.shared.reloadAfterExternalChange()
+                            await manager.reloadAfterExternalChange()
                             return
                         }
 
@@ -1792,22 +1793,22 @@ struct ChapterTextView: UIViewRepresentable {
                             if coversStart && coversEnd {
                                 // Selection covers entire highlight → remove
                                 print("[Highlight] Removing entire highlight id=\(highlightId)")
-                                try HighlightManager.shared.removeHighlight(highlight, since: since)
+                                try manager.removeHighlight(highlight, since: since)
                             } else if coversStart {
                                 // Selection covers start → shrink highlight to start after selection
                                 if let after {
-                                    try HighlightManager.shared.updateHighlight(highlight, newSc: after.start, newEc: highlight.ec, since: since)
+                                    try manager.updateHighlight(highlight, newSc: after.start, newEc: highlight.ec, since: since)
                                 } else {
                                     // Nothing left after trimming
-                                    try HighlightManager.shared.removeHighlight(highlight, since: since)
+                                    try manager.removeHighlight(highlight, since: since)
                                 }
                             } else if coversEnd {
                                 // Selection covers end → shrink highlight to end before selection
                                 if let before {
-                                    try HighlightManager.shared.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end, since: since)
+                                    try manager.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end, since: since)
                                 } else {
                                     // Nothing left after trimming
-                                    try HighlightManager.shared.removeHighlight(highlight, since: since)
+                                    try manager.removeHighlight(highlight, since: since)
                                 }
                             } else {
                                 // Selection in middle → split into two highlights
@@ -1815,14 +1816,14 @@ struct ChapterTextView: UIViewRepresentable {
 
                                 // Update or remove the "before" part
                                 if let before {
-                                    try HighlightManager.shared.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end, since: since)
+                                    try manager.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end, since: since)
                                 } else {
-                                    try HighlightManager.shared.removeHighlight(highlight, since: since)
+                                    try manager.removeHighlight(highlight, since: since)
                                 }
 
                                 // Create the "after" part, in the highlight's own set
                                 if let after {
-                                    try HighlightManager.shared.addHighlight(
+                                    try manager.addHighlight(
                                         ref: selection.ref,
                                         startChar: after.start,
                                         endChar: highlight.ec,
@@ -1834,7 +1835,7 @@ struct ChapterTextView: UIViewRepresentable {
                             }
                         } catch {
                             print("[Highlight] Error modifying highlight: \(error)")
-                            HighlightManager.shared.report(error)
+                            manager.report(error)
                         }
                     }
                 }
@@ -1858,9 +1859,19 @@ struct ChapterTextView: UIViewRepresentable {
             return highlights.last { $0.sc <= offset && offset < $0.ec }
         }
 
+        /// Where a highlight of the words drawn goes. Nil while the reader is
+        /// on its way to other words, whose sets and marks aren't these.
+        private var shownTarget: HighlightManager.Target? {
+            guard let manager = parent.highlightManager else { return nil }
+            guard let translation = parent.translationId else { return manager.target }
+            return manager.target(in: translation, chapters: HighlightManager.chapters(of: parent.verses))
+        }
+
         /// Opens the panel by the words of `range`, each verse's part trimmed
-        /// of the space at its ends, for the set shown as they were chosen.
-        private func showHighlightPanel(for range: NSRange, to target: HighlightManager.Target) {
+        /// of the space at its ends, for the set shown. The words, the marks
+        /// on them and the set are all taken in this turn.
+        private func showHighlightPanel(for range: NSRange) {
+            guard let target = shownTarget else { return }
             let selections = verseSelections(range)
             let spans = selections.compactMap { selection -> HighlightSpan? in
                 guard let trimmed = VerseTextOffsets.trimmed(selection.sc, selection.ec, in: selection.text) else { return nil }
@@ -1878,19 +1889,20 @@ struct ChapterTextView: UIViewRepresentable {
 
         /// Opens the panel on a highlight tapped: its mark ticked, and Remove.
         private func showHighlightPanel(on highlight: HighlightEntry, lookUp word: AnnotatedWord?) {
-            guard let verseRange = verseTextRanges[highlight.ref],
+            guard let shown = shownTarget, let verseRange = verseTextRanges[highlight.ref],
                   let storage = textView?.textStorage, NSMaxRange(verseRange) <= storage.length,
                   let verse = verseSelections(verseRange).first
             else { return }
             let body = ReaderVerseBody(storage, range: verseRange)
             guard let words = VerseTextOffsets.utf16Range(characters: highlight.sc, highlight.ec, in: body.text) else { return }
             let inVerse = body.drawnRange(text: words)
-            let manager = HighlightManager.shared
             showHighlightPanel(
                 spans: [HighlightSpan(ref: highlight.ref, sc: highlight.sc, ec: highlight.ec)],
                 texts: [highlight.ref: verse.text],
                 // Its own set, which a change of mark stays in
-                target: HighlightManager.Target(setId: highlight.setId, translationId: manager.currentTranslationId, since: manager.since),
+                target: HighlightManager.Target(
+                    setId: highlight.setId, translationId: parent.translationId ?? shown.translationId, since: shown.since
+                ),
                 current: [highlight],
                 removing: [(ref: highlight.ref, text: verse.text, sc: highlight.sc, ec: highlight.ec)],
                 lookUp: word,
@@ -2188,7 +2200,7 @@ struct ReaderView: View {
     private var showsCrossReferenceMarkers = ReaderMarkerSettings.showsCrossReferencesByDefault
     @Environment(\.dismiss) var dismiss
     @State private var userSettings = UserSettings()
-    @ObservedObject private var highlightManager = HighlightManager.shared
+    @ObservedObject private var highlightManager: HighlightManager
 
     private var showStrongsHints: Bool { userSettings.showStrongsHints }
 
@@ -2326,6 +2338,7 @@ struct ReaderView: View {
 
     init(
         verseSource: PhoneVerseSource,
+        highlightManager: HighlightManager,
         date: Binding<Date>,
         readingMetaData: [ReadingMetaData]? = nil,
         translationId: String? = nil,
@@ -2351,6 +2364,7 @@ struct ReaderView: View {
         trailingPanelWidth: CGFloat = 0
     ) {
         self.verseSource = verseSource
+        self.highlightManager = highlightManager
         self.isHorizontalSplit = isHorizontalSplit
         self.trailingPanelWidth = trailingPanelWidth
         self.toolDisplayName = toolDisplayName
@@ -2522,6 +2536,7 @@ struct ReaderView: View {
 
     private var readerHeader: some View {
         ReaderNavigationToolbarView(
+            highlightManager: highlightManager,
             userSettings: $userSettings,
             readingMetaData: $readingMetaData,
             translationId: $translationId,
@@ -3018,25 +3033,20 @@ struct ReaderView: View {
             var chapters: [HighlightManager.Chapter] = []
             switch navigation {
             case .plan, .inPlace:
-                for verse in loaded.verses {
-                    let chapter = HighlightManager.Chapter(book: verse.book, chapter: verse.chapter)
-                    if chapters.last != chapter { chapters.append(chapter) }
-                }
+                chapters = HighlightManager.chapters(of: loaded.verses)
+            case .chapterOrRange where !loaded.verses.isEmpty:
+                chapters = HighlightManager.chapters(of: loaded.verses)
             case let .chapterOrRange(action, target):
                 let ref = action == LOADING_HISTORY ? target : nil
-                let (_, chapter, book) = splitVerseId(ref ?? loaded.verses.first?.ref ?? currentVerseId)
+                let (_, chapter, book) = splitVerseId(ref ?? currentVerseId)
                 chapters = [.init(book: book, chapter: chapter)]
             case .refresh:
-                break
+                chapters = HighlightManager.chapters(of: loaded.verses)
             }
             let id = fetch.place.translationId
-            // The marks kept are one reader's. They are this one's if the
-            // window's place is, or if nobody has read them in this
-            // translation yet: a reader over this one, whose place it is,
-            // reads its own whichever comes first.
-            let isInFront = !navigation.isInPlace || fetch.takesIn(currentVerseId)
-                || highlightManager.currentTranslationId.map { !LampExactID.same($0, id) } ?? true
-            if !navigation.isRefresh, isInFront {
+            // A refresh keeps the marks it has, unless the translation was
+            // renamed, which retired them.
+            if !navigation.isRefresh || !highlightManager.isShowing(id, chapters) {
                 await highlightManager.loadHighlights(forChapters: chapters, translation: id) {
                     state.wrappedValue.isCurrent(generation) && LampExactID.same(translationId(), id)
                 }
@@ -3055,7 +3065,7 @@ struct ReaderView: View {
         }
         if loadState.isNavigating { positionTracker.positions = [:] }
         verseSource.begin(translationID: fetch.place.translationId, refreshing: navigation.isRefresh)
-        if !navigation.isInPlace { highlightManager.beginTranslation(fetch.place.translationId) }
+        highlightManager.beginTranslation(fetch.place.translationId)
         Task {
             let result = await fetch.read(refreshTranslation: refreshTranslation)
             guard await Self.publish(result, generation: generation, navigation: navigation,
@@ -3849,6 +3859,7 @@ struct ReaderView: View {
                                 showBookTitle: showBookTitle,
                                 showStrongsHints: showStrongsHints,
                                 highlightsByVerse: highlightManager.highlightsHidden ? [:] : highlightManager.highlightsByVerse,
+                                highlightManager: highlightManager,
                                 onAddNote: { (verse: TranslationVerse) -> Void in
                                     onVerseAction?(verse.verse, .addNote)
                                 },
@@ -4373,11 +4384,6 @@ struct ReaderView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(highlightManager.writeFailure ?? "")
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
-            if LibraryModulesChange.types(in: notice).contains(.highlights) {
-                Task { await highlightManager.reloadAfterExternalChange() }
-            }
         }
         .onChange(of: studyNavigator?.pendingBible.map { LampExactID($0.translation.id) }) {
             if openedFor == date { applyPendingBible() }
@@ -6519,12 +6525,14 @@ private extension View {
 }
 
 struct ReaderViewPreview: View {
+    let highlightManager: HighlightManager
     @State var date: Date = Date.now
     @State var toolbarsHidden: Bool = false
 
     var body: some View {
         ReaderView(
             verseSource: PhoneVerseSource(),
+            highlightManager: highlightManager,
             date: $date,
             toolbarsHidden: $toolbarsHidden
         )
@@ -6532,7 +6540,7 @@ struct ReaderViewPreview: View {
 }
 
 #Preview {
-    ReaderViewPreview()
+    ReaderViewPreview(highlightManager: HighlightManager(writes: .shared))
 }
 
 

@@ -1813,7 +1813,7 @@ struct SearchView: View {
         guard let entry = result.highlight else { return }
         Task {
             do {
-                guard try await HighlightManager.shared.removeSearchHit(entry, setId: result.moduleId),
+                guard try await HighlightWrites.shared.removeSearchHit(entry, setId: result.moduleId),
                       let index = moduleSearchResults.firstIndex(where: { $0.highlight?.key == entry.key }) else { return }
                 withAnimation {
                     moduleSearchResults.remove(at: index)
