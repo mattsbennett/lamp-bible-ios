@@ -1035,6 +1035,15 @@ final class NotesStoreTests: XCTestCase {
             let notes = try await store.all(moduleId: "notes")
             XCTAssertEqual(notes.map(\.content), ["Before and after", "Before and after", "Its neighbour"], "claimed: \(claimed)")
             XCTAssertEqual(notes.map(\.title), ["Dated", "Undated", nil], "claimed: \(claimed)")
+
+            // One with nothing else in it leaves the verse's own note alone.
+            let count = try await store.importNotes([
+                .init(verseId: scope.verseId(1), content: "\0", lastModified: 102),
+                .init(verseId: scope.verseId(4), content: "\0\0")
+            ], into: "notes", named: "Study")
+            XCTAssertEqual(count, 0)
+            let kept = try await store.all(moduleId: "notes")
+            XCTAssertEqual(kept.map(\.content), notes.map(\.content), "claimed: \(claimed)")
         }
     }
 
