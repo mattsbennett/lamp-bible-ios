@@ -11,6 +11,7 @@
 		1494365326988E2206AE576E /* RealmSwift in Embed Frameworks */ = {isa = PBXBuildFile; productRef = 42E72CDD647A5E4E99060E4D /* RealmSwift */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		505A032EB8C68181C333D3E1 /* RealmSwift in Frameworks */ = {isa = PBXBuildFile; productRef = BB167F29BAB71312257C29C9 /* RealmSwift */; };
 		69953A461E33453590607608 /* Resources/TipTapEditor in Resources */ = {isa = PBXBuildFile; fileRef = 9CF26519566447318332A93B /* Resources/TipTapEditor */; };
+		C0FFE12822BB4F29A439F228 /* OfferedModulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFE12722BB4F29A439F228 /* OfferedModulesTests.swift */; };
 		76D1ED02B3D86B929A895CBB /* RealmMigrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63E97884C32E4D3D92C1CA62 /* RealmMigrationTests.swift */; };
 		8B2C980BB18D46AB99B3CB5C /* TipTapEditorCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54EF08A29E534BAD8CFC5966 /* TipTapEditorCoordinator.swift */; };
 		06E92609811F415593EF86BA /* WritingReviewSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B480368E57E44998D9D41B2 /* WritingReviewSession.swift */; };
@@ -65,6 +66,7 @@
 		CF19DA8222BB4F29A439F228 /* PhoneVerseTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF19DA8122BB4F29A439F228 /* PhoneVerseTool.swift */; };
 		CB8CD18222BB4F29A439F228 /* LampScreenHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */; };
 		CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */; };
+		C0FFE12622BB4F29A439F228 /* OfferedModules.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FFE12522BB4F29A439F228 /* OfferedModules.swift */; };
 		CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */; };
 		DA32F18622BB4F29A439F228 /* QuizLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA32F18522BB4F29A439F228 /* QuizLibraryView.swift */; };
 		DA26F18622BB4F29A439F228 /* NotesAndHighlightsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA26F18522BB4F29A439F228 /* NotesAndHighlightsView.swift */; };
@@ -302,6 +304,7 @@
 		8856349182BAA3525F739C76 /* WritingFilesSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritingFilesSheet.swift; sourceTree = "<group>"; };
 		43FC535A704656A6E9748E91 /* TipTapPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TipTapPage.swift; sourceTree = "<group>"; };
 		F59F50174A8F2429FE4D081B /* NoteMarkdownRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteMarkdownRenderer.swift; sourceTree = "<group>"; };
+		C0FFE12722BB4F29A439F228 /* OfferedModulesTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = OfferedModulesTests.swift; sourceTree = "<group>"; };
 		63E97884C32E4D3D92C1CA62 /* RealmMigrationTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RealmMigrationTests.swift; sourceTree = "<group>"; };
 		9CF26519566447318332A93B /* Resources/TipTapEditor */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/TipTapEditor; sourceTree = "<group>"; };
 		A95873C478D642C9B5444C02 /* TipTapEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TipTapEditorView.swift; sourceTree = "<group>"; };
@@ -352,6 +355,7 @@
 		CF19DA8122BB4F29A439F228 /* PhoneVerseTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneVerseTool.swift; sourceTree = "<group>"; };
 		CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LampScreenHeader.swift; sourceTree = "<group>"; };
 		CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinueStrip.swift; sourceTree = "<group>"; };
+		C0FFE12522BB4F29A439F228 /* OfferedModules.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfferedModules.swift; sourceTree = "<group>"; };
 		CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySheet.swift; sourceTree = "<group>"; };
 		DA32F18522BB4F29A439F228 /* QuizLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuizLibraryView.swift; sourceTree = "<group>"; };
 		DA26F18522BB4F29A439F228 /* NotesAndHighlightsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesAndHighlightsView.swift; sourceTree = "<group>"; };
@@ -752,6 +756,7 @@
 				CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */,
 				CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */,
 				CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */,
+				C0FFE12522BB4F29A439F228 /* OfferedModules.swift */,
 				DA32F18522BB4F29A439F228 /* QuizLibraryView.swift */,
 				DA26F18522BB4F29A439F228 /* NotesAndHighlightsView.swift */,
 				DA23F18522BB4F29A439F228 /* BiblesView.swift */,
@@ -922,6 +927,7 @@
 				C1A1001F2FE1000000000031 /* WritingImportSheetTests.swift */,
 				C1A1001E2FE1000000000006 /* EditableModuleRoundTripTests.swift */,
 				C1A1001D2FE1000000000005 /* ModuleShelf.swift */,
+				C0FFE12722BB4F29A439F228 /* OfferedModulesTests.swift */,
 				63E97884C32E4D3D92C1CA62 /* RealmMigrationTests.swift */,
 			);
 			path = "Lamp BibleTests";
@@ -1233,6 +1239,7 @@
 				CB8CD18222BB4F29A439F228 /* LampScreenHeader.swift in Sources */,
 				CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */,
 				CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */,
+				C0FFE12622BB4F29A439F228 /* OfferedModules.swift in Sources */,
 				DA32F18622BB4F29A439F228 /* QuizLibraryView.swift in Sources */,
 				DA26F18622BB4F29A439F228 /* NotesAndHighlightsView.swift in Sources */,
 				DA23F18622BB4F29A439F228 /* BiblesView.swift in Sources */,
@@ -1352,6 +1359,7 @@
 				C1A100112FE1000000000006 /* EditableModuleRoundTripTests.swift in Sources */,
 				C1A100102FE1000000000005 /* ModuleShelf.swift in Sources */,
 				B885E4282ADB47ED0066F0A0 /* Lamp_BibleTests.swift in Sources */,
+				C0FFE12822BB4F29A439F228 /* OfferedModulesTests.swift in Sources */,
 				76D1ED02B3D86B929A895CBB /* RealmMigrationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

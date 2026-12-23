@@ -405,6 +405,7 @@ private struct ContentBootstrapView: View {
                     // settings, so once they're open.
                     .writingToolsFollowAIFeatures()
                     .offeringLibraryMove()
+                    .offeringChosenModules()
                     .onAppear {
                         let urls = heldURLs
                         heldURLs = []

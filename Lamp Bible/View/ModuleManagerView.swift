@@ -642,6 +642,8 @@ struct ModuleDeletion: Sendable {
             } else {
                 try database.deleteTranslation(id: moduleID)
             }
+            // They know of it, so they aren't asked whether to download it.
+            if let offered = LampOfferedModule.named(moduleID) { OfferedModulePrompt.download(offered).answered() }
             if resetsDefault {
                 try? user.updateSettings {
                     if LampExactID.same($0.readerTranslationId, settings.readerTranslationId) {

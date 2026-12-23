@@ -15,11 +15,14 @@ struct PhoneBibles {
         return DisplayModule(translation: choice.translation, database: database)
     }
 
-    @concurrent static func load(database supplied: TranslationDatabase? = nil, hidden: String? = nil) async throws -> Self {
+    @concurrent static func load(
+        database supplied: TranslationDatabase? = nil, hidden: String? = nil, storefront: String? = nil
+    ) async throws -> Self {
         let database = supplied ?? .shared
         let stored = hidden ?? UserDatabase.shared.getSettings().hiddenTranslations
         let hiddenIDs = Set(database.held(Array(LampModuleSelection.identifiers(in: stored))).map(LampExactID.init))
-        let translations = try database.getAllTranslations().filter { !hiddenIDs.contains(LampExactID($0.id)) }
+        let held = try database.getAllTranslations()
+        let translations = held.filter { !hiddenIDs.contains(LampExactID($0.id)) }
         var choices: [LampExactID: Choice] = [:]
         let modules = translations.map { translation in
             let id = LampExactID(translation.id)
@@ -31,7 +34,12 @@ struct PhoneBibles {
                 isBundled: translation.isBundled, tagsStrongs: translation.features?.strongs == true, coveredBooks: counts
             )
         }
-        return Self(shelf: LampBibleShelf(modules), choices: choices)
+        let offered = LampOfferedModule.all.filter { $0.isOffered(inStorefront: storefront) }
+        let shelf = LampBibleShelf(
+            modules, offering: offered,
+            heldIDs: held.map(\.id) + offered.filter(database.mayHold).map(\.id)
+        )
+        return Self(shelf: shelf, choices: choices)
     }
 
     /// `choosing` hears what the window's next reader shows, waiting for no
@@ -66,6 +74,7 @@ struct BiblesView: View {
     @SceneStorage("readerTranslationId") private var shown = ""
     @SceneStorage("readerWaitingTranslationId") private var waiting = ""
     @State private var revision = 0
+    @State private var storefront: String?
     @State private var loaded: PhoneBibles?
     @State private var failed = false
     @State private var infoID: LampExactID?
@@ -74,36 +83,45 @@ struct BiblesView: View {
     var body: some View {
         ZStack {
             if let loaded {
-                if loaded.shelf.sections.isEmpty {
+                if loaded.shelf.sections.isEmpty && loaded.shelf.offers.isEmpty {
                     ContentUnavailableView("No Bibles", systemImage: LampLibraryPlace.bibles.systemImage,
                                            description: Text("Add a translation in Modules or show a hidden one in Settings › Translations & Lexicons."))
                 } else {
-                    List(loaded.shelf.sections) { section in
-                        Section(section.title) {
-                            ForEach(section.rows) { row in
-                                Button {
-                                    loaded.open(row.id, at: verse, in: navigator) {
-                                        shown = $0.shown
-                                        waiting = $0.waiting
-                                    }
-                                } label: {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(row.abbreviation ?? row.moduleID).font(.headline)
-                                            Text(row.name)
-                                            if let coverage = row.coverageLine {
-                                                Text(coverage).font(.subheadline).foregroundStyle(.secondary)
-                                            }
+                    List {
+                        ForEach(loaded.shelf.sections) { section in
+                            Section(section.title) {
+                                ForEach(section.rows) { row in
+                                    Button {
+                                        loaded.open(row.id, at: verse, in: navigator) {
+                                            shown = $0.shown
+                                            waiting = $0.waiting
                                         }
-                                        Spacer()
-                                        if row.tagsStrongs { StrongsBadge() }
+                                    } label: {
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(row.abbreviation ?? row.moduleID).font(.headline)
+                                                Text(row.name)
+                                                if let coverage = row.coverageLine {
+                                                    Text(coverage).font(.subheadline).foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            Spacer()
+                                            if row.tagsStrongs { StrongsBadge() }
+                                        }
+                                        .contentShape(.rect)
                                     }
-                                    .contentShape(.rect)
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("lamp.bibles." + row.moduleID)
+                                    .contextMenu {
+                                        Button("Get Info", systemImage: "info.circle") { infoID = row.id }
+                                    }
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("lamp.bibles." + row.moduleID)
-                                .contextMenu {
-                                    Button("Get Info", systemImage: "info.circle") { infoID = row.id }
+                            }
+                        }
+                        if !loaded.shelf.offers.isEmpty {
+                            Section("Available to Download") {
+                                ForEach(loaded.shelf.offers) { module in
+                                    OfferedModuleRow(download: .of(module))
                                 }
                             }
                         }
@@ -132,9 +150,14 @@ struct BiblesView: View {
         .sheet(item: $info) { ModuleInfoSheet(module: $0) }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in reload() }
         .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in reload() }
+        // Asked beside the list, which never waits for the App Store.
+        .task {
+            storefront = await AppStorefront.countryCode()
+            if storefront != nil { reload() }
+        }
         .task(id: revision) {
             let request = revision
-            let result = try? await PhoneBibles.load()
+            let result = try? await PhoneBibles.load(storefront: storefront)
             guard !Task.isCancelled, request == revision else { return }
             loaded = result
             failed = result == nil
