@@ -8742,7 +8742,7 @@ final class PersonalLibraryTests: XCTestCase {
             if refused.contains(read) { throw CocoaError(.fileReadUnknown) }
         }) {
             SyncCoordinator.$wipeReached.withValue(step) {
-                Task { try await checks.switchBackend(to: .none, migrateData: false) }
+                Task { _ = try await checks.switchBackend(to: .none, migrateData: false) }
             }
         }
         await untilShut(door)
@@ -28096,6 +28096,8 @@ extension FinalConversionTests {
         }) {
             try await LibrarySyncPass.$beforeRecordingRemoval.withValue({ @MainActor in
                 records.withLock { $0 += 1 }
+                // The library queued none itself, or there would be two.
+                XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt, [:], "\(claim)")
                 guard claim == .recording else { return }
                 do { try await f.move() } catch { XCTFail("\(error)") }
             }) { try await work() }
@@ -28247,21 +28249,25 @@ extension PersonalLibraryTests {
     }
 
     private final class AnsweringStorage: WebDAVModuleStorage {
-        override func isAvailable() async -> Bool { true }
+        var answers = true
+        override func isAvailable() async -> Bool { answers }
     }
 
-    /// Switches as the app does, to a server that answers, with a first pass
-    /// of the test's own.
+    /// Switches as the app does, to a server that answers unless told not to,
+    /// with a first pass of the test's own.
     private final class FixtureSwitch: SyncCoordinator {
         var server = LibraryServer()
         var first: @MainActor () async throws -> LibrarySyncPass.Outcome = { .moving(nil) }
+        var answers = true
         /// The settings each server was made from.
         var asked: [SyncSettings] = []
 
         override func createStorage(for backend: SyncBackend) throws -> ModuleStorage? {
             asked.append(settings)
             guard let url = settings.webdavURL.flatMap(URL.init(string:)) else { throw SyncError.notConfigured }
-            return AnsweringStorage(baseURL: url, username: settings.webdavUsername, password: nil)
+            let storage = AnsweringStorage(baseURL: url, username: settings.webdavUsername, password: nil)
+            storage.answers = answers
+            return storage
         }
         override func runPass(
             waiting: Bool, begin: () -> Void, sync: @escaping LibrarySyncPass.Run
@@ -28411,6 +28417,129 @@ extension PersonalLibraryTests {
                     : "This device’s library hasn’t synced there yet.") + "\n\n" + words)
             }
         }
+    }
+
+    /// Settings has no Move Library button then, and Sync Now does nothing.
+    func testASwitchThatNeedsLampOpenedAgainSaysOnlyThat() {
+        let failed = MigrationResult(failedFiles: [.init(type: .notes, fileName: "Sync", error: "No answer")])
+        for (ending, result) in [
+            (.firstPass(.phoneLibrary), MigrationResult(successCount: 1)),
+            (.firstPass(.notMigrated(archiveRevision: nil)), MigrationResult(successCount: 1)),
+            (.firstPass(.moving(nil)), MigrationResult(successCount: 1)),
+            (.firstPassFailed("No answer"), failed),
+        ] as [(BackendSwitch, MigrationResult)] {
+            for wipes in [true, false] {
+                let screen = MigrationProgressView(progress: nil, result: result, destination: .webdav, ending: ending,
+                                                   move: .needsRelaunch, wipedLocal: wipes, onDismiss: {})
+                XCTAssertNil(screen.failure(result), "\(ending)")
+                XCTAssertEqual(screen.outcome, (wipes ? "Nothing from the library there is on this device yet."
+                    : "This device’s library hasn’t synced there yet.")
+                    + "\n\nClose Lamp and open it again to finish moving your library. Sync is paused until then.", "\(ending)")
+            }
+        }
+    }
+
+    /// The screen of a switch as it ended.
+    private func screen(_ ending: SwitchEnding, wiped: Bool) -> (title: String, reason: String)? {
+        MigrationProgressView(progress: nil, result: ending.result, destination: .webdav, ending: ending.how, move: ending.move,
+                              wipedLocal: wiped, copiesLeft: ending.copiesLeft, wipeUnfinished: ending.wipeUnfinished,
+                              onDismiss: {}).failure(ending.result)
+    }
+
+    func testOnlyTheSwitchThatWipedSaysItLeftOlderCopies() async throws {
+        let (store, _, pass) = try await settledNotes()
+        _ = try await olderCopies(in: store, defaults: pass.defaults)
+        let checks = try await localOnly(store, defaults: pass.defaults)
+        let first = await WipeLeftovers.$removing.withValue({ url in
+            if url.lastPathComponent.hasPrefix("Before moving notes") { throw CocoaError(.fileWriteNoPermission) }
+        }) {
+            await checks.runSwitch(to: .webdav, server: Self.tested, migrateData: false)
+        }
+        XCTAssertEqual(first?.how, .firstPass(.moving(nil)))
+        XCTAssertEqual(first?.copiesLeft, true)
+        // A second window's, confirmed before the first switched.
+        let second = await checks.runSwitch(to: .webdav, server: Self.tested, migrateData: false)
+        XCTAssertEqual(second?.how, .alreadyInUse)
+        XCTAssertTrue(checks.wipeLeftCopies)
+        XCTAssertEqual(second?.copiesLeft, false)
+        XCTAssertEqual(second?.result.isFullySuccessful, true)
+        // One that keeps the library wiped nothing either.
+        let kept = await checks.runSwitch(to: .none, migrateData: true)
+        XCTAssertEqual(kept?.how, .localOnly)
+        XCTAssertEqual(kept?.copiesLeft, false)
+    }
+
+    func testASwitchSaysForItselfWhetherItSwitched() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let checks = try await localOnly(store, defaults: pass.defaults)
+        checks.answers = false
+        let ended = await checks.runSwitch(to: .webdav, server: Self.other, migrateData: true)
+        let unreached = try XCTUnwrap(ended)
+        XCTAssertNil(unreached.how)
+        XCTAssertEqual(checks.settings.backend, SyncBackend.none)
+
+        // Another window's switches, and its first pass fails.
+        checks.answers = true
+        checks.first = { throw URLError(.timedOut) }
+        let other = await checks.runSwitch(to: .webdav, server: Self.tested, migrateData: true)
+        let failed = try XCTUnwrap(other), why = URLError(.timedOut).localizedDescription
+        XCTAssertEqual(failed.how, .firstPassFailed(why))
+        XCTAssertEqual(failed.result.failedFiles.map(\.error), [why])
+        XCTAssertFalse(failed.wipeUnfinished)
+        XCTAssertEqual(checks.settings.backend, .webdav)
+        var said = screen(failed, wiped: false)
+        XCTAssertEqual(said?.title, "Switched to WebDAV")
+        XCTAssertEqual(said?.reason, "The first sync there didn't finish. It runs again with the next sync, or tap Sync Now in Settings.")
+        said = screen(unreached, wiped: false)
+        XCTAssertEqual(said?.title, "Switch Didn't Finish")
+        XCTAssertEqual(said?.reason, "Sync still uses the provider it did before.")
+    }
+
+    func testASwitchCalledOffHasNoEnding() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let checks = try await localOnly(store, defaults: pass.defaults)
+        checks.first = { throw CancellationError() }
+        let ending = await checks.runSwitch(to: .webdav, server: Self.tested, migrateData: true)
+        XCTAssertNil(ending)
+    }
+
+    /// Recovery can finish the wipe while the screen is still up.
+    func testAnUnfinishedWipeIsSaidAsItEnded() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let free = try stickDocument(in: store)
+        let checks = try await provider(store, defaults: pass.defaults)
+        let ended = await checks.runSwitch(to: .none, migrateData: false), ending = try XCTUnwrap(ended)
+        XCTAssertNil(ending.how)
+        XCTAssertTrue(ending.wipeUnfinished)
+        XCTAssertEqual(ending.result.failedFiles.map(\.error), [checks.wipeNotice])
+        try free()
+        await checks.prepareForSettings()
+        XCTAssertNil(checks.wipeNotice)
+        XCTAssertEqual(checks.settings.backend, SyncBackend.none)
+    }
+
+    func testAServerBeingSetUpNeverReplacesTheOneInUse() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let inUse = Self.fixtureProvider.webdavURL
+        func saved() async -> SyncSettings? { await Task.detached { store.userDatabase.getSyncSettings() }.value }
+        // Not read at launch, so nothing shows that it is in use.
+        let checks = try await SyncCoordinator.$readingSettings.withValue({ throw CocoaError(.fileReadUnknown) }) {
+            try await provider(store, defaults: pass.defaults)
+        }
+        XCTAssertEqual(checks.settings.backend, SyncBackend.none)
+        for _ in 0..<2 {
+            try await checks.keepForSetup(Self.tested)
+            XCTAssertEqual(checks.settings.backend, .webdav)
+            XCTAssertEqual(checks.settings.webdavURL, inUse)
+            let kept = await saved()
+            XCTAssertEqual(kept?.webdavURL, inUse)
+        }
+        // With another provider in use, it is kept for next time.
+        let local = try await localOnly(store, defaults: pass.defaults)
+        try await local.keepForSetup(Self.tested)
+        let kept = await saved()
+        XCTAssertEqual(kept?.webdavURL, Self.tested.url)
+        XCTAssertEqual(kept?.backend, SyncBackend.none)
     }
 }
 

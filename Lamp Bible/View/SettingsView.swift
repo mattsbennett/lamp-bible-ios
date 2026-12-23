@@ -125,7 +125,6 @@ struct SettingsView: View {
     @State private var showingMigrationDialog: Bool = false
     @State private var pendingBackendChange: SyncBackend? = nil
     @State private var isMigrating: Bool = false
-    @State private var migrationResult: MigrationResult? = nil
     @State private var showingWebDAVSetup: Bool = false
     @State private var showingWebDAVConfig: Bool = false
     @State private var loadedProvider: Provider?
@@ -138,9 +137,8 @@ struct SettingsView: View {
     /// device's library, for the progress sheet.
     @State private var switchTarget: SyncBackend = .none
     @State private var switchWipesLocal: Bool = false
-    /// How the switch ended, and what the move to the new sync waited for then.
-    @State private var switchEnding: BackendSwitch? = nil
-    @State private var switchMove: MoveProgress? = nil
+    /// How the switch ended, nil until it has.
+    @State private var switchEnding: SwitchEnding? = nil
     @ObservedObject private var syncCoordinator = SyncCoordinator.shared
     @ObservedObject private var moduleSyncManager = ModuleSyncManager.shared
     @ObservedObject private var aiFeatures = AIFeatures.shared
@@ -363,22 +361,21 @@ struct SettingsView: View {
             .sheet(isPresented: $isMigrating) {
                 MigrationProgressView(
                     progress: nil,
-                    result: migrationResult,
+                    result: switchEnding?.result,
                     destination: switchTarget,
-                    ending: switchEnding,
-                    move: switchMove,
+                    ending: switchEnding?.how,
+                    move: switchEnding?.move,
                     wipedLocal: switchWipesLocal,
-                    copiesLeft: switchWipesLocal && syncCoordinator.wipeLeftCopies,
-                    switched: syncBackend == switchTarget,
-                    wipeUnfinished: syncCoordinator.wipeNotice != nil,
+                    copiesLeft: switchEnding?.copiesLeft == true,
+                    wipeUnfinished: switchEnding?.wipeUnfinished == true,
                     waiting: syncCoordinator.isWaitingForPass,
                     onStopWaiting: syncCoordinator.stopWaitingForPass,
                     onDismiss: {
                         isMigrating = false
-                        migrationResult = nil
+                        switchEnding = nil
                     }
                 )
-                .interactiveDismissDisabled(migrationResult == nil)
+                .interactiveDismissDisabled(switchEnding == nil)
             }
             // WebDAV setup sheet
             .sheet(isPresented: $showingWebDAVSetup, onDismiss: {
@@ -1098,31 +1095,11 @@ struct SettingsView: View {
 
         switchTarget = newBackend
         switchWipesLocal = !migrateData
-        migrationResult = nil
         switchEnding = nil
         isMigrating = true
-
-        do {
-            switchEnding = try await SyncCoordinator.shared.switchBackend(
-                to: newBackend, server: server, migrateData: migrateData
-            )
-            switchMove = SyncCoordinator.shared.moveProgress
-            migrationResult = MigrationResult(successCount: 1, failedFiles: [])
-        } catch MigrationError.incomplete(let result) {
-            migrationResult = result
-        } catch is CancellationError {
-            // Called off while it waited.
-            isMigrating = false
-        } catch {
-            migrationResult = MigrationResult(
-                successCount: 0,
-                failedFiles: [MigrationFailure(
-                    type: .notes,
-                    fileName: "Sync",
-                    error: error.localizedDescription
-                )]
-            )
-        }
+        switchEnding = await SyncCoordinator.shared.runSwitch(to: newBackend, server: server, migrateData: migrateData)
+        // Called off while it waited.
+        if switchEnding == nil { isMigrating = false }
 
         iCloudAvailable = await SyncCoordinator.shared.isAvailable
         countRevision &+= 1
@@ -1137,7 +1114,7 @@ struct MigrationProgressView: View {
     let result: MigrationResult?
     /// The provider being switched to.
     let destination: SyncBackend
-    /// How the switch ended, where nothing failed.
+    /// How the switch ended, where it didn't throw.
     var ending: BackendSwitch? = nil
     /// How far the move to the new sync had got by then, where one is due.
     var move: MoveProgress? = nil
@@ -1145,8 +1122,6 @@ struct MigrationProgressView: View {
     var wipedLocal: Bool = false
     /// Whether the wipe left older copies it meant to remove.
     var copiesLeft: Bool = false
-    /// Whether the switch took effect, even if its first sync then failed.
-    var switched: Bool = false
     /// Whether sync is off until the wipe has finished, as the error says.
     var wipeUnfinished: Bool = false
     /// Whether the switch waits for a sync at the provider in use.
@@ -1183,20 +1158,21 @@ struct MigrationProgressView: View {
     /// Why the library here and the one there haven't synced, and what to do
     /// about it, or nil where they have.
     private var shortfall: [String]? {
-        if ending == .alreadyInUse {
-            return ["Sync was already switched, in another window. This switch did nothing, and nothing was cleared."]
-        }
-        guard case .firstPass(let pass) = ending else { return nil }
         let nothingYet = wipedLocal
             ? "Nothing from the library there is on this device yet."
             : "This device’s library hasn’t synced there yet."
-        switch pass {
-        case .synced: return nil
-        case .notMigrated: return [nothingYet, SettingsView.awaitingMacNotice]
-        case .phoneLibrary:
+        switch ending {
+        case .alreadyInUse:
+            return ["Sync was already switched, in another window. This switch did nothing, and nothing was cleared."]
+        // Settings offers nothing else to do until Lamp is opened again.
+        case .firstPass where move == .needsRelaunch, .firstPassFailed where move == .needsRelaunch:
+            return [nothingYet] + moving
+        case .firstPass(.notMigrated): return [nothingYet, SettingsView.awaitingMacNotice]
+        case .firstPass(.phoneLibrary):
             return [nothingYet, wipedLocal ? SettingsView.phoneLibraryThereNotice : SettingsView.phoneLibraryNotice,
                     "Then tap Move Library in Settings."]
-        case .moving: return [nothingYet] + moving
+        case .firstPass(.moving): return [nothingYet] + moving
+        case .firstPass(.synced), .firstPassFailed, .localOnly, nil: return nil
         }
     }
 
@@ -1229,9 +1205,22 @@ struct MigrationProgressView: View {
         [result.failedFiles.first?.error, copiesNote].compactMap { $0 }
     }
 
-    private func outcomeOf(_ result: MigrationResult) -> some View {
+    /// What is said above the errors of a switch that failed, or nil where
+    /// `outcome` says it all.
+    func failure(_ result: MigrationResult) -> (title: String, reason: String)? {
+        guard !result.isFullySuccessful else { return nil }
+        guard case .firstPassFailed = ending else {
+            return ("Switch Didn't Finish", "Sync still uses the provider it did before.")
+        }
+        guard move != .needsRelaunch else { return nil }
+        return ("Switched to \(destination.displayName)",
+                "The first sync there didn't finish. It runs again with the next sync, or tap Sync Now in Settings.")
+    }
+
+    @ViewBuilder private func outcomeOf(_ result: MigrationResult) -> some View {
+        let failure = failure(result)
         VStack(spacing: 20) {
-            if result.isFullySuccessful {
+            if failure == nil {
                 Image(systemName: shortfall == nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 60))
                     .foregroundStyle(shortfall == nil ? .green : .orange)
@@ -1245,20 +1234,14 @@ struct MigrationProgressView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 60))
                     .foregroundStyle(.orange)
-                if switched {
-                    Text("Switched to \(destination.displayName)")
+                if let failure {
+                    Text(failure.title)
                         .font(.title2)
                         .fontWeight(.semibold)
-                    Text("The first sync there didn't finish. It runs again with the next sync, or tap Sync Now in Settings.")
-                        .foregroundStyle(.secondary)
-                    if let copiesNote { Text(copiesNote).foregroundStyle(.secondary) }
-                } else {
-                    Text("Switch Didn't Finish")
-                        .font(.title2)
-                        .fontWeight(.semibold)
-                    Text("Sync still uses the provider it did before.")
+                    Text(failure.reason)
                         .foregroundStyle(.secondary)
                 }
+                if ending != nil, let copiesNote { Text(copiesNote).foregroundStyle(.secondary) }
 
                 if !result.failedFiles.isEmpty {
                     List {
@@ -1717,15 +1700,7 @@ struct WebDAVSetupSheet: View {
 
     private func testConnection() async {
         await draft.test(
-            saving: { server in
-                // Kept for next time. With WebDAV in use, switched to in
-                // another window, saving would change the server in use.
-                guard SyncCoordinator.shared.settings.backend != .webdav else { return }
-                // An empty password field removes the one saved.
-                try await SyncCoordinator.shared.setWebDAVSettings(
-                    url: server.url, username: server.signInName, password: server.password
-                )
-            },
+            saving: { try await SyncCoordinator.shared.keepForSetup($0) },
             unreached: "Could not connect to server. Check URL and credentials."
         )
     }

@@ -658,9 +658,15 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(settings.contains("Text(server.url)"))
         XCTAssertTrue(settings.contains("performSwitch(migrateData:choice.migrates,server:choice.server)"))
         XCTAssertTrue(settings.contains(
-            "switchEnding=tryawaitSyncCoordinator.shared.switchBackend(to:newBackend,server:server,migrateData:migrateData)"
+            "switchEnding=awaitSyncCoordinator.shared.runSwitch(to:newBackend,server:server,migrateData:migrateData)"
         ))
-        XCTAssertTrue(settings.contains("destination:switchTarget,ending:switchEnding,move:switchMove,"))
+        // As the switch ended, never as things are now.
+        XCTAssertTrue(settings.contains(
+            "result:switchEnding?.result,destination:switchTarget,ending:switchEnding?.how,move:switchEnding?.move,"
+                + "wipedLocal:switchWipesLocal,copiesLeft:switchEnding?.copiesLeft==true,"
+                + "wipeUnfinished:switchEnding?.wipeUnfinished==true,"
+        ))
+        XCTAssertTrue(settings.contains("saving:{tryawaitSyncCoordinator.shared.keepForSetup($0)}"))
         let modules = try code("View/ModuleManagerView.swift")
         XCTAssertTrue(modules.contains("){syncAllModules()}.disabled(isSyncing)"))
         XCTAssertTrue(modules.contains("funcsyncAllModules(){isSyncing=trueTask{do{tryawaitSyncCoordinator.shared.syncNow()"))

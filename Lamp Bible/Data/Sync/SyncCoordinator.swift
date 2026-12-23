@@ -796,6 +796,8 @@ class SyncCoordinator: ObservableObject {
     ///     can have saved a different one since.
     ///   - migrateData: If true, migrate existing data to new backend. If false, wipe local data.
     /// - Note: The UI should confirm with the user before calling with migrateData=false
+    /// - Throws: Only where the provider wasn't changed or its wipe is unfinished, or a
+    ///   `CancellationError` for a switch or first pass called off. A first pass that fails is an ending.
     @discardableResult
     func switchBackend(
         to backend: SyncBackend, server: WebDAVServer? = nil, migrateData: Bool
@@ -811,8 +813,33 @@ class SyncCoordinator: ObservableObject {
         // The library goes to the new endpoint by the first pass there.
         guard backend.usesRemoteStorage else { return .localOnly }
         var outcome: LibrarySyncPass.Outcome?
-        try await withSyncOperation { outcome = try await runPass(waiting: false, begin: {}) }
+        do {
+            try await withSyncOperation { outcome = try await runPass(waiting: false, begin: {}) }
+        } catch let error where !(error is CancellationError) {
+            return .firstPassFailed(error.localizedDescription)
+        }
         return .firstPass(outcome ?? .moving(nil))
+    }
+
+    /// `switchBackend`, with what its last screen says. Nil for one called off.
+    func runSwitch(to backend: SyncBackend, server: WebDAVServer? = nil, migrateData: Bool) async -> SwitchEnding? {
+        var ending = SwitchEnding(), failure: String?
+        do {
+            ending.how = try await switchBackend(to: backend, server: server, migrateData: migrateData)
+            if case .firstPassFailed(let why) = ending.how { failure = why }
+        } catch is CancellationError {
+            return nil
+        } catch {
+            failure = error.localizedDescription
+            ending.wipeUnfinished = wipeNotice != nil
+        }
+        ending.move = moveProgress
+        // One that found the switch made wiped nothing itself.
+        ending.copiesLeft = !migrateData && ending.how != .alreadyInUse && wipeLeftCopies
+        if let failure {
+            ending.result.failedFiles = [MigrationFailure(type: .notes, fileName: "Sync", error: failure)]
+        } else { ending.result.successCount = 1 }
+        return ending
     }
 
     private func commitSwitch(to backend: SyncBackend, migrateData: Bool, ticket: UUID) async throws {
@@ -971,6 +998,20 @@ class SyncCoordinator: ObservableObject {
             }
         }
         if database.isAppDatabase { await manager.scheduleLibraryPass() }
+    }
+
+    /// Keeps the server a setup tests for next time, unless WebDAV is in use:
+    /// that would change the server in use. Recovering a switch that stopped,
+    /// or a provider that couldn't be read, can bring it back into use.
+    func keepForSetup(_ server: WebDAVServer) async throws {
+        await launchTask?.value
+        guard settings.backend != .webdav else { return }
+        guard serverChange == nil else { throw SyncError.backendTransitionInProgress }
+        try await withRecoveredProvider {
+            guard self.settings.backend != .webdav else { return }
+            // An empty password removes the one saved.
+            try self.saveWebDAV(url: server.url, username: server.signInName, password: server.password)
+        }
     }
 
     private func saveWebDAV(url: String?, username: String?, password: String?) throws {

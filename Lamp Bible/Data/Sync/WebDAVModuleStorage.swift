@@ -27,13 +27,30 @@ struct WebDAVServer: Equatable {
     }
 }
 
-/// How a change of provider ended, where nothing failed.
+/// How a change of provider ended, where it didn't throw.
 enum BackendSwitch: Equatable {
     /// Switched already, as another window can have done. Nothing here changed.
     case alreadyInUse
     case localOnly
     /// The first pass at the new provider, which may not have synced.
     case firstPass(LibrarySyncPass.Outcome)
+    /// Switched, and then the first pass there failed, with why.
+    case firstPassFailed(String)
+}
+
+/// What the last screen of a switch says, all of it fixed as the switch
+/// ended. Another window can have switched or wiped since.
+struct SwitchEnding {
+    /// Nil where it threw: the provider wasn't changed, or its wipe is
+    /// unfinished.
+    var how: BackendSwitch?
+    var result = MigrationResult()
+    /// How far the move to the new sync had got, where one is due.
+    var move: MoveProgress?
+    /// Whether this switch's wipe left older copies it meant to remove.
+    var copiesLeft = false
+    /// Whether sync is off until a wipe has finished, as the error says.
+    var wipeUnfinished = false
 }
 
 // MARK: - WebDAV Module Storage
