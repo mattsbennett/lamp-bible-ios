@@ -458,5 +458,20 @@ extension ModuleSyncManager {
 
 extension ModuleImportQueue {
     mutating func enqueue(_ url: URL) { enqueue(url, since: 0) }
-    mutating func reserve(_ url: URL) -> Int { reserve(url, since: 0) }
+    mutating func deliver(_ index: Int) { deliver(index, since: 0) }
+}
+
+extension WritingImporter {
+    static func plan(_ urls: [URL]) async throws -> PendingWritingImport {
+        try await plan(urls, since: WritingStore.shared.database.personalWrites.count)
+    }
+}
+
+extension WritingDropFolder {
+    static func pendingImport(
+        in folder: URL, earlierFolder: URL? = nil, defaults: UserDefaults
+    ) async -> PendingWritingImport? {
+        await pendingImport(in: folder, earlierFolder: earlierFolder, defaults: defaults,
+                            since: WritingStore.shared.database.personalWrites.count)
+    }
 }

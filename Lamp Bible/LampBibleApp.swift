@@ -89,7 +89,13 @@ class DeepLinkManager: ObservableObject {
         }
     }
 
-    private init() {}
+    private let endedNow: () -> Int
+
+    /// `endedNow`: what this device has ended (`PersonalWriteDoor.count`),
+    /// which opens the database.
+    init(endedNow: @escaping () -> Int = { ModuleDatabase.shared.personalWrites.count }) {
+        self.endedNow = endedNow
+    }
 
     static func linkedTranslation(_ id: String, in database: TranslationDatabase) -> String? {
         do { return try database.getTranslation(id: id)?.id }
@@ -103,10 +109,10 @@ class DeepLinkManager: ObservableObject {
     /// Reserve the file's place before the staggered callbacks start. A
     /// quick import mustn't finish the batch between two launch deliveries,
     /// or let a file opened since the splash overtake one already received.
+    /// Nothing here opens the database, which the splash is waiting for.
     func reserveLaunchFile(_ url: URL) -> Int? {
         guard Self.isModuleFile(url) else { return nil }
-        let since = ModuleDatabase.shared.personalWrites.count
-        return moduleImports.reserve(url, since: since)
+        return moduleImports.reserve(url)
     }
 
     /// `readerTranslationID`: the translation a reader opened from here
@@ -123,10 +129,10 @@ class DeepLinkManager: ObservableObject {
         }
 
         if Self.isModuleFile(url) {
+            let since = endedNow()
             if let reservedFile {
-                moduleImports.deliver(reservedFile)
+                moduleImports.deliver(reservedFile, since: since)
             } else {
-                let since = ModuleDatabase.shared.personalWrites.count
                 moduleImports.enqueue(url, since: since)
             }
             moduleFileDelivery += 1
@@ -405,10 +411,14 @@ private struct ContentBootstrapView: View {
         // A scene closed during the splash hands its files on, so a place
         // it reserved never holds up the files behind it.
         .onDisappear {
-            for held in heldURLs where held.reservation != nil {
-                DeepLinkManager.shared.handleURL(held.url, reservedFile: held.reservation)
-            }
+            let files = heldURLs.filter { $0.reservation != nil }
             heldURLs = []
+            guard !files.isEmpty else { return }
+            Task {
+                // Perhaps still opening, and not to be opened from here.
+                await Task.detached { _ = ModuleDatabase.shared }.value
+                for held in files { DeepLinkManager.shared.handleURL(held.url, reservedFile: held.reservation) }
+            }
         }
         .task {
             guard !didBootstrap else { return }

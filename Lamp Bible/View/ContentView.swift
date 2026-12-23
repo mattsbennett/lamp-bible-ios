@@ -405,10 +405,11 @@ struct ContentView: View {
     /// being shown.
     @MainActor
     private func offerDropFolderImport() async {
+        let since = WritingStore.shared.database.personalWrites.count
         // Not over files being taken in: its sheet couldn't open beside their
         // questions, and would hold the queue. Offered again when they're done.
         guard dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle,
-              let pending = await WritingDropFolder.pendingImport(),
+              let pending = await WritingDropFolder.pendingImport(since: since),
               dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle else { return }
         do {
             devotionalModules = try await Self.writingDestinations()
@@ -513,9 +514,10 @@ final class HeldModuleImport {
 /// The view owns the I/O. The queue only passes a held file back to it
 /// after a decision, so two deliveries of the same URL are still distinct.
 ///
-/// Each file keeps what this device had ended when it was received
-/// (`PersonalWriteDoor.count`), and a bundle's members keep the bundle's: a
-/// file from before a wipe can still be waiting here after it.
+/// Each file keeps what this device had ended when it was received, or handed
+/// over after the splash (`PersonalWriteDoor.count`), and a bundle's members
+/// keep the bundle's: a file from before a wipe can still be waiting here
+/// after it.
 struct ModuleImportQueue<Held> {
     enum Action {
         case read(URL, since: Int)
@@ -535,7 +537,8 @@ struct ModuleImportQueue<Held> {
 
     enum Answer { case replace, chooseEach, keep }
 
-    private var files: [(url: URL, since: Int, ready: Bool)] = []
+    // Nil until a file whose place is kept is handed over.
+    private var files: [(url: URL, since: Int?)] = []
     private var cursor = 0
     // Drain the current bundle without shifting any reserved file index.
     private var members: ArraySlice<URL> = []
@@ -556,16 +559,16 @@ struct ModuleImportQueue<Held> {
     var isIdle: Bool { files.isEmpty }
 
     mutating func enqueue(_ url: URL, since: Int) {
-        files.append((url, since, true))
+        files.append((url, since))
     }
 
-    mutating func reserve(_ url: URL, since: Int) -> Int {
-        files.append((url, since, false))
+    mutating func reserve(_ url: URL) -> Int {
+        files.append((url, nil))
         return files.count - 1
     }
 
-    mutating func deliver(_ index: Int) {
-        files[index].ready = true
+    mutating func deliver(_ index: Int, since: Int) {
+        files[index].since = since
     }
 
     /// Claim before awaiting anything. A question covers exactly the
@@ -584,11 +587,11 @@ struct ModuleImportQueue<Held> {
         }
         if cursor < files.count {
             let file = files[cursor]
-            guard file.ready else { return nil }
+            guard let ended = file.since else { return nil }
             cursor += 1
             inFlight = file.url
-            since = file.since
-            return .read(file.url, since: since)
+            since = ended
+            return .read(file.url, since: ended)
         }
         if !duplicates.isEmpty {
             asking = individualQuestionsRemaining > 0 ? 1 : duplicates.count

@@ -1166,11 +1166,13 @@ struct MigrationProgressView: View {
         }
     }
 
-    @ViewBuilder private var copiesNote: some View {
-        if copiesLeft {
-            Text("Some older copies couldn’t be removed. They’re in Files, under Lamp, until you delete them.")
-                .foregroundStyle(.secondary)
-        }
+    private var copiesNote: String? {
+        copiesLeft ? "Some older copies couldn’t be removed. They’re in Files, under Lamp, until you delete them." : nil
+    }
+
+    /// What an unfinished wipe says: why it stopped, and what it left.
+    func unfinishedLines(_ result: MigrationResult) -> [String] {
+        [result.failedFiles.first?.error, copiesNote].compactMap { $0 }
     }
 
     private func outcomeOf(_ result: MigrationResult) -> some View {
@@ -1184,7 +1186,7 @@ struct MigrationProgressView: View {
                     .fontWeight(.semibold)
                 Text(outcome)
                     .foregroundStyle(.secondary)
-                copiesNote
+                if let copiesNote { Text(copiesNote).foregroundStyle(.secondary) }
             } else {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 60))
@@ -1195,7 +1197,7 @@ struct MigrationProgressView: View {
                         .fontWeight(.semibold)
                     Text("The first sync there didn't finish. It runs again with the next sync, or tap Sync Now in Settings.")
                         .foregroundStyle(.secondary)
-                    copiesNote
+                    if let copiesNote { Text(copiesNote).foregroundStyle(.secondary) }
                 } else {
                     Text("Switch Didn't Finish")
                         .font(.title2)
@@ -1304,8 +1306,7 @@ struct MigrationProgressView: View {
             Text("Switch Didn't Finish")
                 .font(.title2)
                 .fontWeight(.semibold)
-            Text(result.failedFiles.first?.error ?? "")
-                .foregroundStyle(.secondary)
+            ForEach(unfinishedLines(result), id: \.self) { Text($0).foregroundStyle(.secondary) }
         }
     }
 }

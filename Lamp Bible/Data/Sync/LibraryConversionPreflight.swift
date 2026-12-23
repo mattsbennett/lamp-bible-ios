@@ -265,12 +265,8 @@ enum LibraryConversionPreflight {
 
     static func blockers(in db: Database, source: String?, documents: URL) throws -> [Blocker] {
         var common: [Blocker] = []
-        // A committed wipe has no journal, and the folders it has yet to
-        // remove are beside the ones in use. Before the last claim, those
-        // are in Documents. Moved on, recovery would no longer find them.
         if try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_backend_transition)") == true
-            || UserDatabase.hasPendingBackendTransition(in: documents)
-            || PhoneRoots(documents: documents, library: nil).holdsDiscarded {
+            || UserDatabase.hasPendingBackendTransition(in: documents) {
             common.append(.backendTransition)
         }
         // Publications have no source column. The pass carries them to

@@ -1020,12 +1020,15 @@ class UserDatabase {
 
     // MARK: - Local provider switch
 
-    func prepareBackendTransition(previousSettings: SyncSettings) throws {
+    /// A nil `phase` carries the record of an earlier build, which kept none.
+    func prepareBackendTransition(
+        previousSettings: SyncSettings, phase: BackendTransition.Phase? = .asked
+    ) throws {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
         let value = String(decoding: try JSONEncoder().encode(previousSettings), as: UTF8.self)
         try dbQueue.write { db in
-            try db.execute(sql: "INSERT INTO sync_backend_transition (id, previous_settings_json) VALUES (1, ?)",
-                           arguments: [value])
+            try db.execute(sql: "INSERT INTO sync_backend_transition (id, previous_settings_json, phase) VALUES (1, ?, ?)",
+                           arguments: [value, phase?.rawValue])
         }
         markLocalWrite()
     }
@@ -1065,6 +1068,9 @@ class UserDatabase {
 
         let previous: SyncSettings
         var phase = Phase.asked
+        /// Written by a build that kept no phase. It set the writings' files
+        /// aside beside the folders in use, not in the library.
+        var isFromEarlierBuild = false
 
         /// Written by a build that knows more phases than this one. There was
         /// a wipe, and how far it got can't be told.
@@ -1078,7 +1084,7 @@ class UserDatabase {
         return try dbQueue.read { db in
             guard let previous = try Self.pendingBackendTransition(in: db) else { return nil }
             guard let stored = try String.fetchOne(db, sql: "SELECT phase FROM sync_backend_transition WHERE id = 1")
-            else { return BackendTransition(previous: previous) }
+            else { return BackendTransition(previous: previous, isFromEarlierBuild: true) }
             guard let phase = BackendTransition.Phase(rawValue: stored) else {
                 throw BackendTransition.UnknownPhase()
             }

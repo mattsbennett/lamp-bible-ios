@@ -18,17 +18,20 @@ enum WritingImporter {
     /// Reads and plans the files or folders chosen. Nothing is written. The
     /// text is read here, but pictures and recordings are copied in only when
     /// the plan is applied, so `access` keeps chosen files open until then.
+    /// `since` is what this device had ended as they were chosen: a wipe since
+    /// then refuses them.
     static func plan(
-        _ urls: [URL], sourceName: String? = nil, access: SecurityScopedAccess? = nil
+        _ urls: [URL], sourceName: String? = nil, access: SecurityScopedAccess? = nil,
+        in store: WritingStore = .shared, since: Int
     ) async throws -> PendingWritingImport {
         let name = sourceName ?? Self.sourceName(of: urls)
-        let since = WritingStore.shared.database.personalWrites.count
         let (plan, planned) = try await Task.detached(priority: .userInitiated) {
             let files = try urls.flatMap { try LampWritingImport.files(at: $0) }
-            let store = try await WritingStore.shared.importStore(newWritingsInto: WritingCollection.id, since: since)
-            let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
-            return (plan, store.seen)
+            let imports = try await store.importStore(newWritingsInto: WritingCollection.id, since: since)
+            let plan = try await LampWritingImport.plan(files, in: imports, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
+            return (plan, imports.seen)
         }.value
+        try store.database.personalWrites.check(since: since)
         return PendingWritingImport(sourceName: name, plan: plan, planned: planned, access: access, since: since)
     }
 
@@ -103,22 +106,24 @@ enum WritingDropFolder {
     static let reviewedKey = "writingDropFolder.reviewedFingerprint"
 
     /// The folder's import, if it holds anything new to choose and the
-    /// person hasn't already been shown it as it is.
-    static func pendingImport() async -> PendingWritingImport? {
+    /// person hasn't already been shown it as it is. `since` is what this
+    /// device had ended as the check began: after a wipe since then there is
+    /// nothing to offer until the next check.
+    static func pendingImport(since: Int) async -> PendingWritingImport? {
         guard await SyncCoordinator.shared.settings.backend.usesICloudDocuments,
               let folder = DevotionalImportExportManager.shared.importDirectoryURL else { return nil }
         return await pendingImport(
-            in: folder, earlierFolder: DevotionalImportExportManager.shared.earlierImportDirectoryURL
+            in: folder, earlierFolder: DevotionalImportExportManager.shared.earlierImportDirectoryURL, since: since
         )
     }
 
     /// `earlierFolder`, the folder's name before writing was renamed, is
     /// moved to `folder` first.
     static func pendingImport(
-        in folder: URL, earlierFolder: URL? = nil, defaults: UserDefaults = .standard
+        in folder: URL, earlierFolder: URL? = nil, defaults: UserDefaults = .standard,
+        store: WritingStore = .shared, since: Int
     ) async -> PendingWritingImport? {
         let reviewed = defaults.string(forKey: reviewedKey)
-        let since = WritingStore.shared.database.personalWrites.count
         return await Task.detached(priority: .utility) { () -> PendingWritingImport? in
             let fileManager = FileManager.default
             var folder = folder
@@ -138,13 +143,14 @@ enum WritingDropFolder {
             guard let files = try? LampWritingImport.files(at: folder), !files.isEmpty else { return nil }
             let fingerprint = Self.fingerprint(of: files) + (downloading ? "+downloading" : "")
             guard fingerprint != reviewed,
-                  let store = try? await WritingStore.shared.importStore(
+                  let imports = try? await store.importStore(
                       newWritingsInto: WritingCollection.id, since: since
                   ),
-                  let plan = try? await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
+                  let plan = try? await LampWritingImport.plan(files, in: imports, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true),
+                  (try? store.database.personalWrites.check(since: since)) != nil
             else { return nil }
             let pending = PendingWritingImport(
-                sourceName: "Import Folder", plan: plan, planned: store.seen, dropFolderFingerprint: fingerprint,
+                sourceName: "Import Folder", plan: plan, planned: imports.seen, dropFolderFingerprint: fingerprint,
                 since: since
             )
             guard pending.offersAnything else {

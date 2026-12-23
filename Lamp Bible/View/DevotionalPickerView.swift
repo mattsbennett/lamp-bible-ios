@@ -457,10 +457,11 @@ struct DevotionalPickerView: View {
     }
 
     private func planWritingImport(_ urls: [URL]) {
+        let since = WritingStore.shared.database.personalWrites.count
         let access = SecurityScopedAccess(urls)
         Task {
             do {
-                let pending = try await WritingImporter.plan(urls, access: access)
+                let pending = try await WritingImporter.plan(urls, access: access, since: since)
                 do {
                     devotionalModules = try await WritingStore.shared.modules()
                 } catch {
@@ -468,6 +469,7 @@ struct DevotionalPickerView: View {
                     if WritingStore.shared.usesLibrary { throw error }
                 }
                 pendingWritingImport = pending
+            } catch PersonalWriteEnded.wiped {
             } catch {
                 importError = error.localizedDescription
                 showingImportError = true

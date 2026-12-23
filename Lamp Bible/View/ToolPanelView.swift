@@ -1589,6 +1589,37 @@ final class NotesPane {
     }
     private(set) var recovery: RecoveryNotice?
 
+    /// The note a picture is asked for, as its picker opened. A photo still
+    /// coming down from iCloud arrives long after that picker has closed, when
+    /// the note open under the same ID can be another chapter's.
+    struct PictureRequest: Equatable {
+        let since: Int
+        let scope: NotesScope
+        let sectionID: String
+    }
+    private(set) var pictureAsked: PictureRequest?
+
+    func askForPicture(in sectionID: String) {
+        pictureAsked = load.scope.map { .init(since: load.since, scope: $0, sectionID: sectionID) }
+    }
+
+    /// Keeps a picture in the folder of the note it was asked for, and names
+    /// it in the note's media: what the editor shows it by. Nil, with nothing
+    /// kept, where that note isn't the one here now, or for one there is no
+    /// file to show.
+    func addPicture(
+        _ image: UIImage, for asked: PictureRequest, store: NotesStore, in write: PersonalWriteDoor.Entry
+    ) throws -> (id: String, media: NotePictureMap)? {
+        guard asked == pictureAsked, asked.since == load.since, asked.scope == load.scope,
+              let index = sections.firstIndex(where: { $0.id == asked.sectionID }) else { return nil }
+        let moduleId = asked.scope.moduleId, verseId = asked.scope.verseId(sections[index].verseStart ?? 0)
+        let ref = try store.savePicture(image, moduleId: moduleId, verseId: verseId, in: write)
+        let json = try NoteMedia.appending(ref, to: sections[index].mediaJson)
+        let media = try store.picturesAfterAdding(ref, to: json, moduleId: moduleId, verseId: verseId, in: write)
+        sections[index].mediaJson = json
+        return media[ref.id] == nil ? nil : (ref.id, media)
+    }
+
     /// Why nothing can be written here, while a wipe is unfinished.
     private(set) var stopped: String?
     var isReadOnly: Bool { load.isReadOnly || stopped != nil }
@@ -2470,7 +2501,6 @@ struct ToolPanelView: View {
 
     // A picture being chosen for the note in the editor
     @State private var showingNotePicturePicker = false
-    @State private var pictureSectionId: String? = nil
     @State private var pictureInserted = false
 
     // The note editor: the section open in it, and whose notes are in memory
@@ -2962,9 +2992,7 @@ struct ToolPanelView: View {
         ), onDismiss: {
             if !pictureInserted, editingNoteSectionId != nil { noteEditor.resumeTyping() }
         }) {
-            ImagePickerSheet(isPresented: $showingNotePicturePicker) { image in
-                addPicture(image)
-            }
+            notePicturePicker
         }
         .sheet(isPresented: $showingConflictSheet) {
             NoteConflictView()
@@ -3304,9 +3332,7 @@ struct ToolPanelView: View {
                     // sheet closed without one goes back to where it was.
                     if !pictureInserted, editingNoteSectionId != nil { noteEditor.resumeTyping() }
                 }) {
-                    ImagePickerSheet(isPresented: $showingNotePicturePicker) { image in
-                        addPicture(image)
-                    }
+                    notePicturePicker
                 }
         }
     }
@@ -4495,24 +4521,26 @@ struct ToolPanelView: View {
             } ?? [:],
             onAddPicture: { sectionIndex in
                 guard sectionIndex < sections.count else { return }
-                pictureSectionId = sections[sectionIndex].id
+                notesPane.askForPicture(in: sections[sectionIndex].id)
                 pictureInserted = false
                 showingNotePicturePicker = true
             }
         )
     }
 
-    /// Puts a picture in the note open in the editor, at its caret: kept in
-    /// the note's own folder, named in its media, and linked in its text.
-    private func addPicture(_ image: UIImage) {
-        writeFiles { addPicture(image, in: $0) }
+    private var notePicturePicker: some View {
+        // The picker holds on to what it was opened for.
+        let asked = notesPane.pictureAsked
+        return ImagePickerSheet(isPresented: $showingNotePicturePicker) { image in
+            guard let asked else { return }
+            writeFiles(since: asked.since) { addPicture(image, for: asked, in: $0) }
+        }
     }
 
     /// Runs a change to the notes' pictures, once a wipe under way has let
     /// it in.
-    private func writeFiles(_ body: @escaping (PersonalWriteDoor.Entry) -> Void) {
+    private func writeFiles(since: Int, _ body: @escaping (PersonalWriteDoor.Entry) -> Void) {
         let door = notesStore.database.personalWrites
-        let since = notesPane.load.since
         switch door.enter(since: since) {
         case .enter(let write):
             defer { write.end() }
@@ -4533,20 +4561,12 @@ struct ToolPanelView: View {
         }
     }
 
-    private func addPicture(_ image: UIImage, in write: PersonalWriteDoor.Entry) {
-        guard let scope = loadedNotes, let id = pictureSectionId,
-              let index = sections.firstIndex(where: { $0.id == id }) else { return }
-        let verseId = scope.verseId(sections[index].verseStart ?? 0)
+    /// Puts a picture in the note open in the editor, at its caret.
+    private func addPicture(_ image: UIImage, for asked: NotesPane.PictureRequest, in write: PersonalWriteDoor.Entry) {
         do {
-            let ref = try notesStore.savePicture(image, moduleId: scope.moduleId, verseId: verseId, in: write)
-            let json = try NoteMedia.appending(ref, to: sections[index].mediaJson)
-            let media = try notesStore.picturesAfterAdding(
-                ref, to: json, moduleId: scope.moduleId, verseId: verseId, in: write
-            )
-            sections[index].mediaJson = json
-            guard media[ref.id] != nil else { return }
+            guard let added = try notesPane.addPicture(image, for: asked, store: notesStore, in: write) else { return }
             pictureInserted = true
-            noteEditor.insertPicture(id: ref.id, media: media)
+            noteEditor.insertPicture(id: added.id, media: added.media)
             scheduleSave()
         } catch {
             print("[Notes] Failed to add a picture: \(error)")
@@ -4927,7 +4947,7 @@ struct ToolPanelView: View {
     }
 
     private func saveEditedVerseRange() {
-        writeFiles { saveEditedVerseRange(in: $0) }
+        writeFiles(since: notesPane.load.since) { saveEditedVerseRange(in: $0) }
     }
 
     private func saveEditedVerseRange(in write: PersonalWriteDoor.Entry) {
