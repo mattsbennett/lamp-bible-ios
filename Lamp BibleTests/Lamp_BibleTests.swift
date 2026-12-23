@@ -6018,6 +6018,78 @@ final class BackendJournalTests: XCTestCase {
         }
     }
 
+    /// Nil says sync is off, and anything else unsure throws.
+    func testTheChosenServerIsNilOnlyWithSyncOff() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        try user.saveSyncSettings(SyncSettings(backend: .none, backendSelectionWasExplicit: true))
+        let off = await SyncCoordinator(database: store, userDatabase: user)
+        let none = try await off.chosenSource()
+        XCTAssertNil(none)
+
+        let webdav = SyncSettings(backend: .webdav, webdavURL: "https://fixture.invalid/Lamp",
+                                  webdavUsername: "reader", backendSelectionWasExplicit: true)
+        let source = try XCTUnwrap(LibraryConversionPreflight.librarySource(for: webdav))
+        for address in [nil, ""] {
+            var unusable = webdav
+            unusable.webdavURL = address
+            try user.saveSyncSettings(unusable)
+            let coordinator = await SyncCoordinator(database: store, userDatabase: user)
+            do {
+                _ = try await coordinator.chosenSource()
+                XCTFail("No address")
+            } catch SyncError.notConfigured {}
+        }
+
+        // A change of server that waits for a pass, then is called off.
+        try user.saveSyncSettings(webdav)
+        let coordinator = await SyncCoordinator(database: store, userDatabase: user)
+        let before = try await coordinator.chosenSource()
+        XCTAssertEqual(before, source)
+        try await coordinator.withSyncOperation {
+            let change = Task { try await coordinator.setWebDAVSettings(url: "https://other.invalid", username: "reader") }
+            while !(await coordinator.isWaitingForPass) { await Task.yield() }
+            do {
+                _ = try await coordinator.chosenSource()
+                XCTFail("The server is changing")
+            } catch SyncError.backendTransitionInProgress {}
+            await coordinator.stopWaitingForPass()
+            _ = await change.result
+        }
+        let after = try await coordinator.chosenSource()
+        XCTAssertEqual(after, source)
+    }
+
+    /// The settings show a server that isn't in use yet.
+    func testTheChosenServerIsUnknownUntilALastSwitchIsRecovered() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        let previous = SyncSettings(backend: .webdav, webdavURL: "https://fixture.invalid/Lamp",
+                                    webdavUsername: "previous", backendSelectionWasExplicit: true)
+        try user.saveSyncSettings(previous)
+        try user.prepareBackendTransition(previousSettings: previous)
+        let faults = try DatabaseQueue(path: user.databaseURL.path)
+        try await faults.write {
+            try $0.execute(sql: """
+                CREATE TRIGGER refuse_clear BEFORE DELETE ON sync_backend_transition
+                BEGIN SELECT RAISE(ABORT, 'clear failed'); END
+                """)
+        }
+        let coordinator = await SyncCoordinator(database: store, userDatabase: user)
+        await coordinator.launchTask?.value
+        let shown = await coordinator.settings
+        XCTAssertEqual(shown.webdavUsername, "previous")
+        do {
+            _ = try await coordinator.chosenSource()
+            XCTFail("The switch has yet to be undone")
+        } catch {}
+
+        try await faults.write { try $0.execute(sql: "DROP TRIGGER refuse_clear") }
+        await coordinator.prepareForSettings()
+        let source = try await coordinator.chosenSource()
+        XCTAssertEqual(source, LibraryConversionPreflight.librarySource(for: previous))
+    }
+
     func testFailedCarryAndFailedRetirementLeaveARecoverableMarker() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let user = store.userDatabase

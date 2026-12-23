@@ -113,11 +113,14 @@ struct PresentationDeckStorage: Sendable {
             (PresentationDeckOrigin.imported, importedStore),
             (PresentationDeckOrigin.synced, syncedStore),
         ] {
+            // Dated before it's read: a deck replaced in between then has an
+            // older date here than its file, and `deleteSyncedDeck` refuses it.
+            let dates = savedDates(in: store)
             for deck in (try? store.decks()) ?? [] {
                 byID[deck.id] = PresentationDeckEntry(
                     deck: deck,
                     origin: origin,
-                    modifiedAt: store.modificationDate(ofDeck: deck.id)
+                    modifiedAt: dates[store.deckFileURL(for: deck.id).lastPathComponent]
                 )
             }
         }
@@ -203,7 +206,12 @@ struct PresentationDeckStorage: Sendable {
     /// copies share a modification time the merge decision falls back to
     /// comparing bytes, and re-encoding could make an identical deck look
     /// different.
-    func applySyncPlan(_ plan: LampPresentationDeckPortablePull.Plan) throws {
+    ///
+    /// Whether it wrote or removed anything. A file is removed only when it
+    /// says it is the deck deleted. One that can't be read stays, unlisted,
+    /// until the server sends a copy to write over it.
+    @discardableResult
+    func applySyncPlan(_ plan: LampPresentationDeckPortablePull.Plan) throws -> Bool {
         let fileManager = FileManager.default
         if !plan.decksToSave.isEmpty {
             try fileManager.createDirectory(
@@ -220,13 +228,16 @@ struct PresentationDeckStorage: Sendable {
                 ofItemAtPath: url.path
             )
         }
+        var changed = !plan.decksToSave.isEmpty
         for id in plan.deckIDsToDelete {
             // Several IDs can share a filename, so the file may hold another
             // deck, one just saved over it even.
             let url = syncedStore.deckFileURL(for: id)
-            if let held = deckID(at: url), !LampExactID.same(held, id) { continue }
-            try syncedStore.delete(id: id)
+            guard LampExactID.same(deckID(at: url), id) else { continue }
+            try fileManager.removeItem(at: url)
+            changed = true
         }
+        return changed
     }
 
     // MARK: - Deleting a synced deck
@@ -237,12 +248,14 @@ struct PresentationDeckStorage: Sendable {
         /// Recorded, so it's sent, but the deck's file couldn't be removed.
         /// `finishDeletions` removes it, and what goes with it, later.
         case removalPending
-        /// The deck went, and a copy opened on this device couldn't be
-        /// removed, for the reason given. Nothing tries that again.
+        /// The deck went, and a copy opened on this device couldn't be read
+        /// or removed, for the reason given.
         case openedCopyStays(String)
     }
 
     /// Deletes a synced deck, and any copy of it opened on this device.
+    /// `shown` is the date the person saw it saved (`modifiedAt` of its
+    /// entry): a copy saved at any other time isn't the one they chose.
     /// `source` names the server these decks mirror, as the sync pass does:
     /// the deletion is recorded for it, and the next pass there publishes it.
     /// Nil, for sync turned off, removes this device's copies and records
@@ -257,13 +270,15 @@ struct PresentationDeckStorage: Sendable {
     /// Reads every deck and can wait on iCloud, so call it off the main actor.
     @discardableResult
     func deleteSyncedDeck(
-        id: String, source: String?, at now: Date = Date(),
+        id: String, savedAt shown: Date?, source: String?, at now: Date = Date(),
         evicting: (Set<String>) -> Void = PresentationDeckSync.evictICloudCopies
     ) throws -> SyncedDeletion {
         guard LampPresentationDeckSync.mirrorCanDelete(id) else {
             throw LampPresentationDeckSync.MirrorDeletionRefusal.unsupportedID
         }
         let (ended, videos) = try PresentationDeckSync.withDecksToItself { () throws -> (SyncedDeletion, Set<String>) in
+            let url = syncedStore.deckFileURL(for: id), saved = try savedDate(of: url)
+            if saved != nil, saved != shown { throw DeckDeletionStopped.deckChanged }
             let before = revisions(in: syncedStore).map(\.deck)
             if let source {
                 do {
@@ -273,8 +288,11 @@ struct PresentationDeckStorage: Sendable {
                 } catch where !(error is LampPresentationDeckSync.MirrorDeletionRefusal) && isRecorded(id, mirroring: source) {
                     return (.removalPending, [])
                 }
-            } else {
-                try removeCopy(of: id, in: syncedStore)
+            } else if saved != nil {
+                guard LampExactID.same(deckID(at: url), id) else {
+                    throw LampPresentationDeckSync.MirrorDeletionRefusal.unconfirmedFile
+                }
+                try FileManager.default.removeItem(at: url)
             }
             let ended: SyncedDeletion
             do { try clearAfterDeleting(id); ended = .done } catch { ended = .openedCopyStays(error.localizedDescription) }
@@ -286,9 +304,7 @@ struct PresentationDeckStorage: Sendable {
         if !videos.isEmpty { evicting(videos) }
         // Files a failed prune leaves are pruned by the next pull.
         try? PresentationDeckSync.pruneAfterDownloadChange(self)
-        Task { @MainActor in
-            NotificationCenter.default.post(name: .presentationDecksDidChange, object: nil)
-        }
+        tellViews()
         return ended
     }
 
@@ -296,48 +312,100 @@ struct PresentationDeckStorage: Sendable {
     /// `finishDeletions` will remove it.
     private func isRecorded(_ id: String, mirroring source: String) -> Bool {
         guard let deletions = try? LampPresentationDeckSync.deletions(in: syncedStore.rootURL, mirroring: source),
-              let saved = modificationDate(of: syncedStore.deckFileURL(for: id)) else { return false }
+              let saved = try? savedDate(of: syncedStore.deckFileURL(for: id)) else { return false }
         return deletions.deletes(id, modifiedAt: saved)
     }
 
     /// Removes the decks whose deletion was recorded here for `source` and
     /// stopped before the deck went, as when the app was closed between the
-    /// two or the file couldn't be removed. Whether any did.
+    /// two or the file couldn't be removed, and clears up after them and any
+    /// other recorded deck that has gone. Whether anything went; what can't
+    /// go yet is tried the next time. `telling` is false for a fixture, whose
+    /// decks the app's views don't show.
     @discardableResult
-    func finishDeletions(mirroring source: String) throws -> Bool {
-        try PresentationDeckSync.withDecksToItself {
-            let finished = try LampPresentationDeckSync.finishDeletions(in: syncedStore.rootURL, mirroring: source)
-            guard !finished.isEmpty else { return false }
-            let deletions = try LampPresentationDeckSync.deletions(in: syncedStore.rootURL, mirroring: source)
-            // A copy opened here since is kept.
-            for id in finished { try? clearAfterDeleting(id, at: deletions.deletedAt[id] ?? .distantPast) }
-            return true
+    func finishDeletions(mirroring source: String, telling: Bool = true) -> Bool {
+        let changed = PresentationDeckSync.withDecksToItself { () -> Bool in
+            guard let deletions = try? LampPresentationDeckSync.deletions(in: syncedStore.rootURL, mirroring: source)
+            else { return false }
+            let stored = deletions.deletedAt.keys.filter { !hasGone($0) }
+            // Core stops at the first file it can't remove, so what went
+            // before that is read from the files.
+            _ = try? LampPresentationDeckSync.finishDeletions(in: syncedStore.rootURL, mirroring: source)
+            let cleared = clearAfter(deletions)
+            return cleared || stored.contains(where: hasGone)
+        }
+        guard changed else { return false }
+        // Files a failed prune leaves are pruned by the next pull.
+        try? PresentationDeckSync.pruneAfterDownloadChange(self)
+        if telling { tellViews() }
+        return true
+    }
+
+    /// Clears what goes with every deck deleted here that is no longer
+    /// stored, whatever removed it. Read from the record and the files, not
+    /// from what one removal did, so a stop anywhere is made good later. A
+    /// copy opened after the deletion stays. Whether anything was cleared.
+    func clearAfter(_ deletions: LampPresentationDeckDeletionLedger) -> Bool {
+        var cleared = false
+        for (id, deletedAt) in deletions.deletedAt where hasGone(id) {
+            if (try? clearAfterDeleting(id, at: deletedAt)) == true { cleared = true }
+        }
+        return cleared
+    }
+
+    private func hasGone(_ id: String) -> Bool {
+        do { return try savedDate(of: syncedStore.deckFileURL(for: id)) == nil } catch { return false }
+    }
+
+    private func tellViews() {
+        Task { @MainActor in
+            NotificationCenter.default.post(name: .presentationDecksDidChange, object: nil)
         }
     }
 
     /// What goes with a deleted deck: the choice to download its videos, and
-    /// a copy opened here, which would otherwise take its place in the list.
-    private func clearAfterDeleting(_ id: String, at deletedAt: Date = .distantFuture) throws {
-        if decksDownloadingLarge.contains(id) { setDownloadsLargeFiles(false, forDeck: id) }
-        try removeCopy(of: id, in: importedStore, savedBy: deletedAt)
-    }
-
-    /// Removes the file `store` keeps the deck `id` in, if it holds that deck
-    /// and was saved by then.
-    private func removeCopy(
-        of id: String, in store: LampPresentationDeckStore, savedBy date: Date = .distantFuture
-    ) throws {
-        let url = store.deckFileURL(for: id)
-        guard let saved = modificationDate(of: url), saved <= date, LampExactID.same(deckID(at: url), id) else { return }
+    /// a copy opened here by then, which would otherwise take its place in
+    /// the list. Whether there was either. Throws where the copy stays.
+    @discardableResult
+    private func clearAfterDeleting(_ id: String, at deletedAt: Date = .distantFuture) throws -> Bool {
+        let hadChoice = decksDownloadingLarge.contains(id)
+        if hadChoice { setDownloadsLargeFiles(false, forDeck: id) }
+        let url = importedStore.deckFileURL(for: id)
+        guard let saved = try savedDate(of: url), saved <= deletedAt else { return hadChoice }
+        guard let held = deckID(at: url) else { throw UnreadableCopy() }
+        guard LampExactID.same(held, id) else { return hadChoice }
         try FileManager.default.removeItem(at: url)
+        return true
     }
 
-    private func modificationDate(of url: URL) -> Date? {
-        try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
+    private struct UnreadableCopy: LocalizedError {
+        var errorDescription: String? { "Lamp couldn’t read that copy." }
     }
 
+    /// When each deck file in `store` was saved, by filename.
+    private func savedDates(in store: LampPresentationDeckStore) -> [String: Date] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: store.decksDirectoryURL.path)) ?? []
+        return names.reduce(into: [:]) { dates, name in
+            dates[name] = try? savedDate(of: store.decksDirectoryURL.appendingPathComponent(name))
+        }
+    }
+
+    /// When the file was saved, or nil where there is none.
+    private func savedDate(of url: URL) throws -> Date? {
+        do {
+            return try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date ?? .distantFuture
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        }
+    }
+
+    /// The deck a file says it is, or nil where that can't be read. Read
+    /// apart from the slides, as core does, so a later version's is known.
     private func deckID(at url: URL) -> String? {
-        (try? Data(contentsOf: url)).flatMap { try? LampPresentationDeckStore.decodeUnvalidated($0).id }
+        struct Header: Decodable { let id: String }
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return (try? JSONDecoder().decode(Header.self, from: data))?.id
     }
 
     /// Mirrors an image or video published alongside the decks, written

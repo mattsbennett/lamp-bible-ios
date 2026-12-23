@@ -112,11 +112,7 @@ enum PresentationDeckSync {
         defer { if isAppDatabase { endPull(decks) } }
         var outcome = Outcome()
         // What can't be finished now is in the plan below too.
-        if let source, (try? decks.finishDeletions(mirroring: source)) == true {
-            outcome.changed = true
-            // Told now, since a pull that can't reach the server stops here.
-            if isAppDatabase { NotificationCenter.default.post(name: .presentationDecksDidChange, object: nil) }
-        }
+        if let source, decks.finishDeletions(mirroring: source, telling: isAppDatabase) { outcome.changed = true }
         let directory = LampPresentationDeckPortableLayout.directoryPath
         let listings = try await storage.listFiles(path: directory)
 
@@ -226,8 +222,9 @@ enum PresentationDeckSync {
                 deletions: deletions.merging(latest),
                 local: decks.revisions(in: decks.syncedStore)
             )
-            if !plan.isEmpty { try decks.applySyncPlan(plan) }
-            let changed = changedSoFar || !plan.isEmpty
+            let applied = try decks.applySyncPlan(plan)
+            let cleared = decks.clearAfter(latest)
+            let changed = changedSoFar || applied || cleared
             // Images are kept only for as long as a stored deck references
             // them. Pruned on every pull, so one left behind by a pull cut
             // short goes on the next; a deck that can't be read keeps them

@@ -1,4 +1,5 @@
 import LampCore
+import LampModuleKit
 import LampPresentationUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -78,7 +79,7 @@ struct DeckLibraryView: View {
         }
         .task {
             await reload()
-            if await finishDeletions() { await reload() }
+            await finishDeletions()
         }
         .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
             Task { await reload() }
@@ -362,8 +363,9 @@ struct DeckLibraryView: View {
 
     // MARK: - Actions
 
-    /// The server is read once, so what's said and what's done are the same.
-    /// A deck that can't be deleted here says so in place of the question.
+    /// The question is about the copy shown and the server chosen now, and
+    /// the answer is carried out only if both still hold. A deck that can't be
+    /// deleted here says so in place of the question.
     private func askToDelete(_ entry: PresentationDeckEntry, writingTitle: String?) {
         if let refusal = DeckProblem.refusal(toDelete: entry.id, titled: entry.title) {
             problem = refusal
@@ -372,13 +374,15 @@ struct DeckLibraryView: View {
         Task {
             do {
                 let source = try await SyncCoordinator.shared.chosenSource()
-                deleting = DeckDeletion(
-                    deckID: entry.id, title: entry.title, source: source,
+                let asked = DeckDeletion(
+                    deckID: entry.id, title: entry.title, savedAt: entry.modifiedAt, source: source,
                     wording: DeckDeletionWording(
                         deck: entry.title, isFromWriting: entry.linkedWritingID != nil, writing: writingTitle,
                         isSynced: source != nil, device: UIDevice.current.kindName
                     )
                 )
+                if asked.isAboutOne(of: entries) { deleting = asked }
+                else { problem = .notDeleted(entry.title, DeckDeletionStopped.deckChanged) }
             } catch {
                 problem = .notDeleted(entry.title, error)
             }
@@ -387,10 +391,7 @@ struct DeckLibraryView: View {
 
     private func delete(_ deletion: DeckDeletion) {
         Task {
-            // Off the main actor: it reads every deck and can wait on iCloud.
-            let result = await Task.detached(priority: .userInitiated) {
-                Result { try PresentationDeckStorage.shared.deleteSyncedDeck(id: deletion.deckID, source: deletion.source) }
-            }.value
+            let result = await deletion.carryOut { try await SyncCoordinator.shared.chosenSource() }
             switch result {
             case .success(let ended):
                 // The poll sends it too, should this pass not run.
@@ -404,11 +405,11 @@ struct DeckLibraryView: View {
     }
 
     /// Carries out what was recorded before the app last closed, so a deck
-    /// already deleted isn't listed. Whether any was.
-    private func finishDeletions() async -> Bool {
-        guard let source = try? await SyncCoordinator.shared.chosenSource() else { return false }
-        return await Task.detached(priority: .userInitiated) {
-            (try? PresentationDeckStorage.shared.finishDeletions(mirroring: source)) == true
+    /// already deleted isn't listed. The list is told, as other screens are.
+    private func finishDeletions() async {
+        guard let source = try? await SyncCoordinator.shared.chosenSource() else { return }
+        await Task.detached(priority: .userInitiated) {
+            _ = PresentationDeckStorage.shared.finishDeletions(mirroring: source)
         }.value
     }
 
@@ -467,6 +468,8 @@ struct DeckLibraryView: View {
         entries = loaded
         shelf = listed
         largeFiles = large
+        // Dropped, or it would ask by itself should the same copy return.
+        if let deleting, !deleting.isAboutOne(of: loaded) { self.deleting = nil }
         if let pendingDeckID, !entries.contains(where: { $0.id == pendingDeckID }) {
             self.pendingDeckID = nil
         }
@@ -503,7 +506,12 @@ struct DeckProblem: Equatable {
 
     static func unavailable(_ message: String) -> Self { .init(title: "Deck Unavailable", message: message) }
     static func notDeleted(_ deck: String, _ error: any Error) -> Self {
-        .init(title: "Couldn’t Delete “\(deck)”", message: error.localizedDescription)
+        let message = switch error as? DeckDeletionStopped {
+        case .deckChanged: "“\(deck)” was changed while you were deciding. Look at it again before you delete it."
+        case .serverChanged: "Your sync settings changed while you were deciding, so nothing was deleted. Try again."
+        case nil: error.localizedDescription
+        }
+        return .init(title: "Couldn’t Delete “\(deck)”", message: message)
     }
 
     /// Why this deck can't be deleted here, where that's known unasked.
@@ -528,13 +536,38 @@ struct DeckProblem: Equatable {
     }
 }
 
-/// A synced deck someone asked to delete, and the server it's deleted from,
-/// or nil with sync off.
-private struct DeckDeletion: Sendable {
+/// What changed between the question and the answer. Nothing was deleted.
+enum DeckDeletionStopped: Error {
+    case deckChanged, serverChanged
+}
+
+/// A synced deck someone asked to delete: the copy shown, by the date it was
+/// saved, and the server it's deleted from, or nil with sync off.
+struct DeckDeletion: Sendable {
     let deckID: String
     let title: String
+    let savedAt: Date?
     let source: String?
     let wording: DeckDeletionWording
+
+    /// Whether that copy is still the one listed.
+    func isAboutOne(of entries: [PresentationDeckEntry]) -> Bool {
+        entries.contains { $0.origin == .synced && $0.id == deckID && $0.modifiedAt == savedAt }
+    }
+
+    /// Deletes it, if `chosenSource` still answers the server it was about.
+    @MainActor
+    func carryOut(
+        in decks: PresentationDeckStorage = .shared, chosenSource: @MainActor () async throws -> String?
+    ) async -> Result<PresentationDeckStorage.SyncedDeletion, any Error> {
+        do {
+            guard LampExactID.same(try await chosenSource(), source) else { throw DeckDeletionStopped.serverChanged }
+        } catch { return .failure(error) }
+        // Off the main actor: it reads every deck and can wait on iCloud.
+        return await Task.detached(priority: .userInitiated) {
+            Result { try decks.deleteSyncedDeck(id: deckID, savedAt: savedAt, source: source) }
+        }.value
+    }
 }
 
 /// What someone is asked before a synced deck is deleted.
