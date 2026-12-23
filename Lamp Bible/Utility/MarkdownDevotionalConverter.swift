@@ -221,13 +221,14 @@ struct MarkdownDevotionalConverter {
     private static func parseFrontmatter(_ lines: [String]) -> DevotionalMeta? {
         let parsed = LampDevotionalFrontmatter(lines: lines)
         let read = ["id", "title", "subtitle", "author", "date", "tags", "category"]
-        let hasSeries = ["id", "name", "order"].contains { parsed.series[$0] != nil }
+        let order = parsed.series["order"].flatMap(Int.init)
+        let hasSeries = parsed.series["id"] != nil || parsed.series["name"] != nil || order != nil
         guard hasSeries || read.contains(where: { parsed.values[$0] != nil }) || !parsed.scriptures.isEmpty
         else { return nil }
         let series = !hasSeries ? nil : DevotionalSeriesInfo(
             id: parsed.series["id"],
             name: parsed.series["name"],
-            order: parsed.series["order"].flatMap(Int.init)
+            order: order
         )
         let scriptures = parsed.scriptures.map {
             DevotionalKeyScripture(
@@ -303,7 +304,7 @@ struct MarkdownDevotionalConverter {
 
         // Track how much we've expanded the text at each position
         // We'll use this to adjust footnote positions later
-        var expansions: [(originalPos: Int, expansion: Int)] = []
+        var expansions: [(start: Int, end: Int, expansion: Int)] = []
 
         for annotation in sorted {
             guard annotation.start >= 0, annotation.start <= annotation.end, annotation.end <= text.count else { continue }
@@ -350,21 +351,20 @@ struct MarkdownDevotionalConverter {
             if let replacement = replacement {
                 let expansion = replacement.unicodeScalars.count - annotatedText.unicodeScalars.count
                 text.replaceSubrange(range, with: replacement.unicodeScalars)
-                expansions.append((originalPos: annotation.start, expansion: expansion))
+                expansions.append((annotation.start, annotation.end, expansion))
             }
         }
 
         // Now insert footnote references, adjusting for annotation expansions
         if let footnoteRefs = annotated.footnoteRefs, !footnoteRefs.isEmpty {
-            let sortedRefs = footnoteRefs.sorted { $0.offset > $1.offset }
-            for ref in sortedRefs {
-                // Calculate adjusted offset based on expansions from annotations
-                // that occurred BEFORE this position (lower position values)
-                var adjustedOffset = ref.offset
-                for (pos, exp) in expansions {
-                    if pos < ref.offset {
-                        adjustedOffset += exp
-                    }
+            let length = annotated.text.unicodeScalars.count
+            for ref in footnoteRefs.sorted(by: { $0.offset > $1.offset }) where (0...length).contains(ref.offset) {
+                // One among words that were replaced goes just after them.
+                let offset = expansions.filter { $0.start < ref.offset }.map(\.end).reduce(ref.offset, max)
+                // Adjust for the annotations that began before this position.
+                var adjustedOffset = offset
+                for replaced in expansions where replaced.start < offset {
+                    adjustedOffset += replaced.expansion
                 }
 
                 guard adjustedOffset >= 0, adjustedOffset <= text.count else { continue }

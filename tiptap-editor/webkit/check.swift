@@ -700,15 +700,20 @@ func footnoteOfTwoLines() {
           if (node.type.name === 'footnoteDefinition') editor.commands.deleteRange({ from: at + 1, to: at + 5 });
         });
         var unloaded = a.getContent();
+        a.load('Read.[^1]\\n\\n[^1]: [2](https://example.org) explains it.');
+        a.focus();
+        a.insertFootnote('2', 'Another source.');
+        var beside = a.getContent();
         a.load(\(literal(kept)));
         a.focus();
         var start = document.querySelector('.footnote-definition').firstChild;
         document.getSelection().setBaseAndExtent(start, 0, start, 4);
-        [added, unloaded, again]
+        [added, unloaded, beside, again]
         """) { r in
         let parts = r as? [String] ?? []
         check(parts.first == added.replacingOccurrences(of: "[2]", with: "\\[2\\]"), "a footnote added over several lines keeps them (read: \(parts.first.debugDescription))")
-        check(parts.count == 3 && parts[1] == "[^1]Two.\n\n[^1]: Its words.", "a footnote just added is still its marker's with its number deleted (read: \(parts.dropFirst().first.debugDescription))")
+        check(parts.count == 4 && parts[1] == "[^1]Two.\n\n[^1]: Its words.", "a footnote just added is still its marker's with its number deleted (read: \(parts.dropFirst().first.debugDescription))")
+        check(parts.count == 4 && parts[2].hasSuffix("[^1]: [2](https://example.org) explains it.\n\n[^2]: Another source."), "a footnote numbered as another's link reads is its own (read: \(parts.dropFirst(2).first.debugDescription))")
         check(parts.first == parts.last, "and is written back so (read: \(parts.last.debugDescription))")
         after(100) {
             js("document.execCommand('delete'); 1") { _ in

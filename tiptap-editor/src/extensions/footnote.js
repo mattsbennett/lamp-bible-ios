@@ -181,9 +181,9 @@ export function writtenDefinitions(node, toMarkdown, inUse = () => ({ labels: ne
   })
 
   // Whether `[word]` is how a note the block was given begins, its number
-  // taken out, and not a label.
+  // taken out, and not a label. A number is always a note's.
   function startsWords(word) {
-    return !sources.has(word) && [...sources.values()].some(source => source.replace(/\\/g, '').startsWith(`[${word}]`))
+    return !/^\d+$/.test(word) && !sources.has(word) && [...sources.values()].some(source => source.replace(/\\/g, '').startsWith(`[${word}]`))
   }
 
   // The number the words above are written under. It's one no note shows: of

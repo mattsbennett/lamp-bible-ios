@@ -306,6 +306,12 @@ test('a note that begins with a word in brackets keeps it when its number is tak
     ['[^a]: [sic] Keep this.', '[^smith]: Typed.'])
 })
 
+test('a note added under a number another begins with a link of is its own', () => {
+  const ordered = orderedDefinitions(readFootnotes('Read[^1].\n[^1]: [2](https://example.org) explains it.'))
+  const node = block(['[1] 2 explains it.', '[2] Another source.'], encodeLabels(ordered), encodeSources(ordered))
+  assert.deepEqual(writtenDefinitions(node, linesAsText), ['[^1]: 2 explains it.', '[^2]: Another source.'])
+})
+
 test('a line keeps what is marked in it, and a reference in it', () => {
   const bold = schema.marks.bold.create()
   const node = schema.nodes.footnoteDefinition.create({}, [

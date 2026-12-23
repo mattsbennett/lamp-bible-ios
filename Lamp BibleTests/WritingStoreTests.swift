@@ -1532,6 +1532,41 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
+    /// The visual editor can't show a comment. Turning to it from Markdown
+    /// and typing nothing leaves one put back, or just written, as it was.
+    @MainActor func testTurningToTheVisualEditorKeepsWhatItCantShow() async throws {
+        let store = WritingStore.shared, comment = "\n\n<!-- keep this source -->"
+        for (text, written, saved) in [("Visible.\(comment)", comment, true), ("Visible.", comment, false),
+                                       ("Visible.", "\n\nNew words.\(comment)", true)] {
+            let name = "\(text), \(written), \(saved)", whole = "Visible.\(written)"
+            let (hosted, id, _) = try await hostedWriting(text)
+            defer { hosted.close() }
+            func stored() throws -> String { try store.database.getDevotionalEntry(id: id)?.contentJson ?? "" }
+            try await startEditing(hosted, "Markdown Edit")
+            let visual = try await hosted.modeChoice("Visual Edit"), read = try await hosted.modeChoice("Read")
+            try await type(written, in: hosted, markdown: true)
+            // Reported and saved before it's left, or neither.
+            if saved {
+                try await Task.sleep(for: .milliseconds(600))
+                try await hosted.eventually("the save") { try stored().contains("keep this source") }
+            }
+            visual.performWithSender(nil, target: nil)
+            if saved { try await Task.sleep(for: .milliseconds(600)) }
+            read.performWithSender(nil, target: nil)
+            try await hosted.eventually("reading") { await hosted.pageTakesTyping() == false }
+            try await hosted.eventually("the comment, \(name)") { try stored() == whole }
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertEqual(try stored(), whole, name)
+
+            // Typed there, it's an edit as ever.
+            try await startEditing(hosted, "Markdown Edit")
+            try await startEditing(hosted, "Visual Edit")
+            try await type(" More.", in: hosted, markdown: false)
+            read.performWithSender(nil, target: nil)
+            try await hosted.eventually("the words typed") { try stored().contains(" More.") }
+        }
+    }
+
     /// A page can be given another document only once it's told that editing
     /// is over, and what it was holding has been handed on.
     @MainActor func testAPageHandsOnItsEditsBeforeItSaysItHas() async throws {
@@ -1685,6 +1720,25 @@ final class WritingStoreTests: XCTestCase {
             """#
         let read = try JSONDecoder().decode(DevotionalTextField.self, from: Data(field.utf8))
         XCTAssertEqual(MarkdownDevotionalConverter.fieldToMarkdown(read), "**e\u{301}**[^a] [source](https://example.com)[^b]")
+
+        // A reference among a link's words follows the link, in its order.
+        let link = #"""
+            {"annotations":[{"data":{"url":"https://example.org"},"end":9,"start":0,"type":"link"}],
+             "footnote_refs":[{"id":"a","offset":0},{"id":"b","offset":4},{"id":"c","offset":6},{"id":"d","offset":9},{"id":"e","offset":12}],
+             "text":"Read more of it."}
+            """#
+        let linked = try JSONDecoder().decode(DevotionalTextField.self, from: Data(link.utf8))
+        XCTAssertEqual(MarkdownDevotionalConverter.fieldToMarkdown(linked), "[^a][Read more](https://example.org)[^b][^c][^d] of[^e] it.")
+    }
+
+    /// A reference past the end of its text is nowhere, however far.
+    func testAReferenceFarPastItsTextIsLeftOut() throws {
+        let field = #"""
+            {"annotations":[{"data":{"style":"bold"},"end":4,"start":0,"type":"emphasis"}],
+             "footnote_refs":[{"id":"a","offset":9223372036854775807},{"id":"b","offset":5},{"id":"c","offset":-1}],"text":"Read"}
+            """#
+        let read = try JSONDecoder().decode(DevotionalTextField.self, from: Data(field.utf8))
+        XCTAssertEqual(MarkdownDevotionalConverter.fieldToMarkdown(read), "**Read**")
     }
 
     /// This app reads definitions itself, to put them back as they were
@@ -1741,12 +1795,16 @@ final class WritingStoreTests: XCTestCase {
         for file in ["----\n\n\(opening)\n\n---\n\nClosing words.", "---\n\n\(opening)\n\n---\n\nClosing words.",
                      "---\nNote: this too.\nOpening words.\n---\n[^a]: Keep this.", "---\n[^a]: Keep this.\n\nNo second rule.",
                      "---\nPrayer: Hear us.\n---\n[^a]: Keep this.", "---\nauthor: Me\n  [^a]: Keep this.\n---\nClosing words.",
+                     "---\nseries:\n  order: Hear us.\n---\n[^a]: Keep this.",
                      "---\nseries:\n  prayer: Hear us.\n---\nClosing words.[^a]\n\n[^a]: Keep this.",
                      "---\nPrayer: Hear us.\n  Always.\n- words\n---\n[^a]: Keep this."] {
             let read = MarkdownDevotionalConverter.parseMarkdown(file)
             XCTAssertEqual(read.markdownContent, file)
             XCTAssertEqual(read.meta.title, "Untitled")
         }
+        let series = MarkdownDevotionalConverter.parseMarkdown("---\nseries:\n  order: 2\n---\n\nClosing words.")
+        XCTAssertEqual(series.meta.series?.order, 2)
+        XCTAssertEqual(Devotional.Opened(series).text, "Closing words.")
         for metadata in ["title: \"Read\"", "aliases: Other\nTitle: Read", "\ntitle: Read\n# Mine\ntags:\n- one\n  - two\nseries:\n  name: \"S\"\ncreated-on: 2026"] {
             let read = MarkdownDevotionalConverter.parseMarkdown("---\n\(metadata)\n---\n\nClosing words.")
             XCTAssertEqual(read.meta.title, "Read", metadata)

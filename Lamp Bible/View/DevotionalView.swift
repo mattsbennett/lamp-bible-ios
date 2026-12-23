@@ -725,9 +725,9 @@ struct DevotionalView: View {
     /// own way (a fourth-level heading, a comment), so only text unlike this
     /// is typing; nil until it's read, when none is taken for typing.
     @State private var editBaseline: String?
-    /// What was saved as editing began: saved since, the page has been edited.
-    /// Nil once the page has reported an edit.
-    @State private var persistedAtEditStart: String?
+    /// What the view held as editing began. Nil once the page has reported
+    /// an edit.
+    @State private var heldAtEditStart: String?
     /// Counts the times edits were kept as a copy, so what was waiting on a
     /// save knows the writing's own copy didn't take them.
     @State private var keptCopies = 0
@@ -1190,6 +1190,21 @@ struct DevotionalView: View {
                 break
             }
         }
+        // The page writes what was typed in Markdown its own way again, without
+        // what it can't show, so visual editing begins from there. Its answer
+        // comes after its last report from Markdown, and before any since.
+        // Ahead of the mode's own change, which can come with this one and
+        // reads the page as editing ends.
+        .onChange(of: editMode) {
+            guard editMode == .visual, let coordinator = tiptapCoordinator else { return }
+            coordinator.switchToRichText()
+            let generation = documentGeneration
+            coordinator.getContent { text in
+                guard generation == documentGeneration else { return }
+                editBaseline = text
+                heldAtEditStart = markdownContent
+            }
+        }
         .onChange(of: mode) { oldMode, newMode in
             // When leaving edit mode, ensure content is saved
             if oldMode == .edit && newMode != .edit {
@@ -1236,7 +1251,7 @@ struct DevotionalView: View {
             // When entering edit mode, start sync status polling
             if newMode == .edit && oldMode != .edit {
                 editBaseline = nil
-                persistedAtEditStart = persistedMarkdown
+                heldAtEditStart = markdownContent
                 if let coordinator = tiptapCoordinator {
                     let generation = documentGeneration
                     coordinator.getContent { text in
@@ -1396,7 +1411,7 @@ struct DevotionalView: View {
                     // page as editing began, in its own Markdown. The page can
                     // report before the view has heard how it began.
                     guard editBaseline == nil || isTyped(text) else { return }
-                    persistedAtEditStart = nil
+                    heldAtEditStart = nil
                     let updated = saveLine.pageText(text)
                     // The last report can come once editing has ended.
                     if updated != markdownContent { hasUnsavedChanges = true }
@@ -2812,14 +2827,12 @@ struct DevotionalView: View {
 
     /// Whether text read from the page holds typing, not only the page's own
     /// way of writing the Markdown it was given: it's unlike the page as
-    /// editing began, or the page has reported or saved edits since (an undo
-    /// back to the start is typing too).
+    /// editing began, or the page has reported edits since (an undo back to
+    /// the start is typing too).
     private func isTyped(_ live: String) -> Bool {
         // The body, not the details: a title changed alone leaves the page as
         // it began, whose Markdown isn't the stored text's to replace.
-        if markdownContent != persistedMarkdown || persistedMarkdown != persistedAtEditStart {
-            return true
-        }
+        if markdownContent != heldAtEditStart { return true }
         guard let editBaseline else { return false }
         return live != editBaseline
     }
