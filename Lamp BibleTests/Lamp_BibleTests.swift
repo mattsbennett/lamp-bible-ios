@@ -6294,7 +6294,7 @@ final class PersonalLibraryTests: XCTestCase {
             }
             let scheduled = OSAllocatedUnfairLock(initialState: [String]())
             try await store.personalWrites.now {
-                try await store.recordRemoval(of: "study", type: .notes, source: active ? source : nil, stamp: 1234, in: $0)
+                await store.recordRemoval(of: "study", type: .notes, source: active ? source : nil, stamp: 1234, in: $0)
             }
             await ModuleSyncManager.forPass(in: store).scheduleRemoval(
                 at: endpoint, inUse: { _ in active }, schedule: { endpoint in
@@ -6524,7 +6524,7 @@ final class PersonalLibraryTests: XCTestCase {
         records.recordInstall(path, in: source, revision: "mine", digest: "sent")
         try store.saveLibraryRecords(records, source: source)
         try await store.personalWrites.now {
-            try await store.recordRemoval(of: id, type: .notes, source: source, stamp: 1234, in: $0)
+            await store.recordRemoval(of: id, type: .notes, source: source, stamp: 1234, in: $0)
         }
         XCTAssertTrue(try store.pendingManifestChanges(source: source).isEmpty)
         XCTAssertEqual(try store.syncSources(recording: path), [source])
@@ -8706,8 +8706,8 @@ final class PersonalLibraryTests: XCTestCase {
         try await expectNoDeleteAtTheLibraryLeft(store)
     }
 
-    /// The page closes once its file has gone, and would take the alert with it.
-    func testAFileWhoseDeletionIsNotQueuedIsSaidBeforeItsPageCloses() async throws {
+    /// The page closes once its file has gone, and so does its source.
+    func testAFileWhoseDeletionIsNotQueuedIsSaidAfterItsPageCloses() async throws {
         for fromSource in [false, true] {
             let label = fromSource ? "source" : "page"
             let store = try await markedWriting(claimed: true)
@@ -8729,16 +8729,17 @@ final class PersonalLibraryTests: XCTestCase {
             }
             try await shown.pick("Delete File")
             try await shown.choose("Delete File")
-            try await shown.eventually("the alert") { shown.alert?.title == "Deletion Not Recorded" }
-            XCTAssertEqual(try documents.documents(writingID: "w").count, 0, label)
-            // Long enough for the list to have read again.
-            try await Task.sleep(for: .seconds(1))
-            XCTAssertEqual(shown.alert?.message, RemovalNotRecorded(of: .file).localizedDescription, label)
-            XCTAssertEqual(shown.find(UITextView.self) != nil, fromSource)
-            try await shown.choose("OK")
-            try await shown.eventually("the list") {
-                shown.find(UINavigationBar.self)?.topItem?.title == "Files" && shown.window.rootViewController?.presentedViewController == nil
+            // Over the list, with the source and the page both gone.
+            try await shown.eventually("the alert") {
+                shown.alert is TopAlert && shown.window.rootViewController?.presentedViewController == nil
+                    && shown.find(UINavigationBar.self)?.topItem?.title == "Files"
             }
+            XCTAssertEqual(try documents.documents(writingID: "w").count, 0, label)
+            let alert = try XCTUnwrap(shown.alert)
+            XCTAssertEqual("\(alert.title ?? ""): \(alert.message ?? "")", deletionNotRecorded, label)
+            try await shown.choose("OK")
+            // Once for the file and its marks.
+            try await Task.sleep(for: .seconds(2))
             XCTAssertNil(shown.alert, label)
         }
     }
@@ -9928,7 +9929,7 @@ final class PersonalLibraryTests: XCTestCase {
         func remove(_ type: ModuleType, _ id: String, set: String? = nil) async throws {
             let target = ModuleDeletion(type: type, moduleID: id, name: id, librarySetID: set)
             try await target.perform(in: store, source: source, removed: {
-                try await manager.removeFromLibrary(type: type, moduleId: $0, storage: nil)
+                await manager.removeFromLibrary(type: type, moduleId: $0, storage: nil)
             })
         }
         try await delete("set") { try await remove(.highlights, "", set: "phone") }
@@ -20960,25 +20961,18 @@ final class ModuleShareSelectionTests: XCTestCase {
     func testDeletionReportsEachFailureAndContinuesInOrder() async {
         let targets = ["A", "B", "C", "D"].map { ModuleDeletion(type: .book, moduleID: "id-\($0)", name: $0) }
         var attempted: [String] = []
-        let outcome = await ModuleDeletion.run(targets) { target in
+        let failures = await ModuleDeletion.run(targets) { target in
             attempted.append(target.moduleID)
             if target.name == "A" || target.name == "C" {
                 throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed \(target.moduleID)"])
             }
-            if target.name == "D" { throw RemovalNotRecorded() }
         }
         XCTAssertEqual(attempted, ["id-A", "id-B", "id-C", "id-D"])
-        XCTAssertEqual(outcome.failures, ["Couldn't delete “A”: Failed id-A", "Couldn't delete “C”: Failed id-C"])
-        let gone = "Deleted here, but Lamp couldn’t record the deletion for sync. Your other devices may still have the module."
-        XCTAssertEqual(outcome.unrecorded, ["“D”: " + gone])
-        XCTAssertEqual(outcome.message, (outcome.failures + outcome.unrecorded).joined(separator: "\n"))
-        // Its rows are gone, so nothing stays checked.
-        let alone = await ModuleDeletion.run([targets[3]]) { _ in throw RemovalNotRecorded() }
-        XCTAssertEqual(alone, .init(unrecorded: [gone]))
+        XCTAssertEqual(failures, ["Couldn't delete “A”: Failed id-A", "Couldn't delete “C”: Failed id-C"])
     }
 }
 
-/// Compile into a private library. No fixture is installed or synced.
+// Compile into a private library. No fixture is installed or synced.
 final class ModuleSharingTests: XCTestCase {
     private struct Installed: ModuleSharing.InstalledFiles {
         func installedPlanFiles() -> [(id: String, filePath: String, fileHash: String?)] {
@@ -24804,11 +24798,11 @@ final class LibraryPassControllerTests: XCTestCase {
         // Teardown removes the fixture database, so the manager must finish reading it first.
         await manager.initialConflictLoad?.value
         reads.withLock { $0.removeAll() }
-        try await LibrarySyncPass.$readingRecords.withValue({
+        await LibrarySyncPass.$readingRecords.withValue({
             reads.withLock { $0.append(Thread.isMainThread) }
         }) { @MainActor in
             XCTAssertTrue(Thread.isMainThread)
-            try await manager.removeFromLibrary(type: .book, moduleId: "guide", storage: nil)
+            await manager.removeFromLibrary(type: .book, moduleId: "guide", storage: nil)
         }
         XCTAssertEqual(reads.withLock { $0 }, [false])
     }
@@ -24931,7 +24925,7 @@ final class LibraryPassControllerTests: XCTestCase {
         let manager = ModuleSyncManager.forPass(in: store)
         for (type, id, _, _) in modules {
             try await ModuleDeletion(type: type, moduleID: id, name: id).perform(in: store, removed: {
-                try await manager.removeFromLibrary(type: type, moduleId: $0, storage: nil)
+                await manager.removeFromLibrary(type: type, moduleId: $0, storage: nil)
             })
         }
         if clearingPictures {
@@ -28714,7 +28708,7 @@ extension FinalConversionTests {
             let f = try await fixture(claims: ModuleType.allCases), manager = f.manager, source = source
             try await seedSynced(quiz, Data("Quiz".utf8), at: 1, in: f)
             let (records, waiting) = try await delete(in: f, claim: claim) {
-                try await manager.recordInstalledRemoval(type: .quiz, moduleId: "review", source: source)
+                await manager.recordInstalledRemoval(type: .quiz, moduleId: "review", source: source)
             }
             XCTAssertEqual(records, 1, name)
             XCTAssertEqual(waiting.map(\.path), claim == .after ? [quiz] : [], name)
@@ -28779,7 +28773,7 @@ extension FinalConversionTests {
     func testAnInstalledModuleStaysUnlessItsDeletionIsQueued() async throws {
         let f = try await claimed(), store = f.store, source = source
         let modules = try await installOneOfEach(in: f)
-        func delete(_ module: (type: ModuleType, kind: LampModuleKind, id: String)) async -> ModuleDeletion.Outcome {
+        func delete(_ module: (type: ModuleType, kind: LampModuleKind, id: String)) async -> [String] {
             await LibrarySyncPass.$beforeRecordingRemoval.withValue({ XCTFail("Core queued \(module.id)") }) {
                 await ModuleDeletion.run([.init(type: module.type, moduleID: module.id, name: module.id)]) { target in
                     // A plan's own deletion is the app's, on its shared store.
@@ -28792,8 +28786,8 @@ extension FinalConversionTests {
         }
         let unblock = try blockQueue(of: f)
         for module in modules {
-            let outcome = await delete(module)
-            XCTAssertEqual(outcome, .init(failures: ["Couldn't delete “\(module.id)”: \(Self.refused)"]))
+            let failures = await delete(module)
+            XCTAssertEqual(failures, ["Couldn't delete “\(module.id)”: \(Self.refused)"])
         }
         let kept = try await f.library.installedModules().map(\.id).sorted()
         XCTAssertEqual(kept, modules.map(\.id).sorted())
@@ -28801,8 +28795,8 @@ extension FinalConversionTests {
         XCTAssertEqual(shown, kept)
         try unblock()
         for module in modules {
-            let outcome = await delete(module)
-            XCTAssertEqual(outcome, .init(), module.id)
+            let failures = await delete(module)
+            XCTAssertEqual(failures, [], module.id)
         }
         let left = try await f.library.installedModules()
         XCTAssertTrue(left.isEmpty)
@@ -28836,23 +28830,24 @@ extension FinalConversionTests {
         XCTAssertEqual(try queued(in: f), [])
     }
 
-    /// Closes the archives, and what holds the databases once one has gone.
-    private final class ClosingFiles: FileManager, @unchecked Sendable {
-        let closed = OSAllocatedUnfairLock(initialState: (archives: false, databases: false))
+    /// Refuses to remove an archive, or a database, and does `databaseGone`
+    /// between the two.
+    private final class HalfRemovingFiles: FileManager, @unchecked Sendable {
+        let refused = OSAllocatedUnfairLock(initialState: "")
+        let databaseGone = OSAllocatedUnfairLock<(@Sendable () throws -> Void)?>(initialState: nil)
         override func removeItem(at url: URL) throws {
-            let folder = url.deletingLastPathComponent()
-            let closes = closed.withLock { $0 }
-            if folder.lastPathComponent == "Modules", closes.archives { throw CocoaError(.fileWriteNoPermission) }
+            let folder = url.deletingLastPathComponent().lastPathComponent
+            if folder == refused.withLock({ $0 }) { throw CocoaError(.fileWriteNoPermission) }
             try super.removeItem(at: url)
-            if folder.lastPathComponent == "Databases", closes.databases {
-                try setAttributes([.posixPermissions: 0], ofItemAtPath: folder.path)
-            }
+            if folder == "Databases" { try databaseGone.withLock { $0 }?() }
         }
     }
 
-    func testAModuleHalfRemovedIsSaidToBeGoneUnlessNobodyCanTell() async throws {
-        for closes in [false, true] {
-            let files = ClosingFiles()
+    func testAModuleHalfRemovedIsJudgedByWhatIsLeft() async throws {
+        enum Left: CaseIterable { case queued, unread, unreadUnqueued, unqueued, unnameable, unchecked }
+        let core = "Couldn't delete “Hebrew”: \(CocoaError(.fileWriteNoPermission).localizedDescription)"
+        for left in Left.allCases {
+            let files = HalfRemovingFiles(), name = "\(left)"
             let store = try await Task.detached { [self] in
                 let store = try UserModulesFixture.empty(in: self, files: files)
                 try store.write { db in for kind in ModuleType.allCases { try store.recordClaim(kind, in: db) } }
@@ -28861,21 +28856,61 @@ extension FinalConversionTests {
             let f = try await fixture(existing: store), source = source
             try await f.move()
             _ = try await installOneOfEach(in: f)
-            files.closed.withLock { $0 = (true, closes) }
-            let folder = f.root.appendingPathComponent("Databases").path
-            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
-            let outcome = await ModuleDeletion.run([.init(type: .quiz, moduleID: "review", name: "review")]) {
-                try await $0.perform(in: store, source: source, removed: { XCTFail("Core queued \($0)") })
+            let id = left == .unnameable ? ".heb" : "HEB1", path = "Translations/HEB1.lamp"
+            if left == .unnameable {
+                let file = store.documentsURL.appendingPathComponent("\(id).lamp")
+                let json = UserModulesFixture.translation.replacingOccurrences(of: "\"HEB1\"", with: "\"\(id)\"")
+                _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: file)
+                _ = try await f.library.install(from: file)
+                await store.phone.refreshAfterChange()
             }
-            XCTAssertEqual(outcome, closes ? .init(failures: [
-                "Couldn't delete “review”: Lamp couldn’t finish. "
-                    + "If it has gone from here, sync will delete it from your other devices too."
-            ]) : .init())
-            XCTAssertEqual(try queued(in: f), [quiz], "Gone, so the others are told")
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder)
-            await store.phone.refreshAfterChange()
-            let left = try await listed(in: f)
-            XCTAssertEqual(left, ["HEB1", "class", "guide", "start"])
+            let databases = f.root.appendingPathComponent("Databases").path
+            let queue = LampSyncRemovedModules.url(inLibraryAt: f.root)
+            files.refused.withLock { $0 = left == .unchecked ? "Databases" : "Modules" }
+            files.databaseGone.withLock {
+                $0 = {
+                    if [.unread, .unreadUnqueued].contains(left) {
+                        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: databases)
+                    }
+                    if [.unqueued, .unreadUnqueued].contains(left) {
+                        try FileManager.default.removeItem(at: queue)
+                        try FileManager.default.createDirectory(at: queue, withIntermediateDirectories: false)
+                    }
+                }
+            }
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: databases) }
+            if left == .unchecked {
+                // Listed by core, and left out of the phone's own list.
+                let installed = try await f.library.installedModuleFiles()
+                let archive = try XCTUnwrap(installed.first { $0.module.id == id }).fileURL
+                let elsewhere = store.documentsURL.appendingPathComponent("moved.lamp")
+                try FileManager.default.moveItem(at: archive, to: elsewhere)
+                try FileManager.default.createSymbolicLink(at: archive, withDestinationURL: elsewhere)
+            }
+            let changed = expectation(forNotification: .translationsDidChange, object: nil) { $0.object as? String == id }
+            changed.assertForOverFulfill = false
+            var failures: [String] = []
+            let said = await hearing {
+                failures = await ModuleDeletion.run([.init(type: .translation, moduleID: id, name: "Hebrew")]) {
+                    try await $0.perform(in: store, source: source, removed: { XCTFail("Core queued \($0)") })
+                }
+            }
+            switch left {
+            case .queued, .unqueued, .unnameable: XCTAssertEqual(failures, [], name)
+            case .unread: XCTAssertEqual(failures, [
+                "Couldn't delete “Hebrew”: Lamp couldn’t finish. If it has gone from here, sync will delete it from your other devices too."
+            ], name)
+            case .unreadUnqueued, .unchecked: XCTAssertEqual(failures, [core], name)
+            }
+            XCTAssertEqual(said, left == .unqueued ? [deletionNotRecorded] : [], name)
+            // Whatever reads the translations' names asks again.
+            await fulfillment(of: [changed], timeout: 5)
+            if ![.unqueued, .unreadUnqueued].contains(left) {
+                XCTAssertEqual(try queued(in: f), [.queued, .unread].contains(left) ? [path] : [], name)
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: databases)
+            let held = try await f.library.installedModules().contains { $0.id == id }
+            XCTAssertEqual(held, left == .unchecked, name)
         }
     }
 
@@ -28884,8 +28919,12 @@ extension FinalConversionTests {
             let f = try await claimed(), store = f.store, source = source
             try await f.library.createEditableModule(kind: kind, name: "Study", id: "study")
             let target = ModuleDeletion(type: type, moduleID: "study", name: "Study")
-            func delete() async -> ModuleDeletion.Outcome {
-                await ModuleDeletion.run([target]) { try await $0.perform(in: store, source: source) }
+            func delete() async -> (failures: [String], said: [String]) {
+                var failures: [String] = []
+                let said = await hearing {
+                    failures = await ModuleDeletion.run([target]) { try await $0.perform(in: store, source: source) }
+                }
+                return (failures, said)
             }
             // One that wasn't deleted is a failure, whatever the queue holds.
             let personal = f.root.appendingPathComponent("UserData.sqlite").path
@@ -28896,15 +28935,14 @@ extension FinalConversionTests {
             try await execute("CREATE TRIGGER keep BEFORE DELETE ON editable_modules BEGIN SELECT RAISE(ABORT, 'kept'); END")
             let kept = await delete()
             XCTAssertEqual(kept.failures.count, 1)
-            XCTAssertEqual(kept.unrecorded, [])
+            XCTAssertEqual(kept.said, [])
             let held = try await f.library.editableModule(id: "study")
             XCTAssertNotNil(held)
             try await execute("DROP TRIGGER keep")
 
-            let outcome = await delete()
-            XCTAssertEqual(outcome, .init(unrecorded: [
-                "Deleted here, but Lamp couldn’t record the deletion for sync. Your other devices may still have the module."
-            ]))
+            let deleted = await delete()
+            XCTAssertEqual(deleted.failures, [])
+            XCTAssertEqual(deleted.said, [deletionNotRecorded])
             let gone = try await f.library.editableModule(id: "study")
             XCTAssertNil(gone)
             XCTAssertEqual(store.moduleDeletions("study").completed, 1)
@@ -28923,21 +28961,19 @@ extension FinalConversionTests {
             if type == .notes { try await f.library.createEditableModule(kind: .notes, name: "Study", id: "study") }
             else { _ = try await installOneOfEach(in: f) }
             let target = ModuleDeletion(type: type, moduleID: type == .quiz ? "review" : "study", name: "Study")
-            try await LibrarySyncPass.$beforeRecordingRemoval.withValue({ @MainActor in
+            let said = try await LibrarySyncPass.$beforeRecordingRemoval.withValue({ @MainActor in
                 do {
                     try await f.move()
                     _ = try self.blockQueue(of: f)
                 } catch { XCTFail("\(error)") }
             }) {
-                do {
+                try await hearing {
                     try await target.perform(in: store, source: source, removed: {
-                        try await manager.recordInstalledRemoval(type: type, moduleId: $0, source: source)
+                        await manager.recordInstalledRemoval(type: type, moduleId: $0, source: source)
                     })
-                    XCTFail("Said nothing for \(type)")
-                } catch let error as RemovalNotRecorded {
-                    XCTAssertEqual(error, RemovalNotRecorded(of: .module))
                 }
             }
+            XCTAssertEqual(said, [deletionNotRecorded], "\(type)")
             XCTAssertTrue(store.isSyncClaimed)
             let left = try await (f.library.editableModule(id: "study") == nil,
                                   !f.library.installedModules().contains { $0.id == "review" })
@@ -28969,20 +29005,16 @@ extension FinalConversionTests {
             await reader.loadHighlights(forChapters: [.init(book: 1, chapter: 1)], translation: "BSB")
             XCTAssertEqual(reader.availableSets.map(\.id), ["marks"])
             let unblock = try blockQueue(of: f)
-            do {
+            let said = try await hearing {
                 if way == .reader {
                     try await reader.deleteHighlightSet(id: "marks")
-                    XCTFail("Said nothing")
                 } else {
                     try await ModuleDeletion(type: .highlights, moduleID: "marks", name: "Marks",
                                              librarySetID: way == .listedSet ? "marks" : nil)
                         .perform(in: f.store, source: source)
-                    XCTFail("Said nothing for \(way)")
                 }
-            } catch let error as RemovalNotRecorded {
-                XCTAssertEqual(error.localizedDescription, "Deleted here, but Lamp couldn’t record the deletion for sync. "
-                    + "Your other devices may still have the highlight set.")
             }
+            XCTAssertEqual(Set(said), [deletionNotRecorded], "\(way)")
             if way == .reader { XCTAssertEqual(reader.availableSets.map(\.id), []) }
             let sets = try await f.library.highlightSets()
             XCTAssertTrue(sets.isEmpty, "\(way)")
@@ -28998,24 +29030,108 @@ extension FinalConversionTests {
             XCTAssertTrue(try documents.write(changed ? Data("Newer".utf8) : seen, writingID: "w", name: name, replacing: nil))
             try reviews.save(LampWritingReview(writingID: "w", document: name).markingAssistantChange(from: "See", to: "Seen"))
             let unblock = try blockQueue(of: f)
-            let error = await Task.detached { () -> Error? in
-                do {
-                    try LibrarySyncPass.deleteDocument(writingID: "w", name: name, seen: seen, source: source,
-                                                       device: "Phone", database: store)
-                    return nil
-                } catch { return error }
-            }.value
-            let said = try XCTUnwrap(error as? RemovalNotRecorded)
+            var kept: String?
+            let said = try await hearing {
+                kept = try await self.deleteDocument(name, seen: seen, in: store, source: source)
+            }
+            XCTAssertEqual(said, [deletionNotRecorded, deletionNotRecorded], "The file, then its marks")
             let left = try documents.documents(writingID: "w").map(\.name)
             XCTAssertEqual(left.count, changed ? 1 : 0)
             XCTAssertFalse(left.contains(name))
-            XCTAssertEqual(said, RemovalNotRecorded(of: .file, keptAs: left.first))
-            let gone = "Deleted here, but Lamp couldn’t record the deletion for sync. Your other devices may still have the file."
-            XCTAssertEqual(said.localizedDescription, changed
-                ? "It changed on another device meanwhile, so that version is kept as \(left[0]). \(gone)" : gone)
+            XCTAssertEqual(kept, left.first)
             let marked = try reviews.url(writingID: "w", document: name)
             XCTAssertFalse(FileManager.default.fileExists(atPath: marked.path), "Its marks went with it")
             try unblock()
+        }
+    }
+
+    @concurrent private func deleteDocument(
+        _ name: String, seen: Data, in store: ModuleDatabase, source: String
+    ) async throws -> String? {
+        try LibrarySyncPass.deleteDocument(writingID: "w", name: name, seen: seen, source: source, device: "Phone", database: store)
+    }
+
+    /// Only the marks' own part fails, with the file gone and queued.
+    func testMarksThatFailLeaveTheFileDeleted() async throws {
+        let name = "outline.md", seen = Data("Seen".utf8)
+        func marked() async throws -> Fixture {
+            let f = try await claimed()
+            XCTAssertTrue(try f.store.roots.documentStore.write(seen, writingID: "w", name: name, replacing: nil))
+            try f.store.roots.reviewStore.save(
+                LampWritingReview(writingID: "w", document: name).markingAssistantChange(from: "See", to: "Seen"))
+            return f
+        }
+        let path = try LampWritingWorkspaceLayout.documentPath(writingID: "w", name: name)
+
+        // They can't be removed.
+        let stuck = try await marked(), source = source
+        let marks = try stuck.store.roots.reviewStore.url(writingID: "w", document: name)
+        let folder = marks.deletingLastPathComponent().path
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+        let nothing = try await hearing {
+            _ = try await self.deleteDocument(name, seen: seen, in: stuck.store, source: source)
+        }
+        XCTAssertEqual(nothing, [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marks.path))
+        XCTAssertEqual(try stuck.store.roots.documentStore.documents(writingID: "w").count, 0)
+        XCTAssertEqual(try queued(in: stuck), [path])
+
+        // Their own deletion can't be queued.
+        let f = try await marked()
+        let unblock = try blockQueue(of: f)
+        let said = try await hearing {
+            try f.store.personalWrites.now {
+                try LibrarySyncPass.documentMarks(writingID: "w", document: name, keptAs: nil, source: source,
+                                                  reviews: f.store.roots.reviewStore, database: f.store, in: $0)
+            }
+        }
+        XCTAssertEqual(said, [deletionNotRecorded])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try f.store.roots.reviewStore.url(writingID: "w", document: name).path))
+        try unblock()
+    }
+
+    /// The old rows refuse a write once claimed, but not one never made.
+    func testARemovalWithNoRowToWriteIsQueuedWhenTheClaimLands() async throws {
+        for (type, path) in [(ModuleType.quiz, quiz), (.notes, "Notes/study.lamp"), (.highlights, "Highlights/study.lamp")] {
+            for (at, claim) in [(source, ClaimLands.recording), (nil, .recording), (source, .after)] {
+                let name = "\(type) \(at == nil ? "no server" : "no record") \(claim)"
+                let f = try await fixture(claims: ModuleType.allCases), manager = f.manager, store = f.store
+                let (_, waiting) = try await delete(in: f, claim: claim) {
+                    if type == .quiz {
+                        await manager.recordInstalledRemoval(type: type, moduleId: "review", source: at)
+                    } else {
+                        try await store.personalWrites.now {
+                            await store.recordRemoval(of: "study", type: type, source: at, in: $0)
+                        }
+                    }
+                }
+                XCTAssertEqual(waiting.map(\.path), [], name)
+                XCTAssertEqual(try queued(in: f), claim == .recording ? [path] : [], name)
+            }
+        }
+    }
+
+    /// The claim can also hand over the row and still be found by the asking.
+    func testARemovalHandedOverAndQueuedAgainIsSentOnce() async throws {
+        for sent in [false, true] {
+            let f = try await fixture(claims: ModuleType.allCases)
+            try await seedSynced(quiz, Data("Quiz".utf8), at: 1, in: f)
+            await f.manager.recordInstalledRemoval(type: .quiz, moduleId: "review", source: source)
+            try await f.move()
+            XCTAssertEqual(try queued(in: f), [quiz])
+            if sent { try await expectRemoved(quiz, in: f, "handed over") }
+            await f.manager.recordInstalledRemoval(type: .quiz, moduleId: "review", source: source)
+            XCTAssertEqual(try queued(in: f), [quiz])
+            if sent {
+                let again = try await f.sync()
+                XCTAssertEqual(again.broughtDown, [])
+                let deletes = await f.server.deletes
+                XCTAssertEqual(deletes, [quiz])
+            } else {
+                try await expectRemoved(quiz, in: f, "queued twice")
+            }
+            XCTAssertEqual(try queued(in: f), [], "sent \(sent)")
         }
     }
 

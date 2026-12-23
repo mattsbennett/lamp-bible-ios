@@ -17,7 +17,7 @@ struct PlanPickerView: View {
     @State private var showsNewPlan = false
     @State private var infoPlan: Plan?
     @State private var planToDelete: Plan?
-    @State private var deleteError: Error?
+    @State private var deleteError: String?
     @State private var editMode: EditMode = .inactive
     /// Readings ticked this week, by plan, for the strip on a followed plan.
     @State private var completedReadingIds: Set<String> = []
@@ -77,10 +77,10 @@ struct PlanPickerView: View {
         } message: { _ in
             Text("The plan is deleted here and on any device you sync with.")
         }
-        .alert(deleteError is RemovalNotRecorded ? RemovalNotRecorded.title : "Couldn't Delete the Plan", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+        .alert("Couldn't Delete the Plan", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
             Button("OK") { deleteError = nil }
         } message: {
-            Text(deleteError?.localizedDescription ?? "")
+            Text(deleteError ?? "")
         }
         .lampScreenHeader("Reading Plans") {
             Button("New Plan", systemImage: "plus") { showsNewPlan = true }
@@ -353,7 +353,7 @@ struct PlanPickerView: View {
         do {
             try await ReadingPlanLibrary.delete(planId: plan.id)
         } catch {
-            deleteError = error
+            deleteError = error.localizedDescription
         }
         await reload()
     }

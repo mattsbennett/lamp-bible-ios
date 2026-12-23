@@ -1,6 +1,7 @@
 import LampCore
 import LampModuleKit
 import UIKit
+import os
 @testable import Lamp_Bible
 
 // Most tests have no wipe in them, so what they write began just now. The
@@ -337,8 +338,8 @@ extension ModuleDeletion {
         try await perform(in: database, source: source, removed: { _ in })
     }
 
-    func perform(in database: ModuleDatabase, removed: () async throws -> Void) async throws {
-        try await perform(in: database, removed: { _ in try await removed() })
+    func perform(in database: ModuleDatabase, removed: () async -> Void) async throws {
+        try await perform(in: database, removed: { _ in await removed() })
     }
 }
 
@@ -347,6 +348,18 @@ extension PhoneLibrary {
         try await remove(moduleID: moduleID, kind: kind, queuingForSync: false)
     }
 }
+
+/// What `Notice` says while `work` runs, each as its title and message.
+func hearing(_ work: () async throws -> Void) async rethrows -> [String] {
+    let heard = OSAllocatedUnfairLock(initialState: [String]())
+    try await Notice.$heard.withValue({ title, message in heard.withLock { $0.append("\(title): \(message)") } }) {
+        try await work()
+    }
+    return heard.withLock { $0 }
+}
+
+let deletionNotRecorded = "Deletion Not Recorded: Deleted here, but Lamp couldn’t record it for sync. "
+    + "Your other devices may still have what you deleted."
 
 extension LibrarySyncPass {
     @discardableResult

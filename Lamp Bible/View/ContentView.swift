@@ -338,65 +338,26 @@ struct ContentView: View {
             return
         }
         // The confirmation's timer shouldn't run behind the alert.
-        let shown = AlertAnswer()
-        let alert = QueueAlert(title: "Import", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-            shown.given = true
-            if let toast { importToast = toast }
-        })
-        Self.presentOnTop(alert, answered: shown) {
-            if let toast { importToast = toast }
-        }
+        let alert = TopAlert(title: "Import", message: message)
+        alert.add("OK") { if let toast { importToast = toast } }
+        alert.show { if let toast { importToast = toast } }
     }
 
     private func askToReplace(_ question: ModuleReplacementQuestion) {
-        let given = AlertAnswer()
-        let alert = QueueAlert(title: question.title, message: question.message, preferredStyle: .alert)
+        let alert = TopAlert(title: question.title, message: question.message)
         func add(_ title: String, _ style: UIAlertAction.Style, _ choice: ModuleImportQueue<HeldModuleImport>.Answer) {
-            alert.addAction(UIAlertAction(title: title, style: style) { _ in
-                given.given = true
+            alert.add(title, style) {
                 deepLinkManager.moduleImports.answer(choice)
                 Task { await drainImports() }
-            })
+            }
         }
         add(question.replaceTitle, .default, .replace)
         if question.multiple { add("Choose Each", .default, .chooseEach) }
         add("Keep Current", .cancel, .keep)
-        Self.presentOnTop(alert, answered: given) {
+        alert.show {
             // Nowhere to ask: what is installed stays.
             deepLinkManager.moduleImports.answer(.keep)
             Task { await drainImports() }
-        }
-    }
-
-    /// Over whatever is on top, as sharing presents: an alert on this root
-    /// can't show while another screen's sheet is up, and the queue would
-    /// wait on it for good. One UIKit refuses (another alert still leaving,
-    /// after Choose Each) is tried again; after that, `unshown`.
-    private static func presentOnTop(
-        _ alert: QueueAlert, answered: AlertAnswer, attempt: Int = 1, unshown: @escaping () -> Void
-    ) {
-        guard let top = ModuleSharePresenter.topViewController() else { return unshown() }
-        // Closed with no button (the sheet under it went away): asked again.
-        // A button's handler runs after the dismissal, so wait for it first.
-        alert.onGone = {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                guard !answered.given else { return }
-                if attempt < 6 {
-                    presentOnTop(alert, answered: answered, attempt: attempt + 1, unshown: unshown)
-                } else {
-                    unshown()
-                }
-            }
-        }
-        top.present(alert, animated: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            guard !answered.given, alert.presentingViewController == nil else { return }
-            if attempt < 6 {
-                presentOnTop(alert, answered: answered, attempt: attempt + 1, unshown: unshown)
-            } else {
-                unshown()
-            }
         }
     }
 
@@ -470,18 +431,81 @@ struct ContentView: View {
     }
 }
 
-/// Whether an alert has been answered, which its presentation's retry reads.
-private final class AlertAnswer {
-    var given = false
+/// An alert in a window of its own, over whatever is on screen. One on the
+/// view that asks can't show while another screen's sheet is up, and goes when
+/// that view closes. Presented over a sheet that then closes, it goes too, and
+/// UIKit traps if it was still coming in.
+final class TopAlert: UIAlertController {
+    // Held here until it's answered: a scene doesn't keep its windows.
+    private var window: UIWindow?
+
+    convenience init(title: String, message: String) {
+        self.init(title: title, message: message, preferredStyle: .alert)
+    }
+
+    func add(_ title: String, _ style: UIAlertAction.Style = .default, _ action: @escaping () -> Void) {
+        addAction(UIAlertAction(title: title, style: style) { [weak self] _ in
+            self?.window?.isHidden = true
+            self?.window = nil
+            action()
+        })
+    }
+
+    /// `unshown` is told where there is no screen to show it on.
+    func show(unshown: () -> Void) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return unshown()
+        }
+        let root = UIViewController(), window = UIWindow(windowScene: scene)
+        window.windowLevel = .alert
+        window.rootViewController = root
+        // Not the key one, which sharing presents over.
+        window.isHidden = false
+        self.window = window
+        root.present(self, animated: true)
+    }
 }
 
-/// Says when it has left the screen, answered or not.
-private final class QueueAlert: UIAlertController {
-    var onGone: (() -> Void)?
+/// Something to tell the person whatever screen they are on by then.
+@MainActor
+enum Notice {
+    /// In turn, the first of them on screen.
+    private static var waiting: [(title: String, message: String)] = []
 
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        onGone?()
+    #if DEBUG
+    /// For a test to hear what is said, with nothing shown.
+    @TaskLocal nonisolated static var heard: (@Sendable (_ title: String, _ message: String) -> Void)?
+    #endif
+
+    /// Adds nothing to one still to be read that says the same.
+    nonisolated static func say(_ title: String, _ message: String) {
+        #if DEBUG
+        if let heard { return heard(title, message) }
+        #endif
+        Task { @MainActor in
+            guard !waiting.contains(where: { $0 == (title, message) }) else { return }
+            waiting.append((title, message))
+            if waiting.count == 1 { showNext() }
+        }
+    }
+
+    private static func showNext() {
+        guard let next = waiting.first else { return }
+        let alert = TopAlert(title: next.title, message: next.message)
+        alert.add("OK") {
+            waiting.removeFirst()
+            showNext()
+        }
+        alert.show { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { showNext() } }
+    }
+
+    /// What the person deleted has gone from this device, but sync's queue of
+    /// deletions couldn't be written. Nothing here remembers it, so another
+    /// device's copy can bring it back.
+    nonisolated static func deletionNotRecorded() {
+        say("Deletion Not Recorded",
+            "Deleted here, but Lamp couldn’t record it for sync. Your other devices may still have what you deleted.")
     }
 }
 

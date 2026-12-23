@@ -16,7 +16,6 @@ struct HighlightSetPickerView: View {
     @State private var setToDelete: HighlightManager.SetDeletion?
     @State private var showingDeleteConfirmation = false
     @State private var setForThemes: HighlightSet?
-    @State private var unrecorded: RemovalNotRecorded?
     /// Bumped when the themes sheet closes, so the rows count again.
     @State private var countsGeneration = 0
 
@@ -85,12 +84,6 @@ struct HighlightSetPickerView: View {
             } message: { chosen in
                 Text("This will permanently delete all highlights in \"\(chosen.set.name)\". This action cannot be undone.")
             }
-            // The reader's alert would wait behind this sheet.
-            .alert(RemovalNotRecorded.title, isPresented: .init(get: { unrecorded != nil }, set: { if !$0 { unrecorded = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(unrecorded?.localizedDescription ?? "")
-            }
         }
     }
 
@@ -98,8 +91,6 @@ struct HighlightSetPickerView: View {
         Task {
             do {
                 try await highlightManager.delete(chosen)
-            } catch let error as RemovalNotRecorded {
-                unrecorded = error
             } catch {
                 print("[HighlightSetPicker] Error deleting set: \(error)")
                 highlightManager.report(error)

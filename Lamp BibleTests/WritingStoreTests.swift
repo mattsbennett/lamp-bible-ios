@@ -106,7 +106,9 @@ final class Hosted {
             return controller as? UIAlertController ?? alert(controller.presentedViewController)
                 ?? controller.children.lazy.compactMap(alert).first
         }
-        return alert(window.rootViewController)
+        // One over everything has a window of its own.
+        let over = window.windowScene?.windows.lazy.compactMap { $0.rootViewController?.presentedViewController as? TopAlert }.first
+        return over ?? alert(window.rootViewController)
     }
 
     /// Chooses from the alert that is up.
@@ -184,6 +186,46 @@ struct FilesHost: View {
     var since = 0
     var body: some View {
         WritingFilesSheet(writingID: shown.id, writingTitle: "Writing", canEdit: true, fontSize: 16, store: store, since: since)
+    }
+}
+
+/// A message that outlives the sheet it was said over.
+@MainActor
+final class NoticeTests: XCTestCase {
+    private final class Shown: ObservableObject { @Published var sheet = true }
+    private struct Host: View {
+        @ObservedObject var shown: Shown
+        var body: some View { Text("Under").sheet(isPresented: $shown.sheet) { Text("Sheet") } }
+    }
+
+    func testANoticeOutlivesTheSheetUnderIt() async throws {
+        for closing in [false, true] {
+            let state = Shown(), shown = Hosted(Host(shown: state))
+            defer { shown.close() }
+            func sheet() -> UIViewController? { shown.window.rootViewController?.presentedViewController }
+            try await shown.eventually("the sheet") { sheet()?.view.window != nil }
+            if closing { state.sheet = false }
+            Notice.say("One", "First")
+            Notice.say("One", "First")
+            Notice.say("Two", "Second")
+            // As it comes in, or once it's up.
+            try await Task.sleep(for: .milliseconds(closing ? 50 : 1_000))
+            state.sheet = false
+            try await shown.eventually("the sheet gone") { sheet() == nil }
+            XCTAssertEqual(shown.alert?.title, "One")
+            XCTAssertNotNil(shown.alert?.view.window)
+            XCTAssertTrue(shown.window.isKeyWindow, "Sharing presents over the key one")
+            // Said again while it is up.
+            Notice.say("One", "First")
+            try await Task.sleep(for: .seconds(1))
+            try await shown.choose("OK")
+            try await shown.eventually("the second") { shown.alert?.title == "Two" }
+            XCTAssertEqual(shown.alert?.message, "Second")
+            try await Task.sleep(for: .seconds(1))
+            try await shown.choose("OK")
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertNil(shown.alert, "closing \(closing)")
+        }
     }
 }
 

@@ -567,28 +567,18 @@ struct ModuleDeletion: Sendable {
         }
     }
 
-    struct Outcome: Equatable {
-        /// What stays here, and why.
+    static func run(_ targets: [Self], delete: (Self) async throws -> Void) async -> [String] {
         var failures: [String] = []
-        /// What has gone without sync hearing of it.
-        var unrecorded: [String] = []
-        var message: String { (failures + unrecorded).joined(separator: "\n") }
-    }
-
-    static func run(_ targets: [Self], delete: (Self) async throws -> Void) async -> Outcome {
-        var outcome = Outcome()
         for target in targets {
             do {
                 try await delete(target)
             } catch PersonalWriteEnded.wiped {
                 // Gone already, with everything else.
-            } catch let error as RemovalNotRecorded {
-                outcome.unrecorded.append((targets.count > 1 ? "“\(target.name)”: " : "") + error.localizedDescription)
             } catch {
-                outcome.failures.append("Couldn't delete “\(target.name)”: \(error.localizedDescription)")
+                failures.append("Couldn't delete “\(target.name)”: \(error.localizedDescription)")
             }
         }
-        return outcome
+        return failures
     }
 
     /// Shared by the row menus and the selection. The caller reloads once
@@ -597,15 +587,15 @@ struct ModuleDeletion: Sendable {
         let sync = ModuleSyncManager.shared
         let storage = await sync.getStorage()
         let source = await LibrarySyncPass.activeSource(for: storage)
-        var unrecorded: RemovalNotRecorded?
+        var unfinished: RemovalUnfinished?
         do {
             try await perform(in: .shared, source: source, removed: { moduleID in
-                try await sync.recordInstalledRemoval(type: type, moduleId: moduleID, source: source)
+                await sync.recordInstalledRemoval(type: type, moduleId: moduleID, source: source)
             })
-        } catch let error as RemovalNotRecorded { unrecorded = error }
+        } catch let error as RemovalUnfinished { unfinished = error }
         // A plan's deletion sends its own.
         if type != .plan { await sync.scheduleRemoval(at: storage) }
-        if let unrecorded { throw unrecorded }
+        if let unfinished { throw unfinished }
     }
 
     func wasDefault(_ stored: String, in translations: TranslationDatabase) -> Bool {
@@ -616,10 +606,9 @@ struct ModuleDeletion: Sendable {
 
     /// `removed` hears of an installed module core didn't queue, for the
     /// caller to record. What a wipe would erase is recorded here, in the
-    /// write that removes it. Throws `RemovalNotRecorded` last, with
-    /// everything else done.
+    /// write that removes it.
     func perform(
-        in database: ModuleDatabase, source: String? = nil, removed: (String) async throws -> Void
+        in database: ModuleDatabase, source: String? = nil, removed: (String) async -> Void
     ) async throws {
         // A set goes through the door in its store.
         let write = [.notes, .devotional].contains(type)
@@ -657,10 +646,9 @@ struct ModuleDeletion: Sendable {
             let store = HighlightStore(database: database)
             if let librarySetID {
                 // Use the current names even if the list predates a fold.
-                guard let deletion = try await store.deleteSet(id: librarySetID, source: source, since: since) else {
+                guard try await store.deleteSet(id: librarySetID, source: source, since: since) != nil else {
                     throw ModuleSyncError.moduleNotFound(librarySetID)
                 }
-                if let unrecorded = deletion.unrecorded { throw unrecorded }
             } else {
                 try await store.deleteModule(id: moduleID, source: source, since: since)
             }
@@ -669,7 +657,6 @@ struct ModuleDeletion: Sendable {
             let phone = database.phone
             database.beginModuleDeletion(moduleID)
             var stamp: Int64?
-            var unrecorded: RemovalNotRecorded?
             queuedByCore = database.isSyncClaimed
             do {
                 #if DEBUG
@@ -687,7 +674,7 @@ struct ModuleDeletion: Sendable {
                         let left = try? await phone.library.editableModules()
                         guard queuedByCore, let left, !left.contains(where: { LampExactID.same($0.id, moduleID) })
                         else { throw error }
-                        unrecorded = RemovalNotRecorded()
+                        Notice.deletionNotRecorded()
                     }
                 } else {
                     try await phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
@@ -699,14 +686,12 @@ struct ModuleDeletion: Sendable {
             database.finishModuleDeletion(moduleID, succeeded: true)
             if let write {
                 if !queuedByCore {
-                    do { try await database.recordRemoval(of: moduleID, type: type, source: source, stamp: stamp, in: write) }
-                    catch { unrecorded = error }
+                    await database.recordRemoval(of: moduleID, type: type, source: source, stamp: stamp, in: write)
                 }
                 write.end()
             }
             if type == .notes { await database.refreshNotesList() }
             else { await database.refreshWritingList() }
-            if let unrecorded { throw unrecorded }
             return
         case .commentary, .dictionary, .book, .notes, .devotional, .quiz:
             // A writing editor can outlive both a local module deletion
@@ -729,9 +714,9 @@ struct ModuleDeletion: Sendable {
         }
         guard !queuedByCore else { return }
         if let write {
-            try await database.recordRemoval(of: moduleID, type: type, source: source, in: write)
+            await database.recordRemoval(of: moduleID, type: type, source: source, in: write)
         } else {
-            try await removed(moduleID)
+            await removed(moduleID)
         }
     }
 }
@@ -1826,12 +1811,12 @@ struct ModuleManagerView: View {
         loadGeneration &+= 1  // Discard any read started before the deletion.
         let selectionID = selection?.id
         Task {
-            let outcome = await Task.detached(priority: .userInitiated) {
+            let failures = await Task.detached(priority: .userInitiated) {
                 await ModuleDeletion.run(targets) { try await $0.perform() }
             }.value
 
             // After a failure the rows that stay stay checked, to try again.
-            if outcome.failures.isEmpty { endSelection(selectionID) }
+            if failures.isEmpty { endSelection(selectionID) }
             selectedCommentarySeries = nil
             selectedDictionarySeries = nil
             // The list stays in place under the overlay until the reload.
@@ -1839,10 +1824,8 @@ struct ModuleManagerView: View {
             isDeleting = false
             await loadModules()
             isReloadingAfterDeletion = false
-            if outcome != .init() {
-                alertMessage = outcome.message
-                showingAlert = true
-            }
+            // An alert here would go with the sheet that is closing.
+            if !failures.isEmpty { Notice.say("Module Manager", failures.joined(separator: "\n")) }
         }
     }
 

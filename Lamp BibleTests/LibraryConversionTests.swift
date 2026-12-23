@@ -712,7 +712,7 @@ final class LibraryConversionTests: XCTestCase {
 
         let target = ModuleDeletion(type: .commentary, moduleID: "origins", name: "Origins")
         try await target.perform(in: store) {
-            try await manager.removeFromLibrary(type: .commentary, moduleId: "origins", storage: nil)
+            await manager.removeFromLibrary(type: .commentary, moduleId: "origins", storage: nil)
         }
         let local = try await runPass(store, server)
         XCTAssertTrue(local.deletionsSent.contains("Commentaries/origins.lamp"))
@@ -1172,7 +1172,7 @@ final class LibraryConversionTests: XCTestCase {
         let target = ModuleDeletion(type: .quiz, moduleID: "local", name: "Local")
         try await target.perform(in: store) {
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.fileURL.path))
-            try await ModuleSyncManager.forPass(in: store).removeFromLibrary(type: .quiz, moduleId: "local", storage: nil)
+            await ModuleSyncManager.forPass(in: store).removeFromLibrary(type: .quiz, moduleId: "local", storage: nil)
         }
         let removals = LampSyncRemovedModules.load(fromLibraryAt: store.phone.library.rootURL)
         XCTAssertEqual(removals.removedAt.keys.sorted(), [path])

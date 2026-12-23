@@ -48,17 +48,20 @@ enum ReadingPlanLibrary {
         if ModuleDatabase.shared.isClaimed(.plan) {
             queuedByCore = ModuleDatabase.shared.isSyncClaimed
             // Only the person's explicit removal can also deselect a plan.
-            try await ModuleDatabase.shared.phone.remove(moduleID: planId, kind: .plan, queuingForSync: queuedByCore)
+            do {
+                try await ModuleDatabase.shared.phone.remove(moduleID: planId, kind: .plan, queuingForSync: queuedByCore)
+            } catch let error as RemovalUnfinished {
+                await ModuleSyncManager.shared.scheduleRemoval(at: ModuleSyncManager.shared.getStorage())
+                throw error
+            }
         } else {
             try ModuleDatabase.shared.deletePlan(id: planId)
         }
         let manager = ModuleSyncManager.shared, storage = await manager.getStorage()
-        var unrecorded: RemovalNotRecorded?
         if queuedByCore {
             await manager.scheduleRemoval(at: storage)
         } else {
-            do { try await manager.removeFromLibrary(type: .plan, moduleId: planId, storage: storage) }
-            catch { unrecorded = error }
+            await manager.removeFromLibrary(type: .plan, moduleId: planId, storage: storage)
         }
         if ((try? PlanReads.bundled.getPlan(id: planId)) ?? nil) == nil {
             try UserDatabase.shared.updateSettings { $0.removePlan(planId) }
@@ -68,6 +71,5 @@ enum ReadingPlanLibrary {
             }
         }
         WidgetDataService.shared.refreshWidget()
-        if let unrecorded { throw unrecorded }
     }
 }

@@ -202,19 +202,14 @@ enum WritingDocuments {
         defer { write.end() }
         let source = libraryEndpoint(for: store.manager.getStorage())?.librarySource
         let device = LibrarySyncPass.deviceName
-        do {
-            let kept = try await Task.detached(priority: .userInitiated) {
-                try LibrarySyncPass.deleteDocument(
-                    writingID: writingID, name: name, seen: seen, source: source, device: device, database: store.database,
-                    in: write
-                )
-            }.value
-            await store.manager.scheduleLibraryPass()
-            return kept
-        } catch let error as RemovalNotRecorded {
-            await store.manager.scheduleLibraryPass()
-            throw error
-        }
+        let kept = try await Task.detached(priority: .userInitiated) {
+            try LibrarySyncPass.deleteDocument(
+                writingID: writingID, name: name, seen: seen, source: source, device: device, database: store.database,
+                in: write
+            )
+        }.value
+        await store.manager.scheduleLibraryPass()
+        return kept
     }
 
     /// A name typed for a new file, given `.md` when it has no extension a
@@ -250,8 +245,6 @@ struct WritingFilesSheet: View {
     @State private var editing: WritingDocumentEditing?
     @State private var deleting: WritingDocument?
     @State private var notice: String?
-    @State private var noticeTitle = Self.keptTitle
-    private static let keptTitle = "Kept a Copy"
     /// How many of the assistant's changes each file holds still to read.
     @State private var toReview: [String: Int] = [:]
     @State private var countReads = 0
@@ -381,7 +374,7 @@ struct WritingFilesSheet: View {
             Text("It's deleted on your other devices too.")
         }
         .alert(
-            noticeTitle,
+            "Kept a Copy",
             isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })
         ) {
             Button("OK", role: .cancel) {}
@@ -459,7 +452,6 @@ struct WritingFilesSheet: View {
     }
 
     private func delete(_ document: WritingDocument) async {
-        noticeTitle = Self.keptTitle
         do {
             // A copy sync brought in since it was shown is kept.
             if let kept = try await WritingDocuments.delete(
@@ -469,7 +461,6 @@ struct WritingFilesSheet: View {
             }
         } catch PersonalWriteEnded.wiped {
         } catch {
-            if error is RemovalNotRecorded { noticeTitle = RemovalNotRecorded.title }
             notice = error.localizedDescription
         }
         await reload()
@@ -548,7 +539,7 @@ struct WritingDocumentPage: View {
     @State private var held: WritingDocumentContents?
     private var opened: Data? { held?.bytes }
     private var storedText: String? { held?.decoded?.text }
-    private var editable: Bool { ended == nil && unrecorded == nil && held?.editable(canEdit: canEdit) == true }
+    private var editable: Bool { ended == nil && held?.editable(canEdit: canEdit) == true }
     /// The editor's own Markdown for the copy it holds, untouched.
     @State private var baseline: String?
     @State private var editing = false
@@ -563,11 +554,7 @@ struct WritingDocumentPage: View {
     @State private var changedMeanwhile = false
     @State private var deletedWhileEdited = false
     @State private var problem: String?
-    @State private var unrecorded: RemovalNotRecorded?
     @State private var confirmingDelete = false
-    /// Being deleted from here or from its source, which has yet to say how
-    /// that went. The page stays under it until then.
-    @State private var deletingHere = false
     /// The file's Markdown opened as written, for what the visual editor
     /// doesn't keep (an HTML comment, say), which a visual edit would drop.
     @State private var editingSource: WritingDocumentEditing?
@@ -678,8 +665,8 @@ struct WritingDocumentPage: View {
                 ToolbarItem(placement: .bottomBar) { reviewMenu }
             }
         }
-        .sheet(item: $editingSource, onDismiss: { deletingHere = false }) { editing in
-            WritingDocumentEditor(editing: editing, current: file, store: store, deleting: $deletingHere) {
+        .sheet(item: $editingSource) { editing in
+            WritingDocumentEditor(editing: editing, current: file, store: store) {
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             }
         }
@@ -695,7 +682,7 @@ struct WritingDocumentPage: View {
             guard let stored = file?.contents else { return }
             Task { await incoming(stored) }
         }
-        .onChange(of: file == nil && !deletingHere) { _, gone in
+        .onChange(of: file == nil) { _, gone in
             guard gone else { return }
             Task {
                 if editable, await hasEdits() { deletedWhileEdited = true } else { dismiss() }
@@ -733,14 +720,6 @@ struct WritingDocumentPage: View {
             Button("Discard Mine", role: .destructive) { dismiss() }
         } message: {
             Text("This file was deleted elsewhere while you were editing it. Your text can be kept as a copy.")
-        }
-        .alert(
-            RemovalNotRecorded.title,
-            isPresented: Binding(get: { unrecorded != nil }, set: { if !$0 { unrecorded = nil } })
-        ) {
-            Button("OK", role: .cancel) { dismiss() }
-        } message: {
-            Text(unrecorded?.localizedDescription ?? "")
         }
         .alert(
             "Can’t Save",
@@ -1150,7 +1129,6 @@ struct WritingDocumentPage: View {
         // The copy the writer saw when they asked, or one saved here since:
         // one taken in from elsewhere meanwhile is kept as a copy.
         guard let opened = deleteSeen ?? opened else { return }
-        deletingHere = true
         do {
             // A copy sync brought in while this one was open is kept.
             if let kept = try await WritingDocuments.delete(writingID: writingID, name: name, seen: opened, store: store, since: since) {
@@ -1159,13 +1137,7 @@ struct WritingDocumentPage: View {
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             dismiss()
         } catch PersonalWriteEnded.wiped {
-            deletingHere = false
-        } catch let error as RemovalNotRecorded {
-            // Its alert closes this once it has been read.
-            NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
-            unrecorded = error
         } catch {
-            deletingHere = false
             problem = error.localizedDescription
         }
     }
@@ -1906,15 +1878,12 @@ struct WritingDocumentEditor: View {
     let editing: WritingDocumentEditing
     let current: WritingFile?
     var store: WritingStore = .shared
-    /// Set once a deletion is asked for here.
-    var deleting: Binding<Bool> = .constant(false)
     /// Told when a file was saved, kept or deleted, so the list reads again.
     let onChange: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var text = ""
     @State private var problem: String?
-    @State private var unrecorded: RemovalNotRecorded?
     @State private var changedMeanwhile = false
     @State private var confirmingDelete = false
     @State private var working = false
@@ -1978,14 +1947,6 @@ struct WritingDocumentEditor: View {
                 Button("Keep Editing", role: .cancel) {}
             } message: {
                 Text("This file changed while you were editing it. Your text can be kept beside it as a copy.")
-            }
-            .alert(
-                RemovalNotRecorded.title,
-                isPresented: Binding(get: { unrecorded != nil }, set: { if !$0 { unrecorded = nil } })
-            ) {
-                Button("OK", role: .cancel) { dismiss() }
-            } message: {
-                Text(unrecorded?.localizedDescription ?? "")
             }
         }
         .interactiveDismissDisabled(isEdited)
@@ -2065,7 +2026,6 @@ struct WritingDocumentEditor: View {
     private func delete() async {
         guard let document = editing.document else { return }
         working = true
-        deleting.wrappedValue = true
         defer { working = false }
         do {
             // A copy sync brought in while this one was open is kept.
@@ -2081,9 +2041,6 @@ struct WritingDocumentEditor: View {
             dismiss()
         } catch PersonalWriteEnded.wiped {
             dismiss()
-        } catch let error as RemovalNotRecorded {
-            onChange()
-            unrecorded = error
         } catch {
             problem = error.localizedDescription
         }
