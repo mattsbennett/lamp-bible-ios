@@ -145,14 +145,13 @@ struct WritingStore {
            row.contentJSON == "[]" || LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) == "" {
             row.contentJSON = ""
         }
-        if row.footnotesRepeatBody {
-            row.footnotesJSON = nil
-        } else if let field = row.footnotesJSON,
-                  let list = try? JSONDecoder().decode([DevotionalFootnote].self, from: Data(field.utf8)) {
-            // The library reads a list as its words alone. As definitions
-            // it keeps their labels.
+        if let field = row.footnotesJSON,
+           let list = try? JSONDecoder().decode([DevotionalFootnote].self, from: Data(field.utf8)) {
+            // The library reads a list as its words alone. As definitions it
+            // keeps their labels, which say whether the body repeats them.
             row.footnotesJSON = MarkdownDevotionalConverter.footnotesToMarkdown(list).flatMap { StoredJSON.string($0) }
         }
+        if row.footnotesRepeatBody { row.footnotesJSON = nil }
         return LampPersonalWritingFile.writing(from: row, moduleName: moduleName, moduleID: id)
     }
 

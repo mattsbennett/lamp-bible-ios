@@ -95,7 +95,7 @@ final class Lamp_BibleTests: XCTestCase {
 
         Hope begins here.
         """
-        let parsed = try XCTUnwrap(MarkdownDevotionalConverter.parseMarkdown(markdown))
+        let parsed = MarkdownDevotionalConverter.parseMarkdown(markdown)
         XCTAssertEqual(parsed.meta.tags, ["hope", "grace"])
         XCTAssertEqual(parsed.meta.series?.name, "Daily Hope")
         XCTAssertEqual(parsed.meta.series?.order, 2)
@@ -271,7 +271,7 @@ final class Lamp_BibleTests: XCTestCase {
         let devotional = Devotional(meta: DevotionalMeta(title: "Test"), content: structured)
         XCTAssertEqual(MarkdownDevotionalConverter.contentToMarkdown(devotional),
             "Opening\n\n## Middle\n\nBody\n\n### Deeper\n\nInside\n\nClosing")
-        XCTAssertTrue(MarkdownDevotionalConverter.shouldRetainContentJSON(devotional))
+        XCTAssertNil(devotional.authoredMarkdown)
         let revised = try MarkdownDevotionalConverter.revisingContent(
             structured,
             with: "Opening\n\n## Middle\n\nBody\n\n### Deeper\n\nChanged\n\nClosing"
@@ -285,7 +285,7 @@ final class Lamp_BibleTests: XCTestCase {
             "Changed")
         let plain = Devotional(meta: DevotionalMeta(title: "Plain"),
             content: .blocks([.paragraph("Draft")]))
-        XCTAssertFalse(MarkdownDevotionalConverter.shouldRetainContentJSON(plain))
+        XCTAssertEqual(plain.authoredMarkdown, "Draft")
     }
 
     func testDevotionalMarkdownUsesSharedRichBlockParser() {
@@ -13435,7 +13435,7 @@ final class DevotionalOpenCategoryTests: XCTestCase {
 
         Body.
         """
-        XCTAssertEqual(MarkdownDevotionalConverter.parseMarkdown(markdown)?.meta.category, "lament")
+        XCTAssertEqual(MarkdownDevotionalConverter.parseMarkdown(markdown).meta.category, "lament")
 
         let database = try UserModulesFixture.empty(in: self)
         let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))

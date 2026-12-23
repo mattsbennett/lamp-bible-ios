@@ -365,8 +365,8 @@ final class PersonalConversionDryRunTests: XCTestCase {
         func edit(_ id: String, _ change: (String) -> String) async throws -> DevotionalEntry {
             var writing = try XCTUnwrap(database.getDevotionalEntry(id: id)?.toDevotional())
             let base = writing.meta.lastModified
-            let text = writing.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(writing)
-            try writing.takeEditorText(change(text), keepingBlocks: MarkdownDevotionalConverter.shouldRetainContentJSON(writing))
+            let opened = Devotional.Opened(writing)
+            try writing.take(change(opened.text), from: opened)
             _ = try await store.saveHeld(writing, moduleId: "writing", over: base)
             return try XCTUnwrap(database.getDevotionalEntry(id: id))
         }

@@ -240,9 +240,8 @@ class DevotionalSharingManager {
         // out binary junk first - otherwise an unreadable file previews as an
         // "Untitled" devotional instead of reporting that it can't be read.
         if let content = String(data: data, encoding: .utf8),
-           looksLikePlainText(content),
-           let devotional = MarkdownDevotionalConverter.parseMarkdown(content) {
-            return LampFilePreview(type: .devotional, devotional: devotional)
+           looksLikePlainText(content) {
+            return LampFilePreview(type: .devotional, devotional: MarkdownDevotionalConverter.parseMarkdown(content))
         }
 
         throw ImportError.invalidFormat
@@ -412,10 +411,7 @@ class DevotionalSharingManager {
     /// Import a devotional from markdown
     func importFromMarkdown(_ fileURL: URL, newID: () -> String = { UUID().uuidString }) throws -> Devotional {
         let content = try String(contentsOf: fileURL, encoding: .utf8)
-        guard let devotional = MarkdownDevotionalConverter.parseMarkdown(content) else {
-            throw ImportError.invalidFormat
-        }
-        return withFreshIdentity(devotional, newID())
+        return withFreshIdentity(MarkdownDevotionalConverter.parseMarkdown(content), newID())
     }
 
     /// Import and save every devotional in a file into the given module, exporting to

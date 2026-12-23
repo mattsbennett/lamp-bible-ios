@@ -14,34 +14,42 @@ struct MarkdownDevotionalConverter {
 
     // MARK: - Markdown to Devotional
 
-    /// Parse markdown string into a complete Devotional object. Its text is
-    /// kept as it's written: blocks have no place for code or for footnotes.
-    static func parseMarkdown(_ markdown: String) -> Devotional? {
-        let markdown = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        func devotional(_ text: String, _ meta: (_ blocks: [DevotionalContentBlock]) -> DevotionalMeta) -> Devotional {
-            let text = text.trimmingCharacters(in: .newlines)
-            let blocks = markdownToBlocks(text), footnotes = Devotional.footnotes(definedIn: text)
-            return Devotional(
-                meta: meta(blocks), content: .blocks(blocks),
-                footnotes: footnotes.isEmpty ? nil : footnotes, markdownContent: text
-            )
+    /// Parse markdown string into a complete Devotional object
+    static func parseMarkdown(_ markdown: String) -> Devotional {
+        var text = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var meta: DevotionalMeta?
+        let lines = text.components(separatedBy: "\n")
+        if lines[0] == "---", let end = lines.dropFirst().firstIndex(of: "---"), isFrontmatter(lines[1..<end]) {
+            meta = parseFrontmatter(Array(lines[1..<end]))
+            text = lines[(end + 1)...].joined(separator: "\n")
         }
+        text = text.trimmingCharacters(in: .newlines)
+        let blocks = markdownToBlocks(text)
+        // Blocks have no place for a footnote's line, nor for an example of
+        // one in code: a text with either is kept as it's written.
+        let staysMarkdown = text.components(separatedBy: .newlines).contains(where: isLeftOutOfBlocks)
+        let footnotes = staysMarkdown ? Devotional.footnotes(definedIn: text) : []
+        return Devotional(
+            meta: meta ?? DevotionalMeta(id: UUID().uuidString, title: extractTitle(from: blocks) ?? "Untitled"),
+            content: .blocks(blocks), footnotes: footnotes.isEmpty ? nil : footnotes,
+            markdownContent: staysMarkdown ? text : nil
+        )
+    }
 
-        // Check for YAML frontmatter
-        guard markdown.hasPrefix("---") else {
-            // No frontmatter - create minimal devotional
-            return devotional(markdown) {
-                DevotionalMeta(id: UUID().uuidString, title: extractTitle(from: $0) ?? "Untitled")
-            }
-        }
+    /// The test core's block reader puts to a line it leaves out.
+    private static func isLeftOutOfBlocks(_ line: String) -> Bool {
+        let line = line.trimmingCharacters(in: .whitespaces)
+        return line.hasPrefix("[^") && line.contains("]:")
+    }
 
-        let lines = markdown.components(separatedBy: "\n")
-        guard let end = lines.dropFirst().firstIndex(of: "---") else {
-            // Malformed frontmatter
-            return nil
+    /// Whether the lines between two rules are metadata, `key: value` with
+    /// any list or value set in beneath, and not the person's own text.
+    private static func isFrontmatter(_ lines: ArraySlice<String>) -> Bool {
+        let lines = lines.filter { !$0.allSatisfy(\.isWhitespace) }
+        func isKey(_ line: String) -> Bool { line.prefixMatch(of: /[\w-]+:(\s|$)/) != nil }
+        return lines.first.map(isKey) == true && lines.allSatisfy { line in
+            isKey(line) || line.first?.isWhitespace == true || line.hasPrefix("- ") || line.hasPrefix("#")
         }
-        let meta = parseFrontmatter(Array(lines[1..<end]))
-        return devotional(lines[(end + 1)...].joined(separator: "\n")) { _ in meta }
     }
 
     /// Decode the shared Markdown parser into iOS's richer block model.
@@ -71,22 +79,9 @@ struct MarkdownDevotionalConverter {
     /// The `.lamp` path already does this when it prepares an archived entry;
     /// this is the same step for a module that arrives as JSON.
     static func unwrappingAuthoredMarkdown(_ devotional: Devotional) -> Devotional {
-        guard devotional.markdownContent == nil,
-              let data = try? JSONEncoder().encode(devotional.content),
-              let markdown = LampPortableDevotionalMedia.plainMarkdown(
-                from: String(decoding: data, as: UTF8.self)
-              ) else { return devotional }
         var unwrapped = devotional
-        unwrapped.markdownContent = markdown
+        unwrapped.markdownContent = devotional.authoredMarkdown
         return unwrapped
-    }
-
-    static func shouldRetainContentJSON(_ devotional: Devotional) -> Bool {
-        guard devotional.markdownContent == nil,
-              let data = try? JSONEncoder().encode(devotional.content) else { return false }
-        return LampPortableDevotionalMedia.plainMarkdown(
-            from: String(decoding: data, as: UTF8.self)
-        ) == nil
     }
 
     static func revisingContent(
@@ -220,7 +215,7 @@ struct MarkdownDevotionalConverter {
         })
     }
 
-    private static func portableMarkdown(_ content: DevotionalContent) -> String {
+    static func portableMarkdown(_ content: DevotionalContent) -> String {
         guard let data = try? JSONEncoder().encode(content) else { return "" }
         return LampPortableDevotionalContent.markdown(
             from: String(decoding: data, as: UTF8.self)

@@ -292,6 +292,13 @@ extension WritingSaveLine {
     }
 }
 
+extension WritingSaveLine.Edit {
+    /// For a writing whose text was never on a page of its own.
+    init(writing: Devotional, markdown: String) {
+        self.init(writing: writing, markdown: markdown, opened: Devotional.Opened(writing))
+    }
+}
+
 extension DevotionalView {
     nonisolated static func keepAsCopy(
         _ devotional: Devotional, moduleId: String, over earlier: WritingSaveLine.KeptCopy? = nil,

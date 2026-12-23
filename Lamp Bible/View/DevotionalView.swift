@@ -236,6 +236,8 @@ final class WritingSaveLine {
     struct Edit: Equatable {
         let writing: Devotional
         let markdown: String
+        /// What the text is an edit of.
+        let opened: Devotional.Opened
 
         func matches(_ other: Edit) -> Bool {
             LampExactID.same(writing.id, other.writing.id) && markdown.utf8.elementsEqual(other.markdown.utf8)
@@ -250,7 +252,7 @@ final class WritingSaveLine {
         init(_ edit: Edit) { self.edit = edit }
 
         func received(_ markdown: String) {
-            edit = Edit(writing: edit.writing, markdown: markdown)
+            edit = Edit(writing: edit.writing, markdown: markdown, opened: edit.opened)
         }
     }
 
@@ -393,19 +395,11 @@ final class WritingSaveLine {
         writing.meta.lastModified = storedRevision
         writing.meta.title = recovery.updatingLinks(in: writing.meta.title)
         writing.meta.subtitle = writing.meta.subtitle.map(recovery.updatingLinks)
-        let text = recovery.updatingLinks(in: edit.markdown)
-        if let field = writing.footnotesText.map(recovery.updatingLinks) {
-            writing.footnotesText = field
-            writing.footnotes = Devotional.footnotes(in: field)
-        }
-        let keepsBlocks = writing.markdownContent == nil
-        if keepsBlocks, let recovered = try? WritingStore.entry(recovery.writing).toDevotional() {
-            writing.content = recovered.content
-        }
-        // Text the blocks can't take leaves them as they were recovered.
-        try? writing.takeEditorText(text, keepingBlocks: keepsBlocks)
+        let text = recovery.updatingLinks(in: edit.markdown), opened = edit.opened.updatingLinks(recovery.updatingLinks)
+        // The same text was taken once, before its links were updated.
+        try? writing.take(text, from: opened)
         writing.media = DevotionalMediaReference.list(fromJSON: recovery.writing.mediaJSON)
-        return Edit(writing: writing, markdown: text)
+        return Edit(writing: writing, markdown: text, opened: opened)
     }
 
     /// Advance the line's base before another save can take its turn.
@@ -691,7 +685,8 @@ struct DevotionalView: View {
     }
     @State private var editMode: DevotionalEditMode = .visual
     @State private var markdownContent: String = ""
-    @State private var preservesRichContentJSON = false
+    @State private var opened: Devotional.Opened
+    private var liveEdit: WritingSaveLine.Edit { .init(writing: devotional, markdown: markdownContent, opened: opened) }
     @State private var showingMetadataEditor: Bool = false
     /// Asking the writing assistant about this writing, with the words chosen
     /// in it when asked.
@@ -849,13 +844,11 @@ struct DevotionalView: View {
         self.initialMode = initialMode
         _devotional = State(initialValue: devotional)
         _requestedMode = State(initialValue: initialMode)
-        // Use stored markdown if available, otherwise convert from blocks (legacy data)
-        _markdownContent = State(initialValue: devotional.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(devotional))
+        let opened = Devotional.Opened(devotional)
+        _opened = State(initialValue: opened)
+        _markdownContent = State(initialValue: opened.text)
         _baseLastModified = State(initialValue: devotional.meta.lastModified)
-        _persistedMarkdown = State(initialValue: devotional.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(devotional))
-        _preservesRichContentJSON = State(initialValue:
-            MarkdownDevotionalConverter.shouldRetainContentJSON(devotional)
-        )
+        _persistedMarkdown = State(initialValue: opened.text)
     }
 
 
@@ -942,7 +935,7 @@ struct DevotionalView: View {
         }
         .onAppear {
             countOpen(LampExactID(devotional.id))
-            unstored?.remove(.init(writing: devotional, markdown: markdownContent))
+            unstored?.remove(liveEdit)
         }
         .onDisappear { pinTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in letGo() }
@@ -1169,7 +1162,7 @@ struct DevotionalView: View {
             // A full-screen cover leaves the editor open.
             if WritingStore.shared.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
             saveTask?.cancel()
-            let departure = WritingSaveLine.Departure(.init(writing: devotional, markdown: markdownContent))
+            let departure = WritingSaveLine.Departure(liveEdit)
             if hasUnsavedChanges { saveNowSync(departure) }
             countOpen(nil)
             unstored?.retainIfStopped(saveLine, dirty: hasUnsavedChanges, departure: departure)
@@ -1253,9 +1246,6 @@ struct DevotionalView: View {
                 }
                 syncPollingTask = startSyncStatusPolling()
             }
-            // NOTE: Removed syncMarkdownFromBlocks() when entering edit mode
-            // The init() already sets markdownContent, and calling sync here
-            // could overwrite user's unsaved changes with stale block data.
         }
         .onAppear {
             // If starting in edit mode, begin sync status polling
@@ -1507,14 +1497,10 @@ struct DevotionalView: View {
 
     // MARK: - Content Sync
 
-    private func syncMarkdownFromBlocks() {
-        markdownContent = MarkdownDevotionalConverter.contentToMarkdown(devotional)
-    }
-
     @discardableResult
     private func syncBlocksFromMarkdown() -> Bool {
         do {
-            try devotional.takeEditorText(markdownContent, keepingBlocks: preservesRichContentJSON)
+            try devotional.take(markdownContent, from: opened)
             return true
         } catch {
             saveState = .error
@@ -1692,6 +1678,7 @@ struct DevotionalView: View {
         takingInStoredCopy = !markdownContent.isEmpty
         markdownContent = ""
         devotional = Devotional(meta: .init(id: devotional.meta.id, title: ""), content: .blocks([]))
+        opened = .init(devotional)
         hasUnsavedChanges = false
         askingAssistant = nil
         linkedWriting = nil
@@ -1700,7 +1687,8 @@ struct DevotionalView: View {
     }
 
     private func replace(with stored: Devotional) {
-        let markdown = stored.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(stored)
+        opened = .init(stored)
+        let markdown = opened.text
         // What's typed from here is an edit of this version, not of the one
         // the kept copy holds edits of.
         saveLine.forgetKeptCopy()
@@ -1708,7 +1696,6 @@ struct DevotionalView: View {
         documentGeneration += 1
         baseLastModified = stored.meta.lastModified
         persistedMarkdown = markdown
-        preservesRichContentJSON = MarkdownDevotionalConverter.shouldRetainContentJSON(stored)
         guard markdown != markdownContent else { return }
         // The editor resolves images as it draws them: the media the copy
         // brings has to be known to it first.
@@ -2394,7 +2381,7 @@ struct DevotionalView: View {
         }
 
         guard syncBlocksFromMarkdown() else { return .failed }
-        let edit = WritingSaveLine.Edit(writing: devotional, markdown: markdownContent)
+        let edit = liveEdit
         let snapshot = saveLine.takeSnapshot()
 
         if storedIsNewer {
@@ -2454,7 +2441,7 @@ struct DevotionalView: View {
                 WritingReviewMarks.carry(carry, for: writingID, from: previous, to: edit.markdown, savedAs: committed)
             }
             // Compare before updating the revision on the live writing.
-            if edit == .init(writing: devotional, markdown: markdownContent) { hasUnsavedChanges = false }
+            if edit == liveEdit { hasUnsavedChanges = false }
             devotional.meta.lastModified = max(devotional.meta.lastModified ?? committed, committed)
             baseLastModified = max(baseLastModified ?? committed, committed)
             persistedMarkdown = edit.markdown
@@ -2513,7 +2500,7 @@ struct DevotionalView: View {
                 guard syncBlocksFromMarkdown() else { return }
             }
         }
-        let kept = WritingSaveLine.Edit(writing: devotional, markdown: markdownContent)
+        let kept = liveEdit
         // Taken after the editor's last read: a save the view queued as it
         // went, while that read was under way, took older text than this.
         let through = saveLine.takeSnapshot()
@@ -2548,17 +2535,15 @@ struct DevotionalView: View {
         let marked = marksReviewable ? devotional.meta.id : nil
 
         // Kept, so what depends on it (asking the assistant) can wait for it.
-        let devToSave = devotional
-        let keptMarkdown = markdownContent
+        let captured = liveEdit
         let page = mode == .edit ? tiptapCoordinator : nil
         let modId = moduleId
         // In line after a save under way (an autosave's), rather than not
         // at all: it holds what was typed since that save took its text.
         let line = saveLine
-        inFlightWrite = line.enqueueLeaving(over: base, text: keptMarkdown, carry: { write in
+        inFlightWrite = line.enqueueLeaving(over: base, text: captured.markdown, carry: { write in
             marked.map { WritingReviewMarks.reserveCarry(for: $0, in: write) }
         }) { base, keptCopy, snapshot, carry in
-            let captured = WritingSaveLine.Edit(writing: devToSave, markdown: keptMarkdown)
             guard let edit = await line.leavingEdit(captured, live: {
                 if let page, page === tiptapCoordinator,
                    let text = await Self.readPage(page, within: 1), isTyped(text) {
@@ -2567,7 +2552,7 @@ struct DevotionalView: View {
                     markdownContent = finalText
                 }
                 guard syncBlocksFromMarkdown() else { return nil }
-                return .init(writing: devotional, markdown: markdownContent)
+                return liveEdit
             }) else {
                 carry?.reservation.giveUp()
                 hasUnsavedChanges = true
@@ -2578,10 +2563,10 @@ struct DevotionalView: View {
                 hasUnsavedChanges = true
                 return .failed
             }
-            let moved = !LampExactID.same(edit.writing.id, devToSave.id)
+            let moved = !LampExactID.same(edit.writing.id, captured.writing.id)
             if moved { carry?.reservation.giveUp() }
             return await Self.writeAsTheViewGoes(
-                edit.writing, keptMarkdown: edit.markdown, moduleId: moved ? WritingCollection.id : modId,
+                edit, moduleId: moved ? WritingCollection.id : modId,
                 base: moved ? line.storedRevision : base, line: line, snapshot: snapshot,
                 liveMedia: { devotional.media }, recovered: { followRecovery(of: edit) },
                 keptCopy: keptCopy, previous: previous, carry: moved ? nil : carry,
@@ -2615,7 +2600,7 @@ struct DevotionalView: View {
     private func followRecovery(of edit: WritingSaveLine.Edit) -> WriteOutcome {
         let name = saveLine.moduleName ?? "The writing module"
         defer { Self.sayRecovery(saveLine.recovery, moduleName: name, id: devotional.id) }
-        let live = WritingSaveLine.Edit(writing: devotional, markdown: markdownContent)
+        let live = liveEdit
         if live == edit { hasUnsavedChanges = false }
         guard saveLine.recovery != nil, let second = saveLine.storedRevision else {
             saveState = .idle
@@ -2624,6 +2609,7 @@ struct DevotionalView: View {
         let current = saveLine.followingRecovery(live)
         moduleId = WritingCollection.id
         devotional = current.writing
+        opened = current.opened
         if countedID != nil { countOpen(LampExactID(devotional.id)) }
         documentGeneration += 1
         baseLastModified = second
@@ -2697,7 +2683,7 @@ struct DevotionalView: View {
     /// whether or not the view is still there. A newer copy stored meanwhile
     /// is kept, and these edits saved beside it.
     nonisolated private static func writeAsTheViewGoes(
-        _ devToSave: Devotional, keptMarkdown: String, moduleId modId: String, base: Int?,
+        _ edit: WritingSaveLine.Edit, moduleId modId: String, base: Int?,
         line: WritingSaveLine, snapshot: Int, liveMedia: @escaping @MainActor () -> [DevotionalMediaReference]?,
         recovered: @escaping @MainActor () -> WriteOutcome,
         keptCopy: WritingSaveLine.KeptCopy?,
@@ -2706,6 +2692,7 @@ struct DevotionalView: View {
         failed: @escaping @MainActor () -> Void,
         kept: @escaping @MainActor (WritingSaveLine.KeptCopy) -> Void
     ) async -> WriteOutcome {
+        let devToSave = edit.writing, keptMarkdown = edit.markdown
         // Not inherited by what outlives the view.
         let door = WritingStore.shared.database.personalWrites
         guard let write = door.handOn() else { return .ended }
@@ -2715,7 +2702,7 @@ struct DevotionalView: View {
             if await !Self.storedIsNewer(id: devToSave.meta.id, than: base) {
                 do {
                     let written = try await line.saveHeld(
-                        .init(writing: devToSave, markdown: keptMarkdown), moduleId: modId, over: base,
+                        edit, moduleId: modId, over: base,
                         snapshot: snapshot, liveMedia: liveMedia
                     )
                     if await line.didRecover(snapshot) {
@@ -2787,7 +2774,7 @@ struct DevotionalView: View {
     private func keptEdits(as title: String, holding kept: WritingSaveLine.Edit) {
         keptEditsNotice = "This writing changed on another device or by the assistant while you edited it. Your edits were kept as “\(title)”."
         keptCopies += 1
-        let unchanged = mode != .edit && kept == .init(writing: devotional, markdown: markdownContent)
+        let unchanged = mode != .edit && kept == liveEdit
         if unchanged {
             hasUnsavedChanges = false
             saveTask?.cancel()

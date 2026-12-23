@@ -592,12 +592,10 @@ struct Devotional: Codable, Identifiable, Equatable, Hashable {
         )
         markdownContent = try container.decodeIfPresent(String.self, forKey: .markdownContent)
         if let list = try? container.decodeIfPresent([DevotionalFootnote].self, forKey: .footnotes) {
-            footnotes = list
+            footnotes = Devotional.reading(list: list, body: authoredMarkdown)
         } else if let texts = try? container.decode([String].self, forKey: .footnotes),
                   let text = Devotional.footnotesText(texts) {
-            // A body of one plain paragraph is its Markdown, wrapped.
-            let body = markdownContent ?? StoredJSON.string(content).flatMap(LampPortableDevotionalMedia.plainMarkdown(from:))
-            (footnotes, footnotesText) = Devotional.reading(footnotesText: text, body: body)
+            (footnotes, footnotesText) = Devotional.reading(footnotesText: text, body: authoredMarkdown)
         }
         // Any other shape isn't one this version understands. A writing is
         // worth more than its footnotes, so it still opens, without them.
@@ -633,14 +631,8 @@ struct Devotional: Codable, Identifiable, Equatable, Hashable {
         return texts.isEmpty ? nil : texts.joined(separator: "\n\n")
     }
 
-    /// The footnotes column as either app writes it, as a list.
-    static func footnotes(fromStoredJSON json: String) -> [DevotionalFootnote]? {
-        if let list = try? JSONDecoder().decode([DevotionalFootnote].self, from: Data(json.utf8)) { return list }
-        return footnotesText(fromStoredJSON: json).flatMap(footnotes(in:))
-    }
-
     /// The field's text as a list: its `[^label]: text` definitions in the
-    /// order they're written, or all of it as one where it opens otherwise.
+    /// order they're written, after any words above them.
     static func footnotes(in text: String) -> [DevotionalFootnote]? {
         FootnoteDefinitions(text).list
     }
@@ -699,53 +691,86 @@ struct Devotional: Codable, Identifiable, Equatable, Hashable {
 
 /// A writing defines its footnotes in its body, as this app's editor writes
 /// them, or in a field of their own, as the Mac's Footnotes field does. The
-/// editor shows the body alone, so what the field holds is kept as it was
-/// loaded; with a writing kept as blocks the field is shown beneath them.
+/// editor shows a Markdown body alone, so what the field holds is kept as it
+/// was loaded; with a writing kept as blocks the field is shown beneath them.
 ///
 /// Words in the field go only when the person deleted those words.
 extension Devotional {
-    /// Takes in what the editor holds, and settles what a save of it does
-    /// with the footnotes: every way to save an edit goes through here.
-    mutating func takeEditorText(_ text: String, keepingBlocks: Bool) throws {
-        if keepingBlocks {
-            try takeBlocks(text)
-            return
+    /// A writing as the editor was given it. Every save of the editor's text
+    /// is an edit of this, never of what the save before it made: only this
+    /// says what the page showed, and so what the person deleted from it.
+    struct Opened: Codable, Equatable {
+        /// The Markdown the writing is kept as, or nil where it's blocks.
+        fileprivate let body: String?
+        fileprivate let content: DevotionalContent
+        fileprivate let field: String?
+        /// The footnotes the body doesn't define, from the field or from this
+        /// app's own list, where one can hold more than words.
+        fileprivate let own: [DevotionalFootnote]?
+
+        init(_ writing: Devotional) {
+            body = writing.authoredMarkdown
+            content = writing.content
+            field = writing.footnotesText
+            own = writing.ownFootnotes
         }
-        let own: [DevotionalFootnote]
-        if let body = markdownContent {
-            if let field = footnotesText {
-                // The field wasn't on the page, so what it says stays unless
-                // it only repeated what was deleted from the body.
-                let still = Set(LampDevotionalFootnotes.numbered(content: text, footnotes: nil).footnotes.map(\.label))
-                let deleted = FootnoteDefinitions.inMarkdown(body).filter { !still.contains($0.label) }
-                footnotesText = FootnoteDefinitions(field).leavingOut(deleted)
-                own = footnotesText.flatMap(Self.footnotes(in:)) ?? []
-            } else {
-                own = Self.footnotes(footnotes, beyond: body)
+
+        /// What the editor is given.
+        var text: String {
+            body ?? [MarkdownDevotionalConverter.portableMarkdown(content), notes]
+                .compactMap { $0 }.joined(separator: "\n\n")
+        }
+
+        /// The footnotes beneath blocks: the first of each label, as a field is
+        /// read. The page would show the others under the same number.
+        fileprivate var notes: String? {
+            var seen: Set<String> = []
+            return MarkdownDevotionalConverter.footnotesToMarkdown(own?.filter { seen.insert($0.id).inserted })
+        }
+
+        /// The same page once the writing has another ID, and its links with it.
+        func updatingLinks(_ update: (String) -> String) -> Opened {
+            func updated(_ value: Any) -> Any {
+                if let text = value as? String { return update(text) }
+                if let array = value as? [Any] { return array.map(updated) }
+                return (value as? [String: Any])?.mapValues(updated) ?? value
             }
-        } else {
-            // The text it was opened with held the first of each label.
-            footnotesText = footnotesText.flatMap { FootnoteDefinitions($0).withoutShown }
-            own = footnotesText.flatMap(Self.footnotes(in:)) ?? []
+            guard let json = StoredJSON.string(self),
+                  let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)),
+                  let data = try? JSONSerialization.data(withJSONObject: updated(object)) else { return self }
+            return (try? JSONDecoder().decode(Opened.self, from: data)) ?? self
         }
-        let all = Self.footnotes(definedIn: text) + own
+    }
+
+    /// Takes in the editor's text, and settles what a save of it does with
+    /// the footnotes: every way to save an edit goes through here. Nothing is
+    /// read from the writing itself, so one text always gives one result.
+    mutating func take(_ text: String, from opened: Opened) throws {
+        guard let body = opened.body else { return try takeBlocks(text, from: opened) }
+        // The field wasn't on the page, so what it says stays unless it only
+        // repeated what was deleted from the body.
+        let still = Set(LampDevotionalFootnotes.numbered(content: text, footnotes: nil).footnotes.map(\.label))
+        let deleted = FootnoteDefinitions.inMarkdown(body).filter { !still.contains($0.label) }
+        footnotesText = opened.field.flatMap { FootnoteDefinitions($0).leavingOut(deleted) }
+        let own = opened.field == nil ? opened.own : footnotesText.flatMap(Self.footnotes(in:))
+        let all = Self.footnotes(definedIn: text) + (own ?? [])
         footnotes = all.isEmpty ? nil : all
         content = .blocks(MarkdownDevotionalConverter.markdownToBlocks(text))
         markdownContent = text
     }
 
-    /// The text of a writing kept as blocks, with the field's footnotes
-    /// beneath as `contentToMarkdown` puts them. Blocks hold no definitions,
-    /// so all there are go back to the field.
-    private mutating func takeBlocks(_ text: String) throws {
-        let shown = FootnoteDefinitions.apart(from: MarkdownDevotionalConverter.footnotesToMarkdown(footnotes) ?? "").notes
+    /// The text of a writing kept as blocks. Blocks hold no definitions, so
+    /// all there are go back to the field.
+    private mutating func takeBlocks(_ text: String, from opened: Opened) throws {
+        let shown = FootnoteDefinitions.apart(from: opened.notes ?? "").notes
         let (body, notes) = FootnoteDefinitions.apart(from: text.replacingOccurrences(of: "\r\n", with: "\n"))
-        content = try MarkdownDevotionalConverter.revisingContent(content, with: body)
+        content = try MarkdownDevotionalConverter.revisingContent(opened.content, with: body)
         markdownContent = nil
+        (footnotes, footnotesText) = (opened.own, opened.field)
         let (changes, added) = FootnoteDefinitions.changes(from: shown, to: notes)
         guard !added.isEmpty || changes.contains(where: { !$0.isKept }) else { return }
-        guard footnotesText == nil, let list = footnotes, !list.isEmpty else {
-            footnotesText = FootnoteDefinitions(footnotesText ?? "").taking(changes, of: shown, adding: added)
+        guard opened.field == nil, let list = opened.own else {
+            footnotesText = FootnoteDefinitions(opened.field ?? "").taking(changes, of: shown, adding: added)
             footnotes = footnotesText.flatMap(Self.footnotes(in:))
             return
         }
@@ -764,19 +789,17 @@ extension Devotional {
         footnotes = all.isEmpty ? nil : all
     }
 
+    /// The Markdown it's kept as. A body of one plain paragraph is that,
+    /// wrapped. Nil where it's kept as blocks.
+    var authoredMarkdown: String? {
+        markdownContent ?? StoredJSON.string(content).flatMap(LampPortableDevotionalMedia.plainMarkdown(from:))
+    }
+
     /// The footnotes the body doesn't define, which the field is for.
     var ownFootnotes: [DevotionalFootnote]? {
-        let own: [DevotionalFootnote]?
-        if let footnotesText {
-            own = Self.footnotes(in: footnotesText)
-        } else if footnotes?.isEmpty == false,
-                  // A body of one plain paragraph is its Markdown, wrapped.
-                  let body = markdownContent ?? StoredJSON.string(content).flatMap(LampPortableDevotionalMedia.plainMarkdown(from:)) {
-            own = Self.footnotes(footnotes, beyond: body)
-        } else {
-            own = footnotes
-        }
-        return own?.isEmpty == false ? own : nil
+        guard footnotesText == nil, let footnotes else { return footnotesText.flatMap(Self.footnotes(in:)) }
+        let own = authoredMarkdown.map { Self.footnotes(footnotes, beyond: $0) } ?? footnotes
+        return own.isEmpty ? nil : own
     }
 
     /// The numbers a new footnote can't have: every label and marker of the
@@ -794,19 +817,23 @@ extension Devotional {
         FootnoteDefinitions.inMarkdown(body).map { DevotionalFootnote(id: $0.label, content: .plain($0.content)) }
     }
 
-    /// The list without those the body defines in the same words, or that an
-    /// earlier version of this app read out of it. Any other words stay.
-    static func footnotes(_ list: [DevotionalFootnote]?, beyond body: String) -> [DevotionalFootnote] {
-        guard let list, !list.isEmpty else { return [] }
+    /// The list without those the body defines in the same words. Any others stay.
+    private static func footnotes(_ list: [DevotionalFootnote], beyond body: String) -> [DevotionalFootnote] {
         let defined = FootnoteDefinitions.inMarkdown(body)
-        guard !defined.isEmpty else { return list }
-        let read = MarkdownDevotionalConverter.parseFootnotes(from: body) ?? []
         return list.filter { footnote in
-            let same = defined.filter { $0.label == footnote.id }
-            guard !same.isEmpty else { return true }
             let words = FootnoteDefinitions.words(footnote.plainText)
-            return !read.contains(footnote) && !same.contains { LampExactID.same($0.words, words) }
+            return !defined.contains { $0.label == footnote.id && LampExactID.same($0.words, words) }
         }
+    }
+
+    /// This app's own list as it's stored or received, with the body's. An
+    /// earlier version listed what it read in the body and nothing else, so
+    /// a list that's all of that says nothing of its own.
+    static func reading(list: [DevotionalFootnote]?, body: String?) -> [DevotionalFootnote]? {
+        guard let body else { return list }
+        let own = list == MarkdownDevotionalConverter.parseFootnotes(from: body) ? [] : footnotes(list ?? [], beyond: body)
+        let all = footnotes(definedIn: body) + own
+        return all.isEmpty ? nil : all
     }
 
     /// The field's text as a list, and the text itself where the body
@@ -837,9 +864,12 @@ struct FootnoteDefinitions {
         var raw: String
         /// Written inside code, where it's an example.
         var isCode = false
+        /// Words above a field's definitions, which have no label but this one.
+        var isPlain = false
 
         /// What it says, without its label or its later lines' indents.
         var content: String {
+            guard !isPlain else { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
             let lines = FootnoteDefinitions.lines(raw)
             let first = lines[0].replacing(FootnoteDefinitions.anyOpening, with: "", maxReplacements: 1)
             return ([first] + lines.dropFirst().map { line in
@@ -859,8 +889,7 @@ struct FootnoteDefinitions {
         var isKept: Bool { if case .kept = self { true } else { false } }
     }
 
-    /// Anything above the first definition: all of a text with none.
-    private var preamble: String?
+    private let field: String
     private var definitions: [Definition] = []
 
     /// Core's rule for a line that opens a definition.
@@ -869,7 +898,9 @@ struct FootnoteDefinitions {
     private static var anyOpening: Regex<(Substring, Substring)> { /^\s*\[\^([^\]]+)\]:[ \t]*/ }
 
     /// A field's text: any line that opens no definition carries on the last.
+    /// Words above them all are a note of their own, by a number none has.
     init(_ field: String) {
+        self.field = field
         var above: [String] = []
         for line in Self.lines(field) {
             if let match = line.prefixMatch(of: Self.opening) {
@@ -880,7 +911,10 @@ struct FootnoteDefinitions {
                 definitions[definitions.count - 1].raw += "\n" + line
             }
         }
-        preamble = above.isEmpty ? nil : above.joined(separator: "\n")
+        guard !above.allSatisfy(Self.isBlank) else { return }
+        let labels = Set(definitions.map(\.label))
+        let number = (1...definitions.count + 1).first { !labels.contains(String($0)) } ?? 1
+        definitions.insert(Definition(label: String(number), raw: above.joined(separator: "\n"), isPlain: true), at: 0)
     }
 
     // MARK: Reading a body
@@ -952,28 +986,18 @@ struct FootnoteDefinitions {
         return (changes, left)
     }
 
-    /// The text with the changes made to what the editor showed of it, and
-    /// the rest as it was written.
+    /// The text with the changes made to what the editor showed of it, as in
+    /// `list`, and the rest as it was written.
     func taking(_ changes: [Change], of shown: [Definition], adding added: [Definition]) -> String? {
         var result = self
-        if hasPreamble {
-            // Shown whole, as one footnote.
-            switch changes.first {
-            case .changed(let now)?: result = FootnoteDefinitions(now.content)
-            case .deleted?: result = FootnoteDefinitions("")
-            case .kept?, nil: break
-            }
-        } else {
-            // The editor shows the first of each label.
-            let places = shown.map { shown in definitions.firstIndex { $0.label == shown.label } }
-            for case (let place?, let change) in zip(places, changes).reversed() {
-                switch change {
-                case .kept: break
-                case .deleted: result.definitions.remove(at: place)
-                case .changed(let now):
-                    let old = definitions[place].raw
-                    result.definitions[place].raw = Self.trimmingEnd(now.raw) + old.dropFirst(Self.trimmingEnd(old).count)
-                }
+        let places = shown.map { shown in definitions.firstIndex { $0.label == shown.label } }
+        for case (let place?, let change) in zip(places, changes).reversed() {
+            switch change {
+            case .kept: break
+            case .deleted: result.definitions.remove(at: place)
+            case .changed(let now):
+                let old = definitions[place], new = old.isPlain ? now.content : now.raw
+                result.definitions[place].raw = Self.trimmingEnd(new) + old.raw.dropFirst(Self.trimmingEnd(old.raw).count)
             }
         }
         let pieces = [result.text.map(Self.trimmingEnd)] + added.map { Self.trimmingEnd($0.raw) }
@@ -991,24 +1015,11 @@ struct FootnoteDefinitions {
             }) else { continue }
             left.definitions.remove(at: place)
         }
-        return left.definitions.count == definitions.count ? text : left.text.map(Self.trimmingEnd)
+        return left.definitions.count == definitions.count ? field : left.text.map(Self.trimmingEnd)
     }
 
-    /// The text without what the editor shows of it: all of one with words
-    /// above its definitions, and otherwise the first of each label.
-    var withoutShown: String? {
-        guard !hasPreamble else { return nil }
-        var left = self, seen: Set<String> = []
-        left.definitions.removeAll { seen.insert($0.label).inserted }
-        return left.text.map(Self.trimmingEnd)
-    }
-
-    /// The field as this app's list: the first of each label, or all of it
-    /// as one where it opens with anything else.
+    /// The field as this app's list: the first of each label.
     var list: [DevotionalFootnote]? {
-        guard !hasPreamble else {
-            return text.map { [DevotionalFootnote(id: "1", content: .plain($0))] }
-        }
         var seen: Set<String> = []
         let list = definitions.filter { seen.insert($0.label).inserted }
             .map { DevotionalFootnote(id: $0.label, content: .plain($0.content)) }
@@ -1016,11 +1027,8 @@ struct FootnoteDefinitions {
     }
 
     private var text: String? {
-        guard !definitions.isEmpty || hasPreamble else { return nil }
-        return ((preamble.map { [$0] } ?? []) + definitions.map(\.raw)).joined(separator: "\n")
+        definitions.isEmpty ? nil : definitions.map(\.raw).joined(separator: "\n")
     }
-
-    private var hasPreamble: Bool { preamble.map(Self.isBlank) == false }
 
     // MARK: Lines
 
@@ -1234,15 +1242,10 @@ struct DevotionalEntry: Codable, FetchableRecord, PersistableRecord, Identifiabl
             return try? JSONDecoder().decode(DevotionalTextField.self, from: data)
         }
 
-        var footnotes = footnotesJson.flatMap(Devotional.footnotes(fromStoredJSON:))
-        var footnotesText = footnotesJson.flatMap(Devotional.footnotesText(fromStoredJSON:))
-        if let text = footnotesText {
-            (footnotes, footnotesText) = Devotional.reading(footnotesText: text, body: markdownContent)
-        } else if let markdownContent {
-            let all = Devotional.footnotes(definedIn: markdownContent)
-                + Devotional.footnotes(footnotes, beyond: markdownContent)
-            footnotes = all.isEmpty ? nil : all
-        }
+        let body = markdownContent ?? LampPortableDevotionalMedia.plainMarkdown(from: contentJson)
+        let list = footnotesJson.flatMap { try? JSONDecoder().decode([DevotionalFootnote].self, from: Data($0.utf8)) }
+        let (footnotes, footnotesText) = footnotesJson.flatMap(Devotional.footnotesText(fromStoredJSON:))
+            .map { Devotional.reading(footnotesText: $0, body: body) } ?? (Devotional.reading(list: list, body: body), nil)
 
         var media: [DevotionalMediaReference]? = mediaJson.flatMap { json in
             try? JSONDecoder().decode([DevotionalMediaReference].self, from: Data(json.utf8))

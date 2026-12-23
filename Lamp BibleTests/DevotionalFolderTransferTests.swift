@@ -346,7 +346,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
         let stored = try XCTUnwrap(LampPersonalFile.jsonFragment(
             "[^b]: Romans 5:20.\n    Where sin increased.\n[^a]: Ephesians 2:8."
         ))
-        let footnotes = try XCTUnwrap(Devotional.footnotes(fromStoredJSON: stored))
+        let footnotes = try XCTUnwrap(Devotional.footnotesText(fromStoredJSON: stored).flatMap(Devotional.footnotes(in:)))
         XCTAssertEqual(footnotes.map(\.id), ["b", "a"])
         XCTAssertEqual(footnotes.first?.content, .plain("Romans 5:20.\nWhere sin increased."))
     }

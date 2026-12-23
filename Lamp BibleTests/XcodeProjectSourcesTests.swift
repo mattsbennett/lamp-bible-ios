@@ -52,7 +52,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 syncPollingTask?.cancel()
                 if WritingStore.shared.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
                 saveTask?.cancel()
-                let departure = WritingSaveLine.Departure(.init(writing: devotional, markdown: markdownContent))
+                let departure = WritingSaveLine.Departure(liveEdit)
                 if hasUnsavedChanges { saveNowSync(departure) }
                 countOpen(nil)
                 unstored?.retainIfStopped(saveLine, dirty: hasUnsavedChanges, departure: departure)
@@ -66,7 +66,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         check("""
             .onAppear {
                 countOpen(LampExactID(devotional.id))
-                unstored?.remove(.init(writing: devotional, markdown: markdownContent))
+                unstored?.remove(liveEdit)
             """)
         check("beforeStop: readMarkdownBeforeStop")
         check("""
