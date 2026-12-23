@@ -1,7 +1,8 @@
 CROSSWIRE KJV v3.1 CONTENT NOTICE
 
-Lamp Bible includes a converted edition of the King James Version (KJV) with Strong's numbers and
-morphology. It is derived from the CrossWire Bible Society KJV module v3.1.
+Lamp Bible provides a converted edition of the King James Version (KJV) with Strong's numbers and
+morphology, either inside the app or as a download the reader asks for. It is derived from the
+CrossWire Bible Society KJV module v3.1.
 
 Copyright and licence
 
@@ -9,7 +10,8 @@ Any copyright that might be obtained for CrossWire's digital effort is held by t
 Society, copyright 2003-2023. CrossWire states that it offers the KJV2003 Project text freely for
 any purpose and grants a general public license to use this text for any purpose. The v3.1 module
 also records "DistributionLicense=GPL". Lamp Bible preserves both statements and relies on the
-express any-purpose grant for distribution of the converted content in this app.
+express any-purpose grant for distribution of the converted content, inside the app or as a
+download.
 
 Source and contributors
 
@@ -25,12 +27,15 @@ Johnson. See the CrossWire project record for the complete provenance.
 
 Lamp Bible conversion
 
-Lamp Bible converted the SWORD module into Lamp translation JSON and then into the app's bundled
-SQLite database. This changes the container and annotation representation, not the intended
-biblical wording. Lamp Bible retains the exact source archive and conversion script in its
-private development repository. The original OSIS source is linked above through CrossWire.
+Lamp Bible converted the SWORD module into Lamp translation JSON and then into the SQLite database
+the app reads, which is the app's bundled database or the downloaded module. This changes the
+container and annotation representation, not the intended biblical wording. Lamp Bible retains the
+exact source archive and conversion script in its private development repository. The original OSIS
+source is linked above through CrossWire.
 
 Source archive: sources/bibles/KJV.zip
 Source archive SHA-256: 873815aa4b4123025616d1f41eae75f412111275f4c3884e36f92d4f46dcba1d
 Conversion script: scripts/sword_to_translation_schema.py
-Converted JSON SHA-256: c43a907f56c806d3a11a84cec1eb86e5c7d19caabad4486a4bda3d0edc7da947
+Converted JSON SHA-256, as downloaded: d496bece921daaae65d54e33fb581545a5f3e97fd3010b4fb130593f033ea3c8
+Converted JSON SHA-256, inside the app: 6fd3b8b166d6df72d91456b9a2f5eea04d39da3b6533083ac5dc3ec0fa4de371
+The two differ only in the notice the downloaded module carries with it.

@@ -808,6 +808,21 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try translationMembers(in: declarations), ["generic", "modified", "attributed", "computed", "added"])
     }
 
+    /// The KJV's own notice goes out in the app, for the copy inside it and
+    /// for the download.
+    func testTheAppCarriesTheKJVsNotice() throws {
+        let file = try XCTUnwrap(Bundle.main.url(
+            forResource: "CrossWire-KJV-v3.1-NOTICE", withExtension: "txt",
+            subdirectory: "Resource Files/Third Party Licenses"
+        ))
+        let notice = try String(contentsOf: file, encoding: .utf8).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(notice.contains("either inside the app or as a download"))
+        let hashes = try ["as downloaded", "inside the app"].map { copy in
+            try XCTUnwrap(capture("Converted JSON SHA-256, \(copy): ([0-9a-f]{64})(?![0-9A-Za-z])", in: notice).first?[1], copy)
+        }
+        XCTAssertNotEqual(hashes[0], hashes[1])
+    }
+
     func testTranslationAccessorMatrixMatchesSource() throws {
         var members: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
