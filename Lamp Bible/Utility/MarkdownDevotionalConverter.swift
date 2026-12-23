@@ -14,72 +14,34 @@ struct MarkdownDevotionalConverter {
 
     // MARK: - Markdown to Devotional
 
-    /// Parse markdown string into a complete Devotional object
+    /// Parse markdown string into a complete Devotional object. Its text is
+    /// kept as it's written: blocks have no place for code or for footnotes.
     static func parseMarkdown(_ markdown: String) -> Devotional? {
-        // Check for YAML frontmatter
-        guard markdown.hasPrefix("---") else {
-            // No frontmatter - create minimal devotional
-            let (body, notes) = FootnoteDefinitions.apart(from: markdown, beneathRule: true)
-            let blocks = markdownToBlocks(body)
+        let markdown = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        func devotional(_ text: String, _ meta: (_ blocks: [DevotionalContentBlock]) -> DevotionalMeta) -> Devotional {
+            let text = text.trimmingCharacters(in: .newlines)
+            let blocks = markdownToBlocks(text), footnotes = Devotional.footnotes(definedIn: text)
             return Devotional(
-                meta: DevotionalMeta(
-                    id: UUID().uuidString,
-                    title: extractTitle(from: blocks) ?? "Untitled"
-                ),
-                content: .blocks(blocks),
-                footnotes: notes.list
+                meta: meta(blocks), content: .blocks(blocks),
+                footnotes: footnotes.isEmpty ? nil : footnotes, markdownContent: text
             )
         }
 
-        // Parse frontmatter
-        let lines = markdown.components(separatedBy: .newlines)
-        var frontmatterEnd: Int? = nil
-
-        for (index, line) in lines.enumerated() {
-            if index == 0 { continue } // Skip opening ---
-            if line == "---" {
-                frontmatterEnd = index
-                break
+        // Check for YAML frontmatter
+        guard markdown.hasPrefix("---") else {
+            // No frontmatter - create minimal devotional
+            return devotional(markdown) {
+                DevotionalMeta(id: UUID().uuidString, title: extractTitle(from: $0) ?? "Untitled")
             }
         }
 
-        guard let endIndex = frontmatterEnd else {
+        let lines = markdown.components(separatedBy: "\n")
+        guard let end = lines.dropFirst().firstIndex(of: "---") else {
             // Malformed frontmatter
             return nil
         }
-
-        // Parse YAML frontmatter
-        let frontmatterLines = Array(lines[1..<endIndex])
-        let meta = parseFrontmatter(frontmatterLines)
-
-        // Parse content
-        let contentLines = Array(lines[(endIndex + 1)...])
-        // Blocks hold no footnote definitions, so they're kept beside them.
-        let (contentMarkdown, notes) = FootnoteDefinitions.apart(
-            from: contentLines.joined(separator: "\n"), beneathRule: true
-        )
-        let blocks = markdownToBlocks(contentMarkdown)
-
-        // Extract summary if present (first paragraph before content)
-        var summary: DevotionalTextField? = nil
-        var contentBlocks = blocks
-
-        if let firstBlock = blocks.first,
-           firstBlock.type == .paragraph,
-           let content = firstBlock.content {
-            // Check if there's a ## Summary heading
-            if contentMarkdown.lowercased().hasPrefix("## summary") {
-                summary = .plain(content.text)
-                contentBlocks = Array(blocks.dropFirst())
-            }
-        }
-
-        return Devotional(
-            meta: meta,
-            summary: summary,
-            content: .blocks(contentBlocks),
-            footnotes: notes.list
-        )
+        let meta = parseFrontmatter(Array(lines[1..<end]))
+        return devotional(lines[(end + 1)...].joined(separator: "\n")) { _ in meta }
     }
 
     /// Decode the shared Markdown parser into iOS's richer block model.
@@ -210,8 +172,8 @@ struct MarkdownDevotionalConverter {
         // All block and section rendering is shared with Mac.
         lines.append(bodyToMarkdown(devotional))
 
-        // Footnotes
-        if let footnotes = footnotesToMarkdown(devotional.footnotes) {
+        // Footnotes the body doesn't define
+        if let footnotes = footnotesToMarkdown(devotional.ownFootnotes) {
             lines.append("")
             lines.append("---")
             lines.append("")
@@ -226,21 +188,12 @@ struct MarkdownDevotionalConverter {
         portableMarkdown(.blocks(blocks))
     }
 
-    /// Convert content blocks and footnotes to markdown string (for editor use)
+    /// Convert content blocks and footnotes to markdown string (for editor use).
+    /// The page draws its own line above footnotes. One written here couldn't
+    /// be told from the person's own when the text comes back.
     static func contentToMarkdown(_ devotional: Devotional) -> String {
-        var lines: [String] = []
-
-        lines.append(bodyToMarkdown(devotional))
-
-        // Footnotes (with --- separator)
-        if let footnotes = footnotesToMarkdown(devotional.footnotes) {
-            lines.append("")
-            lines.append("---")
-            lines.append("")
-            lines.append(footnotes)
-        }
-
-        return lines.joined(separator: "\n")
+        [bodyToMarkdown(devotional), footnotesToMarkdown(devotional.ownFootnotes)]
+            .compactMap { $0 }.joined(separator: "\n\n")
     }
 
     static func bodyToMarkdown(_ devotional: Devotional) -> String {
@@ -300,7 +253,10 @@ struct MarkdownDevotionalConverter {
         )
     }
 
-    /// Parse footnote definitions from markdown
+    /// The footnotes earlier versions of this app read in a body and kept a
+    /// list of: the first line after any `[^label]:`, wherever it stands.
+    /// Only to know such a list again. `Devotional.footnotes(definedIn:)`
+    /// says what a body defines.
     static func parseFootnotes(from markdown: String) -> [DevotionalFootnote]? {
         let pattern = "\\[\\^([^\\]]+)\\]:\\s*(.+)"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .anchorsMatchLines) else {

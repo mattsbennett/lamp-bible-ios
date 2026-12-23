@@ -1873,14 +1873,9 @@ struct DevotionalView: View {
         guard let coordinator = tiptapCoordinator,
               !content.isEmpty else { return }
 
-        let footnoteId = getNextFootnoteId()
-        coordinator.insertFootnote(id: footnoteId, content: content)
+        coordinator.insertFootnote(content, avoiding: devotional.takenFootnoteNumbers(in: markdownContent))
         hasUnsavedChanges = true
         scheduleAutoSave()
-    }
-
-    private func getNextFootnoteId() -> String {
-        String(devotional.nextFootnoteNumber(in: markdownContent))
     }
 
     private func insertScriptureQuote(citation: String, quotation: String) {

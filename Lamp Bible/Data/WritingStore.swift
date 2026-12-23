@@ -150,11 +150,8 @@ struct WritingStore {
         } else if let field = row.footnotesJSON,
                   let list = try? JSONDecoder().decode([DevotionalFootnote].self, from: Data(field.utf8)) {
             // The library reads a list as its words alone. As definitions
-            // it keeps their labels, and what the body defines stays there.
-            let body = writing.markdownContent
-                ?? LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) ?? ""
-            let own = Devotional.footnotes(list, notIn: body, or: Devotional.labels(definedIn: body))
-            row.footnotesJSON = MarkdownDevotionalConverter.footnotesToMarkdown(own).flatMap { StoredJSON.string($0) }
+            // it keeps their labels.
+            row.footnotesJSON = MarkdownDevotionalConverter.footnotesToMarkdown(list).flatMap { StoredJSON.string($0) }
         }
         return LampPersonalWritingFile.writing(from: row, moduleName: moduleName, moduleID: id)
     }
@@ -171,10 +168,6 @@ struct WritingStore {
         row.contentJSON = LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) ?? row.contentJSON
         // A list never displays footnotes or indexes its rows.
         if forList { return DevotionalEntry(row: row, forList: true) }
-        if row.footnotesJSON == nil, !LampPortableDevotionalContent.isStructured(row.contentJSON),
-           let notes = MarkdownDevotionalConverter.parseFootnotes(from: row.contentJSON) {
-            row.footnotesJSON = StoredJSON.string(notes)
-        }
         return DevotionalEntry(row: row)
     }
 

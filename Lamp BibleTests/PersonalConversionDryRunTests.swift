@@ -339,6 +339,52 @@ final class PersonalConversionDryRunTests: XCTestCase {
         }
     }
 
+    /// What this app writes before the library holds writing has to be what
+    /// the conversion takes: one refused writing holds up the collection.
+    func testFootnotesTakenInBeforeTheConversionPassIt() async throws {
+        let database = try settled()
+        try database.write { db in
+            try db.execute(sql: "UPDATE devotional_entries SET footnotes_json = NULL WHERE id = 'Café'")
+        }
+        let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
+        await store.manager.initialConflictLoad?.value
+        let text = "# Imported\n\nRead.[^a] And.[^b]\n\n[^b]: Second.\n\n[^a]: First.\n\n    More."
+        let file = try scratchDirectory().appendingPathComponent("read.md")
+        try Data(text.utf8).write(to: file)
+        let imported = try await DevotionalSharingManager().importAndSave(
+            file, moduleId: "writing", store: store
+        )
+        func check(_ step: String) async throws {
+            let reports = await (try diagnostic(database, kind: .devotional)).run { _ in }
+            let total = try XCTUnwrap(reports.first?.total)
+            XCTAssertEqual(total.differences, [:], step)
+            XCTAssertEqual(total.flattenedFootnotes, 0, step)
+        }
+        try await check("imported")
+
+        func edit(_ id: String, _ change: (String) -> String) async throws -> DevotionalEntry {
+            var writing = try XCTUnwrap(database.getDevotionalEntry(id: id)?.toDevotional())
+            let base = writing.meta.lastModified
+            let text = writing.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(writing)
+            try writing.takeEditorText(change(text), keepingBlocks: MarkdownDevotionalConverter.shouldRetainContentJSON(writing))
+            _ = try await store.saveHeld(writing, moduleId: "writing", over: base)
+            return try XCTUnwrap(database.getDevotionalEntry(id: id))
+        }
+        let id = try XCTUnwrap(imported.first).id
+        let edited = try await edit(id) { $0.replacingOccurrences(of: "Read", with: "Reread") }
+        XCTAssertTrue(edited.contentJson.contains("Reread"))
+        try await check("edited")
+
+        // The first footnote of a writing kept as blocks.
+        try await store.saveNew(Devotional(
+            meta: DevotionalMeta(id: "blocks", title: "Blocks", created: 1, lastModified: 42),
+            content: .blocks([.heading("Part", level: 2), .paragraph("Words.")])
+        ), moduleId: "writing", publishing: false)
+        let blocks = try await edit("blocks") { $0 + "\n\n[^one]: Added.\n\n    More." }
+        XCTAssertEqual(blocks.footnotesJson, StoredJSON.string("[^one]: Added.\n\n    More."))
+        try await check("first footnote")
+    }
+
     func testEmptyFootnotesAndDefinitionsInReverseReferenceOrder() async throws {
         let store = try settled()
         try store.write { db in

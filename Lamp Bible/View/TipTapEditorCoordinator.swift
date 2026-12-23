@@ -473,11 +473,29 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
         evaluateJS("window.editorAPI.removeLink()")
     }
 
-    func insertFootnote(id: String, content: String) {
+    /// Labels a new footnote with the first number that's neither `taken`
+    /// nor one the page shows. The page numbers footnotes as it loads them,
+    /// whatever their labels, and writes a note under a number it showed back
+    /// as that footnote's, even once the footnote is gone.
+    func insertFootnote(_ content: String, avoiding taken: Set<Int>) {
         guard isReady else { return }
-        let escapedId = id.jsEscaped()
-        let escapedContent = content.jsEscaped()
-        evaluateJS("window.editorAPI.insertFootnote(\"\(escapedId)\", \"\(escapedContent)\")")
+        evaluateJS("""
+        (function () {
+          const taken = new Set("\(taken.map(String.init).joined(separator: ","))".split(","));
+          document.querySelectorAll(".footnote-ref").forEach(function (marker) {
+            taken.add(marker.dataset.number).add(marker.dataset.id);
+          });
+          document.querySelectorAll(".footnote-definition").forEach(function (block) {
+            for (const pair of ((block.dataset.labels || "") + "," + (block.dataset.sources || "")).split(",")) {
+              taken.add(pair.split(":")[0]);
+            }
+            for (const shown of block.textContent.matchAll(/\\[(\\d+)\\]/g)) taken.add(shown[1]);
+          });
+          let number = 1;
+          while (taken.has(String(number))) number++;
+          window.editorAPI.insertFootnote(String(number), "\(content.jsEscaped())");
+        })()
+        """)
     }
 
     func insertScriptureQuote(citation: String, quotation: String) {
