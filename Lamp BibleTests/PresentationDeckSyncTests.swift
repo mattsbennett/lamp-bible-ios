@@ -1251,9 +1251,13 @@ final class PresentationDeckSyncTests: XCTestCase {
         try await PresentationDeckSync.pull(from: newer.storage, source: source, into: decks)
         XCTAssertEqual(decks.entries().map(\.title), ["Advent"])
 
-        // With only a copy left, its deck still counts as held.
+        // Nor stands in for the deck's own file, as where it was renamed.
         try FileManager.default.removeItem(at: own)
-        XCTAssertEqual(Set(decks.revisions(in: decks.syncedStore).map(\.id)), ["m"])
+        try await PresentationDeckSync.pull(from: newer.storage, source: source, into: decks)
+        XCTAssertEqual(decks.entries().map(\.title), ["Advent"])
+        XCTAssertEqual(savedDate("m"), Date(timeIntervalSince1970: 200))
+        // Its pictures are still wanted while it's here.
+        XCTAssertEqual(decks.revisions(in: decks.syncedStore).count, 4)
     }
 
     func testACopyOpenedAfterTheDeletionStays() async throws {

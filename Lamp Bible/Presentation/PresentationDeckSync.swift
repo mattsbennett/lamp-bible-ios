@@ -148,7 +148,7 @@ enum PresentationDeckSync {
 
         // What the pull will leave stored, so the files those decks want can
         // be fetched before the decks are written.
-        let local = decks.revisions(in: decks.syncedStore)
+        let local = decks.pulledRevisions()
         let deletedHere = try deletionsMadeHere(for: source, in: decks)
         let plan = LampPresentationDeckPortablePull.plan(
             incoming: incoming,
@@ -220,7 +220,7 @@ enum PresentationDeckSync {
             let plan = latest == deletedHere ? plan : LampPresentationDeckPortablePull.plan(
                 incoming: incoming,
                 deletions: deletions.merging(latest),
-                local: decks.revisions(in: decks.syncedStore)
+                local: decks.pulledRevisions()
             )
             let applied = try decks.applySyncPlan(plan)
             let cleared = decks.clearAfter(latest)

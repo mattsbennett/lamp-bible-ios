@@ -153,10 +153,24 @@ struct PresentationDeckStorage: Sendable {
     }
 
     /// Stored copies with the bytes and dates a merge decision needs. A deck
-    /// this build cannot validate is skipped rather than failing the listing,
-    /// and so is a copy made in Files where the deck's own file is there: a
-    /// later date on it would hold off a newer deck from the server.
+    /// this build cannot validate is skipped rather than failing the listing.
     func revisions(in store: LampPresentationDeckStore) -> [LampPresentationDeckRevision] {
+        files(in: store).map(\.revision)
+    }
+
+    /// The synced decks a pull weighs what arrives against: only those in
+    /// their own file, the one a pull writes or removes. A copy made in Files
+    /// with a later date would hold off a newer deck from the server, and a
+    /// file renamed there the one that belongs in its place.
+    func pulledRevisions() -> [LampPresentationDeckRevision] {
+        files(in: syncedStore).filter {
+            LampExactID.same($0.name, syncedStore.deckFileURL(for: $0.revision.id).lastPathComponent)
+        }.map(\.revision)
+    }
+
+    private func files(
+        in store: LampPresentationDeckStore
+    ) -> [(name: String, revision: LampPresentationDeckRevision)] {
         let fileManager = FileManager.default
         let directory = store.decksDirectoryURL
         guard let contents = try? fileManager.contentsOfDirectory(
@@ -165,7 +179,7 @@ struct PresentationDeckStorage: Sendable {
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
-        let held = contents.compactMap { url -> (file: String, revision: LampPresentationDeckRevision)? in
+        return contents.compactMap { url in
             guard url.pathExtension.lowercased()
                     == LampPresentationDeckPortableLayout.deckExtension,
                   (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
@@ -181,11 +195,6 @@ struct PresentationDeckStorage: Sendable {
                 modifiedAt: modified ?? .distantPast
             ))
         }
-        func isOwn(_ held: (file: String, revision: LampPresentationDeckRevision)) -> Bool {
-            LampExactID.same(held.file, store.deckFileURL(for: held.revision.id).lastPathComponent)
-        }
-        let own = Set(held.filter(isOwn).map { LampExactID($0.revision.id) })
-        return held.filter { isOwn($0) || !own.contains(LampExactID($0.revision.id)) }.map(\.revision)
     }
 
     // MARK: - Import
