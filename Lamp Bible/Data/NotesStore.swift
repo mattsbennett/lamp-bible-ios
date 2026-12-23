@@ -702,10 +702,19 @@ struct NotesStore {
     struct Imported {
         let verseId: Int
         var title: String? = nil
-        let content: String
+        var content: String
         var verseRefs: [Int]? = nil
         var lastModified: Int? = nil
         var footnotes: [UserNotesFootnote]? = nil
+
+        /// Without the NULs a damaged file can hold. SQLite reads text only
+        /// up to the first one, so the words after it would be lost.
+        var withoutNULs: Imported {
+            var note = self
+            note.title?.unicodeScalars.removeAll { $0 == "\0" }
+            note.content.unicodeScalars.removeAll { $0 == "\0" }
+            return note
+        }
 
         var libraryEdit: LampLibrary.VerseNoteEdit {
             .init(title: title, content: content, verseReferences: verseRefs ?? [],
@@ -720,7 +729,7 @@ struct NotesStore {
         defer { entry.end() }
         let useLibrary = claimed
         try await beforeWrite()
-        var remaining = notes[...]
+        var remaining = notes.map(\.withoutNULs)[...]
         // Both the legacy importer and dated saves can commit a prefix before an error.
         var savedInLibrary = false
         defer {

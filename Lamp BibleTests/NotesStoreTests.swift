@@ -1024,6 +1024,20 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertFalse(pane.holdsNotes)
     }
 
+    func testAnImportKeepsTheWordsAfterANUL() async throws {
+        for claimed in [false, true] {
+            let store = claimed ? try await claimedNotes() : try fixture()
+            _ = try await store.importNotes([
+                .init(verseId: scope.verseId(1), title: "Da\0ted", content: "Before\0 and after", lastModified: 101),
+                .init(verseId: scope.verseId(4), title: "Un\0dated", content: "\0Before and\0 after"),
+                .init(verseId: scope.verseId(5), content: "Its neighbour")
+            ], into: "notes", named: "Study")
+            let notes = try await store.all(moduleId: "notes")
+            XCTAssertEqual(notes.map(\.content), ["Before and after", "Before and after", "Its neighbour"], "claimed: \(claimed)")
+            XCTAssertEqual(notes.map(\.title), ["Dated", "Undated", nil], "claimed: \(claimed)")
+        }
+    }
+
     func testPhoneMarkdownUsesOnlyOwnChapterAndReadsBareEnd() async throws {
         let store = try fixture()
         _ = try await store.importNotes([
