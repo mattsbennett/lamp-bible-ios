@@ -8518,6 +8518,45 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(try reviews.paths().count, 2)
     }
 
+    /// Wiping and switching clears what the reader wrote, not what they
+    /// installed: the next library gets it, or has one already.
+    func testADownloadedKJVOutlastsAWipeAndASwitchOnce() async throws {
+        let path = try LampSyncFolderLayout.modulePath(kind: .translations, moduleID: "KJV")
+        for alreadyThere in [false, true] {
+            let store = try await markedWriting(claimed: true)
+            let manager = ModuleSyncManager.forPass(in: store)
+            let reads = TranslationDatabase(
+                userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+            )
+            let file = try UserModulesFixture.offeredKJV(in: store)
+            let installed = try await manager.installOffered(from: file, since: store.personalWrites.count) { reads.holds(.kjv) }
+            XCTAssertTrue(installed)
+            try await passAtTheLibraryLeft(store)
+            let sent = await left.writes
+            XCTAssertTrue(sent.contains(path), "A pass sends the download on")
+
+            try await prepareSwitch(in: store)
+            try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {})
+            XCTAssertEqual(try reads.resolvedID("KJV"), "KJV")
+            let next = LibraryServer()
+            if alreadyThere {
+                let sentFile = await left.file(path)
+                await next.restore(path, try XCTUnwrap(sentFile))
+            }
+            let storage = LibraryServerStorage(librarySource: UserModulesFixture.otherSource, server: next)
+            var pass = LibrarySyncPass(storage: storage, source: UserModulesFixture.otherSource, database: store,
+                                       defaults: wipeDefaults.defaults)
+            pass.patience = .immediate
+            _ = try await synced(pass)
+            let there = await next.files.keys.filter { $0.hasPrefix("Translations/") }
+            XCTAssertEqual(there, [path])
+            XCTAssertEqual(try store.translations.getAllTranslations().map(\.id), ["KJV"])
+            XCTAssertEqual(try reads.resolvedID("KJV"), "KJV")
+            let again = try await manager.installOffered(from: file, since: store.personalWrites.count) { reads.holds(.kjv) }
+            XCTAssertFalse(again)
+        }
+    }
+
     func testNextEndpointReceivesNoReviewOfWipedWriting() async throws {
         for claimed in [false, true] {
             let store = try await markedWriting(claimed: claimed)
@@ -29046,6 +29085,46 @@ extension FinalConversionTests {
             }
             let held = try await f.library.installedModules().contains { $0.id == id }
             XCTAssertEqual(held, [.unchecked, .unlisted].contains(left), name)
+        }
+    }
+
+    /// Nobody can tell whether the KJV has gone, so its reader is still to be
+    /// asked, and it stays the default, with its deletion queued.
+    func testAnUnfinishedDeletionOfTheKJVDoesNotAnswerForIt() async throws {
+        for unread in [false, true] {
+            let files = HalfRemovingFiles(), suite = TemporaryDefaults()
+            let store = try await Task.detached { [self] in
+                let store = try UserModulesFixture.empty(in: self, files: files)
+                try store.write { db in for kind in ModuleType.allCases { try store.recordClaim(kind, in: db) } }
+                return store
+            }.value
+            let f = try await fixture(existing: store), source = source
+            try await f.move()
+            _ = try await f.library.install(from: UserModulesFixture.offeredKJV(in: store))
+            await store.phone.refreshAfterChange()
+            let reads = TranslationDatabase(
+                userDb: store, bundledDb: try UserModulesFixture.bundle(["BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+            )
+            let user = UserDatabase(directory: store.documentsURL.appendingPathComponent("UserData"))
+            try user.updateSettings { $0.readerTranslationId = "KJV" }
+            let databases = f.root.appendingPathComponent("Databases").path
+            files.refused.withLock { $0 = "Modules" }
+            if unread {
+                files.databaseGone.withLock {
+                    $0 = { try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: databases) }
+                }
+            }
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: databases) }
+            do {
+                try await ModuleDeletion(type: .translation, moduleID: "KJV", name: "KJV").perform(
+                    in: store, source: source, settings: user, defaults: suite.defaults, reads: reads,
+                    removed: { XCTFail("Core queued \($0)") }
+                )
+                XCTAssertFalse(unread)
+            } catch is RemovalUnfinished { XCTAssertTrue(unread) }
+            XCTAssertEqual(OfferedModulePrompt.download(.kjv).isAnswered(in: suite.defaults), !unread)
+            XCTAssertEqual(user.getSettings().readerTranslationId, "KJV")
+            XCTAssertEqual(try queued(in: f), ["Translations/KJV.lamp"])
         }
     }
 

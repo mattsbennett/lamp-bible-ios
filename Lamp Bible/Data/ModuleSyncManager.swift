@@ -106,8 +106,35 @@ private final class DefaultCollectionCreation {
     }
 }
 
+/// Takes translations in one at a time, so whether one is here can't change
+/// between asking and installing it.
+@MainActor
+private final class TranslationImports {
+    nonisolated init() {}
+
+    private var isBusy = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func run<Result>(_ take: () async throws -> Result) async throws -> Result {
+        while isBusy { await withCheckedContinuation { waiting.append($0) } }
+        isBusy = true
+        defer {
+            isBusy = false
+            waiting.forEach { $0.resume() }
+            waiting = []
+        }
+        return try await take()
+    }
+}
+
 class ModuleSyncManager: ObservableObject {
     static let shared = ModuleSyncManager(database: .shared)
+
+    private let translationImports = TranslationImports()
+    #if DEBUG
+    /// Holds a file being taken in, for a test.
+    var beforeInstall: (() async throws -> Void)?
+    #endif
 
     /// Imports and exports must use the same store as the pass's records.
     static func forPass(in database: ModuleDatabase) -> ModuleSyncManager {
@@ -514,9 +541,39 @@ class ModuleSyncManager: ObservableObject {
             try await importBookJSONFromFile(snapshot: snapshot, pickedAs: document.source)
             return LampModuleMediaReport()
         case .lamp(let snapshot, let databaseURL, let digest, let inspected):
-            return try await importLamp(
-                document, snapshot: snapshot, databaseURL: databaseURL, digest: digest, inspected: inspected
-            )
+            func take() async throws -> LampModuleMediaReport {
+                try await importLamp(
+                    document, snapshot: snapshot, databaseURL: databaseURL, digest: digest, inspected: inspected
+                )
+            }
+            return document.type == .translation ? try await translationImports.run(take) : try await take()
+        }
+    }
+
+    /// Installs a translation Lamp offers, unless one has come another way.
+    /// It waits for a pass under way, which can be bringing it, and for a
+    /// file the reader picked. False, with nothing changed, if it is here;
+    /// nothing is changed either if `isHeld` throws, unable to tell. `since`
+    /// is the door's count from when the reader asked for the download.
+    @MainActor func installOffered(from url: URL, since: Int, isHeld: () throws -> Bool) async throws -> Bool {
+        let document = try await Self.readDocument(at: url, since: since)
+        guard document.type == .translation,
+              case .lamp(let snapshot, let databaseURL, let digest, let inspected) = document.body else {
+            throw ModuleSyncError.importFailed("\(url.lastPathComponent) isn't a translation.")
+        }
+        return try await LibrarySyncPass.withPassGate(self, waiting: true, schedule: {
+            Task { await scheduleLibraryPass() }
+        }) {
+            try await translationImports.run {
+                guard try !isHeld() else { return false }
+                // The pass this asks for sends it, and settles it with one
+                // the server may hold already.
+                _ = try await importLamp(
+                    document, snapshot: snapshot, databaseURL: databaseURL, digest: digest, inspected: inspected,
+                    publishing: false
+                )
+                return true
+            }
         }
     }
 
@@ -2642,11 +2699,15 @@ class ModuleSyncManager: ObservableObject {
     /// then published under that ID's file name, without any media it
     /// carried: the pictures go up from where they were placed, in the pass.
     private func importLamp(
-        _ document: ModuleDocument, snapshot: URL, databaseURL: URL, digest: String, inspected: Bool
+        _ document: ModuleDocument, snapshot: URL, databaseURL: URL, digest: String, inspected: Bool,
+        publishing: Bool = true
     ) async throws -> LampModuleMediaReport {
         // Keep the edit open through publication too.
         try database.conversionGate.beginEdit(document.type)
         defer { database.conversionGate.endEdit(document.type) }
+        #if DEBUG
+        try await beforeInstall?()
+        #endif
         // The document's own folder, which it removes when it is let go.
         let folder = snapshot.deletingLastPathComponent()
         let since = document.since
@@ -2677,9 +2738,11 @@ class ModuleSyncManager: ObservableObject {
         if let endpoint = libraryEndpoint(for: await getStorage()), await LibrarySyncPass.isInUse(at: endpoint) {
             // Sent from here, not by a pass: a wipe since took what it says.
             if PersonalConversionPreflight.kinds.contains(document.type) { try database.personalWrites.check(since: since) }
-            try await publishImportedFile(type: document.type, moduleId: document.id, fileName: fileName, to: endpoint) {
-                let published = try Self.libraryCopy(of: snapshot, carried: carried, in: folder)
-                return try Data(contentsOf: published, options: .mappedIfSafe)
+            if publishing {
+                try await publishImportedFile(type: document.type, moduleId: document.id, fileName: fileName, to: endpoint) {
+                    let published = try Self.libraryCopy(of: snapshot, carried: carried, in: folder)
+                    return try Data(contentsOf: published, options: .mappedIfSafe)
+                }
             }
             await LibrarySyncPass.schedule(on: endpoint)
         }

@@ -187,6 +187,11 @@ struct ContentView: View {
                     Task { await drainImports() }
                 }
             }
+            .onChange(of: OfferedModuleQuestion.shared.prompt) { _, prompt in
+                // A scene put away leaves the question too, and offers the
+                // folder when it is next in front.
+                if prompt == nil, scenePhase == .active { Task { await offerDropFolderImport() } }
+            }
             .alert("Import", isPresented: $showingImportAlert) {
                 Button("OK") {}
             } message: {
@@ -288,7 +293,7 @@ struct ContentView: View {
     // MARK: - Files opened from outside Lamp
 
     private var anotherPresentation: Bool {
-        showingImportAlert || dropFolderImport != nil || navigator.libraryIsUp
+        showingImportAlert || dropFolderImport != nil || navigator.libraryIsUp || OfferedModuleQuestion.shared.prompt != nil
             || navigator.cover != nil || navigator.presented != nil
             || deepLinkManager.pendingReaderChat != nil || deepLinkManager.pendingCommentaryPage != nil
             || deepLinkManager.pendingCommentaryAlert != nil || deepLinkManager.pendingArticle != nil
@@ -402,13 +407,17 @@ struct ContentView: View {
     private func offerDropFolderImport() async {
         let since = WritingStore.shared.database.personalWrites.count
         // Not over files being taken in: its sheet couldn't open beside their
-        // questions, and would hold the queue. Offered again when they're done.
-        guard dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle,
-              let pending = await WritingDropFolder.pendingImport(since: since),
-              dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle else { return }
+        // questions, and would hold the queue. Nor over the question about an
+        // offered module. Offered again when they're done.
+        var isFree: Bool {
+            dropFolderImport == nil && !showingDevotionalImport && deepLinkManager.moduleImports.isIdle
+                && OfferedModuleQuestion.shared.prompt == nil
+        }
+        guard isFree, let pending = await WritingDropFolder.pendingImport(since: since), isFree else { return }
         do {
             devotionalModules = try await Self.writingDestinations()
             try WritingStore.shared.database.personalWrites.check(since: since)
+            guard isFree else { return }
             dropFolderImport = pending
         } catch PersonalWriteEnded.wiped {
         } catch {
@@ -479,6 +488,9 @@ struct TopAlert {
     /// In turn, the first of them on screen, until one of its buttons is
     /// tapped or Lamp quits.
     fileprivate static var waiting: [TopAlert] = []
+    /// One is on screen, or will be: in its own window, where nothing under
+    /// it can tell.
+    static var isUp: Bool { !waiting.isEmpty }
     // Held here while it's up: a scene doesn't keep its windows.
     private static var window: UIWindow?
     private static let watching = [

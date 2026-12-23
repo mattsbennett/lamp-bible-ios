@@ -899,6 +899,18 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    /// The question about an offered module goes when its scene is put away
+    /// too, which is no time to open the drop folder's sheet.
+    func testTheDropFolderFollowsTheQuestionOnlyInFront() throws {
+        let content = try strippingTrivia(viewSource("ContentView"))
+        let change = try XCTUnwrap(capture(#"onChange\(of: OfferedModuleQuestion\.shared\.prompt\).*?\n            \}"#,
+                                           in: content, acrossLines: true).first?[0])
+        XCTAssertTrue(change.contains("if prompt == nil, scenePhase == .active { Task { await offerDropFolderImport() } }"))
+        // An alert of the app's own is in another window, which the probe
+        // under the question can't see.
+        XCTAssertTrue(try strippingTrivia(viewSource("OfferedModules")).contains("presentations.isCovered || TopAlert.isUp"))
+    }
+
     func testClaimedCatalogWaitIsBoundedBeforeIndexAndReader() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/LampBibleApp.swift")
         let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))

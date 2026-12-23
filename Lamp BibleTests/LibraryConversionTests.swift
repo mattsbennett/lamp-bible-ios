@@ -300,6 +300,27 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
+    /// Downloaded before translations move into the library: moved with the
+    /// rest, once, and not offered again.
+    func testTranslationClaimKeepsADownloadedKJVOnce() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let reads = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        let file = try UserModulesFixture.offeredKJV(in: store)
+        let manager = ModuleSyncManager(database: store)
+        let installed = try await manager.installOffered(from: file, since: store.personalWrites.count) { reads.holds(.kjv) }
+        XCTAssertTrue(installed)
+        XCTAssertFalse(store.isClaimed(.translation))
+        await conversion(store, kind: .translation).run(nil)
+        XCTAssertTrue(store.isClaimed(.translation))
+        XCTAssertEqual(try store.translations.getAllTranslations().map(\.id).sorted(), ["HEB1", "KJV"])
+        XCTAssertEqual(try reads.getVerse(translationId: "KJV", ref: 43_003_016)?.text, "For God so loved the world")
+        let again = try await manager.installOffered(from: file, since: store.personalWrites.count) { reads.holds(.kjv) }
+        XCTAssertFalse(again)
+        XCTAssertEqual(try store.translations.getAllTranslations().map(\.id).sorted(), ["HEB1", "KJV"])
+    }
+
     func testTranslationPassQuietAfterClaim() async throws {
         for fetch in [true, false] {
             let (store, server, evidence) = try await agreed(only: .translation)

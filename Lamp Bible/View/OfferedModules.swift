@@ -1,3 +1,4 @@
+import Combine
 import LampCore
 import LampModuleKit
 import StoreKit
@@ -13,10 +14,17 @@ enum AppStorefront {
         #endif
         return await Storefront.current?.countryCode
     }
+
+    /// The code if it is one as StoreKit gives them, "USA". Any other says
+    /// no more than none at all.
+    static func known(_ code: String?) -> String? {
+        code?.wholeMatch(of: /[A-Z]{3}/) == nil ? nil : code
+    }
 }
 
 /// One offered module's download, from the reader's tap to its install. Kept
-/// outside the views, so leaving Bibles doesn't stop it.
+/// outside the views, so leaving Bibles doesn't stop it. It gives way to the
+/// module arriving by sync or from the reader's own file meanwhile.
 @MainActor @Observable
 final class OfferedModuleDownload {
     enum State: Equatable {
@@ -32,10 +40,23 @@ final class OfferedModuleDownload {
     private var task: Task<State, Never>?
 
     typealias Fetch = (LampOfferedModule, @escaping @Sendable (Double) -> Void) async throws -> LampModuleDownload.Outcome
+    /// Which download the ticks of progress belong to. A cancelled one can
+    /// still have some to come.
+    private var attempt = 0
+
     private let storefront: () async -> String?
-    private let isHeld: () -> Bool
+    private let isHeld: () throws -> Bool
     private let fetch: Fetch
-    private let install: (URL) async throws -> Void
+    /// False when it had come another way, and nothing was installed.
+    typealias Install = (_ file: URL, _ since: Int, _ isHeld: () throws -> Bool) async throws -> Bool
+    private let install: Install
+    private let endedNow: () -> Int
+    private let downloaded: () async -> Void
+    private let asked: () -> Void
+
+    /// Whether it is here can't be told yet, so it isn't put over one that
+    /// may be.
+    private struct CannotTell: Error {}
 
     private static let shared = LampOfferedModule.all.map { OfferedModuleDownload($0) }
 
@@ -43,26 +64,51 @@ final class OfferedModuleDownload {
         shared.first { $0.module == module } ?? OfferedModuleDownload(module)
     }
 
+    /// `endedNow`: what this device has ended (`PersonalWriteDoor.count`).
     init(
         _ module: LampOfferedModule,
         storefront: @escaping () async -> String? = AppStorefront.countryCode,
-        isHeld: (() -> Bool)? = nil,
+        isHeld: (() throws -> Bool)? = nil,
         fetch: @escaping Fetch = { try await LampModuleDownload().fetch($0, progress: $1) },
-        install: ((URL) async throws -> Void)? = nil
+        install: @escaping Install = { try await ModuleSyncManager.shared.installOffered(from: $0, since: $1, isHeld: $2) },
+        endedNow: @escaping () -> Int = { ModuleDatabase.shared.personalWrites.count },
+        downloaded: (() async -> Void)? = nil,
+        asked: (() -> Void)? = nil
     ) {
         self.module = module
         self.storefront = storefront
-        self.isHeld = isHeld ?? { TranslationDatabase.shared.mayHold(module) }
+        let isHeld = isHeld ?? { try Self.isHeld(module) }
+        self.isHeld = { do { return try isHeld() } catch { throw CannotTell() } }
         self.fetch = fetch
-        self.install = install ?? { try await Self.install(module, from: $0) }
+        self.install = install
+        self.endedNow = endedNow
+        self.downloaded = downloaded ?? { await Self.downloaded(module) }
+        self.asked = asked ?? { OfferedModuleQuestion.shared.answer(.download(module)) }
     }
 
+    /// Throws while the library can't say.
+    nonisolated static func isHeld(_ module: LampOfferedModule, in database: TranslationDatabase = .shared) throws -> Bool {
+        try database.resolvedID(module.id) != nil
+    }
+
+    var isUnderWay: Bool { task != nil }
+
     /// Starts it, or joins the one under way. The value is how it ended.
+    /// Asked for here, it needs no question, in this window or another.
     @discardableResult func start() -> Task<State, Never> {
+        asked()
         if let task { return task }
         state = .downloading(0)
-        let task = Task {
-            let end = await run()
+        attempt += 1
+        // Heard from before the first look at whether it is here.
+        let watch = NotificationCenter.default.publisher(for: .translationsDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.stopIfHeld() } }
+        // A wipe can come before the install, which began here.
+        let since = endedNow()
+        let task = Task { [attempt] in
+            let end = await run(attempt, since: since)
+            watch.cancel()
             state = end
             self.task = nil
             return end
@@ -76,38 +122,45 @@ final class OfferedModuleDownload {
         if case .downloading = state { task?.cancel() }
     }
 
-    private func run() async -> State {
-        // It may have come by sync since it was offered.
-        guard !isHeld() else { return .installed }
+    /// It came another way, so there is nothing left to download.
+    private func stopIfHeld() {
+        if (try? isHeld()) == true { cancel() }
+    }
+
+    private func run(_ attempt: Int, since: Int) async -> State {
         do {
-            let storefront = await storefront()
+            // It may have come by sync since it was offered.
+            guard try !isHeld() else { return .offered }
+            let storefront = AppStorefront.known(await storefront())
+            try Task.checkCancellation()
             guard module.isOffered(inStorefront: storefront) else {
                 return .failed(Self.message(for: storefront == nil ? .regionUnknown : .notOfferedHere, module: module))
             }
             let outcome = try await fetch(module) { [weak self] fraction in
-                Task { @MainActor in self?.received(fraction) }
+                Task { @MainActor in self?.received(fraction, of: attempt) }
             }
+            defer { if case .ready(let file) = outcome { try? FileManager.default.removeItem(at: file) } }
+            try Task.checkCancellation()
             guard case .ready(let file) = outcome else {
                 return .failed(Self.message(for: outcome, module: module))
             }
-            defer { try? FileManager.default.removeItem(at: file) }
-            try Task.checkCancellation()
             state = .installing
-            do { try await install(file) } catch {
-                // Copying it on to the synced library can fail with it installed here.
-                guard isHeld() else { throw error }
-            }
+            guard try await install(file, since, isHeld) else { return .offered }
+            await downloaded()
             return .installed
         } catch is CancellationError {
             return .offered
+        } catch is CannotTell {
+            return .failed(Self.message(for: .tryLater, module: module))
         } catch {
             print("OfferedModuleDownload: \(module.id) not installed: \(type(of: error))")
             return .failed("The \(module.name) couldn’t be saved on this device.")
         }
     }
 
-    private func received(_ fraction: Double) {
-        if case .downloading(let shown) = state, fraction > shown { state = .downloading(fraction) }
+    private func received(_ fraction: Double, of attempt: Int) {
+        guard attempt == self.attempt, case .downloading(let shown) = state, fraction > shown else { return }
+        state = .downloading(fraction)
     }
 
     static func message(for outcome: LampModuleDownload.Outcome, module: LampOfferedModule) -> String {
@@ -122,11 +175,10 @@ final class OfferedModuleDownload {
     }
 
     /// Shown again if the reader had hidden it: they have asked for it now.
-    /// Nor are they asked about it after deleting it themself.
-    private static func install(_ module: LampOfferedModule, from file: URL) async throws {
-        try await ModuleSyncManager.shared.importModuleFromFile(url: file, moduleType: .translation)
-        OfferedModulePrompt.download(module).answered()
-        try? UserDatabase.shared.updateSettingsIfChanged { settings in show(module, in: &settings) }
+    private static func downloaded(_ module: LampOfferedModule) async {
+        await Task.detached {
+            try? UserDatabase.shared.updateSettingsIfChanged { settings in show(module, in: &settings) }
+        }.value
     }
 
     nonisolated static func show(_ module: LampOfferedModule, in settings: inout UserSettings) {
@@ -216,15 +268,24 @@ enum OfferedModulePrompt: Equatable {
         switch self { case .download(let module), .notOffered(let module): module }
     }
 
-    /// `chosen`: the saved default, and what the window's reader was on.
-    /// With no storefront known it waits for a launch that has one.
+    /// `window`: what the window's reader was on. That counts for nothing
+    /// once the reader has hidden the module, though the saved default does.
+    /// With no storefront known it waits until there is one.
     static func due(
-        chosen: [String], storefront: String?, defaults: UserDefaults = .standard, database: TranslationDatabase = .shared
+        settings: UserSettings, window: [String], storefront: String?,
+        defaults: UserDefaults = .standard, database: TranslationDatabase = .shared
     ) -> Self? {
-        guard let storefront,
-              let module = LampOfferedModule.all.first(where: { $0.isHeld(among: chosen) }),
+        let hidden = Array(LampModuleSelection.identifiers(in: settings.hiddenTranslations))
+        guard let storefront = AppStorefront.known(storefront),
+              let module = LampOfferedModule.all.first(where: {
+                  $0.isHeld(among: [settings.readerTranslationId] + ($0.isHeld(among: hidden) ? [] : window))
+              }),
               !defaults.bool(forKey: answeredKey(module)), !database.mayHold(module) else { return nil }
         return module.isOffered(inStorefront: storefront) ? .download(module) : .notOffered(module)
+    }
+
+    func isAnswered(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: Self.answeredKey(module))
     }
 
     func answered(in defaults: UserDefaults = .standard) {
@@ -234,34 +295,97 @@ enum OfferedModulePrompt: Equatable {
     private static func answeredKey(_ module: LampOfferedModule) -> String { "offeredModuleAnswered." + module.id }
 }
 
+/// The one prompt up in all the app's windows, and the window it is up in.
+@MainActor @Observable
+final class OfferedModuleQuestion {
+    static let shared = OfferedModuleQuestion()
+
+    private(set) var prompt: OfferedModulePrompt?
+    private(set) var window: UUID?
+
+    /// Asks in `window` what is due there, once nothing covers it and no
+    /// other window is asking. Until then it looks again each `pause`, as
+    /// long as something is due. Never over the download it would offer, nor
+    /// once it has been answered, which can be while this looks.
+    func ask(
+        in window: UUID, isCovered: () -> Bool, pause: Duration = .seconds(1),
+        defaults: UserDefaults = .standard, database: TranslationDatabase = .shared,
+        isUnderWay: @MainActor (LampOfferedModule) -> Bool = { OfferedModuleDownload.of($0).isUnderWay },
+        due: () async -> OfferedModulePrompt?
+    ) async {
+        while self.window != window, let due = await due(), !Task.isCancelled {
+            if self.window == nil, !isCovered(), !due.isAnswered(in: defaults), !isUnderWay(due.module),
+               !database.mayHold(due.module) {
+                self.window = window
+                prompt = due
+                return
+            }
+            try? await Task.sleep(for: pause)
+        }
+    }
+
+    /// For every window, and for good.
+    func answer(_ prompt: OfferedModulePrompt, in defaults: UserDefaults = .standard) {
+        prompt.answered(in: defaults)
+        close()
+    }
+
+    /// Still to be answered, here or in another window.
+    func leave(_ window: UUID) {
+        if self.window == window { close() }
+    }
+
+    /// It has come another way, so there is nothing to ask.
+    func closeIfHeld(in database: TranslationDatabase = .shared) {
+        if let prompt, database.holds(prompt.module) { close() }
+    }
+
+    private func close() {
+        prompt = nil
+        window = nil
+    }
+}
+
 private struct OfferedModulePrompts: ViewModifier {
     @SceneStorage("readerTranslationId") private var shown = ""
     @SceneStorage("readerWaitingTranslationId") private var waiting = ""
-    @State private var prompt: OfferedModulePrompt?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var question = OfferedModuleQuestion.shared
+    @State private var window = UUID()
+    @State private var presentations = PresentationProbe.Place()
     @State private var toast: LampToast?
+
+    private var prompt: OfferedModulePrompt? { question.window == window ? question.prompt : nil }
 
     func body(content: Content) -> some View {
         content
-            .task {
-                let storefront = await AppStorefront.countryCode()
-                let scene = [waiting, shown]
-                let due = await Task.detached {
-                    OfferedModulePrompt.due(
-                        chosen: scene + [UserDatabase.shared.getSettings().readerTranslationId], storefront: storefront
-                    )
-                }.value
-                if !Task.isCancelled { prompt = due }
+            .background { PresentationProbe(place: presentations).accessibilityHidden(true) }
+            .task(id: scenePhase) {
+                guard scenePhase == .active, let storefront = await AppStorefront.countryCode() else { return }
+                await question.ask(in: window, isCovered: {
+                    presentations.isCovered || TopAlert.isUp || SyncCoordinator.shared.libraryMoveOffered
+                }) {
+                    let window = [waiting, shown]
+                    return await Task.detached {
+                        OfferedModulePrompt.due(settings: UserDatabase.shared.getSettings(), window: window, storefront: storefront)
+                    }.value
+                }
             }
-            .alert(title, isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } }), presenting: prompt) { prompt in
+            .onChange(of: scenePhase) { if scenePhase == .background { question.leave(window) } }
+            .onDisappear { question.leave(window) }
+            .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in question.closeIfHeld() }
+            .alert(
+                title, isPresented: Binding(get: { prompt != nil }, set: { if !$0 { question.leave(window) } }), presenting: prompt
+            ) { prompt in
                 switch prompt {
                 case .download(let module):
                     Button("Download") {
-                        prompt.answered()
+                        question.answer(prompt)
                         download(module)
                     }
-                    Button("Not Now", role: .cancel) { prompt.answered() }
+                    Button("Not Now", role: .cancel) { question.answer(prompt) }
                 case .notOffered:
-                    Button("OK", role: .cancel) { prompt.answered() }
+                    Button("OK", role: .cancel) { question.answer(prompt) }
                 }
             } message: { prompt in
                 Text(Self.message(prompt))
@@ -298,6 +422,33 @@ private struct OfferedModulePrompts: ViewModifier {
             }
         }
     }
+}
+
+/// Whether a sheet, an alert or a cover is over the window this is in,
+/// whichever screen put it there.
+private struct PresentationProbe: UIViewRepresentable {
+    final class Place {
+        weak var view: UIView?
+
+        /// Covered, too, while it is in no window.
+        @MainActor var isCovered: Bool {
+            func presents(_ controller: UIViewController) -> Bool {
+                controller.presentedViewController != nil || controller.children.contains(where: presents)
+            }
+            return view?.window?.rootViewController.map(presents) ?? true
+        }
+    }
+
+    let place: Place
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        place.view = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) { place.view = view }
 }
 
 extension View {

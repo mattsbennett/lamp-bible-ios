@@ -615,7 +615,7 @@ struct ModuleDeletion: Sendable {
     /// write that removes it.
     func perform(
         in database: ModuleDatabase, source: String? = nil, settings user: UserDatabase = .shared,
-        removed: (String) async -> Void
+        defaults: UserDefaults = .standard, reads: TranslationDatabase? = nil, removed: (String) async -> Void
     ) async throws {
         // A set goes through the door in its store.
         let write = [.notes, .devotional].contains(type)
@@ -635,7 +635,8 @@ struct ModuleDeletion: Sendable {
         case .translation:
             // Resolve the default while this translation can still answer to it.
             let settings = user.getSettings()
-            let resetsDefault = self.resetsDefault(settings.readerTranslationId, in: TranslationDatabase(userDb: database))
+            let reads = reads ?? TranslationDatabase(userDb: database)
+            let resetsDefault = self.resetsDefault(settings.readerTranslationId, in: reads)
             if database.isClaimed(type) {
                 queuedByCore = database.isSyncClaimed
                 try await database.phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
@@ -643,7 +644,11 @@ struct ModuleDeletion: Sendable {
                 try database.deleteTranslation(id: moduleID)
             }
             // They know of it, so they aren't asked whether to download it.
-            if let offered = LampOfferedModule.named(moduleID) { OfferedModulePrompt.download(offered).answered() }
+            // While the app still has one of its own, or nobody can tell, the
+            // question is left for when it has none.
+            if let offered = LampOfferedModule.named(moduleID), (try? OfferedModuleDownload.isHeld(offered, in: reads)) == false {
+                OfferedModulePrompt.download(offered).answered(in: defaults)
+            }
             if resetsDefault {
                 try? user.updateSettings {
                     if LampExactID.same($0.readerTranslationId, settings.readerTranslationId) {

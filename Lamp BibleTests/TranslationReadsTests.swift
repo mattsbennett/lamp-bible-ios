@@ -784,6 +784,7 @@ final class TranslationReadsTests: XCTestCase {
             check("held", .drawing) { api.held(id) == held }
             check("held", .drawing) { api.held([id, id]) == (absent ? [] : [held]) }
             check("reading", .drawing) { api.reading(id) == held }
+            check("holds", .drawing) { try api.holds(.kjv) == (api.resolvedID("KJV") != nil) }
             check("mayHold", .drawing) { try api.mayHold(.kjv) == (api.resolvedID("KJV") != nil) }
             check("hiddenTranslationIDs", .drawing) { api.hiddenTranslationIDs(in: id) == (absent ? [] : [held]) }
             check("getTranslation", .metadata) { try api.getTranslation(id: id)?.id == (known ? held : nil) }
@@ -1315,7 +1316,8 @@ final class TranslationReadsTests: XCTestCase {
         let user = UserDatabase(directory: store.documentsURL.appendingPathComponent("UserData"))
         try user.updateSettings { $0.readerTranslationId = "KJV" }
         XCTAssertTrue(deletion.wasDefault("KJV", in: api))
-        try await deletion.perform(in: store, settings: user, removed: { _ in })
+        let suite = TemporaryDefaults()
+        try await deletion.perform(in: store, settings: user, defaults: suite.defaults, reads: api, removed: { _ in })
         api.forgetCoverage()
         XCTAssertNil(try api.resolvedID("KJV"))
         XCTAssertEqual(user.getSettings().readerTranslationId, "KJV")

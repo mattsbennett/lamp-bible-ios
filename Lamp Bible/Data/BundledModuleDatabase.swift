@@ -1547,6 +1547,11 @@ class TranslationDatabase {
         do { return try resolvedID(module.id) != nil } catch { return true }
     }
 
+    /// Whether an offered module is certainly here, hidden or not.
+    func holds(_ module: LampOfferedModule) -> Bool {
+        ((try? resolvedID(module.id)) ?? nil) != nil
+    }
+
     /// The translation to read for a saved choice: as installed, but the
     /// app's own default for an offered module nobody has downloaded. The
     /// saved choice is left as it is, so the module is read once it is here.
