@@ -310,7 +310,7 @@ final class HighlightStoreTests: XCTestCase {
         reads.action = { count, manager in
             switch count {
             case 1: manager.selectSet("b")
-            case 2: manager.changeTheme(try XCTUnwrap(manager.themes(for: "b").first), removing: true)
+            case 2: manager.changeTheme(try XCTUnwrap(manager.themes(for: "b")?.first), removing: true)
             case 3, 4: await manager.reloadAfterExternalChange()
             case 5: try manager.removeHighlight(XCTUnwrap(manager.getHighlights(for: 1001001).first))
             default: break
@@ -319,7 +319,7 @@ final class HighlightStoreTests: XCTestCase {
         await manager.loadSetsForTranslation("DEMO", chapters: [first])
         XCTAssertEqual(reads.count, 6)
         XCTAssertEqual(manager.activeSetId, "b")
-        XCTAssertTrue(manager.themes(for: "b").isEmpty)
+        XCTAssertEqual(manager.themes(for: "b"), [])
         XCTAssertFalse(manager.hasHighlights(for: 1001001))
         XCTAssertNil(manager.pendingReload)
     }
@@ -385,7 +385,7 @@ final class HighlightStoreTests: XCTestCase {
         manager.selectSet("b")
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.setId), ["b"])
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1])
-        XCTAssertEqual(manager.themes(for: "b").map(\.name), ["b"])
+        XCTAssertEqual(manager.themes(for: "b")?.map(\.name), ["b"])
         let added = try manager.addHighlight(ref: 1002001, startChar: 5, endChar: 9,
                                              style: .highlight, color: .yellow, to: manager.target)
         XCTAssertEqual(manager.getHighlights(for: 1002001).last?.id, try XCTUnwrap(added.id))
@@ -398,10 +398,10 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(store.reads, 1)
         try manager.removeHighlight(added)
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1])
-        manager.changeTheme(try XCTUnwrap(manager.themes(for: "b").first), removing: true)
-        XCTAssertTrue(manager.themes(for: "b").isEmpty)
+        manager.changeTheme(try XCTUnwrap(manager.themes(for: "b")?.first), removing: true)
+        XCTAssertEqual(manager.themes(for: "b"), [])
         await manager.reloadAfterExternalChange()
-        XCTAssertTrue(manager.themes(for: "b").isEmpty)
+        XCTAssertEqual(manager.themes(for: "b"), [])
     }
 
     func testCapturedTargetAfterPageTurnReadsOldVerseWithoutChangingNewPage() async throws {
@@ -455,7 +455,7 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(manager.activeSetId, "b")
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.setId), ["b"])
         XCTAssertNil(manager.cachedMarks(for: deleted, refs: [1001001]))
-        XCTAssertTrue(manager.themes(for: "a").isEmpty)
+        XCTAssertNil(manager.themes(for: "a"))
     }
 
     func testFailedLoadRetriesBeforeMakingAFirstSet() async throws {
@@ -660,7 +660,7 @@ final class HighlightStoreTests: XCTestCase {
         manager.changeTheme(theme)
         await manager.loadSetsForTranslation("HEB1", chapters: [first])
         XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), [8])
-        XCTAssertTrue(manager.themes(for: "verbs").contains(theme))
+        XCTAssertEqual(manager.themes(for: "verbs")?.contains(theme), true)
         manager.changeTheme(theme, removing: true)
         try manager.removeHighlightsForVerse(ref: ref)
         await manager.writeTail?.value
@@ -1144,6 +1144,155 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(source.marks[LampExactID(decomposed)]?.map(\.reference), [1001000])
     }
 
+    // MARK: - The panel
+
+    private func panel(
+        _ manager: HighlightManager, sc: Int = 0, ec: Int = 10, target: HighlightManager.Target? = nil
+    ) -> HighlightPanelModel {
+        HighlightPanelModel(
+            manager: manager, spans: [.init(ref: 1001001, sc: sc, ec: ec)], target: target ?? manager.target,
+            text: "", citation: "", current: manager.getHighlights(for: 1001001)
+        )
+    }
+
+    /// Words highlighted in one set, the panel opened on them, another set
+    /// chosen under More, then Remove.
+    func testRemoveTakesTheMarksShownOnceAnotherSetIsChosen() async throws {
+        let store = try fixture()
+        try store.saveHighlight(HighlightEntry(setId: "b", ref: 1001001, sc: 6, ec: 14, style: .underlineSolid, color: .pink))
+        try store.saveHighlight(HighlightEntry(setId: "b", ref: 1001001, sc: 20, ec: 24, color: .pink))
+        let manager = HighlightManager(database: store)
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        let model = panel(manager)
+        XCTAssertEqual(model.current.map(\.setId), ["a"])
+        XCTAssertEqual(model.color, .yellow)
+        var removed: [HighlightEntry]?
+        model.onRemove = { shown in
+            removed = shown
+            do { for entry in shown { try manager.removeHighlight(entry) } } catch { XCTFail("\(error)") }
+        }
+
+        model.useSet("b")
+        XCTAssertEqual(manager.activeSetId, "b")
+        XCTAssertEqual(model.target.setId, "b")
+        XCTAssertEqual(model.current.map(\.setId), ["b", "b"])
+        XCTAssertEqual(model.current.map(\.sc), [2, 6], "Not the one past the words")
+        XCTAssertEqual(model.color, .pink, "The mark on top")
+        XCTAssertEqual(model.style, .underlineSolid)
+        XCTAssertEqual(model.themes.map(\.name), ["b"])
+        model.remove()
+
+        XCTAssertEqual(removed?.map(\.setId), ["b", "b"])
+        let left = try await HighlightStore(database: store).marks(setId: "a", refs: [1001001])
+        XCTAssertEqual(left[1001001]?.map(\.sc), [2], "The first set keeps its own")
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [20])
+    }
+
+    /// What was made here covers the words exactly. What another set has over
+    /// them may run past, so it goes to be cut, not removed whole.
+    func testAMarkMadeInOneSetIsNotWhatRemoveTakesInAnother() async throws {
+        let store = try fixture()
+        let manager = HighlightManager(database: store)
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        let model = panel(manager)
+        var removed: [HighlightEntry]?
+        model.onRemove = { removed = $0 }
+        model.apply(color: .green, style: .highlight)
+        XCTAssertEqual(model.current.map(\.setId), ["a"])
+        model.useSet("b")
+        model.remove()
+        XCTAssertEqual(removed?.map(\.setId), ["b"])
+        manager.selectSet("a")
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.highlightColor), [.green])
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.ec), [10])
+
+        // Hidden highlights aren't shown as the panel opens, nor by a set.
+        manager.highlightsHidden = true
+        let hidden = panel(manager)
+        hidden.useSet("b")
+        XCTAssertTrue(hidden.current.isEmpty)
+    }
+
+    func testAThemeIsEditedOnlyInASetItsReaderHasRead() async throws {
+        let store = try fixture()
+        try store.saveModule(Module(id: "o", type: .highlights, name: "o", filePath: "o.lamp", isEditable: true))
+        try store.saveHighlightSet(HighlightSet(id: "o", moduleId: "o", name: "o", translationId: "OTHER"))
+        let writes = HighlightWrites(database: store)
+        let reader = HighlightManager(writes: writes), other = HighlightManager(writes: writes)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        await other.loadHighlights(forChapters: [first], translation: "OTHER")
+        XCTAssertEqual(reader.themes(for: "b")?.map(\.name), ["b"])
+        XCTAssertEqual(other.themes(for: "o"), [], "Read, with none")
+        XCTAssertNil(other.themes(for: "b"), "Not read")
+        XCTAssertNil(other.themeEdit(setId: "b", color: .yellow, style: .highlight))
+        let there = try XCTUnwrap(reader.themeEdit(setId: "b", color: .yellow, style: .highlight))
+        XCTAssertEqual(there.existing?.name, "b")
+        XCTAssertNil(try XCTUnwrap(reader.themeEdit(setId: "b", color: .pink, style: .highlight)).existing)
+
+        let unread = panel(other, target: HighlightManager.Target(setId: "b", translationId: "DEMO"))
+        unread.onNameTheme = { _, _, _ in XCTFail("No editor") }
+        XCTAssertFalse(unread.canNameTheme)
+        unread.nameTheme(color: .yellow, style: .highlight)
+
+        // The mark's own set, whichever the reader shows once the panel closes.
+        reader.selectSet("b")
+        let model = panel(reader)
+        var named: HighlightManager.ThemeEdit?
+        model.onNameTheme = { named = reader.themeEdit(setId: $0, color: $1, style: $2) }
+        model.dismiss = { then in
+            reader.selectSet("a")
+            then?()
+        }
+        model.nameTheme(color: .yellow, style: .highlight)
+        XCTAssertEqual(named?.setId, "b")
+        XCTAssertEqual(named?.existing?.name, "b")
+
+        // Themes are of the set, not the chapter that couldn't be read.
+        store.refuse = true
+        await reader.loadHighlights(forChapters: [second], translation: "DEMO")
+        XCTAssertTrue(reader.loadFailed)
+        XCTAssertEqual(reader.themes(for: "b")?.map(\.name), ["b"])
+    }
+
+    func testThePanelClosesWhenItsWordsGoAndNotWhenTheyAreReadAgain() async throws {
+        let writes = HighlightWrites(database: try fixture())
+        let reader = HighlightManager(writes: writes), other = HighlightManager(writes: writes)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        let model = panel(reader)
+        var closed = 0
+        model.dismiss = { _ in closed += 1 }
+        await writes.externalChange()
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        await other.loadHighlights(forChapters: [second], translation: "DEMO")
+        XCTAssertEqual(closed, 0, "The same words, or another reader's")
+        await reader.loadHighlights(forChapters: [second], translation: "DEMO")
+        XCTAssertEqual(closed, 1, "Another chapter")
+
+        let next = panel(reader)
+        var nextClosed = 0
+        next.dismiss = { _ in nextClosed += 1 }
+        reader.beginTranslation("OTHER")
+        XCTAssertEqual(nextClosed, 1, "Another translation, before it is read")
+    }
+
+    func testThePanelOffersTheSetsItsWordsHadAsItOpened() async throws {
+        let manager = HighlightManager(database: try fixture())
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        let model = panel(manager), target = manager.target
+        manager.beginTranslation("OTHER")
+        XCTAssertEqual(model.sets.map(\.id), ["a", "b"])
+        model.useSet("b")
+        XCTAssertEqual(model.target.setId, "a", "Its reader no longer has these words")
+        XCTAssertNil(manager.activeSetId)
+        XCTAssertTrue(panel(manager, target: target).sets.isEmpty, "Another translation's are not offered")
+
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertTrue(panel(manager, target: HighlightManager.Target(setId: "x", translationId: "OTHER")).sets.isEmpty)
+        let open = panel(manager)
+        open.useSet("x")
+        XCTAssertEqual(open.target.setId, manager.activeSetId)
+    }
+
     // MARK: Two readers on one line
 
     /// The fixture with a set of another translation, "o", whose mark covers
@@ -1242,7 +1391,7 @@ final class HighlightStoreTests: XCTestCase {
             let theme = HighlightTheme(setId: "verbs", color: .blue, style: .underlineDotted, name: "Blue")
             let revision = b.themesRevision
             a.changeTheme(theme)
-            XCTAssertEqual(b.themes(for: "verbs").contains(theme), true, label)
+            XCTAssertEqual(b.themes(for: "verbs")?.contains(theme), true, label)
             XCTAssertGreaterThan(b.themesRevision, revision, label)
             await writes.writeTail?.value
             XCTAssertNil(b.writeFailure, label)

@@ -5,6 +5,7 @@
 //  Created by Claude on 2025-01-21.
 //
 
+import Combine
 import SwiftUI
 import LampModuleKit
 
@@ -134,6 +135,9 @@ enum HighlightMarkSwatch {
 /// when the words were chosen, and the panel then shows what it made.
 @MainActor
 final class HighlightPanelModel: ObservableObject {
+    /// The reader's whose words these are.
+    private let manager: HighlightManager
+    private var retired: AnyCancellable?
     let spans: [HighlightSpan]
     /// The words, as the reader shows them.
     let text: String
@@ -149,28 +153,39 @@ final class HighlightPanelModel: ObservableObject {
     @Published private(set) var colors: [HighlightColor]
     /// The set's themes, the ones used last first.
     @Published private(set) var themes: [HighlightTheme]
+    /// The sets of the words' translation, as the panel opened.
+    let sets: [HighlightSet]
+    /// Whether `current` was made here, and so covers the words exactly.
     private var madeHere = false
 
     var onAddNote: () -> Void = {}
     var onSearch: (() -> Void)?
     var onLookUp: (() -> Void)?
-    /// Removes what the words had (`current` before anything was made).
-    var onRemove: () -> Void = {}
-    var onNameTheme: ((HighlightColor, HighlightStyle, HighlightTheme?) -> Void)?
+    /// Removes the highlights given from the words, leaving what each has
+    /// beyond them.
+    var onRemove: ([HighlightEntry]) -> Void = { _ in }
+    var onNameTheme: ((_ setId: String, HighlightColor, HighlightStyle) -> Void)?
     /// Closes the panel, then runs what follows.
     var dismiss: (_ then: (() -> Void)?) -> Void = { then in then?() }
 
-    init(spans: [HighlightSpan], target: HighlightManager.Target, text: String, citation: String, current: [HighlightEntry]) {
+    init(
+        manager: HighlightManager, spans: [HighlightSpan], target: HighlightManager.Target, text: String, citation: String,
+        current: [HighlightEntry]
+    ) {
+        self.manager = manager
         self.spans = spans
         self.target = target
         self.text = text
         self.citation = citation
         self.current = current
         let shown = current.last
-        color = shown?.highlightColor ?? HighlightManager.shared.selectedColor
-        style = shown?.highlightStyle ?? HighlightManager.shared.selectedStyle
+        color = shown?.highlightColor ?? manager.selectedColor
+        style = shown?.highlightStyle ?? manager.selectedStyle
         colors = HighlightColorManager.shared.getColors()
-        themes = Self.themes(setId: shown?.setId ?? target.setId)
+        themes = Self.themes(setId: shown?.setId ?? target.setId, in: manager)
+        sets = target.translationId.map { manager.isShowing($0) } == true ? manager.availableSets : []
+        // The words are going from under the panel.
+        retired = manager.$retirements.dropFirst().sink { [weak self] _ in self?.dismiss(nil) }
     }
 
     /// Whether what's shown has one mark, which the panel then ticks.
@@ -194,7 +209,6 @@ final class HighlightPanelModel: ObservableObject {
     func apply(color: HighlightColor, style: HighlightStyle) {
         highlightError = nil
         guard !creatingSet else { return }
-        let manager = HighlightManager.shared
         manager.highlightsHidden = false
         func show(_ entries: [HighlightEntry]) {
             current = entries
@@ -219,7 +233,7 @@ final class HighlightPanelModel: ObservableObject {
             do {
                 let resolved = try await manager.resolved(destination)
                 target = resolved
-                themes = Self.themes(setId: resolved.setId)
+                themes = Self.themes(setId: resolved.setId, in: manager)
                 show(try await manager.mark(spans, style: style, color: color, to: resolved))
             } catch {
                 highlightError = Self.saveErrorMessage(error)
@@ -231,7 +245,7 @@ final class HighlightPanelModel: ObservableObject {
     func apply(_ theme: HighlightTheme) {
         apply(color: theme.highlightColor, style: theme.highlightStyle)
         Self.recordRecent(theme)
-        themes = Self.themes(setId: theme.setId)
+        themes = Self.themes(setId: theme.setId, in: manager)
     }
 
     func addColor(_ color: HighlightColor) {
@@ -245,37 +259,47 @@ final class HighlightPanelModel: ObservableObject {
         colors = HighlightColorManager.shared.getColors()
     }
 
-    /// The set new marks go to from here on.
+    /// The set new marks go to from here on, and what it has over the words
+    /// already, as if the panel had opened on it.
     func useSet(_ setId: String) {
-        HighlightManager.shared.selectSet(setId)
-        target = HighlightManager.Target(setId: setId, translationId: target.translationId, since: target.since)
-        themes = Self.themes(setId: setId)
+        let chosen = HighlightManager.Target(setId: setId, translationId: target.translationId, since: target.since)
+        guard sets.contains(where: { LampExactID.same($0.id, setId) }),
+              let rows = manager.cachedMarks(for: chosen, refs: spans.map(\.ref)) else { return }
+        manager.selectSet(setId)
+        target = chosen
+        // Highlights hidden in the reader aren't shown here either.
+        current = manager.highlightsHidden ? [] : spans.flatMap { span in
+            (rows[span.ref] ?? []).filter { span.sc < $0.ec && span.ec > $0.sc }
+        }
+        madeHere = false
+        color = current.last?.highlightColor ?? manager.selectedColor
+        style = current.last?.highlightStyle ?? manager.selectedStyle
+        themes = Self.themes(setId: setId, in: manager)
     }
 
     func remove() {
         if madeHere {
             do {
-                for highlight in current { try HighlightManager.shared.removeHighlight(highlight, since: target.since) }
+                for highlight in current { try manager.removeHighlight(highlight, since: target.since) }
             } catch PersonalWriteEnded.wiped {
             } catch {
                 highlightError = "Couldn’t remove the highlight. \(error.localizedDescription)"
                 return
             }
         } else {
-            onRemove()
+            onRemove(current)
         }
         current = []
         dismiss(nil)
     }
 
-    /// Whether a mark can be named: in a set, which a translation without
-    /// highlights doesn't have until one is made.
-    var canNameTheme: Bool { onNameTheme != nil && target.setId != nil }
+    /// Whether a mark can be named: in a set whose themes have been read. A
+    /// translation without highlights has no set until one is made.
+    var canNameTheme: Bool { onNameTheme != nil && target.setId.flatMap { manager.themes(for: $0) } != nil }
 
     func nameTheme(color: HighlightColor, style: HighlightStyle) {
-        guard let onNameTheme, canNameTheme else { return }
-        let existing = themes.first { $0.highlightColor == color && $0.highlightStyle == style }
-        dismiss { onNameTheme(color, style, existing) }
+        guard let onNameTheme, canNameTheme, let setId = target.setId else { return }
+        dismiss { onNameTheme(setId, color, style) }
     }
 
     // MARK: Recent themes
@@ -294,9 +318,8 @@ final class HighlightPanelModel: ObservableObject {
         UserDefaults.standard.set(Array(recent.prefix(40)), forKey: recentKey)
     }
 
-    static func themes(setId: String?) -> [HighlightTheme] {
-        guard let setId else { return [] }
-        let themes = HighlightManager.shared.themes(for: setId)
+    private static func themes(setId: String?, in manager: HighlightManager) -> [HighlightTheme] {
+        guard let themes = setId.flatMap({ manager.themes(for: $0) }) else { return [] }
         let recent = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
         func place(_ theme: HighlightTheme) -> Int { recent.firstIndex(of: recentKeyOf(theme)) ?? Int.max }
         return themes.sorted {
@@ -310,7 +333,6 @@ final class HighlightPanelModel: ObservableObject {
 /// Touch's form of the Mac's bar.
 struct HighlightPanel: View {
     @ObservedObject var model: HighlightPanelModel
-    @ObservedObject private var manager = HighlightManager.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -476,13 +498,13 @@ struct HighlightPanel: View {
                 } label: {
                     Label("Copy", systemImage: "doc.on.doc")
                 }
-                if manager.availableSets.count > 1 {
+                if model.sets.count > 1 {
                     Divider()
                     Picker(selection: Binding(
                         get: { LampExactID(model.target.setId ?? "") },
                         set: { model.useSet($0.string) }
                     )) {
-                        ForEach(manager.availableSets, id: \.exactID) { set in
+                        ForEach(model.sets, id: \.exactID) { set in
                             Text(set.name).tag(set.exactID)
                         }
                     } label: {

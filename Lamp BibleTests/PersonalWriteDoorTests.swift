@@ -319,10 +319,9 @@ final class PersonalWriteDoorTests: XCTestCase {
         }
         XCTAssertEqual(found, [
             "ModuleManagerView": ["beginSelection", "listRow"],
-            // The sheet's, as it opens.
-            "HighlightThemeViews": ["since"],
             "HighlightManager": [
-                "deletion", "target",
+                // A theme's, as its editor opens.
+                "deletion", "target", "themeEdit",
                 // What is on the page now, in the turn it was asked for.
                 "removeHighlightsForVerse",
             ],

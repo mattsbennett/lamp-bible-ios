@@ -441,8 +441,8 @@ struct ChapterTextView: UIViewRepresentable {
     let onAddNote: (TranslationVerse) -> Void
     let onShowStrongs: (PhoneWordLookup) -> Void
     var onSearchText: ((String) -> Void)?
-    /// Names a colour and style as a theme of the set shown.
-    var onEditTheme: ((HighlightColor, HighlightStyle, HighlightTheme?) -> Void)? = nil
+    /// Names a colour and style as a theme of the set given.
+    var onEditTheme: ((_ setId: String, HighlightColor, HighlightStyle) -> Void)? = nil
     @Binding var scrollToVerseId: Int?
     let positionTracker: VersePositionTracker
     let onScrollToPosition: ((CGFloat) -> Void)?
@@ -1761,8 +1761,8 @@ struct ChapterTextView: UIViewRepresentable {
 
         /// Remove `shown` where they overlap the parts of verses given
         /// (supports partial removal with whitespace trimming): the highlights
-        /// the panel showed when it opened, and no other beneath or beside
-        /// them, whichever set the reader shows by now
+        /// the panel showed, and no other beneath or beside them, whichever
+        /// set the reader shows by now
         private func removeHighlights(in selections: [(ref: Int, text: [Character], sc: Int, ec: Int)], of shown: [HighlightEntry], since: Int) {
             guard let manager = parent.highlightManager else { return }
             Task { @MainActor in
@@ -1925,6 +1925,7 @@ struct ChapterTextView: UIViewRepresentable {
                 return String(text[span.sc..<span.ec])
             }.joined(separator: " ")
             let model = HighlightPanelModel(
+                manager: HighlightManager.shared,
                 spans: spans,
                 target: target,
                 text: words,
@@ -1943,7 +1944,7 @@ struct ChapterTextView: UIViewRepresentable {
                 let lookUp = parent.onShowStrongs
                 model.onLookUp = { lookUp(PhoneWordLookup(word: word)) }
             }
-            model.onRemove = { [weak self] in self?.removeHighlights(in: removing, of: current, since: target.since) }
+            model.onRemove = { [weak self] shown in self?.removeHighlights(in: removing, of: shown, since: target.since) }
             model.onNameTheme = parent.onEditTheme
             present(HighlightPanel(model: model), from: rect(for: range, in: textView), in: textView, model: model)
         }
@@ -1964,8 +1965,10 @@ struct ChapterTextView: UIViewRepresentable {
             // Weakly: the panel's model lives as long as the panel does.
             model.dismiss = { [weak host, weak self, weak textView] then in
                 if let textView { self?.endSelection(in: textView) }
-                guard let host, host.presentingViewController != nil else { then?(); return }
-                host.dismiss(animated: true) { then?() }
+                // Through what presented it: the panel's own color picker,
+                // if open, goes too, not instead.
+                guard let presenter = host?.presentingViewController else { then?(); return }
+                presenter.dismiss(animated: true) { then?() }
             }
             presenter.present(host, animated: true)
         }
@@ -2279,10 +2282,7 @@ struct ReaderView: View {
     @AppStorage("readAloudFollowsText") private var readAloudFollowsText: Bool = true
 
     // Theme editing state
-    @State private var themeEditColor: HighlightColor?
-    @State private var themeEditStyle: HighlightStyle = .highlight
-    @State private var themeEditExisting: HighlightTheme?
-    @State private var showingThemeEditor: Bool = false
+    @State private var themeEdit: HighlightManager.ThemeEdit?
 
     @State private var isHistoryNavigation: Bool = false
     /// Bumped by each read of the day's plan readings and of a reading's
@@ -3870,11 +3870,8 @@ struct ReaderView: View {
                                     bottomSearchText = text
                                     showingSearch = true
                                 },
-                                onEditTheme: { color, style, existing in
-                                    themeEditColor = color
-                                    themeEditStyle = style
-                                    themeEditExisting = existing
-                                    showingThemeEditor = true
+                                onEditTheme: { setId, color, style in
+                                    themeEdit = highlightManager.themeEdit(setId: setId, color: color, style: style)
                                 },
                                 scrollToVerseId: $internalScrollToVerseId,
                                 positionTracker: positionTracker,
@@ -4310,17 +4307,8 @@ struct ReaderView: View {
                     .id(LampExactID("\(dayNum):\(reading.sv):\(reading.ev):\(module.id)"))
                 }
             }
-            .sheet(isPresented: $showingThemeEditor) {
-                if let color = themeEditColor, let setId = HighlightManager.shared.activeSetId {
-                    HighlightThemeEditorSheet(
-                        setId: setId,
-                        color: color,
-                        style: themeEditStyle,
-                        existingTheme: themeEditExisting
-                    ) { theme, since in
-                        highlightManager.changeTheme(theme, since: since)
-                    }
-                }
+            .sheet(item: $themeEdit) { edit in
+                HighlightThemeEditorSheet(edit: edit, manager: highlightManager)
             }
             // Two separate ideas share these modifiers: `toolbarsHidden` is the
             // tap-driven immersive mode, which also takes the status bar;

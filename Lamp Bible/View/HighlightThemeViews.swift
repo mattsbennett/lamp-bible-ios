@@ -13,26 +13,21 @@ import SwiftUI
 struct HighlightThemeEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
-    let setId: String
-    let color: HighlightColor
-    let style: HighlightStyle
-    let existingTheme: HighlightTheme?
-    /// The theme, and what this device had ended as the sheet opened.
-    let onSave: (HighlightTheme, Int) -> Void
-    @State private var since = HighlightManager.shared.since
+    /// The theme as its reader had it when the sheet opened.
+    let edit: HighlightManager.ThemeEdit
+    let manager: HighlightManager
+    private var color: HighlightColor { edit.color }
+    private var style: HighlightStyle { edit.style }
+    private var existingTheme: HighlightTheme? { edit.existing }
 
     @State private var name: String = ""
     @State private var themeDescription: String = ""
 
-    init(setId: String, color: HighlightColor, style: HighlightStyle, existingTheme: HighlightTheme? = nil,
-         onSave: @escaping (HighlightTheme, Int) -> Void) {
-        self.setId = setId
-        self.color = color
-        self.style = style
-        self.existingTheme = existingTheme
-        self.onSave = onSave
-        _name = State(initialValue: existingTheme?.name ?? "")
-        _themeDescription = State(initialValue: existingTheme?.themeDescription ?? "")
+    init(edit: HighlightManager.ThemeEdit, manager: HighlightManager) {
+        self.edit = edit
+        self.manager = manager
+        _name = State(initialValue: edit.existing?.name ?? "")
+        _themeDescription = State(initialValue: edit.existing?.themeDescription ?? "")
     }
 
     var body: some View {
@@ -100,19 +95,19 @@ struct HighlightThemeEditorSheet: View {
 
     private func saveTheme() {
         let theme = HighlightTheme(
-            setId: setId,
+            setId: edit.setId,
             color: color,
             style: style,
             name: name.trimmingCharacters(in: .whitespaces),
             description: themeDescription.trimmingCharacters(in: .whitespaces).isEmpty ? nil : themeDescription.trimmingCharacters(in: .whitespaces)
         )
-        onSave(theme, since)
+        manager.changeTheme(theme, since: edit.since)
         dismiss()
     }
 
     private func deleteTheme() {
         if let existing = existingTheme {
-            HighlightManager.shared.changeTheme(existing, removing: true, since: since)
+            manager.changeTheme(existing, removing: true, since: edit.since)
         }
         dismiss()
     }

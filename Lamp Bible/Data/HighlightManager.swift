@@ -72,11 +72,17 @@ class HighlightManager: ObservableObject {
         themesRevision += 1
     }
 
+    /// Bumped as the passage shown gives way to another, for what was opened
+    /// on its words to close. The same chapters read again don't count.
+    @Published private(set) var retirements = 0
+
     // MARK: - Private State
 
     private var relay: AnyCancellable?
     private var passage = HighlightStore.Passage()
-    private var shownChapters: [Chapter] = []
+    private var shownChapters: [Chapter] = [] {
+        didSet { if shownChapters != oldValue { retirements &+= 1 } }
+    }
     private var loadGeneration = 0
     private static let maxExternalRestarts = 2
     /// What this device had ended before what's shown was read. What's
@@ -121,7 +127,10 @@ class HighlightManager: ObservableObject {
             if LampExactID.same(setId, activeSetId) { highlightsByVerse = marks }
         case .themes(let setId, let edit):
             guard availableSets.contains(where: { LampExactID.same($0.id, setId) }) else { return }
-            edit(&passage.themes[LampExactID(setId), default: []])
+            if var themes = passage.themes[LampExactID(setId)] {
+                edit(&themes)
+                passage.themes[LampExactID(setId)] = themes
+            }
             themesChanged()
         case .madeSet(let set, let selecting):
             show(made: set, selecting: selecting)
@@ -157,6 +166,7 @@ class HighlightManager: ObservableObject {
                 == HighlightWrites.translationKey(set.translationId) else { return }
         if !availableSets.contains(where: { LampExactID.same($0.id, set.id) }) {
             passage.marks[LampExactID(set.id)] = [:]
+            passage.themes[LampExactID(set.id)] = []
             let index = availableSets.firstIndex { LampExactID(set.name) < LampExactID($0.name) }
             availableSets.insert(set, at: index ?? availableSets.endIndex)
         }
@@ -256,7 +266,8 @@ class HighlightManager: ObservableObject {
                 if availableSets.isEmpty { activeSetId = nil }
                 if chapters != shownChapters || activeSetId == nil {
                     shownChapters = chapters
-                    passage = .init()
+                    // A set's themes are the same in every chapter.
+                    passage = .init(themes: passage.themes)
                     // A saved edit must draw even before the next successful read.
                     if !chapters.isEmpty {
                         for set in availableSets { passage.marks[LampExactID(set.id)] = [:] }
@@ -270,6 +281,9 @@ class HighlightManager: ObservableObject {
                 shownChapters = chapters
                 since = count
                 passage = loaded
+                for set in loaded.sets where passage.themes[LampExactID(set.id)] == nil {
+                    passage.themes[LampExactID(set.id)] = []
+                }
                 loadFailed = false
                 needsReload = external != writes.externalGeneration
                 writes.loaded(loaded.sets, for: translationId)
@@ -289,8 +303,28 @@ class HighlightManager: ObservableObject {
         highlightsByVerse = activeSetId.flatMap { passage.marks[LampExactID($0)] } ?? [:]
     }
 
-    func themes(for setId: String) -> [HighlightTheme] {
-        passage.themes[LampExactID(writes.live(setId))] ?? []
+    /// A set's themes, or nil where this reader hasn't read them, which
+    /// isn't the same as a set without any.
+    func themes(for setId: String) -> [HighlightTheme]? {
+        passage.themes[LampExactID(writes.live(setId))]
+    }
+
+    /// A theme to be named or edited, as it is when its editor opens.
+    struct ThemeEdit: Identifiable {
+        let id = UUID()
+        let setId: String
+        let color: HighlightColor
+        let style: HighlightStyle
+        let existing: HighlightTheme?
+        let since: Int
+    }
+
+    /// Nil where the set's themes haven't been read: the editor would open
+    /// blank, and saving it could replace a theme it never showed.
+    func themeEdit(setId: String, color: HighlightColor, style: HighlightStyle) -> ThemeEdit? {
+        guard let themes = themes(for: setId) else { return nil }
+        let existing = themes.first { $0.highlightColor == color && $0.highlightStyle == style }
+        return ThemeEdit(setId: writes.live(setId), color: color, style: style, existing: existing, since: since)
     }
 
     func changeTheme(_ theme: HighlightTheme, removing: Bool = false, since count: Int) {
