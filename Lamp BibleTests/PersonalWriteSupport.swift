@@ -337,8 +337,14 @@ extension ModuleDeletion {
         try await perform(in: database, source: source, removed: { _ in })
     }
 
-    func perform(in database: ModuleDatabase, removed: () async -> Void) async throws {
-        try await perform(in: database, removed: { _ in await removed() })
+    func perform(in database: ModuleDatabase, removed: () async throws -> Void) async throws {
+        try await perform(in: database, removed: { _ in try await removed() })
+    }
+}
+
+extension PhoneLibrary {
+    func remove(moduleID: String, kind: LampModuleKind) async throws {
+        try await remove(moduleID: moduleID, kind: kind, queuingForSync: false)
     }
 }
 

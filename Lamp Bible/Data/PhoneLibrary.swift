@@ -462,12 +462,27 @@ final class PhoneLibrary: Sendable {
 
     /// Core keys by ID alone. Never remove a different kind, especially
     /// a plan: core also records a deselection when it removes one.
-    @concurrent func remove(moduleID: String, kind: LampModuleKind) async throws {
-        guard try installedModules().contains(where: {
+    ///
+    /// `queuingForSync` has core queue the removal first, and keep a module
+    /// whose removal can't be queued. Only once sync is claimed: before that
+    /// the old store records it.
+    @concurrent func remove(moduleID: String, kind: LampModuleKind, queuingForSync: Bool) async throws {
+        guard let module = try installedModules().first(where: {
             $0.module.kind == kind && LampExactID.same($0.module.id, moduleID)
-        }) else { throw LampLibraryError.moduleNotFound(moduleID) }
+        })?.module else { throw LampLibraryError.moduleNotFound(moduleID) }
         let published = state.withLock { $0.published }
-        try await library.remove(moduleID: moduleID)
+        if queuingForSync {
+            do {
+                try await library.removeQueuingForSync(module)
+            } catch {
+                // It may have been made editable since it was listed.
+                await refreshAfterChange()
+                if case LampLibraryError.moduleNotFound = error { throw error }
+                try Self.settle(error, removing: module, listed: try? installedModules(), at: library.rootURL)
+            }
+        } else {
+            try await library.remove(moduleID: moduleID)
+        }
         // Core applies deletions after finishInstalling. Drop just this
         // entry instead of listing every module again per deletion. If
         // another load overlapped the removal, get a fresh inventory.
@@ -487,6 +502,20 @@ final class PhoneLibrary: Sendable {
         }
         if !removed { await refreshAfterChange() }
         if kind == .translation { planMetadata.invalidate(translationID: moduleID) }
+    }
+
+    /// Core removes the database, then the archive, and an error between the
+    /// two leaves the module gone with its deletion queued, which is a
+    /// deletion that worked. Throws what to say of any other.
+    private static func settle(
+        _ error: Error, removing module: LampInstalledModule, listed: [LampInstalledModuleFile]?, at root: URL
+    ) throws {
+        let queue = try? LampSyncRemovedModules.read(fromLibraryAt: root)
+        let stays = listed?.contains { LampExactID.same($0.module.id, module.id) }
+        if stays == true { throw queue == nil ? RemovalRefused() : error }
+        let path = try? LampSyncFolderLayout.modulePath(kind: .init(module.kind), moduleID: module.id)
+        guard stays == false, let path, queue?.removedAt[path] != nil else { throw RemovalUnfinished() }
+        logger.error("Module removed, but not all its files: \(errorCase(error), privacy: .public)")
     }
 
     /// The install already committed. Leave the next reader able to retry

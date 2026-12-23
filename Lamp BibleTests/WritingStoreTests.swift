@@ -54,6 +54,45 @@ final class Hosted {
         }
     }
 
+    /// Chooses from the menu in the top bar, or presses a button in the
+    /// bottom one, of the sheet that is up if there is one.
+    func pick(_ title: String) async throws {
+        func all<V: UIView>(_ type: V.Type, in view: UIView) -> [V] {
+            ((view as? V).map { [$0] } ?? []) + view.subviews.flatMap { all(type, in: $0) }
+        }
+        func toolbar(_ controller: UIViewController) -> [UIBarButtonItem] {
+            ((controller as? UINavigationController)?.topViewController?.toolbarItems ?? []) + controller.children.flatMap(toolbar)
+        }
+        try await eventually(title) {
+            guard let root = window.rootViewController else { return false }
+            let top = root.presentedViewController ?? root
+            for item in toolbar(top) where item.title == title && item.isEnabled {
+                guard let target = item.target, let action = item.action else { continue }
+                _ = target.perform(action, with: item)
+                return true
+            }
+            for button in all(UINavigationBar.self, in: top.view).flatMap({ all(UIButton.self, in: $0) }) {
+                guard button.isEnabled, button.showsMenuAsPrimaryAction, let opens = button.contextMenuInteraction else { continue }
+                // Filled only as it opens.
+                button.performPrimaryAction()
+                var found: UIAction?
+                for _ in 0..<20 where found == nil {
+                    try await Task.sleep(for: .milliseconds(50))
+                    opens.updateVisibleMenu { menu in
+                        found = found ?? menu.children.lazy.compactMap { $0 as? UIAction }.first { $0.title == title }
+                        return menu
+                    }
+                }
+                opens.dismissMenu()
+                try await Task.sleep(for: .milliseconds(500))
+                guard let found else { continue }
+                found.performWithSender(nil, target: nil)
+                return true
+            }
+            return false
+        }
+    }
+
     /// Whether it has the keyboard, or a touch would give it.
     func takesTyping(_ view: UIView) -> Bool {
         let center = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)

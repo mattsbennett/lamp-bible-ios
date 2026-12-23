@@ -364,7 +364,7 @@ enum UserModulesFixture {
             "content":[{"type":"paragraph","content":{"text":"קראו את בראשית לצד יוחנן."}}]}]}]}
         """#
 
-    private static let plan = #"""
+    static let plan = #"""
         {"meta":{"schemaVersion":"1.0","id":"start","type":"plan","name":"Beginnings","description":"Genesis",
           "author":"J. Smith","fullDescription":"Read the opening verse.","source":"Study guide","license":"CC0"},
          "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001}]}]}

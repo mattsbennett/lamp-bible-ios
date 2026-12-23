@@ -962,7 +962,8 @@ extension LibrarySyncPass {
         guard let records = try? database.libraryRecords(source: source) else { return true }
         let unlisted: Set<String>
         if database.isSyncClaimed {
-            unlisted = Set(LampSyncRemovedModules.load(fromLibraryAt: database.phone.library.rootURL).removedAt.keys)
+            guard let queue = try? LampSyncRemovedModules.read(fromLibraryAt: database.phone.library.rootURL) else { return true }
+            unlisted = Set(queue.removedAt.keys)
         } else {
             guard let queued = try? database.pendingManifestChanges(source: source) else { return true }
             unlisted = Set(queued.map(\.path))

@@ -189,6 +189,8 @@ struct HighlightStore {
     struct Deletion {
         let set: HighlightSet
         let moduleIDs: [String]
+        /// Why sync won't hear of it, where its queue couldn't be written.
+        var unrecorded: RemovalNotRecorded?
 
         init(set: HighlightSet, foldedModuleIDs: [String], keepingSetElsewhere: Bool = false) {
             self.set = set
@@ -209,9 +211,7 @@ struct HighlightStore {
                 guard let set = try database.getHighlightSet(id: id) else { return nil }
                 try database.deleteModule(id: set.moduleId)
                 database.personalMarksDidChange()
-                let deletion = Deletion(set: set, foldedModuleIDs: [])
-                await record(deletion, source: source, in: write)
-                return deletion
+                return await recorded(Deletion(set: set, foldedModuleIDs: []), source: source, in: write)
             } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         }
         guard let set = try await librarySet(id) else { return nil }
@@ -224,10 +224,13 @@ struct HighlightStore {
     }
 
     /// Even an unsynced set can have folded files to remove.
-    private func record(_ deletion: Deletion, source: String?, in write: PersonalWriteDoor.Entry) async {
+    private func recorded(_ deletion: Deletion, source: String?, in write: PersonalWriteDoor.Entry) async -> Deletion {
+        var deletion = deletion
         for id in deletion.moduleIDs {
-            await database.recordRemoval(of: id, type: .highlights, source: source, in: write)
+            do { try await database.recordRemoval(of: id, type: .highlights, source: source, in: write) }
+            catch { deletion.unrecorded = error }
         }
+        return deletion
     }
 
     @concurrent private func deleteLibrarySet(
@@ -267,8 +270,7 @@ struct HighlightStore {
         }
         let deletion = Deletion(set: HighlightSet(set), foldedModuleIDs: recordedAndUnowned,
                                 keepingSetElsewhere: keepingSetElsewhere)
-        await record(deletion, source: source, in: write)
-        return deletion
+        return await recorded(deletion, source: source, in: write)
     }
 
     @concurrent nonisolated func makeSet(
@@ -400,12 +402,12 @@ struct HighlightStore {
             do {
                 try database.deleteModule(id: id)
                 database.personalMarksDidChange()
-                await database.recordRemoval(of: id, type: .highlights, source: source, in: write)
+                try await database.recordRemoval(of: id, type: .highlights, source: source, in: write)
                 return
             } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         }
         guard let set = try await owner(of: id) else { throw ModuleSyncError.moduleNotFound(id) }
-        _ = try await deleteLibrarySet(set, source: source, in: write)
+        if let unrecorded = try await deleteLibrarySet(set, source: source, in: write).unrecorded { throw unrecorded }
     }
 
     /// Inside the import's own write.

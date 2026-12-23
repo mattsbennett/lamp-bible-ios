@@ -281,7 +281,7 @@ final class PersonalWriteDoorTests: XCTestCase {
             // translation's file, the module list.
             "reload", "install", "destination", "nameSharing", "path", "sections",
             // Installed modules only, which a wipe leaves.
-            "remove",
+            "remove", "removeQueuingForSync",
         ]
         let regex = try NSRegularExpression(pattern: #"\blibrary\s*\.\s*(\w+)\("#)
         var called = Set<String>()

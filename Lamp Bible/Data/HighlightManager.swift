@@ -455,6 +455,7 @@ class HighlightManager: ObservableObject {
         if isAppDatabase, !deletion.moduleIDs.isEmpty { await ModuleSyncManager.shared.scheduleRemoval(at: storage) }
 
         await reloadShownChapters()
+        if let unrecorded = deletion.unrecorded { throw unrecorded }
     }
 
     struct Chapter: Equatable {

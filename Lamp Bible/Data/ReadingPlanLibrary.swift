@@ -44,15 +44,22 @@ enum ReadingPlanLibrary {
     @concurrent static func delete(planId: String) async throws {
         try ModuleDatabase.shared.conversionGate.beginEdit(.plan)
         defer { ModuleDatabase.shared.conversionGate.endEdit(.plan) }
+        var queuedByCore = false
         if ModuleDatabase.shared.isClaimed(.plan) {
+            queuedByCore = ModuleDatabase.shared.isSyncClaimed
             // Only the person's explicit removal can also deselect a plan.
-            try await ModuleDatabase.shared.phone.remove(moduleID: planId, kind: .plan)
+            try await ModuleDatabase.shared.phone.remove(moduleID: planId, kind: .plan, queuingForSync: queuedByCore)
         } else {
             try ModuleDatabase.shared.deletePlan(id: planId)
         }
-        await ModuleSyncManager.shared.removeFromLibrary(
-            type: .plan, moduleId: planId, storage: await ModuleSyncManager.shared.getStorage()
-        )
+        let manager = ModuleSyncManager.shared, storage = await manager.getStorage()
+        var unrecorded: RemovalNotRecorded?
+        if queuedByCore {
+            await manager.scheduleRemoval(at: storage)
+        } else {
+            do { try await manager.removeFromLibrary(type: .plan, moduleId: planId, storage: storage) }
+            catch { unrecorded = error }
+        }
         if ((try? PlanReads.bundled.getPlan(id: planId)) ?? nil) == nil {
             try UserDatabase.shared.updateSettings { $0.removePlan(planId) }
             // Unticked one by one, so the progress ledger carries it.
@@ -61,5 +68,6 @@ enum ReadingPlanLibrary {
             }
         }
         WidgetDataService.shared.refreshWidget()
+        if let unrecorded { throw unrecorded }
     }
 }
