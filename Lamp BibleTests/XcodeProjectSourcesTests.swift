@@ -1291,6 +1291,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let action = try XCTUnwrap(capture(#"case \.addNote:.*?case \.highlight:"#, in: split, acrossLines: true).first?[0])
         XCTAssertTrue(action.contains("currentVerseId = Self.place(addingNoteTo: verse, reading: currentVerseId)"))
         XCTAssertTrue(action.contains("pendingAddNoteVerse = verse"))
+        XCTAssertTrue(split.contains(
+            ".modifier(AddNoteRequest(verse: $pendingAddNoteVerse, place: currentVerseId, isPanelVisible: notesPanelVisible))"
+        ))
     }
 
     /// Both sheets about a note's verses offer the note in the way, and

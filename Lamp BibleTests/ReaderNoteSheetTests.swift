@@ -512,7 +512,9 @@ final class ReaderLoadTests: XCTestCase {
         @Bindable var request: Request
 
         var body: some View {
-            Color.clear.modifier(AddNoteRequest(verse: $request.note, place: request.place))
+            Color.clear.modifier(AddNoteRequest(
+                verse: $request.note, place: request.place, isPanelVisible: request.isPanelVisible
+            ))
         }
     }
 
@@ -548,6 +550,27 @@ final class ReaderLoadTests: XCTestCase {
         request.place = 2_002_001
         try await settle()
         XCTAssertNil(request.note, "Another book")
+    }
+
+    /// A request left when the panel closes would turn it to Notes the next
+    /// time it opened. One that opens the panel stands.
+    func testARequestedNoteIsLetGoWhenThePanelCloses() async throws {
+        let request = Request()
+        request.place = 1_002_001
+        request.isPanelVisible = false
+        let window = show(Requests(request: request))
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        try await settle()
+        request.isPanelVisible = true
+        request.note = 1_002_001
+        try await settle()
+        XCTAssertEqual(request.note, 1_002_001)
+        request.isPanelVisible = false
+        try await settle()
+        XCTAssertNil(request.note)
     }
 
     private func editorKeys(in view: UIView) -> [String] {

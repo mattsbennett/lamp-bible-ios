@@ -232,7 +232,7 @@ struct SplitReaderView: View {
                 hasUserScrolled = true
             }
         }
-        .modifier(AddNoteRequest(verse: $pendingAddNoteVerse, place: currentVerseId))
+        .modifier(AddNoteRequest(verse: $pendingAddNoteVerse, place: currentVerseId, isPanelVisible: notesPanelVisible))
         .onChange(of: pane.reveal) {
             toolbarsHidden = false
             toolbarsCollapsed = false
@@ -641,15 +641,20 @@ struct SplitReaderView: View {
 }
 
 /// A note asked for on a verse, until the panel opens it. One still waiting
-/// for its chapter's notes when the reader moves on isn't opened on them later.
+/// for its chapter's notes when the reader moves on, or closes the panel,
+/// isn't opened on them later.
 struct AddNoteRequest: ViewModifier {
     @Binding var verse: Int?
     let place: Int
+    let isPanelVisible: Bool
 
     func body(content: Content) -> some View {
         content
             .onChange(of: place / 1000) { _, chapter in
                 if let asked = verse, asked / 1000 != chapter { verse = nil }
+            }
+            .onChange(of: isPanelVisible) { _, isVisible in
+                if !isVisible { verse = nil }
             }
     }
 }
