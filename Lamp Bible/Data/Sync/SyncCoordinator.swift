@@ -332,19 +332,20 @@ class SyncCoordinator: ObservableObject {
     private static func writingFolders(in database: ModuleDatabase, fromEarlierBuild: Bool = false) -> [WritingFolder] {
         let roots = database.readRoots
         let documents = roots.documentStore.rootURL, reviews = roots.reviewStore
-        func setAside(_ live: URL, as name: String) -> URL {
-            if fromEarlierBuild {
-                return live.deletingLastPathComponent().appendingPathComponent("\(name)-discarding", isDirectory: true)
-            }
-            return wipeSetAside(inLibraryAt: database.phone.library.rootURL).appendingPathComponent(name, isDirectory: true)
+        if fromEarlierBuild {
+            // It set aside nothing else.
+            let beside = documents.deletingLastPathComponent()
+                .appendingPathComponent("WritingWorkspaces-discarding", isDirectory: true)
+            return [WritingFolder(live: documents, setAside: beside) { try mergeDocuments($0, into: documents) }]
         }
+        let place = wipeSetAside(inLibraryAt: database.phone.library.rootURL)
         return [
-            WritingFolder(live: documents, setAside: setAside(documents, as: "WritingWorkspaces")) {
+            WritingFolder(live: documents, setAside: place.appendingPathComponent("WritingWorkspaces", isDirectory: true)) {
                 try mergeDocuments($0, into: documents)
             },
-            WritingFolder(live: reviews.directoryURL, setAside: setAside(reviews.directoryURL, as: "WritingReview")) {
-                try mergeReviews($0, into: reviews)
-            }
+            WritingFolder(
+                live: reviews.directoryURL, setAside: place.appendingPathComponent("WritingReview", isDirectory: true)
+            ) { try mergeReviews($0, into: reviews) }
         ]
     }
 
@@ -699,7 +700,7 @@ class SyncCoordinator: ObservableObject {
                 try FileManager.default.createDirectory(
                     at: wipeSetAside(inLibraryAt: database.phone.library.rootURL), withIntermediateDirectories: true
                 )
-                for folder in folders where FileManager.default.fileExists(atPath: folder.live.path) {
+                for folder in folders where isThere(folder.live) {
                     // Recovery has removed or put back every earlier one, so
                     // one set aside already isn't this switch's to replace.
                     try FileManager.default.moveItem(at: folder.live, to: folder.setAside)
@@ -753,7 +754,7 @@ class SyncCoordinator: ObservableObject {
             setDoor(from: .erasing, of: database, manager: manager)
             try await database.personalWrites.close()
             // Files saved since the wipe stopped, whose rows go now.
-            for folder in Self.writingFolders(in: database) where FileManager.default.fileExists(atPath: folder.live.path) {
+            for folder in Self.writingFolders(in: database) where isThere(folder.live) {
                 try FileManager.default.removeItem(at: folder.live)
             }
             try await database.wipeAllSyncableData(from: .erasing, hook: hook, removingCopies: removingCopies) {
@@ -826,7 +827,7 @@ class SyncCoordinator: ObservableObject {
             // Every way out of a wipe comes here, and none leaves the door
             // with saves waiting at it.
             let door = database.personalWrites
-            let pending: UserDatabase.BackendTransition?
+            var pending: UserDatabase.BackendTransition?
             do { pending = try await pendingSwitch() } catch let unread {
                 // It may have erased, and nothing can wait on a record nobody
                 // can read.
@@ -835,6 +836,15 @@ class SyncCoordinator: ObservableObject {
             }
             // The journal went, though clearing it failed.
             if pending == nil, door.isShut { wipeError = WipeUnfinished(underlying: wipeError, erased: true) }
+            if let asked = pending, asked.phase == .asked {
+                // Whatever should have undone it couldn't tell, or stopped.
+                do {
+                    try await undoSwitch(asked)
+                    pending = nil
+                } catch {
+                    Logger().error("Provider switch not undone (\(PhoneLibrary.errorCase(error), privacy: .public))")
+                }
+            }
             Self.setDoor(from: pending?.phase, of: database, manager: manager)
             // With a record left, or a folder set aside, recovery has yet to
             // undo or finish the wipe, and neither provider may sync until it
@@ -843,7 +853,7 @@ class SyncCoordinator: ObservableObject {
                 throw await stopSync(pending, reached: pending?.phase, error: pending?.phase == .asked ? error : wipeError)
             }
             if let saved = try? await savedSettings() { settings = saved }
-            throw error
+            throw wipeError
         }
         if !migrateData { await Self.reloadConflicts(manager) }
 

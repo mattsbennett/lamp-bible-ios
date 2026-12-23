@@ -468,6 +468,7 @@ struct DevotionalPickerView: View {
                     // The legacy sheet can still use its current destinations.
                     if WritingStore.shared.usesLibrary { throw error }
                 }
+                try WritingStore.shared.database.personalWrites.check(since: since)
                 pendingWritingImport = pending
             } catch PersonalWriteEnded.wiped {
             } catch {

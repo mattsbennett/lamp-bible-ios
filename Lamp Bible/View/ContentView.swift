@@ -313,6 +313,7 @@ struct ContentView: View {
                 guard preview.devotionalCount > 0 else { return .failed("Could not read .lamp file.") }
                 // Stage while access is held. Only this copy outlives the read.
                 devotionalModules = try await Self.writingDestinations()
+                try WritingStore.shared.database.personalWrites.check(since: since)
                 let staged = try DevotionalSharingManager.shared.stageForImport(url)
                 devotionalImportPreview = preview
                 stagedDevotionalURL = staged
@@ -413,7 +414,9 @@ struct ContentView: View {
               dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle else { return }
         do {
             devotionalModules = try await Self.writingDestinations()
+            try WritingStore.shared.database.personalWrites.check(since: since)
             dropFolderImport = pending
+        } catch PersonalWriteEnded.wiped {
         } catch {
             importAlertMessage = error.localizedDescription
             showingImportAlert = true

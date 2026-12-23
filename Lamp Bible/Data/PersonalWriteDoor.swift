@@ -208,11 +208,20 @@ final class PersonalWriteDoor: Sendable {
         }
     }
 
-    /// Asks, for a write that holds the pass gate, which keeps a wipe off.
-    func check(since count: Int) throws {
+    /// Asks whether what began at `count` may go on. While a wipe is under
+    /// way it may, since the wipe can still be undone.
+    ///
+    /// `holdingGate`: for a write that holds the pass gate and so won't come
+    /// through the door. The gate keeps a wipe off, so a door found closing
+    /// was left by one that nobody has settled yet.
+    func check(since count: Int, holdingGate: Bool = false) throws {
         let ended: PersonalWriteEnded? = state.withLockUnchecked { state in
             if state.count != count { return .wiped }
-            return state.phase == .unfinished ? .unfinished : nil
+            switch state.phase {
+            case .open: return nil
+            case .closing: return holdingGate ? .unfinished : nil
+            case .unfinished: return .unfinished
+            }
         }
         if let ended { throw ended }
     }

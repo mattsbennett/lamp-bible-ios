@@ -8726,7 +8726,8 @@ final class PersonalLibraryTests: XCTestCase {
     /// of its record refused, counted from there.
     private func switchOff(
         _ checks: SyncCoordinator, _ store: ModuleDatabase, refusingReads refused: Set<Int>,
-        at step: (@Sendable (ModuleDatabase.WipeStep) async throws -> Void)? = nil
+        at step: (@Sendable (ModuleDatabase.WipeStep) async throws -> Void)? = nil,
+        parking save: (@Sendable (Int) async throws -> Void)? = nil
     ) async throws -> (error: Error?, parked: Task<Void, Error>) {
         let door = store.personalWrites, writings = await writings(store), since = door.count
         let reads = OSAllocatedUnfairLock(initialState: 0)
@@ -8742,6 +8743,7 @@ final class PersonalLibraryTests: XCTestCase {
         }
         await untilShut(door)
         let parked = Task {
+            if let save { return try await save(since) }
             let draft = Devotional(meta: DevotionalMeta(id: "parked", title: "New"), markdownContent: "Words")
             try await writings.saveNew(draft, moduleId: WritingCollection.id, publishing: false, since: since)
         }
@@ -8778,13 +8780,57 @@ final class PersonalLibraryTests: XCTestCase {
             do { try await parked.value } catch { XCTFail("Refused: \(error)") }
             let saved = try await store.phone.library.heldWriting(id: "parked")
             XCTAssertNotNil(saved)
-            // With two refused, the undo is left to recovery.
             let phase = try await phase(store)
-            XCTAssertEqual(phase, refused.count == 2 ? .asked : nil)
-            await checks.prepareForSettings()
+            XCTAssertNil(phase, "\(refused)")
             XCTAssertEqual(try files(in: documents.rootURL), before)
             XCTAssertNotNil(checks.activeSession)
             XCTAssertEqual(door.count, 0)
+        }
+    }
+
+    /// A save over a document fails if the document isn't back yet.
+    func testDocumentsAreBackBeforeAnUndoLetsASaveIn() async throws {
+        for refused in [[], [1], [1, 2]] as [Set<Int>] {
+            let (store, _, pass) = try await settledNotes()
+            let documents = store.readRoots.documentStore, outline = outline
+            XCTAssertTrue(try documents.write(outline, writingID: "w", name: "outline.md", replacing: nil))
+            // Enough that putting them back takes a while.
+            for number in 0..<400 {
+                try outline.write(to: documents.folderURL(writingID: "w").appendingPathComponent("\(number).md"))
+            }
+            let before = try files(in: documents.rootURL)
+            let checks = try await provider(store, defaults: pass.defaults), door = store.personalWrites
+            let writings = await writings(store), aside = discard(store)
+            let (error, parked) = try await switchOff(checks, store, refusingReads: refused, at: { _ in
+                // With a folder in the way each file goes back by itself.
+                try FileManager.default.createDirectory(at: documents.rootURL, withIntermediateDirectories: true)
+                throw Interrupted()
+            }, parking: { since in
+                try await Task.detached {
+                    let write = try await door.entry(since: since)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: aside.path), "\(refused)")
+                    write.end()
+                }.value
+                let saved = try await WritingDocuments.save(
+                    "Revised", writingID: "w", name: "outline.md", opened: WritingDocumentContents(outline), store: writings,
+                    since: since
+                )
+                XCTAssertNotNil(saved, "\(refused)")
+            })
+            XCTAssertTrue(error is Interrupted, "\(refused) \(String(describing: error))")
+            XCTAssertFalse(door.isClosing)
+            guard !door.isClosing else { continue }
+            do { try await parked.value } catch { XCTFail("\(refused) \(error)") }
+            var expected = before
+            for (name, data) in before where name.hasSuffix("outline.md") {
+                XCTAssertEqual(data, outline)
+                expected[name] = Data("Revised".utf8)
+            }
+            XCTAssertEqual(try files(in: documents.rootURL), expected, "\(refused)")
+            let phase = try await phase(store)
+            XCTAssertNil(phase)
+            XCTAssertEqual(checks.settings.backend, .webdav)
+            XCTAssertNotNil(checks.activeSession)
         }
     }
 
@@ -9110,9 +9156,55 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertNil(missing)
     }
 
+    /// What was opened during the splash is handled over some seconds.
+    func testALaunchBatchKeepsTheCountItWasHandedOverAt() async throws {
+        let store = try await emptyClaimedNotes(), door = store.personalWrites
+        let personal = try await studyFile(in: store)
+        let first = store.documentsURL.appendingPathComponent("first.lamp")
+        let links = DeepLinkManager(endedNow: { door.count })
+        links.handOver([first, personal].map { ($0, links.reserveLaunchFile($0)) })
+        while links.moduleFileDelivery == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        door.commit()
+        while links.moduleFileDelivery < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        guard case .read(first, _) = links.moduleImports.next() else { return XCTFail("Expected the first") }
+        links.moduleImports.record(.failed(""))
+        guard case .read(personal, let since) = links.moduleImports.next() else { return XCTFail("Expected the notes") }
+        let document = try await ModuleSyncManager.readDocument(at: personal, since: since)
+        await refused(.wiped) { try await ModuleSyncManager.forPass(in: store).importDocument(document) }
+        let missing = try await store.phone.library.editableModule(id: "study")
+        XCTAssertNil(missing)
+    }
+
+    /// The wipe clears its record and can't tell, and an import that waited
+    /// for it has the gate before the switch has settled anything.
+    func testAnImportThatWaitedForAWipeNobodySettledIsRefused() async throws {
+        let store = try await markedWriting(claimed: true), door = store.personalWrites
+        let document = try await ModuleSyncManager.readDocument(at: studyFile(in: store), since: door.count)
+        let manager = ModuleSyncManager.forPass(in: store)
+        try await prepareSwitch(in: store)
+        var waited: Task<Void, Error>?
+        do {
+            try await SyncCoordinator.$readingSwitch.withValue({ throw CocoaError(.fileReadUnknown) }) {
+                try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {}) { step in
+                    if step == .erasedLibrary { waited = Task { try await manager.importDocument(document) } }
+                    if step == .clearedJournal { throw Interrupted() }
+                }
+            }
+            XCTFail("Wiped")
+        } catch is Interrupted {}
+        XCTAssertTrue(door.isClosing)
+        let imported = try XCTUnwrap(waited)
+        await refused(.unfinished) { try await imported.value }
+        let missing = try await store.phone.library.editableModule(id: "study")
+        XCTAssertNil(missing)
+        // Anything else waits to hear how the wipe ended.
+        XCTAssertNoThrow(try door.check(since: 0))
+        door.commit()
+    }
+
     /// A photo can come down from iCloud long after its picker has closed.
     func testALatePhotoGoesOnlyInTheNoteItWasAskedFor() async throws {
-        enum Meanwhile: CaseIterable { case nothing, wiped, moved, askedElsewhere }
+        enum Meanwhile: CaseIterable { case nothing, wiped, moved, openedElsewhere, closed }
         let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
         for meanwhile in Meanwhile.allCases {
             let (store, _, _, notes, pane, _) = try await notePane()
@@ -9122,6 +9214,7 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertEqual(pane.sections.map(\.id), ["general"])
             pane.askForPicture(in: "general")
             let asked = try XCTUnwrap(pane.pictureAsked)
+            var open: String? = "general"
             switch meanwhile {
             case .nothing: break
             case .wiped:
@@ -9131,13 +9224,14 @@ final class PersonalLibraryTests: XCTestCase {
             case .moved:
                 scope = NotesScope(moduleId: "notes", book: 31, chapter: 3)
                 loaded = await pane.loadNote(scope, store: notes)
-            case .askedElsewhere:
+            case .openedElsewhere:
                 pane.sections.append(.verse(4, content: "Another"))
-                pane.askForPicture(in: "v4")
+                open = "v4"
+            case .closed: open = nil
             }
             XCTAssertTrue(loaded)
             XCTAssertTrue(pane.sections.contains { $0.id == "general" }, "\(meanwhile)")
-            let added = try store.personalWrites.now { try pane.addPicture(image, for: asked, store: notes, in: $0) }
+            let added = try store.personalWrites.now { try pane.addPicture(image, for: asked, open: open, store: notes, in: $0) }
             XCTAssertEqual(added != nil, meanwhile == .nothing, "\(meanwhile)")
             XCTAssertEqual(pane.sections.compactMap(\.mediaJson).count, meanwhile == .nothing ? 1 : 0, "\(meanwhile)")
             let folder = try notePictures(scope.verseId(0), in: store)
@@ -9963,6 +10057,7 @@ final class PersonalLibraryTests: XCTestCase {
             let folder = store.documentsURL.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: folder.appendingPathComponent("Within"), withIntermediateDirectories: true)
             try Data(path.utf8).write(to: folder.appendingPathComponent("Within/file.lamp"))
+            if copies.contains(path) { try date(folder, Date(timeIntervalSince1970: 1_600_000_000)) }
         }
         // An archive a pass saved before removing its module.
         try Data("a module".utf8).write(to: store.documentsURL.appendingPathComponent("Set Aside/0a1b-origins.lamp"))
@@ -9982,6 +10077,56 @@ final class PersonalLibraryTests: XCTestCase {
         listed.protectRemoval(source: UserModulesFixture.source, path: "Notes/old.lamp")
         try listed.save(defaults)
         return (going, staying)
+    }
+
+    private func date(_ folder: URL, _ made: Date) throws {
+        try FileManager.default.setAttributes([.creationDate: made], ofItemAtPath: folder.path)
+    }
+
+    /// Files shows Documents, where a folder can have any name.
+    func testOnlyOldFoldersMadeBeforeTheClaimGo() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let claimed = try await Task.detached {
+            try store.read { try Int64.fetchOne($0, sql: "SELECT claimed_at FROM library_claims WHERE kind = 'sync'") }
+        }.value
+        let claim = Date(timeIntervalSince1970: Double(try XCTUnwrap(claimed)) / 1_000)
+        func place(_ name: String) -> URL { store.documentsURL.appendingPathComponent(name) }
+        func put(_ name: String, made: Date) throws {
+            try FileManager.default.createDirectory(at: place(name), withIntermediateDirectories: true)
+            try outline.write(to: place(name).appendingPathComponent("Sermon.txt"))
+            try date(place(name), made)
+        }
+        let old = claim.addingTimeInterval(-0.01)
+        try put("NoteMedia", made: old)
+        try put("WritingMedia", made: claim.addingTimeInterval(60))
+        try put("Elsewhere", made: old)
+        try FileManager.default.createSymbolicLink(at: place("DevotionalMedia"), withDestinationURL: place("Elsewhere"))
+        // The link's own date, not that of the folder it leads to.
+        var link = place("DevotionalMedia"), dated = URLResourceValues()
+        dated.creationDate = old
+        try link.setResourceValues(dated)
+        let linked = try place("DevotionalMedia").resourceValues(forKeys: [.isSymbolicLinkKey, .creationDateKey])
+        XCTAssertEqual(linked.isSymbolicLink, true)
+        XCTAssertLessThan(try XCTUnwrap(linked.creationDate), claim)
+        for (name, made) in [("WritingWorkspaces", claim.addingTimeInterval(0.0005)), ("WritingReview", old)] {
+            try? FileManager.default.removeItem(at: place(name))
+            if name == "WritingReview" { try outline.write(to: place(name)); try date(place(name), made) }
+            else { try put(name, made: made) }
+        }
+        let leftovers = WipeLeftovers(database: store, defaults: pass.defaults)
+        let found = await leftovers.find()
+        XCTAssertEqual(found.documents.map(\.lastPathComponent), ["NoteMedia"])
+        XCTAssertEqual(found.unplaced, 4)
+        let kept = await leftovers.kept()
+        XCTAssertTrue(kept.copies)
+        XCTAssertTrue(WipeLeftovers.warning(leaving: .none, keeping: kept).contains("Those stay in Files, under Lamp, until"))
+        let checks = try await provider(store, defaults: pass.defaults)
+        try await checks.switchBackend(to: .none, migrateData: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: place("NoteMedia").path))
+        for path in ["WritingMedia/Sermon.txt", "WritingWorkspaces/Sermon.txt", "Elsewhere/Sermon.txt",
+                     "DevotionalMedia/Sermon.txt", "WritingReview"] {
+            XCTAssertEqual(try? Data(contentsOf: place(path)), outline, path)
+        }
     }
 
     /// The files at these places alone: the rest of Documents is in use.
@@ -10326,11 +10471,11 @@ final class PersonalLibraryTests: XCTestCase {
     func testTheWipeWarningSaysWhatStays() {
         let plain = WipeLeftovers.warning(leaving: .webdav, keeping: .init())
         XCTAssertTrue(plain.contains("What’s already on \(SyncBackend.webdav.displayName) and anything you’ve exported stay."))
-        XCTAssertFalse(plain.contains("Set Aside"))
+        XCTAssertFalse(plain.contains("under Lamp"))
         XCTAssertFalse(plain.contains("Modules you installed"))
         XCTAssertFalse(WipeLeftovers.warning(leaving: .none, keeping: .init()).contains("already on"))
         let copies = WipeLeftovers.warning(leaving: .none, keeping: .init(copies: true))
-        XCTAssertTrue(copies.contains("Lamp › Set Aside"))
+        XCTAssertTrue(copies.contains("Those stay in Files, under Lamp, until you delete them."))
         XCTAssertFalse(copies.contains("Modules you installed"))
         let installed = WipeLeftovers.warning(leaving: .none, keeping: .init(installed: true))
         XCTAssertTrue(installed.contains("Modules you installed stay, with any notes you added to them."))
@@ -10791,6 +10936,46 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(try reopened.readRoots.reviewStore.paths().count, 2)
         let phase = try await phase(reopened)
         XCTAssertNil(phase)
+    }
+
+    /// Skipped, they would go up to the next server.
+    func testWritingFilesTheWipeCannotSeeStopIt() async throws {
+        let store = try await markedWriting(claimed: true), documents = store.readRoots.documentStore
+        let parent = documents.rootURL.deletingLastPathComponent()
+        func hide(_ hidden: Bool) throws {
+            try FileManager.default.setAttributes([.posixPermissions: hidden ? 0 : 0o755], ofItemAtPath: parent.path)
+        }
+        XCTAssertNotEqual(parent, store.phone.library.rootURL)
+        XCTAssertTrue(try documents.write(outline, writingID: "w", name: "outline.md", replacing: nil))
+        addTeardownBlock { try hide(false) }
+        let checks = try await provider(store, defaults: wipeDefaults.defaults), before = try files(in: documents.rootURL)
+        try hide(true)
+        do {
+            try await checks.switchBackend(to: .none, migrateData: false)
+            XCTFail("Reported a finished wipe")
+        } catch { XCTAssertFalse(error is WipeUnfinished, "\(error)") }
+        try hide(false)
+        XCTAssertEqual(checks.settings.backend, .webdav)
+        XCTAssertFalse(store.personalWrites.isShut)
+        XCTAssertEqual(store.personalWrites.count, 0)
+        XCTAssertEqual(try files(in: documents.rootURL), before)
+        let held = try await store.phone.library.heldWriting(id: "w")
+        XCTAssertNotNil(held)
+
+        // Saved since a wipe that stopped past its erase.
+        try await ask(store, from: Self.fixtureProvider, to: .default)
+        try await Task.detached { try store.userDatabase.moveBackendTransition(to: .erasing) }.value
+        try hide(true)
+        let (reopened, again) = try await relaunch(store.fileURL, defaults: wipeDefaults.defaults)
+        var phase = try await phase(reopened)
+        XCTAssertEqual(phase, .erasing)
+        XCTAssertNotNil(again.wipeNotice)
+        XCTAssertTrue(reopened.personalWrites.isUnfinished)
+        try hide(false)
+        await again.prepareForSettings()
+        phase = try await self.phase(reopened)
+        XCTAssertNil(phase)
+        XCTAssertEqual(try files(in: documents.rootURL), [:])
     }
 
     func testAWipeWithNowhereToSetAsideIsUndone() async throws {
@@ -21625,7 +21810,7 @@ final class ModuleImportQueueTests: XCTestCase {
     }
 
     /// The splash is up while the database opens, off the main thread.
-    @MainActor func testKeepingALaunchFilesPlaceDoesNotOpenTheDatabase() {
+    @MainActor func testKeepingALaunchFilesPlaceDoesNotOpenTheDatabase() async throws {
         var opened = 0
         let links = DeepLinkManager(endedNow: {
             opened += 1
@@ -21635,7 +21820,9 @@ final class ModuleImportQueueTests: XCTestCase {
         XCTAssertNotNil(place)
         XCTAssertNil(links.moduleImports.next())
         XCTAssertEqual(opened, 0)
-        links.handleURL(a, reservedFile: place)
+        links.handOver([(a, place)])
+        XCTAssertEqual(opened, 1)
+        while links.moduleFileDelivery == 0 { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(opened, 1)
         guard case .read(a, since: 7) = links.moduleImports.next() else { return XCTFail("Expected the file") }
     }
@@ -23045,6 +23232,10 @@ final class LibraryPassControllerTests: XCTestCase {
                 XCTAssertTrue(try roots.documentStore.write(draft, writingID: "w", name: documentName, replacing: nil))
                 let url = try roots.documentStore.url(writingID: "w", name: documentName)
                 let stray = beside.appendingPathComponent("w/Sermon.txt")
+                // The earlier build set aside no marks.
+                let marks = roots.reviewStore.rootURL.appendingPathComponent("WritingReview-discarding/Sermon.txt")
+                try FileManager.default.createDirectory(at: marks.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try draft.write(to: marks)
                 if earlier {
                     try FileManager.default.moveItem(at: documents, to: beside)
                 } else {
@@ -23067,6 +23258,7 @@ final class LibraryPassControllerTests: XCTestCase {
                 await checks.launchTask?.value
                 XCTAssertEqual(try? Data(contentsOf: url), journal == .none ? nil : draft, label)
                 XCTAssertEqual(try? Data(contentsOf: stray), earlier ? nil : draft, label)
+                XCTAssertEqual(try? Data(contentsOf: marks), draft, label)
                 XCTAssertEqual(FileManager.default.fileExists(atPath: beside.path), !earlier, label)
                 XCTAssertFalse(FileManager.default.fileExists(atPath: place.appendingPathComponent("WritingWorkspaces").path), label)
                 try await Task.detached { XCTAssertNil(try user.pendingBackendTransition()) }.value

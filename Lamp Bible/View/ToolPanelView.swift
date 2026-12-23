@@ -1605,12 +1605,12 @@ final class NotesPane {
 
     /// Keeps a picture in the folder of the note it was asked for, and names
     /// it in the note's media: what the editor shows it by. Nil, with nothing
-    /// kept, where that note isn't the one here now, or for one there is no
-    /// file to show.
+    /// kept, where that note isn't the one here now with its editor open
+    /// (`open`), or for one there is no file to show.
     func addPicture(
-        _ image: UIImage, for asked: PictureRequest, store: NotesStore, in write: PersonalWriteDoor.Entry
+        _ image: UIImage, for asked: PictureRequest, open: String?, store: NotesStore, in write: PersonalWriteDoor.Entry
     ) throws -> (id: String, media: NotePictureMap)? {
-        guard asked == pictureAsked, asked.since == load.since, asked.scope == load.scope,
+        guard asked.sectionID == open, asked.since == load.since, asked.scope == load.scope,
               let index = sections.firstIndex(where: { $0.id == asked.sectionID }) else { return nil }
         let moduleId = asked.scope.moduleId, verseId = asked.scope.verseId(sections[index].verseStart ?? 0)
         let ref = try store.savePicture(image, moduleId: moduleId, verseId: verseId, in: write)
@@ -4564,7 +4564,9 @@ struct ToolPanelView: View {
     /// Puts a picture in the note open in the editor, at its caret.
     private func addPicture(_ image: UIImage, for asked: NotesPane.PictureRequest, in write: PersonalWriteDoor.Entry) {
         do {
-            guard let added = try notesPane.addPicture(image, for: asked, store: notesStore, in: write) else { return }
+            guard let added = try notesPane.addPicture(
+                image, for: asked, open: editingNoteSectionId, store: notesStore, in: write
+            ) else { return }
             pictureInserted = true
             noteEditor.insertPicture(id: added.id, media: added.media)
             scheduleSave()

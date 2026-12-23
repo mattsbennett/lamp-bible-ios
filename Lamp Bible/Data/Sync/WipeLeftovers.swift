@@ -36,7 +36,7 @@ struct WipeLeftovers {
         /// Items whose owner can't be told, or that Lamp has no record of
         /// putting there.
         var unplaced = 0
-        /// Folders that can't be listed, so may hold any of these.
+        /// Folders that can't be looked at, so may hold any of these.
         var unlisted = 0
 
         /// What a wipe removes.
@@ -60,10 +60,23 @@ struct WipeLeftovers {
     @concurrent func find() async -> Found {
         var found = Found()
         let documents = database.documentsURL
-        // Before the sync claim these are the folders in use.
+        // Before the sync claim these are the folders in use. Lamp made none
+        // of them after it, and in Files anyone can.
         if database.isSyncClaimed {
-            found.documents = Self.copies(in: documents).map { documents.appendingPathComponent($0) }.filter {
-                FileManager.default.fileExists(atPath: $0.path)
+            let claimed = try? database.read {
+                try Int64.fetchOne($0, sql: "SELECT claimed_at FROM library_claims WHERE kind = 'sync'")
+            }
+            for name in Self.copies(in: documents) {
+                let url = documents.appendingPathComponent(name)
+                do {
+                    let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .creationDateKey])
+                    if values.isDirectory == true, values.isSymbolicLink != true, let claimed, let made = values.creationDate,
+                       // The claim's time is cut to the millisecond, so one
+                       // made in the same millisecond stays.
+                       ModuleDatabase.nowMilliseconds(made) < claimed {
+                        found.documents.append(url)
+                    } else { found.unplaced += 1 }
+                } catch CocoaError.fileReadNoSuchFile {} catch { found.unlisted += 1 }
             }
         }
         func folders(in parent: URL) -> [URL] {
@@ -220,7 +233,7 @@ struct WipeLeftovers {
         }
         if kept.copies {
             text += "\n\nSome older copies hold modules too, or can’t be told apart. "
-                + "Those stay in Files, under Lamp › Set Aside, until you delete them."
+                + "Those stay in Files, under Lamp, until you delete them."
         }
         return text + "\n\nThis can’t be undone."
     }

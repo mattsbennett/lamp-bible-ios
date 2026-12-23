@@ -115,9 +115,28 @@ class DeepLinkManager: ObservableObject {
         return moduleImports.reserve(url)
     }
 
+    /// Hands on what was opened during the splash, `apart` seconds apart,
+    /// since some screens hold only one pending link. What this device has
+    /// ended is asked once for them all: a wipe before the last has its turn
+    /// refuses that one too.
+    func handOver(
+        _ held: [(url: URL, reservation: Int?)], apart: Double = 0.6,
+        readerTranslationID: @escaping @autoclosure () -> String? = nil
+    ) {
+        guard !held.isEmpty else { return }
+        let since = endedNow()
+        for (index, held) in held.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 + apart * Double(index)) {
+                self.handleURL(
+                    held.url, readerTranslationID: readerTranslationID(), launchFile: held.reservation.map { ($0, since) }
+                )
+            }
+        }
+    }
+
     /// `readerTranslationID`: the translation a reader opened from here
     /// shows, the scene's last reader's; nil for the reader's default.
-    func handleURL(_ url: URL, readerTranslationID: String? = nil, reservedFile: Int? = nil) {
+    func handleURL(_ url: URL, readerTranslationID: String? = nil, launchFile: (place: Int, since: Int)? = nil) {
         // Whatever this link opens, a commentary link still being read
         // before it opens nothing after it (found by Codex).
         cancelCommentaryRead()
@@ -129,11 +148,10 @@ class DeepLinkManager: ObservableObject {
         }
 
         if Self.isModuleFile(url) {
-            let since = endedNow()
-            if let reservedFile {
-                moduleImports.deliver(reservedFile, since: since)
+            if let launchFile {
+                moduleImports.deliver(launchFile.place, since: launchFile.since)
             } else {
-                moduleImports.enqueue(url, since: since)
+                moduleImports.enqueue(url, since: endedNow())
             }
             moduleFileDelivery += 1
             return
@@ -384,15 +402,8 @@ private struct ContentBootstrapView: View {
                         let urls = heldURLs
                         heldURLs = []
                         // A turn later, so the content's own observers are in
-                        // place to hear what the links set; and a moment
-                        // apart, since some screens hold only one pending link.
-                        for (index, held) in urls.enumerated() {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 + 0.6 * Double(index)) {
-                                DeepLinkManager.shared.handleURL(
-                                    held.url, readerTranslationID: sceneReaderTranslationID, reservedFile: held.reservation
-                                )
-                            }
-                        }
+                        // place to hear what the links set.
+                        DeepLinkManager.shared.handOver(urls, readerTranslationID: sceneReaderTranslationID)
                     }
             } else {
                 LampSplashView()
@@ -417,7 +428,7 @@ private struct ContentBootstrapView: View {
             Task {
                 // Perhaps still opening, and not to be opened from here.
                 await Task.detached { _ = ModuleDatabase.shared }.value
-                for held in files { DeepLinkManager.shared.handleURL(held.url, reservedFile: held.reservation) }
+                DeepLinkManager.shared.handOver(files, apart: 0)
             }
         }
         .task {

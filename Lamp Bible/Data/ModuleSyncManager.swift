@@ -2701,7 +2701,7 @@ class ModuleSyncManager: ObservableObject {
                 LibrarySyncPass.schedule(on: endpoint, after: 0)
             }
         }) {
-            try database.personalWrites.check(since: since)
+            try database.personalWrites.check(since: since, holdingGate: true)
             let path = try LampExactID(LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: id))
             let snapshot = try await database.notesOutsidePass(importing: path, kind: kind)
             let carried = try await install()
