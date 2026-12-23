@@ -61,7 +61,9 @@ struct WipeLeftovers {
         var found = Found()
         let documents = database.documentsURL
         // Before the sync claim these are the folders in use. Lamp made none
-        // of them after it, and in Files anyone can.
+        // of them after it, and in Files anyone can. An older folder can also
+        // be moved in or renamed to one of the names. Its attributes' date
+        // tells of either: a rename in place leaves every other date alone.
         if database.isSyncClaimed {
             let claimed = try? database.read {
                 try Int64.fetchOne($0, sql: "SELECT claimed_at FROM library_claims WHERE kind = 'sync'")
@@ -69,11 +71,18 @@ struct WipeLeftovers {
             for name in Self.copies(in: documents) {
                 let url = documents.appendingPathComponent(name)
                 do {
-                    let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .creationDateKey])
-                    if values.isDirectory == true, values.isSymbolicLink != true, let claimed, let made = values.creationDate,
+                    let values = try url.resourceValues(
+                        forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .creationDateKey, .attributeModificationDateKey]
+                    )
+                    guard let claimed else {
+                        found.unlisted += 1
+                        continue
+                    }
+                    if values.isDirectory == true, values.isSymbolicLink != true,
+                       let made = values.creationDate, let changed = values.attributeModificationDate,
                        // The claim's time is cut to the millisecond, so one
                        // made in the same millisecond stays.
-                       ModuleDatabase.nowMilliseconds(made) < claimed {
+                       ModuleDatabase.nowMilliseconds(max(made, changed)) < claimed {
                         found.documents.append(url)
                     } else { found.unplaced += 1 }
                 } catch CocoaError.fileReadNoSuchFile {} catch { found.unlisted += 1 }

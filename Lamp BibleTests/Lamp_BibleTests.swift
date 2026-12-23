@@ -7405,6 +7405,13 @@ final class PersonalLibraryTests: XCTestCase {
 
     private func settledNotes() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
         let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true, claimingWriting: true)
+        try await claimEverything(store, server, pass)
+        _ = try await synced(pass)
+        await server.resetLog()
+        return (store, server, pass)
+    }
+
+    private func claimEverything(_ store: ModuleDatabase, _ server: LibraryServer, _ pass: LibrarySyncPass) async throws {
         let suite = TemporaryDefaults()
         let job = LibraryConversion(database: store, phone: store.phone,
                                     support: store.documentsURL.appendingPathComponent("Support"),
@@ -7414,9 +7421,6 @@ final class PersonalLibraryTests: XCTestCase {
         await job.synced(source: pass.source, storage: pass.storage, manifest: manifest)
         try await attemptRecordsMove(store, source: pass.source, suite: suite)
         XCTAssertTrue(store.isSyncClaimed)
-        _ = try await synced(pass)
-        await server.resetLog()
-        return (store, server, pass)
     }
 
     private let myNotes = "Notes/notes.lamp"
@@ -9204,7 +9208,7 @@ final class PersonalLibraryTests: XCTestCase {
 
     /// A photo can come down from iCloud long after its picker has closed.
     func testALatePhotoGoesOnlyInTheNoteItWasAskedFor() async throws {
-        enum Meanwhile: CaseIterable { case nothing, wiped, moved, openedElsewhere, closed }
+        enum Meanwhile: CaseIterable { case nothing, wiped, moved, openedElsewhere, closed, backAgain, askedAgain }
         let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
         for meanwhile in Meanwhile.allCases {
             let (store, _, _, notes, pane, _) = try await notePane()
@@ -9228,6 +9232,10 @@ final class PersonalLibraryTests: XCTestCase {
                 pane.sections.append(.verse(4, content: "Another"))
                 open = "v4"
             case .closed: open = nil
+            case .backAgain:
+                pane.sections.append(.verse(4, content: "Another"))
+                pane.askForPicture(in: "v4")
+            case .askedAgain: pane.askForPicture(in: "general")
             }
             XCTAssertTrue(loaded)
             XCTAssertTrue(pane.sections.contains { $0.id == "general" }, "\(meanwhile)")
@@ -10057,8 +10065,8 @@ final class PersonalLibraryTests: XCTestCase {
             let folder = store.documentsURL.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: folder.appendingPathComponent("Within"), withIntermediateDirectories: true)
             try Data(path.utf8).write(to: folder.appendingPathComponent("Within/file.lamp"))
-            if copies.contains(path) { try date(folder, Date(timeIntervalSince1970: 1_600_000_000)) }
         }
+        if store.isSyncClaimed { try await claimSync(at: ModuleDatabase.nowMilliseconds() + 1, in: store) }
         // An archive a pass saved before removing its module.
         try Data("a module".utf8).write(to: store.documentsURL.appendingPathComponent("Set Aside/0a1b-origins.lamp"))
         staying.append("Set Aside/0a1b-origins.lamp")
@@ -10083,38 +10091,43 @@ final class PersonalLibraryTests: XCTestCase {
         try FileManager.default.setAttributes([.creationDate: made], ofItemAtPath: folder.path)
     }
 
+    /// A folder's dates can't all be set, but the claim's can.
+    private func claimSync(at claimed: Int64, in store: ModuleDatabase) async throws {
+        try await Task.detached {
+            try store.write { try $0.execute(sql: "UPDATE library_claims SET claimed_at = ? WHERE kind = 'sync'", arguments: [claimed]) }
+        }.value
+    }
+
     /// Files shows Documents, where a folder can have any name.
     func testOnlyOldFoldersMadeBeforeTheClaimGo() async throws {
         let (store, _, pass) = try await settledNotes()
-        let claimed = try await Task.detached {
-            try store.read { try Int64.fetchOne($0, sql: "SELECT claimed_at FROM library_claims WHERE kind = 'sync'") }
-        }.value
-        let claim = Date(timeIntervalSince1970: Double(try XCTUnwrap(claimed)) / 1_000)
         func place(_ name: String) -> URL { store.documentsURL.appendingPathComponent(name) }
-        func put(_ name: String, made: Date) throws {
+        func put(_ name: String) throws {
+            try? FileManager.default.removeItem(at: place(name))
             try FileManager.default.createDirectory(at: place(name), withIntermediateDirectories: true)
             try outline.write(to: place(name).appendingPathComponent("Sermon.txt"))
-            try date(place(name), made)
         }
-        let old = claim.addingTimeInterval(-0.01)
-        try put("NoteMedia", made: old)
-        try put("WritingMedia", made: claim.addingTimeInterval(60))
-        try put("Elsewhere", made: old)
+        for name in ["NoteMedia", "WritingMedia", "WritingWorkspaces", "Elsewhere", "Older"] { try put(name) }
         try FileManager.default.createSymbolicLink(at: place("DevotionalMedia"), withDestinationURL: place("Elsewhere"))
-        // The link's own date, not that of the folder it leads to.
-        var link = place("DevotionalMedia"), dated = URLResourceValues()
-        dated.creationDate = old
-        try link.setResourceValues(dated)
-        let linked = try place("DevotionalMedia").resourceValues(forKeys: [.isSymbolicLinkKey, .creationDateKey])
-        XCTAssertEqual(linked.isSymbolicLink, true)
-        XCTAssertLessThan(try XCTUnwrap(linked.creationDate), claim)
-        for (name, made) in [("WritingWorkspaces", claim.addingTimeInterval(0.0005)), ("WritingReview", old)] {
-            try? FileManager.default.removeItem(at: place(name))
-            if name == "WritingReview" { try outline.write(to: place(name)); try date(place(name), made) }
-            else { try put(name, made: made) }
-        }
+        try? FileManager.default.removeItem(at: place("WritingReview"))
+        try outline.write(to: place("WritingReview"))
+        // Soon, so dating a folder isn't itself a change made after it.
+        let claimed = ModuleDatabase.nowMilliseconds() + 300, claim = Date(timeIntervalSince1970: Double(claimed) / 1_000)
+        try date(place("WritingMedia"), claim.addingTimeInterval(60))
+        try date(place("WritingWorkspaces"), claim.addingTimeInterval(0.0005))
+        XCTAssertLessThan(Date(), claim)
+        try await claimSync(at: claimed, in: store)
+        try await Task.sleep(for: .milliseconds(320))
         let leftovers = WipeLeftovers(database: store, defaults: pass.defaults)
-        let found = await leftovers.find()
+        var found = await leftovers.find()
+        XCTAssertEqual(found.documents.map(\.lastPathComponent), ["NoteMedia"])
+        XCTAssertEqual(found.unplaced, 4)
+        // There before the claim, and given the name after it.
+        try FileManager.default.removeItem(at: place("WritingWorkspaces"))
+        try FileManager.default.moveItem(at: place("Older"), to: place("WritingWorkspaces"))
+        let made = try place("WritingWorkspaces").resourceValues(forKeys: [.creationDateKey]).creationDate
+        XCTAssertLessThan(try XCTUnwrap(made), claim)
+        found = await leftovers.find()
         XCTAssertEqual(found.documents.map(\.lastPathComponent), ["NoteMedia"])
         XCTAssertEqual(found.unplaced, 4)
         let kept = await leftovers.kept()
@@ -10126,6 +10139,136 @@ final class PersonalLibraryTests: XCTestCase {
         for path in ["WritingMedia/Sermon.txt", "WritingWorkspaces/Sermon.txt", "Elsewhere/Sermon.txt",
                      "DevotionalMedia/Sermon.txt", "WritingReview"] {
             XCTAssertEqual(try? Data(contentsOf: place(path)), outline, path)
+        }
+    }
+
+    /// Format 3's name is free once sync is claimed.
+    func testAFolderWithAnOldNameStaysInItsPlaceThroughALaunchAndAWipe() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let old = store.documentsURL.appendingPathComponent("WritingMedia")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        let sermon = store.documentsURL.appendingPathComponent("DevotionalMedia/Sermon.txt")
+        try FileManager.default.createDirectory(at: sermon.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try outline.write(to: sermon)
+        let (relaunched, _) = try await relaunch(store.fileURL, defaults: pass.defaults)
+        XCTAssertTrue(relaunched.isSyncClaimed)
+        XCTAssertEqual(try? Data(contentsOf: sermon), outline)
+        let checks = try await provider(relaunched, defaults: pass.defaults)
+        try await checks.switchBackend(to: .none, migrateData: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertEqual(try? Data(contentsOf: sermon), outline)
+    }
+
+    func testFoldersStayAndAreSaidToWhenTheClaimsDateCannotBeRead() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let folders = ["NoteMedia", "WritingMedia"].map { store.documentsURL.appendingPathComponent($0) }
+        try await Task.detached {
+            try store.write { try $0.execute(sql: "ALTER TABLE library_claims RENAME COLUMN claimed_at TO was") }
+        }.value
+        let found = await WipeLeftovers(database: store, defaults: pass.defaults).find()
+        XCTAssertEqual(found.documents, [])
+        XCTAssertEqual([found.unplaced, found.unlisted], [0, folders.count])
+        let checks = try await provider(store, defaults: pass.defaults)
+        try await checks.switchBackend(to: .none, migrateData: false)
+        XCTAssertTrue(checks.wipeLeftCopies)
+        for folder in folders { XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path), folder.lastPathComponent) }
+    }
+
+    /// Both claims can land while a note holds a picture its row doesn't name.
+    func testANotesPictureAddedBeforeTheClaimsIsInTheLibraryOnceSaved() async throws {
+        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true, claimingWriting: true)
+        let manager = QuietManager(database: store)
+        await manager.initialConflictLoad?.value
+        let notes = NotesStore(database: store, manager: manager), pane = NotesPane()
+        let scope = NotesScope(moduleId: "notes", book: 31, chapter: 2)
+        let loaded = await pane.loadNote(scope, store: notes)
+        XCTAssertTrue(loaded)
+        pane.askForPicture(in: "general")
+        let asked = try XCTUnwrap(pane.pictureAsked)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
+        let added = try store.personalWrites.now { try pane.addPicture(image, for: asked, open: "general", store: notes, in: $0) }
+        let id = try XCTUnwrap(added).id
+        pane.sections[0].content = "![](media/\(id))"
+        pane.debounce = { try await Task.sleep(for: .seconds(600)) }
+        pane.scheduleSave(store: notes)
+        try await claimEverything(store, server, pass)
+        pane.flushNotes(store: notes)
+        await pane.waitForSaves()
+        XCTAssertFalse(pane.hasUnsavedNotes)
+        let saved = try await store.phone.library.verseNotes().first { $0.reference == scope.verseId(0) }
+        XCTAssertNotNil(notes.pictures(try XCTUnwrap(saved).mediaJSON, moduleId: "notes", verseId: scope.verseId(0))[id])
+    }
+
+    func testANewWritingsPictureAddedBeforeTheClaimsIsInTheLibraryOnceSaved() async throws {
+        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true, claimingWriting: true)
+        let writings = await writings(store)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
+        let picture = try store.personalWrites.now {
+            try writings.saveImage(image, id: "map", writingId: "late", moduleId: WritingCollection.id, in: $0)
+        }
+        try await claimEverything(store, server, pass)
+        try await saveWriting("late", naming: picture, in: writings)
+        XCTAssertNotNil(try writings.mediaURL(for: picture, writingId: "late", moduleId: WritingCollection.id))
+    }
+
+    private func saveWriting(_ id: String, naming picture: DevotionalMediaReference, in writings: WritingStore) async throws {
+        var draft = Devotional(meta: DevotionalMeta(id: id, title: id), content: .blocks([]))
+        draft.media = [picture]
+        draft.markdownContent = "![](media/\(picture.id))"
+        _ = try await writings.saveNew(draft, moduleId: WritingCollection.id, since: writings.database.personalWrites.count)
+    }
+
+    /// An old folder a wipe left can hold a picture with the name of one
+    /// that hasn't come down yet from the library in use now.
+    func testNoSaveTakesAPictureAWipeOrAnEarlierLaunchLeft() async throws {
+        enum Case: CaseIterable { case wiped, laterLaunch, wipeFinishedAtLaunch }
+        let verse = NotesScope(moduleId: "notes", book: 31, chapter: 1).verseId(4)
+        for which in Case.allCases {
+            var store: ModuleDatabase, defaults = wipeDefaults.defaults
+            if which == .wipeFinishedAtLaunch {
+                store = try await markedWriting(claimed: false)
+                try await prepareSwitch(in: store)
+                do {
+                    try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) {
+                        if $0 == .erasedLibrary { throw Interrupted() }
+                    }
+                    XCTFail("Finished")
+                } catch is Interrupted {}
+            } else {
+                let (settled, _, pass) = try await settledNotes()
+                (store, defaults) = (settled, pass.defaults)
+            }
+            let left = [NoteMedia.folder(moduleId: "notes", verseId: verse, documents: store.documentsURL),
+                        store.documentsURL.appendingPathComponent("WritingMedia/writing/new")]
+            for folder in left { try leavePicture(in: folder) }
+            // As a restore dates them, so a wipe leaves them.
+            for name in ["NoteMedia", "WritingMedia"] { try date(store.documentsURL.appendingPathComponent(name), Date()) }
+            switch which {
+            case .wiped: try await provider(store, defaults: defaults).switchBackend(to: .none, migrateData: false)
+            case .laterLaunch: (store, _) = try await relaunch(store.fileURL, defaults: defaults)
+            case .wipeFinishedAtLaunch:
+                (store, _) = try await relaunch(store.fileURL, defaults: defaults)
+                try await attemptRecordsMove(store, source: UserModulesFixture.source, suite: wipeDefaults)
+            }
+            XCTAssertTrue(store.isSyncClaimed, "\(which)")
+            XCTAssertEqual(store.personalWrites.count, which == .laterLaunch ? 0 : 1, "\(which)")
+            for folder in left {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("map.png").path), "\(which)")
+            }
+
+            let manager = QuietManager(database: store)
+            await manager.initialConflictLoad?.value
+            let notes = NotesStore(database: store, manager: manager), writings = await writings(store)
+            let picture = DevotionalMediaReference(id: "map", type: .image, filename: "map.png", mimeType: "image/png")
+            var section = NoteSection.verse(4, content: "![](media/map)")
+            section.mediaJson = try NoteMedia.appending(picture, to: nil)
+            try await notes.saveChapter([section], base: [], in: .init(moduleId: "notes", book: 31, chapter: 1),
+                                        since: store.personalWrites.count)
+            let saved = try await store.phone.library.verseNotes().first { $0.reference == verse }
+            XCTAssertTrue(try XCTUnwrap(saved).mediaJSON?.contains("map.png") == true, "\(which)")
+            XCTAssertNil(notes.pictures(section.mediaJson, moduleId: "notes", verseId: verse)["map"], "note \(which)")
+            try await saveWriting("new", naming: picture, in: writings)
+            XCTAssertNil(try writings.mediaURL(for: picture, writingId: "new", moduleId: WritingCollection.id), "writing \(which)")
         }
     }
 

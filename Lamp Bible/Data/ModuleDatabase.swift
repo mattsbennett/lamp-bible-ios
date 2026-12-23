@@ -315,12 +315,24 @@ class ModuleDatabase {
         var generation = UUID()
         var claims: Set<ModuleType> = []
         var syncClaimed = false
+        var claimedSyncThisLaunch = false
         var resolvedRoots: PhoneRoots?
         var moduleDeletions: [LampExactID: ModuleDeletions] = [:]
     }
     private let ownership = OSAllocatedUnfairLock(initialState: Ownership())
 
     var isSyncClaimed: Bool { ownership.withLock { $0.syncClaimed } }
+
+    /// Whether a save may still bring a picture over from the old folders in
+    /// Documents. The claims copy those that a stored note or writing names.
+    /// One added just before them, and not saved with its text yet, is only
+    /// there, so a save later in that launch still looks. No unsaved text
+    /// outlives the launch, and what a wipe leaves there must never reach the
+    /// next library.
+    var mayCopyOldPictures: Bool {
+        let (claimed, thisLaunch) = ownership.withLock { ($0.syncClaimed, $0.claimedSyncThisLaunch) }
+        return !claimed || (thisLaunch && personalWrites.count == 0)
+    }
 
     // Fixtures must never record their repairs in the owner's tally.
     private let repairDefaults: UserDefaults?
@@ -390,6 +402,7 @@ class ModuleDatabase {
                     try db.execute(sql: "COMMIT")
                     let elapsed = DispatchTime.now().uptimeNanoseconds - start
                     state.syncClaimed = true
+                    state.claimedSyncThisLaunch = true
                     return elapsed / 1_000_000
                 }
             } catch {
@@ -614,12 +627,6 @@ class ModuleDatabase {
             print("[ModuleDatabase] Failed to migrate database: \(error)")
             return try recoverCorruptedDatabase()
         }
-        if isAppDatabase, migrate == nil {
-            // Every launch, since it finishes a move cut short.
-            DevotionalMediaStorage.moveFormatThreeWritingMedia(
-                renamingTheCollectionsFolder: writingCollectionHasItsNewName()
-            )
-        }
         // An injected migration can leave a test database without the app schema.
         if migrate == nil {
             do {
@@ -628,6 +635,13 @@ class ModuleDatabase {
                 where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB {
                 print("[ModuleDatabase] Failed to load library claims: \(error)")
                 return try recoverCorruptedDatabase()
+            }
+            // Every launch, since it finishes a move cut short, until sync is
+            // claimed. A folder with the old name is the person's after that.
+            if !isSyncClaimed {
+                DevotionalMediaStorage.moveFormatThreeWritingMedia(
+                    renamingTheCollectionsFolder: writingCollectionHasItsNewName(), documents: documentsURL
+                )
             }
         }
     }

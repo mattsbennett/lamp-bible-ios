@@ -99,7 +99,7 @@ struct WritingStore {
         let folder = try mediaFolder(writingId: writing.id, moduleId: moduleId)
         let old = media.mediaDirectory(devotionalId: writing.id, moduleId: moduleId)
         let files = FileManager.default
-        guard files.fileExists(atPath: old.path) else { return }
+        guard database.mayCopyOldPictures, files.fileExists(atPath: old.path) else { return }
         let listed = try LampPortableDevotionalMedia.filenames(in: writing.mediaJSON)
         let linked = try LampPortableDevotionalMedia.references(in: writing.content, devotionalID: writing.id)
         for name in listed + linked.map(\.filename) {

@@ -979,7 +979,7 @@ struct NotesStore {
         guard let json, json != "[]", LampPortableDevotionalMedia.isSafePathComponent(moduleId) else { return }
         let files = FileManager.default
         let old = NoteMedia.folder(moduleId: moduleId, verseId: verseId, documents: database.documentsURL)
-        guard files.fileExists(atPath: old.path) else { return }
+        guard database.mayCopyOldPictures, files.fileExists(atPath: old.path) else { return }
         let folder = try pictureFolder(moduleId: moduleId, verseId: verseId)
         for filename in try LampPortableDevotionalMedia.filenames(in: json) {
             let target = folder.appendingPathComponent(filename)

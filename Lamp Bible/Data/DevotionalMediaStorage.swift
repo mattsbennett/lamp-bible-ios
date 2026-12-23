@@ -39,15 +39,16 @@ class DevotionalMediaStorage {
     /// path for path. The writing collection's folder, `devotionals`, takes
     /// its new name, `writing`, only once the collection has
     /// (`ModuleDatabase.writingCollectionHasItsNewName`): until then, and for
-    /// an installed module still called `devotionals`, it keeps its name.
+    /// an installed module still called `devotionals`, it keeps its name. It
+    /// is asked only where such a folder is there.
     ///
-    /// Safe to run on every launch and before each sync: it does nothing once
+    /// Safe to run on every launch until sync is claimed: it does nothing once
     /// there is nothing left to move, and finishes a move cut short. Where a
     /// file is at both paths, the same bytes are one file, and of two that
     /// differ the one saved later is kept. Never throws: it runs where a throw
     /// would cost the database.
     static func moveFormatThreeWritingMedia(
-        renamingTheCollectionsFolder: Bool,
+        renamingTheCollectionsFolder: @autoclosure () -> Bool,
         documents: URL? = nil,
         fileManager: FileManager = .default
     ) {
@@ -57,7 +58,7 @@ class DevotionalMediaStorage {
         // Moved on a launch when the collection could not yet take its new
         // name, under its old one: renamed now it has.
         let keptName = new.appendingPathComponent(LampSyncFolderLayout.FormatThree.writingCollectionID, isDirectory: true)
-        if renamingTheCollectionsFolder, fileManager.fileExists(atPath: keptName.path) {
+        if fileManager.fileExists(atPath: keptName.path), renamingTheCollectionsFolder() {
             merge(
                 keptName, into: new.appendingPathComponent(LampSyncLocalDeletion.writingCollectionID),
                 fileManager: fileManager
@@ -68,7 +69,7 @@ class DevotionalMediaStorage {
         else { return }
         for module in modules {
             var name = module.lastPathComponent
-            if name == LampSyncFolderLayout.FormatThree.writingCollectionID, renamingTheCollectionsFolder {
+            if name == LampSyncFolderLayout.FormatThree.writingCollectionID, renamingTheCollectionsFolder() {
                 name = LampSyncLocalDeletion.writingCollectionID
             }
             merge(module, into: new.appendingPathComponent(name), fileManager: fileManager)
