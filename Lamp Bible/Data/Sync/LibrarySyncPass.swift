@@ -461,8 +461,8 @@ extension ModuleDatabase {
     /// removed it. Recorded any later, it could outlive a wipe that erased
     /// what it was about, and the next server's copy would be deleted.
     ///
-    /// `stamp` is the library's own for an editable module, whose removal it
-    /// has queued already where sync is claimed. `source` is the server this
+    /// Not for one the library was asked to queue itself. `stamp` is the
+    /// library's own for an editable module. `source` is the server this
     /// device syncs with, nil for none.
     @concurrent nonisolated func recordRemoval(
         of moduleID: String, type: ModuleType, source: String?, stamp: Int64? = nil, in write: PersonalWriteDoor.Entry
@@ -472,21 +472,40 @@ extension ModuleDatabase {
         do {
             #if DEBUG
             LibrarySyncPass.readingRecords?()
-            await LibrarySyncPass.beforeRecordingRemoval?()
             #endif
-            if isSyncClaimed {
-                guard stamp == nil else { return }
-                try LampSyncRemovedModules.update(inLibraryAt: phone.library.rootURL) {
-                    $0.record(path, at: Self.nowMilliseconds())
+            let recorded = try await recordingBeforeSyncClaim {
+                if [.notes, .devotional].contains(type), isClaimed(type) {
+                    try forgetPersonalModuleRecords(path, queuingAt: source, stamp: stamp)
+                } else if let source {
+                    try ModuleSyncManager.recordModuleRemoval(type: type, moduleId: moduleID, source: source, database: self)
                 }
-            } else if [.notes, .devotional].contains(type), isClaimed(type) {
-                try forgetPersonalModuleRecords(path, queuingAt: source, stamp: stamp)
-            } else if let source {
-                ModuleSyncManager.recordModuleRemoval(type: type, moduleId: moduleID, source: source, database: self)
+            }
+            guard !recorded else { return }
+            try LampSyncRemovedModules.update(inLibraryAt: phone.library.rootURL) {
+                $0.record(path, at: stamp ?? Self.nowMilliseconds())
             }
         } catch {
             libraryPassLogger.error("Could not record module removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
         }
+    }
+
+    /// Runs `record` where the old rows still hold what this device syncs, and
+    /// says whether it stands. False says the library's queue has to hold it.
+    ///
+    /// The sync claim can land between asking and writing. From then on the
+    /// old rows refuse the write, and one made before the claim is handed
+    /// over with the rest, so neither is recorded twice or not at all.
+    @concurrent nonisolated fileprivate func recordingBeforeSyncClaim(_ record: () throws -> Void) async throws -> Bool {
+        let claimed = isSyncClaimed
+        #if DEBUG
+        await LibrarySyncPass.beforeRecordingRemoval?()
+        #endif
+        guard !claimed else { return false }
+        do { try record() } catch {
+            guard isSyncClaimed else { throw error }
+            return false
+        }
+        return true
     }
 
     /// Drops what waits to be told of removals a wipe makes meaningless. The
@@ -544,15 +563,23 @@ extension ModuleSyncManager {
             libraryPassLogger.error("Refused to record a personal removal outside its write")
             return
         }
-        if database.isSyncClaimed {
-            if let path = try? LampSyncFolderLayout.modulePath(kind: .init(type), moduleID: moduleId),
-               LampSyncLocalDeletion.target(of: path).isAllowed {
-                await recordClaimedRemoval(path)
-            }
-        } else if let endpoint = libraryEndpoint(for: storage), await LibrarySyncPass.isInUse(at: endpoint) {
-            Self.recordModuleRemoval(type: type, moduleId: moduleId, source: endpoint.librarySource, database: .shared)
-        }
+        await recordInstalledRemoval(type: type, moduleId: moduleId, source: await LibrarySyncPass.activeSource(for: storage))
         await scheduleRemoval(at: storage)
+    }
+
+    /// `source` is the server this device syncs with, nil for none.
+    @concurrent func recordInstalledRemoval(type: ModuleType, moduleId: String, source: String?) async {
+        guard let path = try? LampSyncFolderLayout.modulePath(kind: .init(type), moduleID: moduleId),
+              LampSyncLocalDeletion.target(of: path).isAllowed else { return }
+        do {
+            let recorded = try await database.recordingBeforeSyncClaim {
+                guard let source else { return }
+                try Self.recordModuleRemoval(type: type, moduleId: moduleId, source: source, database: database)
+            }
+            if !recorded { await recordClaimedRemoval(path) }
+        } catch {
+            libraryPassLogger.error("Could not record module removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
     }
 
     /// Has a recorded removal sent soon, where this device syncs.
@@ -581,10 +608,10 @@ extension ModuleSyncManager {
     /// is not its to tombstone.
     static func recordModuleRemoval(
         type: ModuleType, moduleId: String, source: String, database: ModuleDatabase
-    ) {
-        let records = (try? database.syncFileRecords(source: source, type: type, moduleID: moduleId)) ?? []
-        for record in records where LampSyncLocalDeletion.target(of: record.path).isAllowed {
-            try? database.recordSyncLocalDeletion(source: source, path: record.path)
+    ) throws {
+        for record in try database.syncFileRecords(source: source, type: type, moduleID: moduleId)
+        where LampSyncLocalDeletion.target(of: record.path).isAllowed {
+            try database.recordSyncLocalDeletion(source: source, path: record.path)
         }
     }
 }

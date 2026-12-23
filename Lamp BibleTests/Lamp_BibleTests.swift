@@ -5254,7 +5254,7 @@ final class LibrarySyncPathTests: XCTestCase {
             try database.recordSyncUpload(source: source, path: path, digest: "d", revision: "r", replacing: nil)
         }
 
-        ModuleSyncManager.recordModuleRemoval(type: .book, moduleId: id, source: source, database: database)
+        try ModuleSyncManager.recordModuleRemoval(type: .book, moduleId: id, source: source, database: database)
 
         XCTAssertEqual(Array(try database.pendingManifestDeletions(source: source).keys), [book])
     }
@@ -5268,7 +5268,7 @@ final class LibrarySyncPathTests: XCTestCase {
             try database.recordSyncUpload(source: source, path: path, digest: "d", revision: "r", replacing: nil)
         }
 
-        ModuleSyncManager.recordModuleRemoval(type: .book, moduleId: "\u{E9}", source: source, database: database)
+        try ModuleSyncManager.recordModuleRemoval(type: .book, moduleId: "\u{E9}", source: source, database: database)
 
         // Read the rows directly: a String-keyed dictionary takes the two paths for one.
         let deletions = try database.pendingManifestChanges(source: source).filter { $0.change == .delete }
@@ -24640,11 +24640,14 @@ final class FinalConversionTests: XCTestCase {
 
     private final class PassChecks: SyncCoordinator {
         var pass: (() async throws -> Void)?
-        override func runPass(waiting: Bool, begin: () -> Void, sync: @escaping LibrarySyncPass.Run) async throws {
+        override func runPass(
+            waiting: Bool, begin: () -> Void, sync: @escaping LibrarySyncPass.Run
+        ) async throws -> LibrarySyncPass.Outcome? {
             if let pass {
                 begin()
                 try await pass()
-            } else { try await super.runPass(waiting: waiting, begin: begin, sync: sync) }
+                return nil
+            } else { return try await super.runPass(waiting: waiting, begin: begin, sync: sync) }
         }
     }
 
@@ -28073,6 +28076,341 @@ extension CollectionMatrixTests {
         XCTAssertEqual(Set(items.map(\.name)), ["Marks", "NUL"])
         let sets = try await store.phone.library.highlightSets()
         XCTAssertTrue(sets.isEmpty)
+    }
+}
+
+/// A module deleted here as the device's sync claim lands.
+extension FinalConversionTests {
+    /// `reading` is once the deletion has read whether sync is claimed, and
+    /// `recording` once its record has.
+    private enum ClaimLands: CaseIterable { case before, reading, recording, after }
+
+    private func delete(
+        in f: Fixture, claim: ClaimLands, _ work: () async throws -> Void
+    ) async throws -> (records: Int, waiting: [SyncPendingManifestChange]) {
+        let records = OSAllocatedUnfairLock(initialState: 0)
+        if claim == .before { try await f.move() }
+        XCTAssertEqual(f.store.isSyncClaimed, claim == .before)
+        try await ModuleDeletion.$beforeNotesDeletion.withValue({ @MainActor in
+            if claim == .reading { try await f.move() }
+        }) {
+            try await LibrarySyncPass.$beforeRecordingRemoval.withValue({ @MainActor in
+                records.withLock { $0 += 1 }
+                guard claim == .recording else { return }
+                do { try await f.move() } catch { XCTFail("\(error)") }
+            }) { try await work() }
+        }
+        XCTAssertEqual(f.store.isSyncClaimed, claim != .after)
+        let waiting = try await Task.detached { [store = f.store, source] in try store.pendingManifestChanges(source: source) }.value
+        if claim == .after { try await f.move() }
+        XCTAssertTrue(f.store.isSyncClaimed)
+        return (records.withLock { $0 }, waiting)
+    }
+
+    /// The server hears of it once, and nothing comes back.
+    private func expectRemoved(_ path: String, in f: Fixture, _ name: String) async throws {
+        let first = try await f.sync()
+        XCTAssertEqual(first.deletionsSent, [path], name)
+        XCTAssertEqual(first.broughtDown, [], name)
+        let second = try await f.sync()
+        XCTAssertEqual(second.deletionsSent, [], name)
+        let left = await f.server.file(path), deletes = await f.server.deletes
+        XCTAssertNil(left, name)
+        XCTAssertEqual(deletes, [path], name)
+    }
+
+    private func seedSynced(_ path: String, _ data: Data, at time: Int64, in f: Fixture) async throws {
+        let revision = await f.server.seed(path, data)
+        try await f.seed(LampSyncLibraryManifest().recordingWrite(path, revision: revision, replacing: nil, at: time))
+        try await f.agree(path, revision: revision, digest: LampSyncContentRevision.digest(for: data))
+    }
+
+    func testADeletedEditableModuleIsRecordedOnceWheneverTheClaimLands() async throws {
+        for (type, kind) in [(ModuleType.notes, LampModuleKind.notes), (.devotional, .devotional)] {
+            for claim in ClaimLands.allCases where type == .notes || claim != .reading {
+                let name = "\(type) \(claim)"
+                let f = try await fixture(claims: ModuleType.allCases), store = f.store, source = source
+                let path = try LampSyncFolderLayout.modulePath(kind: .init(type), moduleID: "study")
+                try await seedSynced(path, Data("Study".utf8), at: when - 1, in: f)
+                // A record ahead of the clock, so the library's stamp is told
+                // apart from a time taken later.
+                try await f.library.createEditableModule(kind: kind, name: "Study", id: "study", renamedAt: when)
+                let (records, waiting) = try await delete(in: f, claim: claim) {
+                    try await ModuleDeletion(type: type, moduleID: "study", name: "Study").perform(in: store, source: source)
+                }
+                // Before, the library records it, and nothing here does.
+                XCTAssertEqual(records, claim == .before ? 0 : 1, name)
+                XCTAssertEqual(waiting.map(\.path), claim == .after ? [path] : [], name)
+                XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt, [path: when + 1], name)
+                try await expectRemoved(path, in: f, name)
+            }
+        }
+    }
+
+    func testADeletedInstalledModuleIsRecordedOnceWheneverTheClaimLands() async throws {
+        for claim in ClaimLands.allCases where claim != .reading {
+            let name = "\(claim)"
+            let f = try await fixture(claims: ModuleType.allCases), manager = f.manager, source = source
+            try await seedSynced(quiz, Data("Quiz".utf8), at: 1, in: f)
+            let (records, waiting) = try await delete(in: f, claim: claim) {
+                await manager.recordInstalledRemoval(type: .quiz, moduleId: "review", source: source)
+            }
+            XCTAssertEqual(records, 1, name)
+            XCTAssertEqual(waiting.map(\.path), claim == .after ? [quiz] : [], name)
+            XCTAssertEqual(Array(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt.keys), [quiz], name)
+            try await expectRemoved(quiz, in: f, name)
+        }
+    }
+}
+
+// MARK: Switching to a server
+
+extension PersonalLibraryTests {
+    private func mark(in store: ModuleDatabase) async throws -> HighlightEntry {
+        try await phoneSet(store.phone.library)
+        let marks = try await store.phone.library.verseHighlights(setIDs: ["phone"])
+        return HighlightEntry(try XCTUnwrap(marks.first))
+    }
+
+    /// Holds the first edit to reach the library, inside the door.
+    private func heldEdit(_ reader: HighlightManager, at mark: HighlightEntry) async throws -> Latch {
+        let latch = Latch(), holding = expectation(description: "An edit is inside")
+        addTeardownBlock { latch.open() }
+        reader.beforeLibraryWrite = { [unowned reader] in
+            reader.beforeLibraryWrite = nil
+            holding.fulfill()
+            await latch.wait()
+        }
+        try add(3, to: reader, at: mark)
+        await fulfillment(of: [holding], timeout: 20)
+        return latch
+    }
+
+    private func add(_ offset: Int, to reader: HighlightManager, at mark: HighlightEntry) throws {
+        try reader.addHighlight(ref: mark.ref, startChar: offset, endChar: offset + 1, style: .highlight, color: .yellow,
+                                to: .init(setId: mark.setId, translationId: "DEMO"))
+    }
+
+    /// An edit, then a search removal, then another edit, all under way as a
+    /// wipe comes. It throws `PersonalWritesBusy` once out of patience.
+    func testAWipeNeverWaitsOutASearchRemovalBetweenTwoEdits() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let store = try await markedWriting(claimed: true), door = store.personalWrites
+        let mark = try await mark(in: store), reader = HighlightManager(database: store)
+        let latch = try await heldEdit(reader, at: mark)
+        let removal = Task.immediate { @MainActor in try await reader.removeSearchHit(mark, setId: mark.setId) }
+        try add(5, to: reader, at: mark)
+        try await prepareSwitch(in: store)
+        let manager = ModuleSyncManager.forPass(in: store)
+        await manager.initialConflictLoad?.value
+        let wipe = Task { try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {}) }
+        await untilShut(door)
+        XCTAssertEqual(door.insideCount, 3)
+        latch.open()
+        try await wipe.value
+        let removed = try await removal.value
+        XCTAssertTrue(removed)
+        XCTAssertEqual(door.count, 1)
+        XCTAssertNil(reader.writeFailure)
+        let left = try await store.phone.library.highlightSets()
+        XCTAssertEqual(left, [])
+    }
+
+    /// One asked for once the door is shut keeps its place in line, and waits
+    /// for how the wipe ends.
+    func testASearchRemovalAskedForDuringAWipeWaitsForHowItEnds() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        for undone in [true, false] {
+            let store = try await markedWriting(claimed: true), door = store.personalWrites
+            let mark = try await mark(in: store), reader = HighlightManager(database: store)
+            let latch = try await heldEdit(reader, at: mark)
+            let closing = Task { try await door.close() }
+            await untilShut(door)
+            let removal = Task.immediate { @MainActor in try await reader.removeSearchHit(mark, setId: mark.setId) }
+            XCTAssertEqual(door.insideCount, 1)
+            latch.open()
+            try await closing.value
+            let limit = ContinuousClock.now + .seconds(10)
+            while door.waitingCount == 0, ContinuousClock.now < limit { await Task.yield() }
+            XCTAssertEqual(door.waitingCount, 1)
+            if undone { door.reopen() } else { door.commit() }
+            if undone {
+                let removed = try await removal.value
+                XCTAssertTrue(removed)
+            } else {
+                await refused(.wiped) { _ = try await removal.value }
+            }
+            let marks = try await store.phone.library.verseHighlights(setIDs: ["phone"])
+            XCTAssertEqual(marks.map(\.startOffset).sorted(), undone ? [3] : [1, 3])
+            XCTAssertEqual(door.insideCount, 0)
+        }
+    }
+
+    private final class AnsweringStorage: WebDAVModuleStorage {
+        override func isAvailable() async -> Bool { true }
+    }
+
+    /// Switches as the app does, to a server that answers, with a first pass
+    /// of the test's own.
+    private final class FixtureSwitch: SyncCoordinator {
+        var server = LibraryServer()
+        var first: @MainActor () async throws -> LibrarySyncPass.Outcome = { .moving(nil) }
+        /// The settings each server was made from.
+        var asked: [SyncSettings] = []
+
+        override func createStorage(for backend: SyncBackend) throws -> ModuleStorage? {
+            asked.append(settings)
+            guard let url = settings.webdavURL.flatMap(URL.init(string:)) else { throw SyncError.notConfigured }
+            return AnsweringStorage(baseURL: url, username: settings.webdavUsername, password: nil)
+        }
+        override func runPass(
+            waiting: Bool, begin: () -> Void, sync: @escaping LibrarySyncPass.Run
+        ) async throws -> LibrarySyncPass.Outcome? {
+            try await super.runPass(waiting: waiting, begin: begin) { _, _, _ in try await self.first() }
+        }
+    }
+
+    private func localOnly(_ store: ModuleDatabase, defaults: UserDefaults) async throws -> FixtureSwitch {
+        let user = try await Task.detached {
+            let user = store.userDatabase
+            try user.saveSyncSettings(SyncSettings(backend: .none, backendSelectionWasExplicit: true))
+            return user
+        }.value
+        let checks = FixtureSwitch(database: store, userDatabase: user, defaults: defaults)
+        await checks.launchTask?.value
+        return checks
+    }
+
+    private static let tested = WebDAVServer(url: "https://example.com/dav", username: "reader", password: "one")
+    private static let other = WebDAVServer(url: "https://other.example/dav", username: "someone", password: "two")
+
+    func testWhatATestFoundBelongsToTheServerTested() async throws {
+        for typing in ["saving", "asking"] {
+            for answers in [true, false] {
+                let draft = WebDAVDraft(Self.tested), name = "\(typing) \(answers)"
+                var saved: [WebDAVServer] = [], asked: [String] = []
+                await draft.test(saving: {
+                    saved.append($0)
+                    XCTAssertTrue(draft.isTesting, name)
+                    if typing == "saving" { draft.server = Self.other }
+                }, unreached: "No answer") {
+                    asked.append($0.syncSourceIdentifier)
+                    draft.server = Self.other
+                    return answers
+                }
+                XCTAssertFalse(draft.isTesting, name)
+                XCTAssertEqual(saved, [Self.tested], name)
+                XCTAssertEqual(asked, ["webdav:https://example.com/dav|reader"], name)
+                XCTAssertEqual(draft.connected, answers ? Self.tested : nil, name)
+                // Neither the mark nor the message is said of what's typed now.
+                XCTAssertFalse(draft.isReached, name)
+                XCTAssertNil(draft.problem, name)
+                draft.server = Self.tested
+                XCTAssertEqual(draft.isReached, answers, name)
+                XCTAssertEqual(draft.problem, answers ? nil : "No answer", name)
+            }
+        }
+    }
+
+    func testASwitchGoesToTheServerTestedWhateverWasSavedSince() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let checks = try await localOnly(store, defaults: pass.defaults), tested = Self.tested, other = Self.other
+        func save(_ server: WebDAVServer) async throws {
+            try await checks.setWebDAVSettings(url: server.url, username: server.signInName, password: server.password)
+        }
+        func inUse() async -> [String?] {
+            let saved = await Task.detached { store.userDatabase.getSyncSettings() }.value
+            XCTAssertEqual(saved?.webdavURL, checks.settings.webdavURL)
+            XCTAssertEqual(saved?.backend, .webdav)
+            return [checks.settings.webdavURL, checks.settings.webdavUsername]
+        }
+        try await save(tested)
+        // Another window's test.
+        try await save(other)
+        let ending = try await checks.switchBackend(to: .webdav, server: tested, migrateData: true)
+        XCTAssertEqual(ending, .firstPass(.moving(nil)))
+        XCTAssertEqual(checks.asked.map(\.webdavURL), [tested.url])
+        var used = await inUse()
+        XCTAssertEqual(used, [tested.url, tested.username])
+
+        // Switched already when a second window confirms its own.
+        let again = try await checks.switchBackend(to: .webdav, server: other, migrateData: false)
+        XCTAssertEqual(again, .alreadyInUse)
+        used = await inUse()
+        XCTAssertEqual(used, [tested.url, tested.username])
+        let notes = try await store.phone.library.verseNotes()
+        XCTAssertFalse(notes.isEmpty)
+        XCTAssertEqual(
+            MigrationProgressView(progress: nil, result: nil, destination: .webdav, ending: again, wipedLocal: true,
+                                  onDismiss: {}).outcome,
+            "Sync was already switched, in another window. This switch did nothing, and nothing was cleared."
+        )
+    }
+
+    private enum LibraryThere: CaseIterable { case new, macs, phones }
+
+    func testASwitchSaysWhetherTheLibraryThereArrived() async throws {
+        for there in LibraryThere.allCases {
+            for wipes in [true, false] {
+                let (store, _, old) = try await settledNotes(), name = "\(there) \(wipes)"
+                let checks = try await localOnly(store, defaults: old.defaults)
+                if there != .new {
+                    let phone = try LampSyncSettingsArchive.replacingData(Data("phone".utf8), in: nil, observedLegacy: nil)
+                    let archive = there == .phones ? phone
+                        : try phone.replacingEntry(at: "Modules/Translations/KJV.lamp", with: Data("module".utf8))
+                    await checks.server.seed(LampSyncSettingsStore.path, try archive.compressedData())
+                }
+                checks.first = {
+                    try await LibrarySyncPass(storage: LibraryServerStorage(server: checks.server), source: old.source,
+                                              database: store, defaults: old.defaults).run()
+                }
+                let ending = try await checks.switchBackend(to: .webdav, server: Self.tested, migrateData: !wipes)
+                let said = MigrationProgressView(progress: nil, result: nil, destination: .webdav, ending: ending,
+                                                 move: checks.moveProgress, wipedLocal: wipes, onDismiss: {}).outcome
+                XCTAssertEqual(checks.settings.lastSyncDate != nil, there == .new, name)
+                let nothing = wipes ? "Nothing from the library there is on this device yet."
+                    : "This device’s library hasn’t synced there yet."
+                switch (there, ending) {
+                case (.new, .firstPass(.synced)):
+                    XCTAssertEqual(said, wipes ? "This device now has the library from WebDAV."
+                        : "This device's library is synced there, merged with any library already there.", name)
+                case (.macs, .firstPass(.notMigrated)):
+                    XCTAssertEqual(said, nothing + "\n\n" + SettingsView.awaitingMacNotice, name)
+                case (.phones, .firstPass(.phoneLibrary)):
+                    XCTAssertEqual(said, nothing + "\n\n"
+                        + (wipes ? "The library there is still in the earlier format. "
+                            : "This library is still in the earlier format, and only this device has kept it. ")
+                        + "Nothing syncs until it moves to the new sync. Update Lamp Bible to 1.2.0 or later on your other devices "
+                        + "first: older versions won't see changes made after the move.\n\nThen tap Move Library in Settings.", name)
+                default: XCTFail("\(name) \(ending)")
+                }
+            }
+        }
+    }
+
+    func testASwitchWhoseMoveIsUnfinishedSaysWhatItWaitsFor() {
+        let now = ContinuousClock.now
+        func resting(_ pause: LibraryConversion.Pause, _ name: String? = nil) -> MoveProgress {
+            .resting(until: now, pause: pause, name: name, streak: 1, retry: false)
+        }
+        let again = "\n\nLamp tries again by itself, or tap Sync Now in Settings."
+        for (move, words) in [
+            (nil, "Lamp is still getting your library ready for the new sync." + again),
+            (.due, "Lamp is still getting your library ready for the new sync." + again),
+            (.needsRelaunch, "Close Lamp and open it again to finish moving your library. Sync is paused until then."),
+            (resting(.failed), "Lamp couldn’t finish moving your library." + again),
+            (resting(.timeout), "The server took too long to answer." + again),
+            (resting(.failed, "Guide"), "Sync is paused because Lamp couldn’t move “Guide” into the library." + again),
+            (resting(.init(reason: "missingBundle", moduleID: nil)),
+             "Sync is paused. Lamp will try again when the library settings are available on the server."),
+        ] as [(MoveProgress?, String)] {
+            for wipes in [true, false] {
+                let said = MigrationProgressView(progress: nil, result: nil, destination: .webdav, ending: .firstPass(.moving(nil)),
+                                                 move: move, wipedLocal: wipes, onDismiss: {}).outcome
+                XCTAssertEqual(said, (wipes ? "Nothing from the library there is on this device yet."
+                    : "This device’s library hasn’t synced there yet.") + "\n\n" + words)
+            }
+        }
     }
 }
 

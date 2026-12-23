@@ -132,12 +132,15 @@ struct SettingsView: View {
     @State private var showingWipeConfirmation: Bool = false
     @State private var wipeKeeps = WipeLeftovers.Kept()
     /// What the WebDAV setup sheet chose, acted on once the sheet is gone:
-    /// true to keep this device's library, false to wipe it.
-    @State private var webDAVSetupMigrates: Bool? = nil
+    /// the server it tested, and whether to keep this device's library.
+    @State private var webDAVSetupChoice: (server: WebDAVServer, migrates: Bool)? = nil
     /// The backend being switched to, and whether the switch wipes this
     /// device's library, for the progress sheet.
     @State private var switchTarget: SyncBackend = .none
     @State private var switchWipesLocal: Bool = false
+    /// How the switch ended, and what the move to the new sync waited for then.
+    @State private var switchEnding: BackendSwitch? = nil
+    @State private var switchMove: MoveProgress? = nil
     @ObservedObject private var syncCoordinator = SyncCoordinator.shared
     @ObservedObject private var moduleSyncManager = ModuleSyncManager.shared
     @ObservedObject private var aiFeatures = AIFeatures.shared
@@ -362,6 +365,8 @@ struct SettingsView: View {
                     progress: nil,
                     result: migrationResult,
                     destination: switchTarget,
+                    ending: switchEnding,
+                    move: switchMove,
                     wipedLocal: switchWipesLocal,
                     copiesLeft: switchWipesLocal && syncCoordinator.wipeLeftCopies,
                     switched: syncBackend == switchTarget,
@@ -379,9 +384,9 @@ struct SettingsView: View {
             .sheet(isPresented: $showingWebDAVSetup, onDismiss: {
                 // The switch starts once the sheet is gone, so its progress
                 // sheet can show. Swiped away with no choice is a cancel.
-                if let migrates = webDAVSetupMigrates {
-                    webDAVSetupMigrates = nil
-                    Task { await performSwitch(migrateData: migrates) }
+                if let choice = webDAVSetupChoice {
+                    webDAVSetupChoice = nil
+                    Task { await performSwitch(migrateData: choice.migrates, server: choice.server) }
                 } else {
                     pendingBackendChange = nil
                 }
@@ -389,20 +394,18 @@ struct SettingsView: View {
                 WebDAVSetupSheet(
                     sourceBackend: syncBackend,
                     wipeKeeps: wipeKeeps,
-                    webdavURL: $webdavURL,
-                    webdavUsername: $webdavUsername,
-                    webdavPassword: $webdavPassword,
+                    draft: WebDAVDraft(savedServer),
                     onCancel: {
                         showingWebDAVSetup = false
                         pendingBackendChange = nil
                     },
-                    onSwitchOnly: {
+                    onSwitchOnly: { server in
                         // Wipe confirmed in the sheet.
-                        webDAVSetupMigrates = false
+                        webDAVSetupChoice = (server, false)
                         showingWebDAVSetup = false
                     },
-                    onMigrate: {
-                        webDAVSetupMigrates = true
+                    onMigrate: { server in
+                        webDAVSetupChoice = (server, true)
                         showingWebDAVSetup = false
                     }
                 )
@@ -410,9 +413,7 @@ struct SettingsView: View {
             // WebDAV configuration sheet (for editing existing config)
             .sheet(isPresented: $showingWebDAVConfig) {
                 WebDAVConfigSheet(
-                    webdavURL: $webdavURL,
-                    webdavUsername: $webdavUsername,
-                    webdavPassword: $webdavPassword,
+                    server: savedServer,
                     onDone: { success in
                         showingWebDAVConfig = false
                         if success {
@@ -594,7 +595,7 @@ struct SettingsView: View {
 
                         if syncCoordinator.libraryAwaitingMove {
                             Label(
-                                "This library is still in the earlier format. On your Mac, open Lamp Bible's Settings, choose Sync and press Move Library. This device syncs once it has moved.",
+                                Self.awaitingMacNotice,
                                 systemImage: "arrow.triangle.2.circlepath"
                             )
                             .font(.footnote)
@@ -604,7 +605,7 @@ struct SettingsView: View {
                         if syncCoordinator.libraryMovable {
                             VStack(alignment: .leading, spacing: 8) {
                                 Label(
-                                    "This library is still in the earlier format, and only this device has kept it. Nothing syncs until it moves to the new sync. Update Lamp Bible to 1.2.0 or later on your other devices first: older versions won't see changes made after the move.",
+                                    Self.phoneLibraryNotice,
                                     systemImage: "arrow.triangle.2.circlepath"
                                 )
                                 .font(.footnote)
@@ -1031,6 +1032,12 @@ struct SettingsView: View {
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
+    static let awaitingMacNotice = "This library is still in the earlier format. On your Mac, open Lamp Bible's Settings, choose Sync and press Move Library. This device syncs once it has moved."
+    static let phoneLibraryNotice = "This library is still in the earlier format, and only this device has kept it. " + moveFirst
+    /// The same once this device's library is wiped, when it has kept nothing.
+    static let phoneLibraryThereNotice = "The library there is still in the earlier format. " + moveFirst
+    private static let moveFirst = "Nothing syncs until it moves to the new sync. Update Lamp Bible to 1.2.0 or later on your other devices first: older versions won't see changes made after the move."
+
     private func aboutLink(_ title: String, url: String, systemImage: String, color: Color) -> some View {
         Link(destination: URL(string: url)!) {
             HStack {
@@ -1065,6 +1072,10 @@ struct SettingsView: View {
         .accessibilityHint("Those \(kind)s sync once you choose which version to keep")
     }
 
+    private var savedServer: WebDAVServer {
+        WebDAVServer(url: webdavURL, username: webdavUsername, password: webdavPassword)
+    }
+
     private func requestSwitch(_ backend: SyncBackend) {
         guard provider.canSwitch(loaded: loadedProvider, pending: pendingBackendChange),
               backend != syncBackend else { return }
@@ -1082,16 +1093,20 @@ struct SettingsView: View {
 
     /// Switch to the pending backend, keeping or wiping this device's
     /// library, with the progress sheet up until the first sync there ends.
-    private func performSwitch(migrateData: Bool) async {
+    private func performSwitch(migrateData: Bool, server: WebDAVServer? = nil) async {
         guard let newBackend = pendingBackendChange else { return }
 
         switchTarget = newBackend
         switchWipesLocal = !migrateData
         migrationResult = nil
+        switchEnding = nil
         isMigrating = true
 
         do {
-            try await SyncCoordinator.shared.switchBackend(to: newBackend, migrateData: migrateData)
+            switchEnding = try await SyncCoordinator.shared.switchBackend(
+                to: newBackend, server: server, migrateData: migrateData
+            )
+            switchMove = SyncCoordinator.shared.moveProgress
             migrationResult = MigrationResult(successCount: 1, failedFiles: [])
         } catch MigrationError.incomplete(let result) {
             migrationResult = result
@@ -1122,6 +1137,10 @@ struct MigrationProgressView: View {
     let result: MigrationResult?
     /// The provider being switched to.
     let destination: SyncBackend
+    /// How the switch ended, where nothing failed.
+    var ending: BackendSwitch? = nil
+    /// How far the move to the new sync had got by then, where one is due.
+    var move: MoveProgress? = nil
     /// Whether this device's library was wiped for the one there.
     var wipedLocal: Bool = false
     /// Whether the wipe left older copies it meant to remove.
@@ -1158,6 +1177,41 @@ struct MigrationProgressView: View {
     }
 
     var outcome: String {
+        shortfall?.joined(separator: "\n\n") ?? settled
+    }
+
+    /// Why the library here and the one there haven't synced, and what to do
+    /// about it, or nil where they have.
+    private var shortfall: [String]? {
+        if ending == .alreadyInUse {
+            return ["Sync was already switched, in another window. This switch did nothing, and nothing was cleared."]
+        }
+        guard case .firstPass(let pass) = ending else { return nil }
+        let nothingYet = wipedLocal
+            ? "Nothing from the library there is on this device yet."
+            : "This device’s library hasn’t synced there yet."
+        switch pass {
+        case .synced: return nil
+        case .notMigrated: return [nothingYet, SettingsView.awaitingMacNotice]
+        case .phoneLibrary:
+            return [nothingYet, wipedLocal ? SettingsView.phoneLibraryThereNotice : SettingsView.phoneLibraryNotice,
+                    "Then tap Move Library in Settings."]
+        case .moving: return [nothingYet] + moving
+        }
+    }
+
+    private var moving: [String] {
+        let again = "Lamp tries again by itself, or tap Sync Now in Settings."
+        guard let move, var notice = move.notice() else {
+            return ["Lamp is still getting your library ready for the new sync.", again]
+        }
+        if !notice.hasSuffix(".") { notice += "." }
+        // The others say for themselves what Lamp waits for.
+        if case .resting(_, let pause, _, _, _) = move, pause.reason != "missingBundle" { return [notice, again] }
+        return [notice]
+    }
+
+    private var settled: String {
         switch (destination.usesRemoteStorage, wipedLocal) {
         case (true, true): "This device now has the library from \(destination.displayName)."
         case (true, false): "This device's library is synced there, merged with any library already there."
@@ -1178,10 +1232,10 @@ struct MigrationProgressView: View {
     private func outcomeOf(_ result: MigrationResult) -> some View {
         VStack(spacing: 20) {
             if result.isFullySuccessful {
-                Image(systemName: "checkmark.circle.fill")
+                Image(systemName: shortfall == nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 60))
-                    .foregroundStyle(.green)
-                Text("Switched to \(destination.displayName)")
+                    .foregroundStyle(shortfall == nil ? .green : .orange)
+                Text(ending == .alreadyInUse ? "Nothing Changed" : "Switched to \(destination.displayName)")
                     .font(.title2)
                     .fontWeight(.semibold)
                 Text(outcome)
@@ -1311,38 +1365,79 @@ struct MigrationProgressView: View {
     }
 }
 
+// MARK: - WebDAV Draft
+
+/// A WebDAV server as it is typed, and what testing it found. That belongs to
+/// the server that was tested, whatever has been typed since.
+@MainActor @Observable
+final class WebDAVDraft {
+    var server: WebDAVServer
+    private(set) var isTesting = false
+    private var tested: (server: WebDAVServer, problem: String?)?
+
+    init(_ server: WebDAVServer) { self.server = server }
+
+    /// The server that answered.
+    var connected: WebDAVServer? { tested.flatMap { $0.problem == nil ? $0.server : nil } }
+
+    /// What is wrong with the server as typed now, where that is known.
+    var problem: String? { isCurrent ? tested?.problem : nil }
+    /// Whether the server as typed now answered.
+    var isReached: Bool { isCurrent && tested?.problem == nil }
+    private var isCurrent: Bool { tested.map { $0.server == server } ?? false }
+
+    func test(
+        saving save: (WebDAVServer) async throws -> Void = { _ in }, unreached: String,
+        reaches: (WebDAVModuleStorage) async -> Bool = { await $0.isAvailable() }
+    ) async {
+        guard !isTesting else { return }
+        let server = server
+        isTesting = true
+        tested = nil
+        defer { isTesting = false }
+        do {
+            try await save(server)
+            guard let storage = server.storage else {
+                tested = (server, "Invalid URL format")
+                return
+            }
+            tested = await reaches(storage) ? (server, nil) : (server, unreached)
+        } catch {
+            tested = (server, error.localizedDescription)
+        }
+    }
+
+    func refused(_ server: WebDAVServer, _ error: Error) { tested = (server, error.localizedDescription) }
+}
+
 // MARK: - WebDAV Config Sheet (for editing existing configuration)
 
 struct WebDAVConfigSheet: View {
-    @Binding var webdavURL: String
-    @Binding var webdavUsername: String
-    @Binding var webdavPassword: String
     let onDone: (Bool) -> Void
 
     @ObservedObject private var syncCoordinator = SyncCoordinator.shared
     @State private var isSaving = false
-    @State private var isTestingConnection: Bool = false
-    @State private var connectionTestResult: ConnectionTestResult? = nil
+    @State private var draft: WebDAVDraft
 
-    enum ConnectionTestResult {
-        case success
-        case failure(String)
+    init(server: WebDAVServer, onDone: @escaping (Bool) -> Void) {
+        self.onDone = onDone
+        _draft = State(initialValue: WebDAVDraft(server))
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Server URL", text: $webdavURL)
+                    TextField("Server URL", text: $draft.server.url)
                         .textContentType(.URL)
                         .autocapitalization(.none)
                         .keyboardType(.URL)
 
-                    TextField("Username", text: $webdavUsername)
+                    TextField("Username", text: $draft.server.username)
                         .textContentType(.username)
                         .autocapitalization(.none)
 
-                    SecureField("Password", text: $webdavPassword)
+                    SecureField("Password", text: $draft.server.password)
                         .textContentType(.password)
                 } header: {
                     Text("Connection Details")
@@ -1353,30 +1448,27 @@ struct WebDAVConfigSheet: View {
                 Section {
                     Button {
                         Task {
-                            await testConnection()
+                            await draft.test(unreached: "Could not connect to server")
                         }
                     } label: {
                         HStack {
                             Text("Test Connection")
                             Spacer()
-                            if isTestingConnection {
+                            if draft.isTesting {
                                 ProgressView()
                                     .scaleEffect(0.8)
-                            } else if let result = connectionTestResult {
-                                switch result {
-                                case .success:
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.green)
-                                case .failure:
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.red)
-                                }
+                            } else if draft.isReached {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            } else if draft.problem != nil {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.red)
                             }
                         }
                     }
-                    .disabled(webdavURL.isEmpty || isTestingConnection)
+                    .disabled(draft.server.url.isEmpty || draft.isTesting)
 
-                    if case .failure(let error) = connectionTestResult {
+                    if let error = draft.problem {
                         HStack {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.red)
@@ -1417,34 +1509,9 @@ struct WebDAVConfigSheet: View {
                             await saveSettings()
                         }
                     }
-                    .disabled(webdavURL.isEmpty || isSaving)
+                    .disabled(draft.server.url.isEmpty || isSaving)
                 }
             }
-        }
-    }
-
-    private func testConnection() async {
-        isTestingConnection = true
-        connectionTestResult = nil
-        defer { isTestingConnection = false }
-
-        guard let url = URL(string: webdavURL) else {
-            connectionTestResult = .failure("Invalid URL format")
-            return
-        }
-
-        let storage = WebDAVModuleStorage(
-            baseURL: url,
-            username: webdavUsername.isEmpty ? nil : webdavUsername,
-            password: webdavPassword.isEmpty ? nil : webdavPassword
-        )
-
-        let available = await storage.isAvailable()
-
-        if available {
-            connectionTestResult = .success
-        } else {
-            connectionTestResult = .failure("Could not connect to server")
         }
     }
 
@@ -1452,18 +1519,19 @@ struct WebDAVConfigSheet: View {
         guard !isSaving else { return }
         isSaving = true
         defer { isSaving = false }
+        let server = draft.server
         do {
             // An empty password field removes the one saved.
             try await syncCoordinator.setWebDAVSettings(
-                url: webdavURL,
-                username: webdavUsername.isEmpty ? nil : webdavUsername,
-                password: webdavPassword
+                url: server.url,
+                username: server.signInName,
+                password: server.password
             )
             onDone(true)
         } catch is CancellationError {
             // Called off while it waited.
         } catch {
-            connectionTestResult = .failure(error.localizedDescription)
+            draft.refused(server, error)
         }
     }
 }
@@ -1473,32 +1541,34 @@ struct WebDAVConfigSheet: View {
 struct WebDAVSetupSheet: View {
     let sourceBackend: SyncBackend
     var wipeKeeps = WipeLeftovers.Kept()
-    @Binding var webdavURL: String
-    @Binding var webdavUsername: String
-    @Binding var webdavPassword: String
     let onCancel: () -> Void
-    let onSwitchOnly: () -> Void
-    let onMigrate: () -> Void
+    /// Each is given the server that was tested, which is the one shown.
+    let onSwitchOnly: (WebDAVServer) -> Void
+    let onMigrate: (WebDAVServer) -> Void
 
-    enum SetupStep {
-        case configure
-        case connected
-    }
-
-    @State private var step: SetupStep = .configure
-    @State private var isTestingConnection: Bool = false
-    @State private var connectionError: String? = nil
+    @State private var draft: WebDAVDraft
     @State private var showingWipeConfirmation: Bool = false
+
+    init(
+        sourceBackend: SyncBackend, wipeKeeps: WipeLeftovers.Kept = .init(), draft: WebDAVDraft,
+        onCancel: @escaping () -> Void, onSwitchOnly: @escaping (WebDAVServer) -> Void,
+        onMigrate: @escaping (WebDAVServer) -> Void
+    ) {
+        self.sourceBackend = sourceBackend
+        self.wipeKeeps = wipeKeeps
+        self.onCancel = onCancel
+        self.onSwitchOnly = onSwitchOnly
+        self.onMigrate = onMigrate
+        _draft = State(initialValue: draft)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                switch step {
-                case .configure:
+                if let server = draft.connected {
+                    connectedSection(server)
+                } else {
                     configureSection
-
-                case .connected:
-                    connectedSection
                 }
             }
             .navigationTitle("WebDAV Setup")
@@ -1518,22 +1588,24 @@ struct WebDAVSetupSheet: View {
     private var configureSection: some View {
         Group {
             Section {
-                TextField("Server URL", text: $webdavURL)
+                TextField("Server URL", text: $draft.server.url)
                     .textContentType(.URL)
                     .autocapitalization(.none)
                     .keyboardType(.URL)
 
-                TextField("Username", text: $webdavUsername)
+                TextField("Username", text: $draft.server.username)
                     .textContentType(.username)
                     .autocapitalization(.none)
 
-                SecureField("Password", text: $webdavPassword)
+                SecureField("Password", text: $draft.server.password)
                     .textContentType(.password)
             } header: {
                 Text("Connection Details")
             } footer: {
                 Text(verbatim: "Enter your WebDAV server URL (e.g. https://yourname.synology.me:5006/homes/yourname/LampBible)")
             }
+            // What answers is what the next step switches to.
+            .disabled(draft.isTesting)
 
             Section {
                 Button {
@@ -1544,15 +1616,15 @@ struct WebDAVSetupSheet: View {
                     HStack {
                         Text("Test Connection")
                         Spacer()
-                        if isTestingConnection {
+                        if draft.isTesting {
                             ProgressView()
                                 .scaleEffect(0.8)
                         }
                     }
                 }
-                .disabled(webdavURL.isEmpty || isTestingConnection)
+                .disabled(draft.server.url.isEmpty || draft.isTesting)
 
-                if let error = connectionError {
+                if let error = draft.problem {
                     HStack {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.red)
@@ -1567,7 +1639,7 @@ struct WebDAVSetupSheet: View {
 
     // MARK: - Connected Step
 
-    private var connectedSection: some View {
+    private func connectedSection(_ server: WebDAVServer) -> some View {
         Group {
             Section {
                 HStack {
@@ -1577,10 +1649,10 @@ struct WebDAVSetupSheet: View {
                     VStack(alignment: .leading) {
                         Text("Connected Successfully")
                             .font(.headline)
-                        Text(webdavURL)
+                        // All of it, since this is what the person confirms.
+                        Text(server.url)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
                 }
                 .padding(.vertical, 8)
@@ -1588,7 +1660,7 @@ struct WebDAVSetupSheet: View {
 
             Section {
                 Button {
-                    onMigrate()
+                    onMigrate(server)
                 } label: {
                     HStack {
                         VStack(alignment: .leading) {
@@ -1632,7 +1704,7 @@ struct WebDAVSetupSheet: View {
             }
             .alert("Wipe Local Data?", isPresented: $showingWipeConfirmation) {
                 Button("Wipe & Switch", role: .destructive) {
-                    onSwitchOnly()
+                    onSwitchOnly(server)
                 }
                 Button("Cancel", role: .cancel) { }
             } message: {
@@ -1644,45 +1716,18 @@ struct WebDAVSetupSheet: View {
     // MARK: - Connection Test
 
     private func testConnection() async {
-        isTestingConnection = true
-        connectionError = nil
-
-        defer { isTestingConnection = false }
-
-        // Save credentials first
-        do {
-            // An empty password field removes the one saved.
-            try await SyncCoordinator.shared.setWebDAVSettings(
-                url: webdavURL,
-                username: webdavUsername.isEmpty ? nil : webdavUsername,
-                password: webdavPassword
-            )
-
-            // Test connection
-            guard let url = URL(string: webdavURL) else {
-                connectionError = "Invalid URL format"
-                return
-            }
-
-            let storage = WebDAVModuleStorage(
-                baseURL: url,
-                username: webdavUsername.isEmpty ? nil : webdavUsername,
-                password: webdavPassword.isEmpty ? nil : webdavPassword
-            )
-
-            let available = await storage.isAvailable()
-
-            if available {
-                await MainActor.run {
-                    step = .connected
-                }
-            } else {
-                connectionError = "Could not connect to server. Check URL and credentials."
-            }
-
-        } catch {
-            connectionError = error.localizedDescription
-        }
+        await draft.test(
+            saving: { server in
+                // Kept for next time. With WebDAV in use, switched to in
+                // another window, saving would change the server in use.
+                guard SyncCoordinator.shared.settings.backend != .webdav else { return }
+                // An empty password field removes the one saved.
+                try await SyncCoordinator.shared.setWebDAVSettings(
+                    url: server.url, username: server.signInName, password: server.password
+                )
+            },
+            unreached: "Could not connect to server. Check URL and credentials."
+        )
     }
 }
 

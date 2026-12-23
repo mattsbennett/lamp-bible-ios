@@ -757,23 +757,35 @@ class HighlightManager: ObservableObject {
         }
     }
 
-    func removeSearchHit(_ entry: HighlightEntry, setId: String) async throws -> Bool {
-        guard LampExactID.same(entry.setId, setId) else { return false }
-        let count = since
+    func removeSearchHit(_ found: HighlightEntry, setId: String) async throws -> Bool {
+        guard LampExactID.same(found.setId, setId) else { return false }
+        let count = since, door = store.database.personalWrites
+        // Through the door before joining the line, as `persist` goes. Held at
+        // the door from a place in line, it would hold up an edit behind it
+        // that is inside, which the wipe is waiting for.
+        let entry: PersonalWriteDoor.Entry?
+        switch door.enter(since: count) {
+        case .refused(let why): throw why
+        case .wait: entry = nil
+        case .enter(let write): entry = write
+        }
         let removal = Task { [writeTail] in
+            defer { entry?.end() }
             await writeTail?.value
+            let write = if let entry { entry } else { try await door.entry(since: count) }
+            defer { write.end() }
             // Search can see a returned set before this reader loads it.
-            if retired[LampExactID(entry.setId)] != nil, try await store.set(id: entry.setId) != nil {
-                retired[LampExactID(entry.setId)] = nil
+            if retired[LampExactID(found.setId)] != nil, try await store.set(id: found.setId) != nil {
+                retired[LampExactID(found.setId)] = nil
             }
-            var hit = live(entry)
+            var hit = live(found)
             #if DEBUG
             try await beforeLibraryWrite?()
             #endif
-            if try await !store.removeSearchHit(hit, since: count) {
+            if try await !store.removeSearchHit(hit, in: write) {
                 let retry = live(hit)
                 guard !LampExactID.same(retry.setId, hit.setId),
-                      try await store.removeSearchHit(retry, since: count) else { return false }
+                      try await store.removeSearchHit(retry, in: write) else { return false }
                 hit = retry
             }
             edit(setId: hit.setId, ref: hit.ref) { entries in

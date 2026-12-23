@@ -652,6 +652,15 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(coordinator.contains("iferrorisLibrarySyncPass.MovedButNotSynced{clearMoveOffer(at:endpoint.librarySource)}"))
         let settings = try code("View/SettingsView.swift")
         XCTAssertTrue(settings.contains("Button{Task{moduleSyncInProgress=truedo{tryawaitsyncCoordinator.syncNow()"))
+        // The server tested is the one shown and switched to, and the sheet
+        // is told how the switch ended.
+        XCTAssertTrue(settings.contains("ifletserver=draft.connected{connectedSection(server)}"))
+        XCTAssertTrue(settings.contains("Text(server.url)"))
+        XCTAssertTrue(settings.contains("performSwitch(migrateData:choice.migrates,server:choice.server)"))
+        XCTAssertTrue(settings.contains(
+            "switchEnding=tryawaitSyncCoordinator.shared.switchBackend(to:newBackend,server:server,migrateData:migrateData)"
+        ))
+        XCTAssertTrue(settings.contains("destination:switchTarget,ending:switchEnding,move:switchMove,"))
         let modules = try code("View/ModuleManagerView.swift")
         XCTAssertTrue(modules.contains("){syncAllModules()}.disabled(isSyncing)"))
         XCTAssertTrue(modules.contains("funcsyncAllModules(){isSyncing=trueTask{do{tryawaitSyncCoordinator.shared.syncNow()"))

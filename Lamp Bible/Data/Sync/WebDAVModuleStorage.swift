@@ -8,6 +8,34 @@
 import Foundation
 import LampModuleKit
 
+// MARK: - WebDAV Server
+
+/// A server's address and its sign-in, kept as one: what was tested is what
+/// is shown and switched to.
+struct WebDAVServer: Equatable {
+    var url = ""
+    var username = ""
+    /// Empty for none.
+    var password = ""
+
+    var signInName: String? { username.isEmpty ? nil : username }
+
+    var storage: WebDAVModuleStorage? {
+        URL(string: url).map {
+            WebDAVModuleStorage(baseURL: $0, username: signInName, password: password.isEmpty ? nil : password)
+        }
+    }
+}
+
+/// How a change of provider ended, where nothing failed.
+enum BackendSwitch: Equatable {
+    /// Switched already, as another window can have done. Nothing here changed.
+    case alreadyInUse
+    case localOnly
+    /// The first pass at the new provider, which may not have synced.
+    case firstPass(LibrarySyncPass.Outcome)
+}
+
 // MARK: - WebDAV Module Storage
 
 /// ModuleStorage implementation for WebDAV servers (Nextcloud, ownCloud, etc.)

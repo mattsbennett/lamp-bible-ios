@@ -187,7 +187,7 @@ extension HighlightStore {
     private var now: Int { database.personalWrites.count }
 
     @concurrent func removeSearchHit(_ entry: HighlightEntry) async throws -> Bool {
-        try await removeSearchHit(entry, since: now)
+        try await database.personalWrites.now { try await removeSearchHit(entry, in: $0) }
     }
 
     @discardableResult

@@ -647,16 +647,21 @@ struct ModuleDeletion: Sendable {
             let phone = database.phone
             database.beginModuleDeletion(moduleID)
             let stamp: Int64?
+            // Core queues the removal of an editable module if this says so,
+            // and only then. The sync claim can land at any point after, so
+            // what was asked is kept, not read again.
+            var queuedByCore = database.isSyncClaimed
             do {
                 #if DEBUG
                 if type == .notes { try await Self.beforeNotesDeletion?() }
                 #endif
                 if let editable = try await phone.library.editableModule(id: moduleID) {
                     guard editable.kind == type else { throw ModuleSyncError.moduleNotEditable(moduleID) }
-                    stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: database.isSyncClaimed)
+                    stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: queuedByCore)
                 } else {
                     try await phone.remove(moduleID: moduleID, kind: type)
                     stamp = nil
+                    queuedByCore = false
                 }
             } catch {
                 database.finishModuleDeletion(moduleID, succeeded: false)
@@ -664,7 +669,9 @@ struct ModuleDeletion: Sendable {
             }
             database.finishModuleDeletion(moduleID, succeeded: true)
             if let write {
-                await database.recordRemoval(of: moduleID, type: type, source: source, stamp: stamp, in: write)
+                if !queuedByCore {
+                    await database.recordRemoval(of: moduleID, type: type, source: source, stamp: stamp, in: write)
+                }
                 write.end()
             }
             if type == .notes { await database.refreshNotesList() }

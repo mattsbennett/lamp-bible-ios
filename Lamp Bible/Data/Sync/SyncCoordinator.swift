@@ -792,18 +792,27 @@ class SyncCoordinator: ObservableObject {
     /// Switch to a new sync backend with option to migrate or wipe data.
     /// - Parameters:
     ///   - backend: The new backend to switch to
+    ///   - server: The WebDAV server the person confirmed, saved as part of the switch: another window
+    ///     can have saved a different one since.
     ///   - migrateData: If true, migrate existing data to new backend. If false, wipe local data.
     /// - Note: The UI should confirm with the user before calling with migrateData=false
-    func switchBackend(to backend: SyncBackend, migrateData: Bool) async throws {
+    @discardableResult
+    func switchBackend(
+        to backend: SyncBackend, server: WebDAVServer? = nil, migrateData: Bool
+    ) async throws -> BackendSwitch {
         var switched = false
         try await changeServer { ticket in
             guard settings.backend != backend else { return }
+            if let server { try saveWebDAV(url: server.url, username: server.signInName, password: server.password) }
             try await commitSwitch(to: backend, migrateData: migrateData, ticket: ticket)
             switched = true
         }
+        guard switched else { return .alreadyInUse }
         // The library goes to the new endpoint by the first pass there.
-        guard switched, backend.usesRemoteStorage else { return }
-        try await syncAll(waiting: false)
+        guard backend.usesRemoteStorage else { return .localOnly }
+        var outcome: LibrarySyncPass.Outcome?
+        try await withSyncOperation { outcome = try await runPass(waiting: false, begin: {}) }
+        return .firstPass(outcome ?? .moving(nil))
     }
 
     private func commitSwitch(to backend: SyncBackend, migrateData: Bool, ticket: UUID) async throws {
@@ -921,7 +930,7 @@ class SyncCoordinator: ObservableObject {
     }
 
     /// A storage instance for a backend, before it is the active one.
-    private func createStorage(for backend: SyncBackend) throws -> ModuleStorage? {
+    func createStorage(for backend: SyncBackend) throws -> ModuleStorage? {
         switch backend {
         case .icloudDrive:
             return ICloudModuleStorage.shared
@@ -1031,9 +1040,11 @@ class SyncCoordinator: ObservableObject {
         try await pass()
     }
 
+    /// How the pass ended, nil with no provider to sync with.
+    @discardableResult
     func runPass(waiting: Bool, begin: () -> Void,
-                 sync: @escaping LibrarySyncPass.Run = LibrarySyncPass.runIfMigrated) async throws {
-        guard settings.backend != .none else { return }
+                 sync: @escaping LibrarySyncPass.Run = LibrarySyncPass.runIfMigrated) async throws -> LibrarySyncPass.Outcome? {
+        guard settings.backend != .none else { return nil }
         guard let session = activeSession else {
             await libraryUnreachable(storage: nil, waiting: waiting, begin: begin)
             throw SyncError.notConfigured
@@ -1059,6 +1070,7 @@ class SyncCoordinator: ObservableObject {
                 settings = updatedSettings
             }
             syncState = .idle
+            return outcome
         } catch {
             syncState = .error(error as? SyncError ?? .unknown(error))
             throw error

@@ -112,9 +112,7 @@ struct HighlightStore {
         sets.map(HighlightSet.init).sorted { LampExactID($0.name) < LampExactID($1.name) }
     }
 
-    @concurrent func removeSearchHit(_ entry: HighlightEntry, since count: Int) async throws -> Bool {
-        let write = try await door.entry(since: count)
-        defer { write.end() }
+    @concurrent func removeSearchHit(_ entry: HighlightEntry, in write: PersonalWriteDoor.Entry) async throws -> Bool {
         if !claimed {
             guard let set = try database.getHighlightSet(id: entry.setId),
                   try database.registry.getModule(id: set.moduleId)?.isEditable == true,
