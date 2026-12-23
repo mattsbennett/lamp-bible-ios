@@ -112,8 +112,10 @@ final class PersonalWriteDoorTests: XCTestCase {
         let patience = Patience()
         let door = PersonalWriteDoor { _ in await patience.wait() }
         let (stream, go) = AsyncStream.makeStream(of: Void.self)
+        let inside = expectation(description: "the write went in")
         let outer = Task {
             try await door.write(since: 0) {
+                inside.fulfill()
                 for await _ in stream { break }
                 try await door.write(since: 0) {}
                 await Task { XCTAssertTrue(door.isInside) }.value
@@ -125,6 +127,8 @@ final class PersonalWriteDoorTests: XCTestCase {
                 }.value
             }
         }
+        // A wipe ahead of it would find nobody to wait for.
+        await fulfillment(of: [inside])
         let closed = Task { try await door.close() }
         await fulfillment(of: [patience.asked])
         go.finish()
