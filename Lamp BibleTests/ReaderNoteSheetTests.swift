@@ -397,6 +397,73 @@ final class ReaderLoadTests: XCTestCase {
                                                     currentVerseId: 43_003_016), pending)
     }
 
+    /// A reading counts as read once its verses are on the page: not when
+    /// the read fails, nor when the reader has gone on before it lands.
+    func testAReadingIsMarkedReadOnlyWhenItsVersesAreIn() async throws {
+        let manager = HighlightManager(database: try UserModulesFixture.empty(in: self))
+        let row = TranslationVerse(translationId: "TEST", ref: 1_001_001, book: 1, chapter: 1, verse: 1, text: "In the beginning")
+        let passage = ReaderView.VerseFetch.Read.passage(
+            try await ReaderView.LoadedVerses([row], translationId: "TEST"), missingBook: nil, translation: nil
+        )
+        let empty = ReaderView.VerseFetch.Read.passage(.empty, missingBook: 1, translation: nil)
+        let end = 1_002_003
+        let plan = ReaderView.VerseFetch.planReading(translationId: "TEST", startRef: row.ref, endRef: end)
+        let range = ReaderView.VerseFetch.range(translationId: "TEST", startRef: row.ref, endRef: end)
+        let chapter = ReaderView.VerseFetch.chapter(translationId: "TEST", book: 1, chapter: 1)
+        var state = ReaderView.LoadState(), read: [String] = [], shown = "TEST"
+
+        func begin(_ fetch: ReaderView.VerseFetch, _ navigation: ReaderView.Navigation, opening: String? = nil) throws -> Int {
+            guard case let .read(fetch, generation) = state.begin(fetch, navigation: navigation, opening: opening)
+            else { throw CocoaError(.featureUnsupported) }
+            shown = fetch.place.translationId
+            return generation
+        }
+        func land(_ result: ReaderView.VerseFetch.Read, _ generation: Int, _ navigation: ReaderView.Navigation) async {
+            _ = await ReaderView.publish(
+                result, generation: generation, navigation: navigation,
+                state: Binding(get: { state }, set: { state = $0 }), translationId: shown,
+                currentVerseId: row.ref, highlightManager: manager, markRead: {
+                    XCTAssertFalse(state.isNavigating, "Marked before its verses are shown")
+                    read.append($0)
+                }
+            )
+        }
+
+        for (fetch, navigation) in [(plan, ReaderView.Navigation.plan(scrollToEnd: false)), (range, .chapterOrRange("reading", nil))] {
+            for landing in [passage, empty] {
+                read = []
+                await land(.unavailable, try begin(fetch, navigation, opening: "first"), navigation)
+                XCTAssertEqual(read, [], "The read failed")
+                // The library lists its translations again, which retries it.
+                await land(landing, try begin(fetch, state.reloadNavigation), navigation)
+                XCTAssertEqual(read, ["first"])
+                // A reader who has since unticked it isn't overruled.
+                await land(landing, try begin(fetch, .refresh), .refresh)
+                await land(landing, try begin(fetch.switching(to: "OTHER"), navigation), navigation)
+                XCTAssertEqual(read, ["first"])
+            }
+
+            // Failed in one translation, read in another.
+            read = []
+            await land(.unavailable, try begin(fetch, navigation, opening: "first"), navigation)
+            await land(passage, try begin(fetch.switching(to: "OTHER"), navigation), navigation)
+            XCTAssertEqual(read, ["first"])
+
+            // Another reading, even of the same passage, or a chapter, overtakes it.
+            read = []
+            let overtaken = try begin(fetch, navigation, opening: "first")
+            let second = try begin(fetch, navigation, opening: "second")
+            await land(passage, overtaken, navigation)
+            XCTAssertEqual(read, [])
+            await land(passage, second, navigation)
+            XCTAssertEqual(read, ["second"])
+            await land(.unavailable, try begin(fetch, navigation, opening: "third"), navigation)
+            let current = ReaderView.Navigation.chapterOrRange("current", nil)
+            await land(passage, try begin(chapter, current), current)
+            XCTAssertEqual(read, ["second"])
+        }
+    }
+
     func testAReferenceNamesAVerseOnlyInItsOwnChapter() {
         let genesis = NotesScope(moduleId: "notes", book: 1, chapter: 2)
         XCTAssertEqual(genesis.verse(1_002_001), 1)

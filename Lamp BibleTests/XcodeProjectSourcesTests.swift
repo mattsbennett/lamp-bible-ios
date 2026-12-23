@@ -1303,6 +1303,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertFalse(load.contains("loadState.finish("))
         // Whichever reader the window's place is, its marks are its own.
         XCTAssertTrue(load.contains("\n        highlightManager.beginTranslation(fetch.place.translationId)"))
+        // The one place a reading is marked read is where its verses land.
+        XCTAssertTrue(load.contains("markRead: markRead"))
+        XCTAssertEqual(try capture(#"addCompletedReading\("#, in: source).count, 1)
+        let plan = try XCTUnwrap(capture(#"private func loadPlanReading\(.*?\n    \}"#, in: source, acrossLines: true).first?[0])
+        XCTAssertTrue(plan.contains("opening: reading.id"))
         let publish = try XCTUnwrap(capture(#"static func publish\(.*?\n    \}"#,
                                             in: source, acrossLines: true).first?[0])
         let marks = try XCTUnwrap(publish.range(of: "await highlightManager.loadHighlights("))

@@ -2845,6 +2845,16 @@ struct ReaderView: View {
                 .switching(to: id, chapterCounts: chapterCounts)
         }
 
+        /// The same reading, in this translation or another.
+        func isSameReading(as other: VerseFetch) -> Bool {
+            switch (self, other) {
+            case let (.range(_, start, end), .range(_, otherStart, otherEnd)),
+                 let (.planReading(_, start, end), .planReading(_, otherStart, otherEnd)):
+                start == otherStart && end == otherEnd
+            default: false
+            }
+        }
+
         /// Keep a reading's exact bounds. A chapter uses the usual landing
         /// rule when the new translation doesn't cover the book.
         func switching(to id: String, chapterCounts: [Int: Int]? = nil) -> VerseFetch {
@@ -2954,6 +2964,9 @@ struct ReaderView: View {
         private(set) var currentFetch: VerseFetch?
         private var pendingNavigation: Navigation?
         private var loadGeneration = 0
+        /// The plan's reading being opened, to be marked read once its
+        /// verses are in.
+        private(set) var openingReading: String?
         private var loadedPassage = LoadedVerses.empty
         /// The text stays on screen during a refresh, but its taps expire immediately.
         private(set) var contentGeneration = 0
@@ -3014,7 +3027,7 @@ struct ReaderView: View {
             case read(VerseFetch, generation: Int)
         }
 
-        mutating func begin(_ fetch: VerseFetch?, navigation: Navigation) -> Start {
+        mutating func begin(_ fetch: VerseFetch?, navigation: Navigation, opening reading: String? = nil) -> Start {
             guard let fetch else {
                 // An action without a destination can't supersede a pending read.
                 guard pendingNavigation == nil, case let .chapterOrRange(action, target) = navigation
@@ -3022,6 +3035,9 @@ struct ReaderView: View {
                 return .finish(action, target)
             }
             loadGeneration &+= 1
+            // Another try at a reading, or the same one in another
+            // translation, is still opening it.
+            if reading != nil || currentFetch?.isSameReading(as: fetch) != true { openingReading = reading }
             currentFetch = fetch
             pendingNavigation = navigation
             shownNote = nil
@@ -3047,6 +3063,7 @@ struct ReaderView: View {
             if case .passage(let loaded, _, _) = result {
                 loadedPassage = loaded
                 contentGeneration = generation
+                openingReading = nil
             }
             return true
         }
@@ -3064,10 +3081,13 @@ struct ReaderView: View {
 
     /// Keep the live state and translation across the suspension. A newer
     /// navigation can retire this result while its marks are being read.
+    /// `markRead` gets the plan's reading whose verses are now in, empty or
+    /// not; a read that failed leaves it to the next try.
     static func publish(
         _ result: VerseFetch.Read, generation: Int, navigation: Navigation,
         state: Binding<LoadState>, translationId: @autoclosure () -> String,
-        currentVerseId: Int, highlightManager: HighlightManager
+        currentVerseId: Int, highlightManager: HighlightManager,
+        markRead: (String) -> Void = { _ in }
     ) async -> Bool {
         guard state.wrappedValue.isCurrent(generation), let fetch = state.wrappedValue.currentFetch else { return false }
         // The first frame of a passage includes its marks. Wait here,
@@ -3095,11 +3115,22 @@ struct ReaderView: View {
                 }
             }
         }
-        return state.wrappedValue.finish(result, generation: generation, translationId: translationId())
+        let reading = state.wrappedValue.openingReading
+        guard state.wrappedValue.finish(result, generation: generation, translationId: translationId()) else { return false }
+        if case .passage = result, let reading { markRead(reading) }
+        return true
     }
 
-    private func load(_ destination: VerseFetch?, navigation: Navigation, refreshTranslation: Bool = false) {
-        let start = loadState.begin(destination, navigation: navigation)
+    private func markRead(_ reading: String) {
+        if !UserDatabase.shared.isReadingCompleted(reading) {
+            try? UserDatabase.shared.addCompletedReading(reading)
+        }
+        planReadIDs.insert(reading)
+    }
+
+    private func load(_ destination: VerseFetch?, navigation: Navigation, opening reading: String? = nil,
+                      refreshTranslation: Bool = false) {
+        let start = loadState.begin(destination, navigation: navigation, opening: reading)
         guard case let .read(fetch, generation) = start else {
             if case let .finish(action, target) = start {
                 finishNavigation(loadingCase: action, targetVerseId: target)
@@ -3113,7 +3144,8 @@ struct ReaderView: View {
             let result = await fetch.read(refreshTranslation: refreshTranslation)
             guard await Self.publish(result, generation: generation, navigation: navigation,
                                      state: $loadState, translationId: translationId,
-                                     currentVerseId: currentVerseId, highlightManager: highlightManager) else { return }
+                                     currentVerseId: currentVerseId, highlightManager: highlightManager,
+                                     markRead: markRead) else { return }
             switch result {
             case .unavailable:
                 verseSource.failed()
@@ -3195,6 +3227,7 @@ struct ReaderView: View {
         // Resolve what to read. These are cheap metadata lookups; the verse text
         // itself is fetched on a background queue below.
         var fetch: VerseFetch?
+        var opening: String?
 
         switch loadingCase {
         case LOADING_PREV_CHAPTER:
@@ -3220,6 +3253,7 @@ struct ReaderView: View {
             if let readings = readingMetaData, readings.indices.contains(currentReadingIndex) {
                 let reading = readings[currentReadingIndex]
                 fetch = .range(translationId: translationId, startRef: reading.sv, endRef: reading.ev)
+                opening = reading.id
             }
 
         case LOADING_HISTORY:
@@ -3235,7 +3269,7 @@ struct ReaderView: View {
             break
         }
 
-        load(fetch, navigation: .chapterOrRange(loadingCase, targetVerseId))
+        load(fetch, navigation: .chapterOrRange(loadingCase, targetVerseId), opening: opening)
     }
 
     private func finishNavigation(loadingCase: String, targetVerseId: Int?) {
@@ -4121,11 +4155,6 @@ struct ReaderView: View {
                     // Plan mode uses loadPlanReading instead via onPlanReadingChanged
                     if let readings = readingMetaData, readings.indices.contains(currentReadingIndex) {
                         loadVerses(loadingCase: LOADING_READING)
-
-                        let readingId = readings[currentReadingIndex].id
-                        if !UserDatabase.shared.isReadingCompleted(readingId) {
-                            try? UserDatabase.shared.addCompletedReading(readingId)
-                        }
                     }
                 }
 
@@ -4547,12 +4576,6 @@ struct ReaderView: View {
                 initialScrollItem = "top"
                 currentReadingIndex = 0
                 loadVerses(loadingCase: LOADING_READING)
-
-                if let readingId = readingMetaData?.first?.id {
-                    if !UserDatabase.shared.isReadingCompleted(readingId) {
-                        try? UserDatabase.shared.addCompletedReading(readingId)
-                    }
-                }
             } else if toolbarMode == .plan && !plansWithReadings.isEmpty {
                 // Start in plan mode with first reading
                 loadPlanReading(at: 0)
@@ -4741,18 +4764,12 @@ struct ReaderView: View {
         // positions and force the same scroll reset path used for chapter loads.
         scrollContainerId = UUID()
 
-        // Mark reading as completed
-        if !UserDatabase.shared.isReadingCompleted(reading.id) {
-            try? UserDatabase.shared.addCompletedReading(reading.id)
-        }
-        planReadIDs.insert(reading.id)
-
         // Update currentVerseId to the start of the reading so toolbar and tool pane update correctly
         currentVerseId = reading.sv
         visibleVerseId = reading.sv
 
         load(.planReading(translationId: translationId, startRef: reading.sv, endRef: reading.ev),
-             navigation: .plan(scrollToEnd: scrollToEnd))
+             navigation: .plan(scrollToEnd: scrollToEnd), opening: reading.id)
     }
 
     private func finishPlanReading(scrollToEnd: Bool, verse: Int?) {
