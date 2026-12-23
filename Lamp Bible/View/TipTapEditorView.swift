@@ -364,7 +364,7 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
             DispatchQueue.main.async {
                 // The latest map: a page loaded again holds none of it.
                 coordinator.setMediaMap(container?.mediaMap ?? mediaMap)
-                coordinator.setContent(initialContent)
+                coordinator.load(initialContent)
                 if initialEditMode == .markdown {
                     coordinator.switchToMarkdown()
                 }

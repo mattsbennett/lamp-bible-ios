@@ -821,7 +821,7 @@ extension Devotional {
     private static func footnotes(_ list: [DevotionalFootnote], beyond body: String) -> [DevotionalFootnote] {
         let defined = FootnoteDefinitions.inMarkdown(body)
         return list.filter { footnote in
-            let words = FootnoteDefinitions.words(footnote.plainText)
+            let words = FootnoteDefinitions.words(MarkdownDevotionalConverter.fieldToMarkdown(footnote.content))
             return !defined.contains { $0.label == footnote.id && LampExactID.same($0.words, words) }
         }
     }
@@ -912,9 +912,14 @@ struct FootnoteDefinitions {
             }
         }
         guard !above.allSatisfy(Self.isBlank) else { return }
+        definitions.insert(Definition(
+            label: Self.numberAbove(definitions), raw: above.joined(separator: "\n"), isPlain: true
+        ), at: 0)
+    }
+
+    private static func numberAbove(_ definitions: [Definition]) -> String {
         let labels = Set(definitions.map(\.label))
-        let number = (1...definitions.count + 1).first { !labels.contains(String($0)) } ?? 1
-        definitions.insert(Definition(label: String(number), raw: above.joined(separator: "\n"), isPlain: true), at: 0)
+        return String((1...definitions.count + 1).first { !labels.contains(String($0)) } ?? 1)
     }
 
     // MARK: Reading a body
@@ -1000,6 +1005,7 @@ struct FootnoteDefinitions {
                 result.definitions[place].raw = Self.trimmingEnd(new) + old.raw.dropFirst(Self.trimmingEnd(old.raw).count)
             }
         }
+        result.keepNumberAbove(beside: added)
         let pieces = [result.text.map(Self.trimmingEnd)] + added.map { Self.trimmingEnd($0.raw) }
         let text = pieces.compactMap { $0 }.joined(separator: "\n\n")
         return text.isEmpty ? nil : text
@@ -1015,7 +1021,16 @@ struct FootnoteDefinitions {
             }) else { continue }
             left.definitions.remove(at: place)
         }
+        left.keepNumberAbove()
         return left.definitions.count == definitions.count ? field : left.text.map(Self.trimmingEnd)
+    }
+
+    /// Words above that would now be read under another number are written
+    /// as the definition of theirs, so a marker still finds them.
+    private mutating func keepNumberAbove(beside added: [Definition] = []) {
+        guard let first = definitions.first, first.isPlain,
+              Self.numberAbove(definitions.dropFirst() + added) != first.label else { return }
+        definitions[0].raw = LampPersonalMarkdownWriter.footnoteDefinitions([(id: first.label, content: first.content)])
     }
 
     /// The field as this app's list: the first of each label.

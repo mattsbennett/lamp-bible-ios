@@ -1261,16 +1261,237 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
-    /// The page writes back no note with a line break in its text.
+    /// Several lines typed for one note are its lines, set in beneath the first.
     @MainActor func testANoteOfSeveralLinesKeepsItsWords() async throws {
         let (web, bridge) = try await editor()
         defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
         bridge.setMode("edit")
-        for note in ["First. Second.", "First.\nSecond.", " First.\r\n\n  Second.\n"] {
+        for (note, lines) in [("First. Second.", "First. Second."), ("First.\nSecond.", "First.\n    Second."),
+                              (" First.\r\n\n  Second.\n", "First.\n    \n    Second.")] {
             bridge.load("Read.")
             bridge.insertFootnote(note, avoiding: [0])
             let read = try await web.evaluateJavaScript("window.editorAPI.getContent()") as? String
+            XCTAssertEqual(read, "[^1]Read.\n\n[^1]: \(lines)")
             XCTAssertEqual(notes(read ?? ""), ["1": "First. Second."], note)
+            bridge.load(read ?? "")
+            let again = try await web.evaluateJavaScript("window.editorAPI.getContent()") as? String
+            XCTAssertEqual(again, read)
+        }
+    }
+
+    /// The first note's number deleted, its words are still that note, in a
+    /// writing kept either way.
+    @MainActor func testANoteKeepsItsWordsWhenItsNumberIsDeleted() async throws {
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        bridge.setMode("edit")
+        for blocks in [false, true] {
+            var writing = draft()
+            let field = "[^one]: Keep these words.\n\n    More.\n[^two]: Other."
+            if blocks {
+                writing.content = try JSONDecoder().decode(DevotionalContent.self, from: Data(Self.macBlocks.utf8))
+                writing.markdownContent = nil
+                writing.footnotesText = field
+            } else {
+                writing.markdownContent = "Opening words.[^one]\n\n\(field)"
+            }
+            let opened = Devotional.Opened(writing)
+            bridge.load(opened.text)
+            let read = try await web.evaluateJavaScript("""
+                (() => {
+                  const { commands, state } = document.querySelector('.ProseMirror').editor
+                  state.doc.descendants((node, at) => {
+                    if (node.type.name === 'footnoteDefinition') commands.deleteRange({ from: at + 1, to: at + 5 })
+                  })
+                  return [document.querySelector('.footnote-definition').textContent, window.editorAPI.getContent()]
+                })()
+                """) as? [String]
+            XCTAssertEqual(read?.first?.hasPrefix("Keep these words."), true, "\(read ?? [])")
+            try writing.take(XCTUnwrap(read?.last), from: opened)
+            let entry = DevotionalEntry(from: writing, moduleId: "journal")
+            let page = try Devotional.Opened(XCTUnwrap(entry.toDevotional())).text
+            XCTAssertEqual(notes(page), ["one": "Keep these words. More.", "two": "Other."], page)
+        }
+    }
+
+    /// The view that writes gives the page its text as a document of its
+    /// own, and another in its place, so no undo brings back the last.
+    @MainActor func testNoUndoGoesBackPastTheTextThePageWasGiven() async throws {
+        let shown = PageHost.Shown(text: "Mercy came.", mode: .visual)
+        let hosted = Hosted(PageHost(shown: shown))
+        defer { hosted.close() }
+        try await hosted.eventually("the page") { await hosted.pageText() == "Mercy came." && shown.coordinator != nil }
+        let bridge = try XCTUnwrap(shown.coordinator)
+        func undo() async throws -> String? {
+            _ = try await XCTUnwrap(hosted.find(WKWebView.self))
+                .evaluateJavaScript("document.querySelector('.ProseMirror').editor.commands.undo()")
+            return await hosted.pageText()
+        }
+        let first = try await undo()
+        XCTAssertEqual(first, "Mercy came.")
+        let newer = "One bright day.[^a]\n\n[^a]: Newer."
+        let review = LampWritingReview(writingID: "w").markingAssistantChange(from: "One dark day.[^a]\n\n[^a]: Newer.", to: newer)
+        bridge.setReviewMarks(review.markedMarkdown(in: newer),
+                              changes: review.changes(in: newer, ranges: review.highlightedRanges(in: newer)))
+        bridge.load(newer)
+        let marked = try await XCTUnwrap(hosted.find(WKWebView.self))
+            .evaluateJavaScript("document.querySelector('.review-mark')?.textContent") as? String
+        XCTAssertEqual(marked, "bright")
+        let second = try await undo()
+        XCTAssertEqual(second, newer)
+        shown.mode = .markdown
+        try await hosted.eventually("Markdown") {
+            try await hosted.find(WKWebView.self)?.evaluateJavaScript(
+                "document.getElementById('markdown-editor').style.display") as? String == "block"
+        }
+        bridge.load("#### Four")
+        let raw = await hosted.pageText()
+        XCTAssertEqual(raw, "#### Four")
+    }
+
+    /// Typed in Markdown and left before the page's pause is up, the text is
+    /// reported as it was typed, and nothing after it says otherwise.
+    @MainActor func testLeavingMarkdownReportsWhatWasTyped() async throws {
+        let shown = PageHost.Shown(text: "Mercy came.", mode: .markdown)
+        let hosted = Hosted(PageHost(shown: shown))
+        defer { hosted.close() }
+        try await hosted.eventually("Markdown") {
+            try await hosted.find(WKWebView.self)?.evaluateJavaScript(
+                "document.getElementById('markdown-editor')?.style.display") as? String == "block"
+        }
+        for typed in ["#### Four\n\n__Bold__[^a]\n\n[^a]: Pasted.", "Then *this*."] {
+            _ = try await XCTUnwrap(hosted.find(WKWebView.self)).evaluateJavaScript("""
+                (() => {
+                  const area = document.getElementById('markdown-editor')
+                  area.value = \(XCTUnwrap(StoredJSON.string(typed)))
+                  area.dispatchEvent(new Event('input'))
+                })(); true
+                """)
+            shown.reading = true
+            try await hosted.eventually("the report") { shown.text == typed }
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertEqual(shown.text, typed)
+            XCTAssertEqual(shown.reports, [typed])
+            shown.reports = []
+            shown.reading = false
+            try await hosted.eventually("Markdown again") {
+                try await hosted.find(WKWebView.self)?.evaluateJavaScript(
+                    "document.getElementById('markdown-editor').style.display") as? String == "block"
+            }
+        }
+    }
+
+    /// The writing's page as its view has it.
+    private struct PageHost: View {
+        @MainActor final class Shown: ObservableObject {
+            @Published var text: String
+            @Published var mode: DevotionalEditMode
+            @Published var reading = false
+            var reports: [String] = []
+            var coordinator: TipTapEditorCoordinator?
+            init(text: String, mode: DevotionalEditMode) { (self.text, self.mode) = (text, mode) }
+        }
+        @ObservedObject var shown: Shown
+        var body: some View {
+            TipTapEditorView<EmptyView>(
+                markdownContent: Binding(get: { shown.text }, set: { shown.reports.append($0); shown.text = $0 }),
+                fontSize: 16, editMode: shown.mode, viewMode: shown.reading ? .read : .edit,
+                onCoordinatorReady: { shown.coordinator = $0 }
+            )
+        }
+    }
+
+    /// A newer writing lands while a save waits, and more is typed before the
+    /// save hears of it: the copy kept beside the newer one has all of it.
+    @MainActor func testACopyKeptBesideANewerWritingHasWhatWasTypedWhileItsSaveWaited() async throws {
+        let stores = [try fixture(), try await claimedStore()]
+        await stores[0].manager.initialConflictLoad?.value
+        for (store, body) in stores.flatMap({ store in [Self.sessionMarkdown, Self.sessionBlocks].map { (store, $0) } }) {
+            let id = UUID().uuidString
+            var row = DevotionalEntry(id: id, moduleId: "journal", title: "Mine", content: "", lastModified: 42)
+            (row.contentJson, row.footnotesJson) = (body, Self.text("[^b]: Beta field."))
+            try await store.saveNew(XCTUnwrap(row.toDevotional()), moduleId: "journal", publishing: false)
+            var session = try await Session(id, in: store)
+            let base = session.writing.meta.lastModified
+            let first = session.opened.text + "\n\n[^8]: First words."
+            try session.writing.take(first, from: session.opened)
+
+            let line = WritingSaveLine(moduleId: "journal", writingID: id, store: store)
+            let (waiting, wait) = AsyncStream.makeStream(of: Void.self), (typed, type) = AsyncStream.makeStream(of: Void.self)
+            var held = store
+            held.beforeWrite = {
+                wait.finish()
+                for await _ in typed {}
+            }
+            let save = Task { [held, session] in
+                try await line.saveHeld(.init(writing: session.writing, markdown: first, opened: session.opened),
+                                        moduleId: "journal", over: base, snapshot: line.takeSnapshot(), store: held)
+            }
+            for await _ in waiting {}
+            var newer = try await Session(id, in: store)
+            _ = try await newer.save(newer.opened.text.replacingOccurrences(of: "words.", with: "newer."), "newer")
+            // The view's writing is as the save took it; its text is as last reported.
+            let last = first + "\n\n[^9]: Last words."
+            type.finish()
+            let written = try await save.value
+            XCTAssertEqual(written, .newer)
+            let edit = WritingSaveLine.Edit(writing: session.writing, markdown: last, opened: session.opened)
+            let kept = await DevotionalView.keepAsCopy(
+                edit, moduleId: "journal", publishing: false, store: store, since: store.database.personalWrites.count)
+            let copy = try await Session(XCTUnwrap(kept).id, in: store).writing
+            let own = copy.footnotesText ?? MarkdownDevotionalConverter.footnotesToMarkdown(copy.ownFootnotes)
+            let held8 = notes(MarkdownDevotionalConverter.bodyToMarkdown(copy), own)
+            XCTAssertEqual(held8["8"], "First words.")
+            XCTAssertEqual(held8["9"], "Last words.")
+            XCTAssertEqual(held8["b"], "Beta field.")
+            let stored = try await Session(id, in: store).opened.text
+            XCTAssertTrue(stored.contains("newer.") && !stored.contains("words."), stored)
+        }
+    }
+
+    /// Words above the definitions are read under a number none has. An edit
+    /// that frees a lower one leaves them the one their marker has.
+    func testWordsAboveTheDefinitionsKeepTheirNumber() throws {
+        let field = "A separate remark.\n\nMore of it.\n\n[^1]: First source."
+        for (body, change) in [
+            (Self.sessionBlocks, { (text: String) in text.replacingOccurrences(of: "\n\n[^1]: First source.", with: "") }),
+            ("Read.[^1] And.[^2]\n\n[^1]: First source.", { $0.replacingOccurrences(of: "\n\n[^1]: First source.", with: "") }),
+        ] {
+            var row = DevotionalEntry(id: "above", moduleId: "journal", title: "Above", content: "", lastModified: 42)
+            (row.contentJson, row.footnotesJson) = (body, Self.text(field))
+            for _ in 0..<2 {
+                var writing = try XCTUnwrap(row.toDevotional())
+                XCTAssertEqual(writing.ownFootnotes?.first { $0.plainText.hasPrefix("A separate") }?.id, "2")
+                let opened = Devotional.Opened(writing)
+                try writing.take(change(opened.text), from: opened)
+                let last = row.lastModified
+                row = DevotionalEntry(from: writing, moduleId: "journal")
+                row.lastModified = last
+            }
+            XCTAssertEqual(row.footnotesJson, Self.text("[^2]: A separate remark.\n    \n    More of it."))
+        }
+        // Nothing else of the field deleted, they stay as they were written.
+        XCTAssertEqual(FootnoteDefinitions(field).leavingOut([]), field)
+    }
+
+    /// The body says a listed note's words, but not where its link goes.
+    func testAListedNoteWithALinkTheBodyLacksStays() async throws {
+        func field(_ url: String) -> String {
+            #"[{"content":{"annotations":[{"data":{"url":"\#(url)"},"end":10,"start":4,"type":"link"}],"text":"See source."},"id":"a"}]"#
+        }
+        let store = try fixture(), library = try await claimedStore()
+        await store.manager.initialConflictLoad?.value
+        for (i, (note, stays)) in [("See source.", true), ("See [source](https://example.com/one).", false)].enumerated() {
+            var row = try insert("linked \(i)", in: store)
+            (row.contentJson, row.footnotesJson) = ("Read.[^a]\n\n[^a]: \(note)", field("https://example.com/one"))
+            try store.database.write { [row] in try row.update($0) }
+            try await library.saveNew(XCTUnwrap(row.toDevotional()), moduleId: "journal", publishing: false)
+            try await edit(row.id, in: store, title: "Renamed")
+            let saved = try XCTUnwrap(store.database.getDevotionalEntry(id: row.id))
+            XCTAssertEqual(saved.footnotesJson != nil, stays, note)
+            XCTAssertEqual(saved.footnotesJson?.contains("example.com") ?? false, stays, note)
+            let kept = try await held(row.id, in: library)
+            XCTAssertEqual(kept.footnotes, stays ? "[^a]: See [source](https://example.com/one)." : nil, note)
         }
     }
 
@@ -1326,12 +1547,14 @@ final class WritingStoreTests: XCTestCase {
     func testOnlyMetadataIsTakenFromTheTopOfAFile() {
         let opening = "Opening words.[^a]\n\n[^a]: Keep this."
         for file in ["----\n\n\(opening)\n\n---\n\nClosing words.", "---\n\n\(opening)\n\n---\n\nClosing words.",
-                     "---\nNote: this too.\nOpening words.\n---\n[^a]: Keep this.", "---\n[^a]: Keep this.\n\nNo second rule."] {
+                     "---\nNote: this too.\nOpening words.\n---\n[^a]: Keep this.", "---\n[^a]: Keep this.\n\nNo second rule.",
+                     "---\nPrayer: Hear us.\n---\n[^a]: Keep this.", "---\nauthor: Me\n  [^a]: Keep this.\n---\nClosing words.",
+                     "---\nPrayer: Hear us.\n  Always.\n- words\n---\n[^a]: Keep this."] {
             let read = MarkdownDevotionalConverter.parseMarkdown(file)
             XCTAssertEqual(read.markdownContent, file)
             XCTAssertEqual(read.meta.title, "Untitled")
         }
-        for metadata in ["title: \"Read\"", "\ntitle: Read\n# Mine\ntags:\n- one\n  - two\nseries:\n  name: \"S\"\ncreated-on: 2026"] {
+        for metadata in ["title: \"Read\"", "aliases: Other\nTitle: Read", "\ntitle: Read\n# Mine\ntags:\n- one\n  - two\nseries:\n  name: \"S\"\ncreated-on: 2026"] {
             let read = MarkdownDevotionalConverter.parseMarkdown("---\n\(metadata)\n---\n\nClosing words.")
             XCTAssertEqual(read.meta.title, "Read", metadata)
             XCTAssertEqual(Devotional.Opened(read).text, "Closing words.", metadata)
@@ -1345,7 +1568,10 @@ final class WritingStoreTests: XCTestCase {
         let code = try String(contentsOf: app.appendingPathComponent("DevotionalView.swift"), encoding: .utf8)
         XCTAssertFalse(code.contains("parseFootnotes"))
         XCTAssertFalse(code.contains("devotional.footnotes = "))
-        XCTAssertEqual(code.components(separatedBy: ".take(").count, 3)
+        XCTAssertEqual(code.components(separatedBy: ".take(").count, 4)
+        // A report that comes as Markdown editing ends is waited for, and is an edit.
+        XCTAssertTrue(code.contains("if updated != markdownContent { hasUnsavedChanges = true }\n                    markdownContent = updated"))
+        XCTAssertTrue(code.contains("defer { files.end() }\n                    if let coordinator = tiptapCoordinator {"))
         // What the page was opened with changes only with what's on the page.
         let made = code.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.hasPrefix("opened = ") }
         XCTAssertEqual(made, ["opened = .init(devotional)", "opened = .init(stored)", "opened = current.opened"])

@@ -59,6 +59,7 @@ window.contentView?.addSubview(view)
 func js(_ s: String, _ done: @escaping (Any?) -> Void) {
     view.evaluateJavaScript(s) { r, e in if let e { print("  js error: \(e)") }; done(r) }
 }
+func literal(_ text: String) -> String { String(decoding: try! JSONEncoder().encode(text), as: UTF8.self) }
 func after(_ ms: Int, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms), execute: f) }
 let undo = "document.querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown', {key: 'z', code: 'KeyZ', metaKey: true, bubbles: true, cancelable: true}))"
 var failed = false
@@ -670,8 +671,70 @@ func longFootnotes() {
                     js("window.editorAPI.getContent()") { r in
                         // Its reference goes in at the caret, here the start.
                         check(r as? String == "[^2]One[^1].\n\n[^1]: first\n\n[^2]: added \\*here\\*", "a footnote the phone adds is written beneath the others (read: \(String(describing: r).debugDescription))")
-                        placedFootnotes()
+                        footnoteOfTwoLines()
                     }
+                }
+            }
+        }
+    }
+}
+
+// What the phone adds over several lines keeps them, and a footnote keeps its
+// words, and its marker, when its number is deleted.
+func footnoteOfTwoLines() {
+    let added = "[^1]One.\n\n[^1]: First.\n    \n    [2] Second."
+    let kept = "One[^a] and two[^b].\n\n[^a]: Keep *these* words.\n\n[^b]: Other."
+    js("""
+        var a = window.editorAPI;
+        a.load('One.');
+        a.focus();
+        a.insertFootnote('1', ' First.\\r\\n\\n[2] Second.\\n');
+        var added = a.getContent();
+        a.load(added);
+        var again = a.getContent();
+        a.load(\(literal(kept)));
+        a.focus();
+        var start = document.querySelector('.footnote-definition').firstChild;
+        document.getSelection().setBaseAndExtent(start, 0, start, 4);
+        [added, again]
+        """) { r in
+        let parts = r as? [String] ?? []
+        check(parts.first == added.replacingOccurrences(of: "[2]", with: "\\[2\\]"), "a footnote added over several lines keeps them (read: \(parts.first.debugDescription))")
+        check(parts.first == parts.last, "and is written back so (read: \(parts.last.debugDescription))")
+        after(100) {
+            js("document.execCommand('delete'); 1") { _ in
+                after(150) {
+                    js("[document.querySelector('.footnote-definition').textContent, window.editorAPI.getContent()]") { r in
+                        let parts = r as? [String] ?? []
+                        check(parts.first?.hasPrefix("Keep these words.") == true, "the number is deleted (read: \(parts.first.debugDescription))")
+                        check(parts.last == kept, "the words left are still that footnote (read: \(parts.last.debugDescription))")
+                        markdownLeft()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Typing in the Markdown editor is reported as it was typed when the page is
+// turned back to rich text, and once.
+func markdownLeft() {
+    let typed = "#### Four\n\n__bold__"
+    js("window.editorAPI.load('One.'); window.editorAPI.switchToMarkdown(); 1") { _ in
+        after(400) {
+            probe.changes = []
+            js("""
+                var area = document.getElementById('markdown-editor');
+                area.value = \(literal(typed));
+                area.dispatchEvent(new Event('input'));
+                window.editorAPI.switchToRichText();
+                window.editorAPI.setMode('read');
+                1
+                """) { _ in
+                check(probe.changes == [typed], "leaving Markdown reports what was typed (got \(probe.changes))")
+                after(400) {
+                    check(probe.changes == [typed], "and reports it once (got \(probe.changes))")
+                    js("window.editorAPI.setMode('edit'); 1") { _ in placedFootnotes() }
                 }
             }
         }

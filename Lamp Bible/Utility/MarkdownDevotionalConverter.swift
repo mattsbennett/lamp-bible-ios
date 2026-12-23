@@ -19,8 +19,9 @@ struct MarkdownDevotionalConverter {
         var text = markdown.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         var meta: DevotionalMeta?
         let lines = text.components(separatedBy: "\n")
-        if lines[0] == "---", let end = lines.dropFirst().firstIndex(of: "---"), isFrontmatter(lines[1..<end]) {
-            meta = parseFrontmatter(Array(lines[1..<end]))
+        if lines[0] == "---", let end = lines.dropFirst().firstIndex(of: "---"), isFrontmatter(lines[1..<end]),
+           let read = parseFrontmatter(Array(lines[1..<end])) {
+            meta = read
             text = lines[(end + 1)...].joined(separator: "\n")
         }
         text = text.trimmingCharacters(in: .newlines)
@@ -43,11 +44,12 @@ struct MarkdownDevotionalConverter {
     }
 
     /// Whether the lines between two rules are metadata, `key: value` with
-    /// any list or value set in beneath, and not the person's own text.
+    /// any list or value set in beneath, and not the person's own text. A
+    /// line blocks would leave out is theirs.
     private static func isFrontmatter(_ lines: ArraySlice<String>) -> Bool {
         let lines = lines.filter { !$0.allSatisfy(\.isWhitespace) }
         func isKey(_ line: String) -> Bool { line.prefixMatch(of: /[\w-]+:(\s|$)/) != nil }
-        return lines.first.map(isKey) == true && lines.allSatisfy { line in
+        return lines.first.map(isKey) == true && !lines.contains(where: isLeftOutOfBlocks) && lines.allSatisfy { line in
             isKey(line) || line.first?.isWhitespace == true || line.hasPrefix("- ") || line.hasPrefix("#")
         }
     }
@@ -155,12 +157,7 @@ struct MarkdownDevotionalConverter {
         if let summary = devotional.summary {
             lines.append("## Summary")
             lines.append("")
-            switch summary {
-            case .plain(let text):
-                lines.append(text)
-            case .annotated(let annotated):
-                lines.append(annotatedTextToMarkdown(annotated))
-            }
+            lines.append(fieldToMarkdown(summary))
             lines.append("")
         }
 
@@ -196,23 +193,21 @@ struct MarkdownDevotionalConverter {
     }
 
     static func summaryToMarkdown(_ devotional: Devotional) -> String? {
-        guard let summary = devotional.summary else { return nil }
-        switch summary {
-        case .plain(let text): return text
-        case .annotated(let annotated): return annotatedTextToMarkdown(annotated)
+        devotional.summary.map(fieldToMarkdown)
+    }
+
+    static func fieldToMarkdown(_ field: DevotionalTextField) -> String {
+        switch field {
+        case .plain(let text): text
+        case .annotated(let annotated): annotatedTextToMarkdown(annotated)
         }
     }
 
     static func footnotesToMarkdown(_ footnotes: [DevotionalFootnote]?) -> String? {
         guard let footnotes, !footnotes.isEmpty else { return nil }
-        return LampPersonalMarkdownWriter.footnoteDefinitions(footnotes.map { footnote in
-            let content: String
-            switch footnote.content {
-            case .plain(let text): content = text
-            case .annotated(let annotated): content = annotatedTextToMarkdown(annotated)
-            }
-            return (id: footnote.id, content: content)
-        })
+        return LampPersonalMarkdownWriter.footnoteDefinitions(
+            footnotes.map { (id: $0.id, content: fieldToMarkdown($0.content)) }
+        )
     }
 
     static func portableMarkdown(_ content: DevotionalContent) -> String {
@@ -222,8 +217,12 @@ struct MarkdownDevotionalConverter {
         ) ?? ""
     }
 
-    private static func parseFrontmatter(_ lines: [String]) -> DevotionalMeta {
+    /// Nil where the lines say nothing that's read here.
+    private static func parseFrontmatter(_ lines: [String]) -> DevotionalMeta? {
         let parsed = LampDevotionalFrontmatter(lines: lines)
+        let read = ["id", "title", "subtitle", "author", "date", "tags", "category"]
+        guard read.contains(where: { parsed.values[$0] != nil }) || !parsed.series.isEmpty || !parsed.scriptures.isEmpty
+        else { return nil }
         let series = parsed.series.isEmpty ? nil : DevotionalSeriesInfo(
             id: parsed.series["id"],
             name: parsed.series["name"],

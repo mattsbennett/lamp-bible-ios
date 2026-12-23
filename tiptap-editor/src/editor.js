@@ -2009,20 +2009,29 @@ function cancelContentUpdate() {
 
 function scheduleContentUpdate() {
   if (debounceTimer) clearTimeout(debounceTimer)
-  debounceTimer = setTimeout(() => {
-    // Caught, and said: thrown here, the edit was never reported, nor any
-    // after it while the writing kept the shape that threw, and the host
-    // went on holding the text from before.
-    let md
-    try {
-      md = getMarkdownContent()
-    } catch (error) {
-      postToSwift('contentError', { message: String(error && error.message || error).slice(0, 300) })
-      return
-    }
-    currentMarkdown = md
-    postToSwift('contentChanged', { markdown: md })
-  }, 300)
+  debounceTimer = setTimeout(reportContent, 300)
+}
+
+// An edit still waiting to be reported is, before the page leaves the editor
+// it was made in: from Markdown, it goes out as it was typed.
+function reportWaitingContent() {
+  if (debounceTimer) reportContent()
+}
+
+function reportContent() {
+  cancelContentUpdate()
+  // Caught, and said: thrown here, the edit was never reported, nor any
+  // after it while the writing kept the shape that threw, and the host
+  // went on holding the text from before.
+  let md
+  try {
+    md = getMarkdownContent()
+  } catch (error) {
+    postToSwift('contentError', { message: String(error && error.message || error).slice(0, 300) })
+    return
+  }
+  currentMarkdown = md
+  postToSwift('contentChanged', { markdown: md })
 }
 
 // prosemirror-markdown 1.13.3's isMarkAhead steps twice over a hard break,
@@ -2629,8 +2638,14 @@ window.editorAPI = {
       markerPos = tr.selection.from - 1
       const steps = tr.steps.length
       // The text as given, not Markdown: what the phone's footnote sheet
-      // takes is written back escaped, as it always has been.
-      const note = Fragment.from(editor.schema.text(`[${label}] ${content || ''}`))
+      // takes is written back escaped, as it always has been. Its later
+      // lines are lines of the note, set in as one that was read has them.
+      const { schema } = editor
+      const [first, ...later] = (content || '').trim().split(/\r\n|[\r\n\u2028\u2029]/)
+      const note = Fragment.from([
+        schema.text(`[${label}] ${first}`),
+        ...later.flatMap(line => [schema.nodes.hardBreak.create(), schema.text(CONTINUATION_INDENT + line)]),
+      ])
       let last = null
       tr.doc.descendants((node, pos) => {
         if (node.type.name === 'footnoteDefinition') last = { node, pos }
@@ -2717,6 +2732,7 @@ window.editorAPI = {
 
   switchToRichText() {
     if (currentMode === 'richtext') return
+    reportWaitingContent()
     currentMode = 'richtext'
     // Convert current markdown and load into TipTap with pre-processing
     currentMarkdown = markdownTextarea.value
@@ -2746,6 +2762,7 @@ window.editorAPI = {
     document.body.classList.remove('mode-edit', 'mode-read', 'mode-present')
     document.body.classList.add('mode-' + mode)
     const isEditable = mode === 'edit'
+    if (!isEditable) reportWaitingContent()
     // No update for it: none of the document changed, and the host would take
     // the Markdown it reported (the editor's own way of writing what it was
     // given) for an edit, and save it over what was stored.

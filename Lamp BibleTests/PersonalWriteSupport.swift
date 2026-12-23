@@ -305,8 +305,8 @@ extension DevotionalView {
         publishing: Bool = true, store: WritingStore = .shared
     ) async -> WritingSaveLine.KeptCopy? {
         await keepAsCopy(
-            devotional, moduleId: moduleId, over: earlier, publishing: publishing, store: store,
-            since: store.database.personalWrites.count
+            .init(writing: devotional, markdown: Devotional.Opened(devotional).text), moduleId: moduleId, over: earlier,
+            publishing: publishing, store: store, since: store.database.personalWrites.count
         )
     }
 }

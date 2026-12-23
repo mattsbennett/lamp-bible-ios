@@ -1202,20 +1202,21 @@ struct DevotionalView: View {
                 // reported yet; then what it shows is saved, and waited for
                 // (a save finding a newer copy keeps the edits beside it);
                 // then a newer copy that came while editing is shown.
-                // Only the visual editor: leaving Markdown editing has already
-                // turned the page back to rich text, whose Markdown isn't
-                // what was typed (a fourth-level heading, a comment).
+                // Only the visual editor's: leaving Markdown editing has
+                // already turned the page back to rich text, whose Markdown
+                // isn't what was typed (a fourth-level heading, a comment).
+                // What was typed there is reported before the page answers.
                 let visual = editMode == .visual
                 // The view can close before the page answers.
                 let files = saveLine.holdFiles()
                 Task {
                     defer { files.end() }
-                    if visual, let coordinator = tiptapCoordinator {
+                    if let coordinator = tiptapCoordinator {
                         let generation = documentGeneration
                         let live = await withCheckedContinuation { continuation in
                             coordinator.getContent { continuation.resume(returning: $0) }
                         }
-                        if let live, live != markdownContent, isTyped(live), mode != .edit, generation == documentGeneration {
+                        if visual, let live, live != markdownContent, isTyped(live), mode != .edit, generation == documentGeneration {
                             takingInStoredCopy = true
                             markdownContent = saveLine.pageText(live)
                             hasUnsavedChanges = true
@@ -1391,6 +1392,8 @@ struct DevotionalView: View {
             TipTapEditorView(
                 markdownContent: Binding(get: { markdownContent }, set: { text in
                     let updated = saveLine.pageText(text)
+                    // The page's last report can come once editing has ended.
+                    if updated != markdownContent { hasUnsavedChanges = true }
                     markdownContent = updated
                     if updated != text {
                         tiptapCoordinator?.load(updated, ifHolding: [text]) { _ in }
@@ -1708,7 +1711,7 @@ struct DevotionalView: View {
         tiptapCoordinator?.setMediaMap(mediaMap)
         takingInStoredCopy = true
         markdownContent = markdown
-        tiptapCoordinator?.setContent(markdown)
+        tiptapCoordinator?.load(markdown)
     }
 
     /// Takes in the writing as stored when it's newer than what's shown: the
@@ -2497,7 +2500,6 @@ struct DevotionalView: View {
             if let live, live != markdownContent, isTyped(live), generation == documentGeneration {
                 takingInStoredCopy = true
                 markdownContent = saveLine.pageText(live)
-                guard syncBlocksFromMarkdown() else { return }
             }
         }
         let kept = liveEdit
@@ -2505,7 +2507,7 @@ struct DevotionalView: View {
         // went, while that read was under way, took older text than this.
         let through = saveLine.takeSnapshot()
         guard let copy = await Self.keepAsCopy(
-            devotional, moduleId: moduleId, over: saveLine.keptCopy, since: saveLine.since
+            kept, moduleId: moduleId, over: saveLine.keptCopy, since: saveLine.since
         ) else {
             // Not kept: the edits stay here, unsaved, for the next try.
             saveState = .error
@@ -2753,7 +2755,7 @@ struct DevotionalView: View {
             // Newer: these edits are kept beside it. Not this writing's
             // text, so its marks stay as they are.
             carry?.reservation.giveUp()
-            guard let copy = await Self.keepAsCopy(devToSave, moduleId: modId, over: keptCopy, since: line.since) else {
+            guard let copy = await Self.keepAsCopy(edit, moduleId: modId, over: keptCopy, since: line.since) else {
                 // Not kept: still unsaved here, for the next try.
                 await MainActor.run { failed() }
                 return .failed
@@ -3107,20 +3109,24 @@ struct DevotionalView: View {
         return stored > (base ?? 0)
     }
 
-    /// Saves `devotional` as a writing of its own, "(your edits)", with its
-    /// media, beside a newer version of it. Over `earlier`, the copy these
-    /// edits were kept as already, while it is as stored then: edited
-    /// elsewhere since, or deleted, it's left, and a new copy is made, as on
-    /// the Mac. Returns the copy, or nil when it couldn't be saved.
+    /// Saves an edit as a writing of its own, "(your edits)", with its media,
+    /// beside a newer version of it. Its text is taken in here: more can have
+    /// been typed since the save that met the newer version took it. Over
+    /// `earlier`, the copy these edits were kept as already, while it is as
+    /// stored then: edited elsewhere since, or deleted, it's left, and a new
+    /// copy is made, as on the Mac. Returns the copy, or nil when it couldn't
+    /// be saved.
     ///
     /// `publishing` false leaves the collection unpublished, for a test.
     nonisolated static func keepAsCopy(
-        _ devotional: Devotional, moduleId: String, over earlier: WritingSaveLine.KeptCopy? = nil,
+        _ edit: WritingSaveLine.Edit, moduleId: String, over earlier: WritingSaveLine.KeptCopy? = nil,
         publishing: Bool = true, store: WritingStore = .shared, since: Int
     ) async -> WritingSaveLine.KeptCopy? {
         let door = store.database.personalWrites
-        guard let write = try? await door.entry(since: since) else { return nil }
-        return await door.run(as: write) {
+        var devotional = edit.writing
+        guard (try? devotional.take(edit.markdown, from: edit.opened)) != nil,
+              let write = try? await door.entry(since: since) else { return nil }
+        return await door.run(as: write) { [devotional] in
             if let earlier, let copy = await keep(
                 devotional, moduleId: moduleId, as: earlier.id, over: earlier.second, publishing: publishing,
                 store: store, in: write

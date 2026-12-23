@@ -107,7 +107,9 @@ export const FootnoteDefinition = Node.create({
       markdown: {
         serialize(state, node) {
           const { editor } = this
-          const defs = writtenDefinitions(node, (lines, source) => definitionMarkdown(editor, lines, source))
+          const defs = writtenDefinitions(
+            node, (lines, source) => definitionMarkdown(editor, lines, source), () => usedLabels(editor.state.doc),
+          )
           if (defs.length > 0) {
             // After the blank line that closes the block before, as the
             // Markdown had it, and no further one.
@@ -142,15 +144,18 @@ export const FootnoteDefinition = Node.create({
  * The definitions in a block as they are written back, `[^label]: text`. A
  * line shown as `[n] text` begins one; any other line carries on the one
  * above it, as a footnote's later lines are shown, indented
- * (CONTINUATION_INDENT). Each definition's lines are turned into Markdown by
- * `toMarkdown(lines, source)`, with what it was read from, if it was: the
- * first line from after its number.
+ * (CONTINUATION_INDENT). Words above the first number are a note whose number
+ * was taken out, or one never given a number (noteAbove). Each definition's
+ * lines are turned into Markdown by `toMarkdown(lines, source)`, with what it
+ * was read from, if it was: the first line from after its number. `used` gives
+ * the labels a new note can't have.
  */
-export function writtenDefinitions(node, toMarkdown) {
+export function writtenDefinitions(node, toMarkdown, used = () => new Set()) {
   const labels = decodeLabels(node.attrs.labels)
   const sources = decodeLabels(node.attrs.sources)
   const shownDefinition = shownDefinitionPattern()
   const definitions = []
+  const above = []
   for (const line of definitionLines(node)) {
     // A footnote reference stands for one place, so an offset in this text
     // is a place in the line.
@@ -160,12 +165,49 @@ export function writtenDefinitions(node, toMarkdown) {
       definitions.push({ shown: match[1], lines: [line.cut(match[0].length - match[2].length)] })
     } else if (definitions.length > 0) {
       definitions[definitions.length - 1].lines.push(line)
+    } else if (above.length > 0) {
+      above.push(line)
+    } else if (text.trim() !== '') {
+      above.push(withoutIndent(line))
     }
+  }
+  if (above.length > 0) {
+    const shown = new Set(definitions.map(definition => definition.shown))
+    definitions.unshift({ shown: noteAbove(above, shown), lines: above })
   }
   return definitions.map(({ shown, lines }) => {
     const markdown = toMarkdown(lines, sources.get(shown))
     return `[^${writtenLabel(labels, shown)}]:${markdown ? ` ${markdown}` : ''}`
   })
+
+  // The number the words above are written under: one the block was given and
+  // no longer shows, that of the note they still read as if there are several,
+  // or else the first nothing uses.
+  function noteAbove(lines, shown) {
+    const missing = [...sources.keys()].filter(number => !shown.has(number))
+    if (missing.length > 0) {
+      return missing.find(number => toMarkdown(lines, sources.get(number)) === sources.get(number)) ?? missing[0]
+    }
+    const taken = new Set([...used(), ...shown, ...labels.keys(), ...labels.values()])
+    let number = 1
+    while (taken.has(String(number))) number += 1
+    return String(number)
+  }
+}
+
+// Every label and number the document's markers and notes have.
+function usedLabels(doc) {
+  const used = new Set()
+  doc.descendants(node => {
+    if (node.type.name === 'footnoteRef') {
+      used.add(String(node.attrs.id)).add(String(node.attrs.number))
+    } else if (node.type.name === 'footnoteDefinition') {
+      for (const [shown, label] of decodeLabels(node.attrs.labels)) used.add(shown).add(label)
+      for (const shown of decodeLabels(node.attrs.sources).keys()) used.add(shown)
+      for (const { shown } of noteLines(node)) if (shown !== null) used.add(shown)
+    }
+  })
+  return used
 }
 
 // The block's lines: what lies between its line breaks.

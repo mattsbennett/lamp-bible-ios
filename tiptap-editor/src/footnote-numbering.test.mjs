@@ -243,12 +243,36 @@ test('each definition is turned into Markdown after its number, with what it was
 
 test('a line that begins no definition carries on the one above it', () => {
   const lines = []
-  const node = block(['before anything', '[1] first', `${CONTINUATION_INDENT}[sic] second`, '', 'typed on', '[2] next'], '')
+  const node = block(['', '[1] first', `${CONTINUATION_INDENT}[sic] second`, '', 'typed on', '[2] next'], '')
   writtenDefinitions(node, given => { lines.push(given.map(asText)); return '' })
   assert.deepEqual(lines, [
     ['first', `${CONTINUATION_INDENT}[sic] second`, '', 'typed on'],
     ['next'],
   ])
+})
+
+test('words above the first number are the note whose number was taken out', () => {
+  const read = readFootnotes('A[^lewis] b[^2a] c[^3].\n[^lewis]: Lewis, p. 26.\n    More.\n[^2a]: Second.\n[^3]: Third.')
+  const ordered = orderedDefinitions(read)
+  const labels = encodeLabels(ordered), sources = encodeSources(ordered)
+  const written = lines => writtenDefinitions(block(lines, labels, sources), linesAsText)
+  assert.deepEqual(written(['Lewis, p. 26.', `${CONTINUATION_INDENT}More.`, '[2] Second.', '[3] Third.']),
+    [`[^lewis]: Lewis, p. 26.\n${CONTINUATION_INDENT}More.`, '[^2a]: Second.', '[^3]: Third.'])
+  assert.deepEqual(written(['', `${CONTINUATION_INDENT}Changed.`, '[2] Second.', '[3] Third.']),
+    ['[^lewis]: Changed.', '[^2a]: Second.', '[^3]: Third.'])
+  // The first note gone, and the second's number.
+  assert.deepEqual(written(['Second.', '[3] Third.']), ['[^2a]: Second.', '[^3]: Third.'])
+  assert.deepEqual(written(['', '[2] Second.', '[3] Third.']), ['[^2a]: Second.', '[^3]: Third.'])
+})
+
+test('words above every number a block was given are a note of their own', () => {
+  const read = readFootnotes('A[^2].\n[^2]: Second.')
+  const ordered = orderedDefinitions(read)
+  const node = block(['New words.', '', '[1] Second.'], encodeLabels(ordered), encodeSources(ordered))
+  const written = writtenDefinitions(node, lines => linesAsText(lines).trim(), () => new Set(['1', '2', '3']))
+  assert.deepEqual(written, ['[^4]: New words.', '[^2]: Second.'])
+  assert.deepEqual(writtenDefinitions(block(['Words alone.'], ''), linesAsText), ['[^1]: Words alone.'])
+  assert.deepEqual(writtenDefinitions(block(['', CONTINUATION_INDENT], ''), linesAsText), [])
 })
 
 test('a line keeps what is marked in it, and a reference in it', () => {

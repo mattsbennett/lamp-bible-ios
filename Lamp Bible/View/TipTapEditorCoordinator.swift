@@ -149,7 +149,7 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             }
             if let content = pendingContent {
                 pendingContent = nil
-                setContent(content)
+                load(content)
             }
             if let mode = pendingMode {
                 pendingMode = nil
@@ -227,26 +227,16 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
         }
     }
 
-    func setContent(_ markdown: String) {
-        guard isReady else {
-            pendingContent = markdown
-            return
-        }
-        let escaped = markdown.jsEscaped()
-        evaluateJS("window.editorAPI.setContent(\"\(escaped)\")")
-        // Marks for the text replaced: refused if they aren't this one's,
-        // which has the host draw them for it.
-        if reviewMarks != nil { sendReviewMarks() }
-    }
-
     /// Loads a document as the page's own, as opened: no undo goes back
-    /// past it, as `setContent`'s replacement would let one.
+    /// past it, and an edit of the last one not yet reported isn't.
     func load(_ markdown: String) {
         guard isReady else {
             pendingContent = markdown
             return
         }
         evaluateJS("window.editorAPI.load(\"\(markdown.jsEscaped())\")")
+        // Marks for the text replaced: refused if they aren't this one's,
+        // which has the host draw them for it.
         if reviewMarks != nil { sendReviewMarks() }
     }
 
@@ -477,13 +467,8 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// nor one the page shows. The page numbers footnotes as it loads them,
     /// whatever their labels, and writes a note under a number it showed back
     /// as that footnote's, even once the footnote is gone.
-    ///
-    /// The note goes in as one line: the page writes back no note whose text
-    /// holds a line break.
     func insertFootnote(_ content: String, avoiding taken: Set<Int>) {
         guard isReady else { return }
-        let content = content.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
         evaluateJS("""
         (function () {
           const taken = new Set("\(taken.map(String.init).joined(separator: ","))".split(","));
