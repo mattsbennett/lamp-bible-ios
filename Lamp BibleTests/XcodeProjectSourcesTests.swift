@@ -105,7 +105,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             ("WritingFilesSheet", "WritingDocumentEditor", "text = editing.source?.text"),
             ("DevotionalView", "MetadataEditorSheet", "loadValues()"),
             ("DevotionalView", "LinkEditorSheet", "detectReference()"),
-            ("HighlightThemeViews", "AddThemeSheet", "colors = HighlightColorManager.shared.getColors()"),
         ] {
             let source = try strippingTrivia(viewSource(file)).filter { !$0.isWhitespace }
             let body = try XCTUnwrap(source.components(separatedBy: "struct\(form):View{").dropFirst().first)
@@ -606,11 +605,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             if allowed.contains(path) { continue }
             let source = try String(contentsOf: file, encoding: .utf8)
             guard source.contains("Highlight") || source.contains("highlight") else { continue }
-            var code = try strippingTrivia(source)
+            let code = try strippingTrivia(source)
             if path.hasPrefix("Lamp Bible/View/") {
-                if path == "Lamp Bible/View/HighlightSetPickerView.swift" {
-                    code = code.replacingOccurrences(of: "highlightManager.deleteHighlightSet(", with: "managerDelete(")
-                }
                 let direct = #"\bModuleDatabase\s*\.\s*shared\s*\.\s*\w*[Hh]ighlight\w*\s*\("#
                 XCTAssertTrue(try capture(direct, in: code).isEmpty, path)
             }

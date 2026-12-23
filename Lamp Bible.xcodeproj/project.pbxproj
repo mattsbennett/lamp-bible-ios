@@ -127,7 +127,6 @@
 		C70500000000000000000002 /* NotesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C70500000000000000000001 /* NotesStore.swift */; };
 		CA1000000000000000000002 /* WritingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1000000000000000000001 /* WritingStore.swift */; };
 		B85B89C62F21E000004B4F61 /* HighlightControlsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89C52F21E000004B4F61 /* HighlightControlsView.swift */; };
-		B85B89C82F21E000004B4F61 /* HighlightSetPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89C72F21E000004B4F61 /* HighlightSetPickerView.swift */; };
 		B85B89CF2F1C73D7004B4F61 /* UserSettingsSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89CE2F1C73D7004B4F61 /* UserSettingsSyncManager.swift */; };
 		B861BF022B43655D001CA38E /* BookListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B861BF012B43655D001CA38E /* BookListView.swift */; };
 		B8653F462F8C79EF00B6FBDE /* HighlightThemeViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8653F452F8C79EF00B6FBDE /* HighlightThemeViews.swift */; };
@@ -416,7 +415,6 @@
 		C70500000000000000000001 /* NotesStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesStore.swift; sourceTree = "<group>"; };
 		CA1000000000000000000001 /* WritingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritingStore.swift; sourceTree = "<group>"; };
 		B85B89C52F21E000004B4F61 /* HighlightControlsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightControlsView.swift; sourceTree = "<group>"; };
-		B85B89C72F21E000004B4F61 /* HighlightSetPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightSetPickerView.swift; sourceTree = "<group>"; };
 		B85B89CE2F1C73D7004B4F61 /* UserSettingsSyncManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserSettingsSyncManager.swift; sourceTree = "<group>"; };
 		B861BF012B43655D001CA38E /* BookListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookListView.swift; sourceTree = "<group>"; };
 		B8653F452F8C79EF00B6FBDE /* HighlightThemeViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightThemeViews.swift; sourceTree = "<group>"; };
@@ -744,7 +742,6 @@
 				B89229962F16A00000A58F81 /* NoteConflictView.swift */,
 				B87B2AD02F008237006DC53D /* ToolPanelView.swift */,
 				B85B89C52F21E000004B4F61 /* HighlightControlsView.swift */,
-				B85B89C72F21E000004B4F61 /* HighlightSetPickerView.swift */,
 				B87B2AFC2F03881D006DC53D /* LexiconView.swift */,
 				B82BBB872B4D0679002248CC /* PlanDateToolbarView.swift */,
 				B82DA2262B450DED00E8AC49 /* PlanInfoSheet.swift */,
@@ -1263,7 +1260,6 @@
 				C70500000000000000000002 /* NotesStore.swift in Sources */,
 				CA1000000000000000000002 /* WritingStore.swift in Sources */,
 				B85B89C62F21E000004B4F61 /* HighlightControlsView.swift in Sources */,
-				B85B89C82F21E000004B4F61 /* HighlightSetPickerView.swift in Sources */,
 				B89229972F16A00000A58F81 /* NoteConflictView.swift in Sources */,
 				B87B2AD32F008243006DC53D /* SplitReaderView.swift in Sources */,
 				B89229912F0B2BD800A58F81 /* CommentaryRenderer.swift in Sources */,

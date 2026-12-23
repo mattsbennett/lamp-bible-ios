@@ -349,15 +349,6 @@ extension UIColor {
             : UIColor(white: 0, alpha: 0.08)
     }
 
-    /// A highlight colour's swatch: the page's wash, made a little stronger so
-    /// colours tell apart at a glance, dark ones especially.
-    static func lampSwatchFill(_ color: UIColor) -> UIColor {
-        UIColor { traits in
-            let resolved = color.resolvedColor(with: traits)
-            return resolved.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.62 : 0.38)
-        }
-    }
-
     /// The fill behind highlighted scripture. Lighter in dark appearance than
     /// light, so a highlight tints the page rather than drowning the text.
     static func lampHighlightFill(_ color: UIColor) -> UIColor {

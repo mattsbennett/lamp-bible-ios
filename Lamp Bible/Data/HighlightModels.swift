@@ -28,32 +28,6 @@ enum HighlightStyle: Int, Codable, CaseIterable {
         case .underlineDotted: return "Dotted"
         }
     }
-
-    var iconName: String {
-        switch self {
-        case .highlight: return "highlighter"
-        case .underlineSolid: return "underline"
-        case .underlineDashed: return "underline.dashed"
-        case .underlineDotted: return "underline.dotted"
-        }
-    }
-
-    /// Whether this style uses a system SF Symbol or custom asset
-    var isSystemIcon: Bool {
-        switch self {
-        case .highlight, .underlineSolid: return true
-        case .underlineDashed, .underlineDotted: return false
-        }
-    }
-
-    /// Returns the appropriate Image for this style
-    var icon: Image {
-        if isSystemIcon {
-            return Image(systemName: iconName)
-        } else {
-            return Image(iconName)
-        }
-    }
 }
 
 extension HighlightStyle {

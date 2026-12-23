@@ -35,9 +35,6 @@ class HighlightManager: ObservableObject {
         }
     }
 
-    /// Whether highlight mode is active (user is selecting text to highlight)
-    @Published var isHighlightModeActive: Bool = false
-
     /// The currently active highlight set ID
     @Published var activeSetId: String?
 
@@ -834,11 +831,6 @@ class HighlightManager: ObservableObject {
         guard let setId = activeSetId else { return }
         try persist(.clear(setId, ref), since: since)
         edit(setId: setId, ref: ref) { $0.removeAll() }
-    }
-
-    /// Toggle highlight mode
-    func toggleHighlightMode() {
-        isHighlightModeActive.toggle()
     }
 
     /// Get highlights for a specific verse from cache

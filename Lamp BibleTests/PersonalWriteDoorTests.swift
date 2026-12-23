@@ -318,8 +318,8 @@ final class PersonalWriteDoorTests: XCTestCase {
         }
         XCTAssertEqual(found, [
             "ModuleManagerView": ["beginSelection", "listRow"],
-            // Each sheet's, as it opens.
-            "HighlightThemeViews": ["since"], "HighlightSetPickerView": ["since"],
+            // The sheet's, as it opens.
+            "HighlightThemeViews": ["since"],
             "HighlightManager": [
                 "deletion", "target",
                 // What is on the page now, in the turn it was asked for.
