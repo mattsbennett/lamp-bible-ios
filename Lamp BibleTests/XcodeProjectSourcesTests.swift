@@ -273,8 +273,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 )
             case "Lamp Bible/Data/ModuleSyncManager.swift":
                 let names = [
-                    "importDevotionalModuleFromSQLite", "exportDevotionalModuleToSQLite", "devotionalMediaItems",
-                    "downloadDevotionalMedia", "dropSettledPendingConflicts", "saveDevotionalChoice", "exportModule",
+                    "importDevotionalModuleFromSQLite", "exportDevotionalModuleToSQLite",
+                    "dropSettledPendingConflicts", "saveDevotionalChoice", "exportModule",
                     "ensureDefaultDevotionalsModule", "oldWritingConflicts", "resolveOldWritingConflict",
                 ].joined(separator: "|")
                 code = code.replacingOccurrences(
@@ -320,7 +320,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             case "Lamp Bible/Data/ModuleSyncManager.swift":
                 let names = [
                     "importNoteModuleFromSQLite", "saveNoteChoice", "dropSettledPendingConflicts",
-                    "exportNoteModuleToSQLite", "noteMediaItems", "downloadNoteMedia", "exportModule",
+                    "exportNoteModuleToSQLite", "exportModule",
                     "ensureDefaultNotesModule", "oldNoteConflicts", "resolveOldNoteConflict",
                 ].joined(separator: "|")
                 code = code.replacingOccurrences(
@@ -411,11 +411,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("detected")
                 remaining -= try capture(#"static let databaseTableName = "note_entries""#, in: code).count
             case "Lamp Bible/Data/ModuleSyncManager.swift":
-                // Archive input, reconciliation, export and media for old modules.
+                // Archive input, reconciliation and export for old modules.
                 try allow("importNoteModuleFromSQLite", 3)
                 try allow("saveNoteChoice")
                 try allow("exportNoteModuleToSQLite")
-                try allow("noteMediaItems")
             // Conversion compares the old rows and archives before the flip.
             case "Lamp Bible/Data/LibraryConversion.swift":
                 try allow("empty")
@@ -492,7 +491,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                                "deleteDevotionalsForSubscription": 1, "deleteAllEntriesForModule": 1, "wipeAllSyncableData": 1,
                                "wipeKeepsInstalledEntries": 1],
             "ModuleSyncManager": ["importDevotionalModuleFromSQLite": 2, "saveDevotionalChoice": 2,
-                                  "exportDevotionalModuleToSQLite": 1, "devotionalMediaItems": 1],
+                                  "exportDevotionalModuleToSQLite": 1],
             "WritingImporter": ["saveImportedWriting": 2, "importableWritings": 1,
                                 "writingRefusal": 1, "deleteImportedWriting": 1, "moduleID": 1],
             "PersonalConversionPreflight": ["writings": 1, "conflicts": 1],
@@ -617,7 +616,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             }
         }
         XCTAssertEqual(sites, [
-            "Lamp Bible/Data/ModuleSyncManager.swift:copyModuleRows.getHighlightSets": 2,
+            "Lamp Bible/Data/ModuleSyncManager.swift:copyModuleRows.getHighlightSets": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightSets": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getAllHighlights": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightThemes": 1,

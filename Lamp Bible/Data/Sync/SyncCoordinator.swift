@@ -1305,7 +1305,7 @@ class SyncCoordinator: ObservableObject {
     /// there found. Whichever pass it was, a scheduled one too, it checked
     /// that library's files.
     func recordMissingModules(
-        _ missing: [String: MissingModule.Cause], source: String, moduleIDs: [String: String] = [:], checked: Bool = true
+        _ missing: [String: MissingModule.Cause], source: String, checked: Bool = true
     ) {
         // A refusal still reports missing files, but the incomplete pass
         // must be able to flag this library without starting a second check.
@@ -1313,8 +1313,7 @@ class SyncCoordinator: ObservableObject {
         if checked, failedChecks.removeValue(forKey: source) != nil {
             checkDefaults.set(failedChecks, forKey: Self.uncheckedLibrariesKey)
         }
-        if missingModuleIDs[source] ?? [:] != moduleIDs {
-            missingModuleIDs[source] = moduleIDs.isEmpty ? nil : moduleIDs
+        if missingModuleIDs.removeValue(forKey: source) != nil {
             checkDefaults.set(missingModuleIDs, forKey: Self.missingModuleIDsKey)
         }
         guard missingModules[source] ?? [:] != missing else { return }

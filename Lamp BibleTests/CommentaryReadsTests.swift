@@ -161,13 +161,16 @@ final class CommentaryReadsTests: XCTestCase {
             let held = await ReaderFootnoteText.installed([linked], user: store)
             XCTAssertEqual(held, [linked])
             XCTAssertEqual(try reads.media(moduleID: id).map(\.filename), ["map.png"])
-            let items = try ModuleSyncManager.forPass(in: store).commentaryMediaItems(moduleId: id)
-            XCTAssertEqual(items.map(\.remotePath), ["CommentaryMedia/\(id)/map.png"])
+            let installed = try LampBookMediaFiles.installURL(
+                forCommentaryRemotePath: "CommentaryMedia/\(id)/map.png",
+                ids: .init(commentaries: reads.commentaryIDs(), remotePaths: []),
+                folders: ModuleMediaStorage(database: store, forInstallation: true).commentaryFolders(for:among:)
+            )
             for media in [panel.media, page.media, note.drawn.media] {
                 XCTAssertEqual(media.byID["map"]?.filename, "map.png")
                 let folders = try XCTUnwrap(media.folders)
                 let image = try XCTUnwrap(LampBookMediaFiles.url(for: "map.png", in: folders))
-                XCTAssertEqual(image.standardizedFileURL, items.first?.localURL.standardizedFileURL)
+                XCTAssertEqual(image.standardizedFileURL, installed?.standardizedFileURL)
                 answer.append(try Data(contentsOf: image))
             }
             let filter = ModuleSearchFilter(types: [.commentary], moduleIds: [id])

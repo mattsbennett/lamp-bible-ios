@@ -41,19 +41,11 @@ final class EditableModuleRoundTripTests: XCTestCase {
         ))
     }
 
-    /// Publish, then offer the same bytes back under a revision this device
-    /// has not seen — what a second device republishing looks like from here.
-    private func publishAndPullBack(type: ModuleType) async throws -> ModuleShelf {
-        let shelf = ModuleShelf()
-        let storage = ShelfStorage(shelf: shelf, moduleID: moduleId, moduleType: type)
-        try await ModuleSyncManager.shared.publish(moduleId: moduleId, to: storage)
-        // Otherwise a suite that published nothing, and so read nothing back,
-        // would pass by having left everything alone.
-        let published = await shelf.names()
-        XCTAssertEqual(published, ["\(moduleId!).lamp"])
-        await shelf.reissueRevision(for: "\(moduleId!).lamp")
-        try await ModuleSyncManager.shared.pull(moduleId: moduleId, type: type, from: storage)
-        return shelf
+    /// Publish, then take the same bytes in.
+    private func publishAndPullBack(type: ModuleType) async throws {
+        var shelf = ModuleShelf(moduleID: moduleId, moduleType: type)
+        try shelf.publish()
+        try await shelf.pull()
     }
 
     // MARK: - Notes
@@ -98,7 +90,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         try saveNote()
         let before = try storedNotes()
 
-        _ = try await publishAndPullBack(type: .notes)
+        try await publishAndPullBack(type: .notes)
 
         XCTAssertEqual(try storedNotes(), before)
         XCTAssertFalse(try database.hasPendingModuleConflicts(moduleId: moduleId))
@@ -112,14 +104,12 @@ final class EditableModuleRoundTripTests: XCTestCase {
         let before = try storedNotes()
         XCTAssertEqual(before.count, 3)
 
-        let shelf = ModuleShelf()
-        let storage = ShelfStorage(shelf: shelf, moduleID: moduleId, moduleType: .notes)
-        try await ModuleSyncManager.shared.publish(moduleId: moduleId, to: storage)
+        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .notes)
+        try shelf.publish()
         try database.deleteAllEntriesForModule(moduleId: moduleId)
         XCTAssertEqual(try storedNotes(), [])
-        await shelf.reissueRevision(for: "\(moduleId!).lamp")
 
-        try await ModuleSyncManager.shared.pull(moduleId: moduleId, type: .notes, from: storage)
+        try await shelf.pull()
 
         XCTAssertEqual(try storedNotes(), before)
     }
@@ -130,7 +120,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         try saveModule(type: .notes, name: "My Notes")
         try saveNote()
 
-        _ = try await publishAndPullBack(type: .notes)
+        try await publishAndPullBack(type: .notes)
 
         let stored = try XCTUnwrap(try database.read { db in
             try NoteEntry.filter(Column("module_id") == moduleId).fetchOne(db)
@@ -180,7 +170,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         let before = try storedHighlights(setId: setId)
         XCTAssertEqual(before.count, 3)
 
-        _ = try await publishAndPullBack(type: .highlights)
+        try await publishAndPullBack(type: .highlights)
 
         XCTAssertEqual(try storedHighlights(setId: setId), before)
         XCTAssertEqual(
@@ -194,14 +184,12 @@ final class EditableModuleRoundTripTests: XCTestCase {
         let setId = try saveHighlightSet(lastModified: 1_788_132_249)
         let before = try storedHighlights(setId: setId)
 
-        let shelf = ModuleShelf()
-        let storage = ShelfStorage(shelf: shelf, moduleID: moduleId, moduleType: .highlights)
-        try await ModuleSyncManager.shared.publish(moduleId: moduleId, to: storage)
+        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .highlights)
+        try shelf.publish()
         try database.deleteAllEntriesForModule(moduleId: moduleId)
         XCTAssertEqual(try storedHighlights(setId: setId), [])
-        await shelf.reissueRevision(for: "\(moduleId!).lamp")
 
-        try await ModuleSyncManager.shared.pull(moduleId: moduleId, type: .highlights, from: storage)
+        try await shelf.pull()
 
         XCTAssertEqual(try storedHighlights(setId: setId), before)
         XCTAssertEqual(try database.getHighlightCount(setId: setId), 3)
@@ -265,22 +253,19 @@ final class EditableModuleRoundTripTests: XCTestCase {
         }
     }
 
-    /// Publish, change something here, then sync with the published copy:
-    /// pull it back, and publish again whatever that leaves to send.
+    /// Publish, change something here, then take the published copy in, and
+    /// publish again whatever that leaves to send.
     @discardableResult
     private func publishThenPull(_ change: () throws -> Void) async throws -> ModuleShelf {
-        let shelf = ModuleShelf()
-        let storage = ShelfStorage(shelf: shelf, moduleID: moduleId, moduleType: .notes)
-        try await ModuleSyncManager.shared.publish(moduleId: moduleId, to: storage)
+        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .notes)
+        try shelf.publish()
         try change()
-        await shelf.reissueRevision(for: "\(moduleId!).lamp")
-        try await ModuleSyncManager.shared.pull(moduleId: moduleId, type: .notes, from: storage)
+        try await shelf.pull()
         return shelf
     }
 
     private func publishedNoteIDs(on shelf: ModuleShelf) async throws -> [String] {
-        let stored = await shelf.data(named: "\(moduleId!).lamp")
-        let packed = try XCTUnwrap(stored)
+        let packed = try XCTUnwrap(shelf.file)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).db")
         defer { try? FileManager.default.removeItem(at: url) }
         try LampZlib.decompress(packed, to: url)
@@ -299,7 +284,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         let shelf = try await publishThenPull { try database.deleteNoteEntry(id: "gone") }
 
         XCTAssertEqual(try storedNoteIDs(), ["stays"])
-        // And the copy on the server, which still had it, was replaced.
+        // And the published copy, which still had it, was replaced.
         let published = try await publishedNoteIDs(on: shelf)
         XCTAssertEqual(published, ["stays"])
     }

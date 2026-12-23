@@ -915,10 +915,6 @@ extension LibrarySyncPass {
     /// A writing's document unlike what this device last sent or took in for
     /// it, written here or kept as a copy beside a download, or sent but not
     /// yet in a bundle the other devices read.
-    nonisolated static func hasUnsentDocuments(source: String, database: ModuleDatabase = .shared) -> Bool {
-        hasUnsentDocuments(source: source, database: database, records: try? database.libraryRecords(source: source))
-    }
-
     nonisolated static func hasUnsentDocuments(
         source: String, database: ModuleDatabase, records: @autoclosure () -> LampSyncFileRecords?
     ) -> Bool {
@@ -934,10 +930,6 @@ extension LibrarySyncPass {
     /// A writing's review marks unlike what this device last sent or took in
     /// for them: a clear or a mark made here, or a merge of a download with
     /// marks the server lacked, which goes back up.
-    nonisolated static func hasUnsentReviews(source: String, database: ModuleDatabase = .shared) -> Bool {
-        hasUnsentReviews(source: source, database: database, records: try? database.libraryRecords(source: source))
-    }
-
     nonisolated static func hasUnsentReviews(
         source: String, database: ModuleDatabase, records: @autoclosure () -> LampSyncFileRecords?
     ) -> Bool {

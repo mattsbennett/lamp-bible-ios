@@ -104,17 +104,11 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
         return try entries.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
     }
 
-    /// Publish the module, then hand the same bytes back as though another
-    /// device had uploaded them: same content, a revision this device has not
-    /// seen, which is what makes sync read the file rather than skip it.
+    /// Publish the module, then take the same bytes in.
     private func publishAndPullBack() async throws {
-        let shelf = ModuleShelf()
-        let storage = ShelfStorage(shelf: shelf, moduleID: moduleId, moduleType: .devotional)
-        try await ModuleSyncManager.shared.publish(moduleId: moduleId, to: storage)
-        let writes = await shelf.writeCount()
-        XCTAssertEqual(writes, 1, "the module should have been published once")
-        await shelf.reissueRevision(for: "\(moduleId!).lamp")
-        try await ModuleSyncManager.shared.pull(moduleId: moduleId, type: .devotional, from: storage)
+        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .devotional)
+        try shelf.publish()
+        try await shelf.pull()
     }
 
     // MARK: - Fidelity
@@ -137,14 +131,12 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
         try saveEntry(contentJson: authoredBody)
         let before = try storedEntries()
 
-        let shelf = ModuleShelf()
-        let storage = ShelfStorage(shelf: shelf, moduleID: moduleId, moduleType: .devotional)
-        try await ModuleSyncManager.shared.publish(moduleId: moduleId, to: storage)
+        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .devotional)
+        try shelf.publish()
         try database.deleteAllEntriesForModule(moduleId: moduleId)
         XCTAssertEqual(try storedEntries(), [])
-        await shelf.reissueRevision(for: "\(moduleId!).lamp")
 
-        try await ModuleSyncManager.shared.pull(moduleId: moduleId, type: .devotional, from: storage)
+        try await shelf.pull()
 
         XCTAssertEqual(try storedEntries(), before)
     }
@@ -196,37 +188,6 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
         XCTAssertEqual(try storedEntries(), before)
     }
 
-    /// An attachment is not in the module file at all — it travels beside it,
-    /// and a writing whose image did not make the trip is a writing with a
-    /// hole in it.
-    func testAnAttachmentTravelsBesideItsWriting() async throws {
-        let reference = DevotionalMediaReference(
-            id: "A1", type: .image, filename: "A1.png", mimeType: "image/png"
-        )
-        try saveEntry(contentJson: authoredBody, media: [reference])
-        let bytes = Data((0..<2048).map { UInt8($0 % 251) })
-        try DevotionalMediaStorage.shared.ensureMediaDirectory(
-            devotionalId: "entry-1", moduleId: moduleId
-        )
-        let localURL = DevotionalMediaStorage.shared.expectedMediaURL(
-            for: reference, devotionalId: "entry-1", moduleId: moduleId
-        )
-        try bytes.write(to: localURL)
-
-        let shelf = ModuleShelf()
-        let storage = ShelfStorage(shelf: shelf, moduleID: moduleId, moduleType: .devotional)
-        try await ModuleSyncManager.shared.publish(moduleId: moduleId, to: storage)
-
-        // The other device has the file; this one loses it.
-        try FileManager.default.removeItem(at: localURL)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: localURL.path))
-        await shelf.reissueRevision(for: "\(moduleId!).lamp")
-
-        try await ModuleSyncManager.shared.pull(moduleId: moduleId, type: .devotional, from: storage)
-
-        XCTAssertEqual(try Data(contentsOf: localURL), bytes)
-    }
-
     /// The module record travels with its entries; losing its name or its
     /// editability would strand the writings in a module nobody can write to.
     func testTheModuleItselfComesBackWithItsNameAndEditability() async throws {
@@ -271,13 +232,11 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
         let body = #"{"blocks":[{"type":"paragraph","text":"In the beginning"}]}"#
         try saveEntry(id: "gone", contentJson: body)
         try saveEntry(id: "stays", contentJson: body)
-        let shelf = ModuleShelf()
-        let storage = ShelfStorage(shelf: shelf, moduleID: moduleId, moduleType: .devotional)
-        try await ModuleSyncManager.shared.publish(moduleId: moduleId, to: storage)
+        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .devotional)
+        try shelf.publish()
 
         try database.deleteDevotionalEntry(id: "gone")
-        await shelf.reissueRevision(for: "\(moduleId!).lamp")
-        try await ModuleSyncManager.shared.pull(moduleId: moduleId, type: .devotional, from: storage)
+        try await shelf.pull()
 
         let ids = try database.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM devotional_entries WHERE module_id = ? ORDER BY id", arguments: [moduleId])

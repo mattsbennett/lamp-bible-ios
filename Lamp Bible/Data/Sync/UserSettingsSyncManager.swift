@@ -92,41 +92,6 @@ class UserSettingsSyncManager {
         return String(reflecting: type(of: storage))
     }
 
-    private func cachedReadingsBase() -> SettingsSyncBase? {
-        guard let data = UserDefaults.standard.data(forKey: Self.readingsBaseKey),
-              let base = try? JSONDecoder().decode(SettingsSyncBase.self, from: data) else {
-            return nil
-        }
-        return base
-    }
-
-    /// The settings and readings this device last agreed on with the
-    /// endpoint: the base a merge with its bundle is taken against.
-    private func readingsBase(for source: String) -> SettingsSyncBase? {
-        guard let base = cachedReadingsBase(), base.source == source else { return nil }
-        return base
-    }
-
-    private func rememberReadingsBase(
-        for source: String,
-        token: String?,
-        settings: UserSettings,
-        readingIDs: [String],
-        legacyRevision: String? = nil
-    ) throws {
-        let base = SettingsSyncBase(
-            source: source,
-            token: token,
-            readingIDs: readingIDs,
-            settings: settings,
-            legacyRevision: legacyRevision
-        )
-        UserDefaults.standard.set(
-            try JSONEncoder().encode(base),
-            forKey: Self.readingsBaseKey
-        )
-    }
-
     private init() {}
 
     /// A new installation's settings, the base of a merge with no shared

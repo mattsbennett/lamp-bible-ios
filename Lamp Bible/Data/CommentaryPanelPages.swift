@@ -341,8 +341,7 @@ struct CommentaryMedia: Sendable {
     ) throws -> CommentaryMedia {
         let media = try LampCommentaryReader.media(in: db, module: module, bookNumber: bookNumber)
         guard !media.isEmpty else { return CommentaryMedia(byID: [:], folders: nil) }
-        // As the install-time fetch reads them (`commentaryMediaItems`); a
-        // database without the table, the bundle's say, has none to clash.
+        // A database without the table, the bundle's say, has none to clash.
         let locations = folders ?? ModuleMediaStorage.shared.commentaryFolders(for: module.id, among: (try? String.fetchAll(
             db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [ModuleType.commentary.rawValue]
         )) ?? [])

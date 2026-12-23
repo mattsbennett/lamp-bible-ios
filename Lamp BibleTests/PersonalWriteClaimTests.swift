@@ -255,8 +255,10 @@ final class PersonalWriteClaimTests: XCTestCase {
         XCTAssertNotNil(try store.getHighlightSet(id: "verbs"))
     }
 
-    func testSyncReconciliationHighlightMergeAndReplacement() async throws {
-        for (id, kind) in [("verbs", ModuleType.highlights), ("group", .notes), ("journal", .devotional)] {
+    func testImportReconciliationHighlightMergeAndReplacement() async throws {
+        // A set held here is merged with the file's. One not here is copied.
+        for (id, kind, held) in [("verbs", ModuleType.highlights, true), ("verbs", .highlights, false),
+                                 ("group", .notes, true), ("journal", .devotional, true)] {
             let (store, _) = try UserModulesFixture.personal(in: self)
             let manager = ModuleSyncManager(database: store)
             let module = try XCTUnwrap(store.registry.getModule(id: id))
@@ -266,18 +268,15 @@ final class PersonalWriteClaimTests: XCTestCase {
             case .devotional: data = try manager.exportDevotionalModuleToSQLite(module)
             default: data = try manager.exportHighlightModuleToSQLite(module)
             }
+            if !held {
+                for set in try store.getHighlightSets(forModule: id) { try store.deleteHighlightSet(id: set.id) }
+            }
             try claim(kind, in: store)
-            let info = ModuleFileInfo(id: id, type: kind, filePath: "\(id).lamp", fileHash: nil, modificationDate: nil)
-            for merge in kind == .highlights ? [true, false] : [true] {
-                do {
-                    _ = try await manager.importRemoteModuleSnapshot(
-                        fileInfo: info, type: kind, snapshot: LampSyncRemoteFile(data: data, revision: nil),
-                        storage: LibraryServerStorage(server: LibraryServer()), mergingHighlights: merge
-                    )
-                    XCTFail("Imported \(kind) after its claim")
-                } catch {
-                    XCTAssertEqual(error as? ModuleDatabase.PersonalWriteError, .claimed(kind), "\(error)")
-                }
+            do {
+                try await manager.takeIn(data, id: id, type: kind)
+                XCTFail("Imported \(kind) after its claim")
+            } catch {
+                XCTAssertEqual(error as? ModuleDatabase.PersonalWriteError, .claimed(kind), "\(error)")
             }
         }
     }

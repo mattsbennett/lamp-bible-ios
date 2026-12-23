@@ -118,13 +118,6 @@ enum LibraryConversionPreflight {
         }
     }
 
-    // A pass remembers the bundle revision across launches, not the manifest
-    // or listing. Only a pass with both can clear an unrecorded remote path.
-    struct Server {
-        let manifest: LampSyncLibraryManifest
-        let listedPaths: Set<LampExactID>
-    }
-
     enum Blocker: String {
         case backendTransition, pendingPublication, pendingManifestChange, hasStoredWork
         case recordedButUnknown, memberWithoutACopy
@@ -207,26 +200,6 @@ enum LibraryConversionPreflight {
         var needsPass: [String] { modules.filter(\.needsPass).map(\.id) }
         var editableBooks: [String] { modules.filter(\.editableBook).map(\.id) }
         var notSynced: [String] { modules.filter(\.notSynced).map(\.id) }
-
-        // Complete the local checks with this pass's evidence, without
-        // repeating the registry scan and size estimates.
-        mutating func checkServer(_ server: Server) {
-            for index in modules.indices {
-                guard let path = modules[index].path else { continue }
-                let listed = server.listedPaths.contains(LampExactID(path))
-                if modules[index].noRecord {
-                    modules[index].needsPass = false
-                    let member = server.manifest.entry(at: path)?.isMember
-                    if member == false {
-                        modules[index].blockers.append(.tombstoned)
-                    } else if member == true || listed {
-                        modules[index].blockers.append(.listedWithoutRecord)
-                    }
-                } else if !listed {
-                    modules[index].blockers.append(.missingOnServer)
-                }
-            }
-        }
 
         func log(backend: SyncBackend, milliseconds: UInt64, stdout: (String) -> Void, to emit: (LogLine) -> Void) {
             let prefix = "LIBRARY PREFLIGHT \(kind.rawValue)"

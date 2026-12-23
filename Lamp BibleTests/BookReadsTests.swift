@@ -78,9 +78,12 @@ final class BookReadsTests: XCTestCase {
         let media = ModuleMediaStorage(documentsURL: store.documentsURL)
         let cover = try XCTUnwrap(book.coverMediaReference)
         let image = try XCTUnwrap(media.bookMediaURL(for: cover, moduleId: book.id))
-        let items = try ModuleSyncManager.forPass(in: store).bookMediaItems(moduleId: book.id)
-        XCTAssertEqual(items.map(\.item.remotePath), ["BookMedia/guide/map.png"])
-        XCTAssertEqual(items.first?.item.localURL.standardizedFileURL, image.standardizedFileURL)
+        XCTAssertEqual(book.mediaReferences.map(\.filename), ["map.png"])
+        let place = LampBookMediaFiles.installURL(
+            forRemotePath: "BookMedia/guide/map.png",
+            folders: ModuleMediaStorage(database: store, forInstallation: true).bookFolders(for:)
+        )
+        XCTAssertEqual(place?.standardizedFileURL, image.standardizedFileURL)
         let link = ReaderFootnoteText.LinkedModule(kind: .book, moduleID: "guide")
         let installed = await ReaderFootnoteText.installed([link], user: store)
         XCTAssertEqual(installed, [link])

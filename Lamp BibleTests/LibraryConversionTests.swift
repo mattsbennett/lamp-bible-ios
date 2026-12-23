@@ -3575,14 +3575,11 @@ final class LibraryConversionTests: XCTestCase {
         let (store, server, _) = try await agreed()
         let remote = await server.file(review)
         let snapshot = try XCTUnwrap(remote)
-        let info = ModuleFileInfo(id: "review", type: .quiz, filePath: "review.lamp", fileHash: nil, modificationDate: nil)
         let manager = ModuleSyncManager.forPass(in: store)
         try store.conversionGate.begin(.quiz)
         defer { store.conversionGate.end() }
         do {
-            _ = try await manager.importRemoteModuleSnapshot(
-                fileInfo: info, type: .quiz, snapshot: snapshot, storage: LibraryServerStorage(server: server)
-            )
+            try await manager.takeIn(snapshot.data, id: "review", type: .quiz)
             XCTFail("Import ran during staging")
         } catch SyncError.alreadyRunning {}
     }

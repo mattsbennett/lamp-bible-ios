@@ -1346,33 +1346,18 @@ final class TranslationReadsTests: XCTestCase {
         }
     }
 
-    func testClaimedReplacementSkipsLegacyObservationAfterRecoveryAndReset() throws {
+    func testClaimedReplacementSkipsLegacyObservationAfterReset() throws {
         let fixture = try UserModulesFixture.empty(in: self)
-        let url = fixture.documentsURL.appendingPathComponent("recovery.db")
+        let url = fixture.documentsURL.appendingPathComponent("reset.db")
         weak var replacement: ModuleDatabase?
         let store = try ModuleDatabase(at: url) { queue in
-            guard let replacement else {
-                // Give integrity_check a deterministic failure on the original file.
-                try queue.write { db in
-                    try db.execute(sql: """
-                        CREATE TABLE invalid(value INTEGER CHECK(value > 0));
-                        PRAGMA ignore_check_constraints = ON;
-                        INSERT INTO invalid VALUES (0);
-                        PRAGMA ignore_check_constraints = OFF;
-                        """)
-                }
-                return
-            }
+            guard let replacement else { return }
             // Opening a fresh file clears ownership. Claim it during migration,
-            // before recovery or reset decides whether to observe the new queue.
+            // before the reset decides whether to observe the new queue.
             try fixture.migrator.migrate(queue)
             try queue.write { try replacement.recordClaim(.translation, in: $0) }
         }
         replacement = store
-        XCTAssertTrue(store.ensureDatabaseHealthy())
-        XCTAssertNotNil(store.setAsideFolder)
-        XCTAssertTrue(store.isClaimed(.translation))
-        XCTAssertNil(store.legacyTranslations.snapshot)
         try store.forceResetDatabase()
         XCTAssertTrue(store.isClaimed(.translation))
         XCTAssertNil(store.legacyTranslations.snapshot)

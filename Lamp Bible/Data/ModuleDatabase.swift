@@ -868,37 +868,6 @@ class ModuleDatabase {
     private var isRecovering = false
     private var lastCorruptionError: Date?
 
-    /// Attempts to recover database if corrupted, returns true if recovered or was healthy
-    func ensureDatabaseHealthy() -> Bool {
-        precondition(!readOnly)
-        guard !isRecovering else { return false }
-
-        // Don't attempt recovery more than once per minute to avoid loops
-        if let lastError = lastCorruptionError, Date().timeIntervalSince(lastError) < 60 {
-            print("[ModuleDatabase] Skipping recovery - too recent")
-            return false
-        }
-
-        do {
-            let isValid = try checkDatabaseIntegrity()
-            if !isValid {
-                print("[ModuleDatabase] Runtime integrity check failed, recovering...")
-                lastCorruptionError = Date()
-                isRecovering = true
-                defer { isRecovering = false }
-
-                try recoverCorruptedDatabase()
-                observeLegacyTranslationsIfNeeded()
-                return true
-            }
-            return true
-        } catch {
-            print("[ModuleDatabase] Failed to check/recover database: \(error)")
-            lastCorruptionError = Date()
-            return false
-        }
-    }
-
     /// Standard write - no inline recovery to avoid cascading issues
     func write<T>(_ block: (Database) throws -> T) throws -> T {
         try dbQueue.write(block)
