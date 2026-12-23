@@ -358,7 +358,9 @@ struct MarkdownDevotionalConverter {
         // Now insert footnote references, adjusting for annotation expansions
         if let footnoteRefs = annotated.footnoteRefs, !footnoteRefs.isEmpty {
             let length = annotated.text.unicodeScalars.count
-            for ref in footnoteRefs.sorted(by: { $0.offset > $1.offset }) where (0...length).contains(ref.offset) {
+            // From the last, those at one place too: each goes in ahead of it.
+            let fromLast = footnoteRefs.enumerated().sorted { ($0.element.offset, $0.offset) > ($1.element.offset, $1.offset) }
+            for ref in fromLast.map(\.element) where (0...length).contains(ref.offset) {
                 // One among words that were replaced goes just after them.
                 let offset = expansions.filter { $0.start < ref.offset }.map(\.end).reduce(ref.offset, max)
                 // Adjust for the annotations that began before this position.

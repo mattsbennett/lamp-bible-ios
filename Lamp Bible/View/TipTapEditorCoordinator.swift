@@ -14,7 +14,11 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     // MARK: - Properties
 
     weak var webView: WKWebView?
+    /// The page has its editor, and is being given its text or has it.
     private var isReady = false
+    /// Counts the pages loaded: an answer that comes once another has begun
+    /// to load isn't the writing's.
+    private var pageLoads = 0
     private var pendingContent: String?
     private var pendingMediaMap: [String: EditorPicture]?
     private var pendingMode: String?
@@ -85,8 +89,8 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// `restoreWording`.
     var onReviewRestore: ((_ changeID: String, _ pageText: String?) -> Void)?
 
-    /// The review marks last sent: sent again once the page is ready, and
-    /// after its document is replaced, which takes them off.
+    /// The review marks last sent: sent again with each document the page is
+    /// given, which takes them off.
     private var reviewMarks: String?
     /// What each of those marked ranges would put back, in their order.
     private var reviewChanges: [LampWritingReview.Change?] = []
@@ -144,6 +148,7 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             appliedViewMode = nil
             appliedTheme = nil
             appliedFontSize = nil
+            inMarkdown = false
             // Apply any pending state
             if let map = pendingMediaMap {
                 pendingMediaMap = nil
@@ -177,7 +182,6 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
                 pendingReadPadding = nil
                 setReadPadding(top: readPadding)
             }
-            if reviewMarks != nil { sendReviewMarks() }
             onReady?()
 
         case "reviewClear":
@@ -208,6 +212,14 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// Called when WebView finishes loading (for reapplying header insets)
     var onPageLoaded: (() -> Void)?
 
+    /// WebKit loads the page again when iOS has ended its process. It isn't
+    /// ready until it's given its text: read before, it would say the
+    /// writing is empty.
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        isReady = false
+        pageLoads += 1
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // Page loaded, editor JS will call ready when TipTap is initialized
         onPageLoaded?()
@@ -227,6 +239,14 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             }
             completion?(result)
         }
+    }
+
+    /// Asks the page something about its document. Answered with nothing by a
+    /// page that isn't ready, or has gone before it could answer.
+    private func ask(_ js: String, completion: @escaping (Any?) -> Void) {
+        guard isReady else { return completion(nil) }
+        let page = pageLoads
+        evaluateJS(js) { completion(self.pageLoads == page ? $0 : nil) }
     }
 
     /// Loads a document as the page's own, as opened: no undo goes back
@@ -266,13 +286,13 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// Waits until every edit made on the page has been handed to
     /// `onContentChanged`. False where the page hasn't been told that editing
     /// is over: it can still hold an edit it hasn't reported, or take another.
-    /// Told, it reports what it holds, and its answers come in order.
+    /// Told, it reports what it holds, and its answers come in order. False
+    /// too from a page that has gone, whose place another is taking.
     func hasReportedItsEdits() async -> Bool {
         guard appliedViewMode != DevotionalViewMode.edit.rawValue else { return false }
-        await withCheckedContinuation { continuation in
-            evaluateJS("true") { _ in continuation.resume() }
+        return await withCheckedContinuation { continuation in
+            ask("!!window.editorAPI") { continuation.resume(returning: $0 as? Bool == true) }
         }
-        return true
     }
 
     // MARK: - Review marks
@@ -427,9 +447,7 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// reported as an edit. Nil when the page could not answer, which is not
     /// an empty document.
     func getContent(completion: @escaping (String?) -> Void) {
-        evaluateJS("window.editorAPI.getContent()") { result in
-            completion(result as? String)
-        }
+        ask("window.editorAPI.getContent()") { completion($0 as? String) }
     }
 
     // MARK: - Formatting

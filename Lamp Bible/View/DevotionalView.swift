@@ -1250,14 +1250,7 @@ struct DevotionalView: View {
 
             // When entering edit mode, start sync status polling
             if newMode == .edit && oldMode != .edit {
-                editBaseline = nil
-                heldAtEditStart = markdownContent
-                if let coordinator = tiptapCoordinator {
-                    let generation = documentGeneration
-                    coordinator.getContent { text in
-                        if generation == documentGeneration, mode == .edit { editBaseline = text }
-                    }
-                }
+                beginEditing(on: tiptapCoordinator)
                 Task {
                     await checkSyncStatus()
                 }
@@ -1432,14 +1425,10 @@ struct DevotionalView: View {
                 onCoordinatorReady: { coordinator in
                     tiptapCoordinator = coordinator
                     // Editing began before the page could say how it writes
-                    // the text. Asked in the turn that gave the page its
-                    // text, so ahead of any typing sent to it.
-                    if mode == .edit, editBaseline == nil {
-                        let generation = documentGeneration
-                        coordinator.getContent { text in
-                            if generation == documentGeneration, mode == .edit, editBaseline == nil { editBaseline = text }
-                        }
-                    }
+                    // the text, or goes on in a page loaded in another's
+                    // place. Asked in the turn that gave the page its text,
+                    // so ahead of any typing sent to it.
+                    if mode == .edit { beginEditing(on: coordinator) }
                     connectReviewMarks(to: coordinator)
                     // A newer copy that came while the editor was loading.
                     Task { await takeInNewerStoredCopy() }
@@ -2822,6 +2811,16 @@ struct DevotionalView: View {
             await saveLine.drained()
             if inFlightWrite == write { inFlightWrite = nil }
             if unchanged { await takeInNewerStoredCopy(regardless: true) }
+        }
+    }
+
+    /// What the page and the view hold as editing begins, for `isTyped`.
+    private func beginEditing(on page: TipTapEditorCoordinator?) {
+        editBaseline = nil
+        heldAtEditStart = markdownContent
+        let generation = documentGeneration
+        page?.getContent { text in
+            if generation == documentGeneration, mode == .edit { editBaseline = text }
         }
     }
 

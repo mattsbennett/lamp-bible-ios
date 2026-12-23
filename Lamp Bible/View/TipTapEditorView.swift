@@ -350,39 +350,8 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         webView.navigationDelegate = coordinator
         coordinator.webView = webView
 
-        // Set up onReady callback - capture binding directly
-        let contentBinding = $markdownContent
-        let initialContent = markdownContent
-        let mediaMap = mediaMapKey()
-        container.mediaMap = mediaMap
-        let initialEditMode = editMode
-        let initialFontSize = fontSize
-        let initialViewMode = viewMode
-        let readyCallback = onCoordinatorReady
-
-        coordinator.onReady = { [weak container] in
-            DispatchQueue.main.async {
-                // The latest map: a page loaded again holds none of it.
-                coordinator.setMediaMap(container?.mediaMap ?? mediaMap)
-                coordinator.load(initialContent)
-                if initialEditMode == .markdown {
-                    coordinator.switchToMarkdown()
-                }
-                let isDark = UITraitCollection.current.userInterfaceStyle == .dark
-                coordinator.setTheme(isDark: isDark)
-                coordinator.setFontSize(initialFontSize)
-                coordinator.setMode(initialViewMode.rawValue)
-                readyCallback?(coordinator)
-
-                // Update header after content is set - with delay to let layout settle
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    container?.updateHeaderFrame()
-                }
-            }
-        }
-
-        // Set up content changed callback - use binding's wrappedValue setter
-        coordinator.onContentChanged = { contentBinding.wrappedValue = $0 }
+        container.mediaMap = mediaMapKey()
+        connect(coordinator, in: container)
 
         // Load the editor HTML
         if let page = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "TipTapEditor") {
@@ -394,6 +363,31 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         return container
     }
 
+    /// Sends the page's edits to the host, and gives each page that becomes
+    /// ready, the first or one loaded in the place of a page iOS ended, what
+    /// the host holds at that moment: all in the turn it's ready, before
+    /// anything can be read from it.
+    private func connect(_ coordinator: TipTapEditorCoordinator, in container: TipTapWebViewContainer) {
+        let content = $markdownContent
+        coordinator.onContentChanged = { content.wrappedValue = $0 }
+        coordinator.onReady = { [weak container] in
+            // The latest map: a page loaded again holds none of it.
+            coordinator.setMediaMap(container?.mediaMap ?? [:])
+            // Before the text, which Markdown editing then shows as it was typed.
+            if viewMode == .edit, editMode == .markdown { coordinator.switchToMarkdown() }
+            coordinator.load(content.wrappedValue)
+            coordinator.setTheme(isDark: UITraitCollection.current.userInterfaceStyle == .dark)
+            coordinator.setFontSize(fontSize)
+            coordinator.setMode(viewMode.rawValue)
+            onCoordinatorReady?(coordinator)
+
+            // Update header after content is set - with delay to let layout settle
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                container?.updateHeaderFrame()
+            }
+        }
+    }
+
     func updateUIView(_ container: TipTapWebViewContainer, context: Context) {
         let coordinator = context.coordinator
 
@@ -402,9 +396,7 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         }
         container.onHeaderScrolledAway = onHeaderScrolledAway
 
-        // Update the content changed callback with fresh binding reference
-        let contentBinding = $markdownContent
-        coordinator.onContentChanged = { contentBinding.wrappedValue = $0 }
+        connect(coordinator, in: container)
 
         // Update font size if changed
         coordinator.setFontSize(fontSize)

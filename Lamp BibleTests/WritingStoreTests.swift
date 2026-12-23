@@ -1567,6 +1567,157 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
+    /// Loads the page again, as WebKit does once iOS has ended its process,
+    /// and waits until it's there and holds a text.
+    @MainActor private func reload(_ hosted: Hosted) async throws {
+        let web = try XCTUnwrap(hosted.find(WKWebView.self))
+        _ = try await web.evaluateJavaScript("window.isTheLastPage = true")
+        web.reload()
+        try await hosted.eventually("the page again") {
+            try await web.evaluateJavaScript(
+                "!window.isTheLastPage && document.readyState === 'complete' && !!window.editorAPI?.getContent()") as? Bool == true
+        }
+    }
+
+    /// A page loaded again is given what the view holds, saved or not, and
+    /// what's done on it next is done to that.
+    @MainActor func testAPageLoadedAgainHasWhatWasTyped() async throws {
+        let store = WritingStore.shared
+        for (saved, typed) in [(true, ""), (true, "!"), (false, "")] {
+            let name = "\(saved), \(typed)"
+            let (hosted, id, _) = try await hostedWriting("Opening words.")
+            defer { hosted.close() }
+            func stored() throws -> String { try store.database.getDevotionalEntry(id: id)?.contentJson ?? "" }
+            try await startEditing(hosted, "Visual Edit")
+            let read = try await hosted.modeChoice("Read")
+            try await type(" Later.", in: hosted, markdown: false)
+            if saved {
+                try await hosted.eventually("the save") { try stored() == "Opening words. Later." }
+            } else {
+                try await Task.sleep(for: .milliseconds(600))
+            }
+            try await reload(hosted)
+            let page = await hosted.pageText(), editable = await hosted.pageTakesTyping()
+            XCTAssertEqual(page, "Opening words. Later.", name)
+            XCTAssertEqual(editable, true, name)
+            if !typed.isEmpty { try await type(typed, in: hosted, markdown: false) }
+            read.performWithSender(nil, target: nil)
+            try await hosted.eventually("reading") { await hosted.pageTakesTyping() == false }
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertEqual(try stored(), "Opening words. Later.\(typed)", name)
+        }
+    }
+
+    /// A newer version taken in is what the page is given when it loads
+    /// again; and one that comes while there's no page waits for it.
+    @MainActor func testAPageLoadedAgainHasTheNewerVersionTakenIn() async throws {
+        let store = WritingStore.shared
+        let (hosted, id, module) = try await hostedWriting("Opening words.")
+        defer { hosted.close() }
+        func arrive(_ text: String, _ second: Int) throws {
+            try store.database.write {
+                try $0.execute(sql: "UPDATE devotional_entries SET content_json = ?, last_modified = ? WHERE id = ?",
+                               arguments: [text, second, id])
+            }
+            NotificationCenter.default.post(name: .writingsDidChange, object: nil)
+        }
+        try arrive("From elsewhere.", 100)
+        try await hosted.eventually("the newer one") { await hosted.pageText() == "From elsewhere." }
+        try await reload(hosted)
+        let page = await hosted.pageText()
+        XCTAssertEqual(page, "From elsewhere.")
+
+        hosted.find(WKWebView.self)?.reload()
+        try arrive("Newer still.", 200)
+        try await hosted.eventually("the newest") { await hosted.pageText() == "Newer still." }
+
+        try await startEditing(hosted, "Visual Edit")
+        try await type("!", in: hosted, markdown: false)
+        try await hosted.modeChoice("Read").performWithSender(nil, target: nil)
+        try await hosted.eventually("the save") {
+            try await store.all(moduleId: module).map(\.contentJson) == ["Newer still.!"]
+        }
+    }
+
+    /// In Markdown the page has the text as it was typed, with what the
+    /// visual editor can't show. Taking that out is an edit, though the page
+    /// that went began without it.
+    @MainActor func testAPageLoadedAgainInMarkdownHasTheTextAsTyped() async throws {
+        let store = WritingStore.shared, comment = "\n\n<!-- keep this source -->"
+        let (hosted, id, _) = try await hostedWriting("Visible.")
+        defer { hosted.close() }
+        func stored() throws -> String { try store.database.getDevotionalEntry(id: id)?.contentJson ?? "" }
+        try await startEditing(hosted, "Markdown Edit")
+        let read = try await hosted.modeChoice("Read")
+        try await type(comment, in: hosted, markdown: true)
+        try await hosted.eventually("the save") { try stored() == "Visible.\(comment)" }
+        try await reload(hosted)
+        let page = await hosted.pageText()
+        XCTAssertEqual(page, "Visible.\(comment)")
+        let shown = try await hosted.find(WKWebView.self)?
+            .evaluateJavaScript("document.getElementById('markdown-editor').style.display") as? String
+        XCTAssertEqual(shown, "block")
+        read.performWithSender(nil, target: nil)
+        try await hosted.eventually("reading") { await hosted.pageTakesTyping() == false }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(try stored(), "Visible.\(comment)")
+
+        try await startEditing(hosted, "Markdown Edit")
+        let begun = await hosted.pageText()
+        XCTAssertEqual(begun, "Visible.")
+        try await reload(hosted)
+        try await type(comment, insert: false, in: hosted, markdown: true)
+        try await hosted.eventually("the comment gone") { try stored() == "Visible." }
+    }
+
+    /// The page's navigation delegate, there for the turn another page
+    /// begins to load: `heard` is handed what tells the coordinator of it.
+    private final class LoadsWatched: NSObject, WKNavigationDelegate {
+        let bridge: TipTapEditorCoordinator, heard: (_ tell: () -> Void) -> Void
+        init(_ bridge: TipTapEditorCoordinator, heard: @escaping (_ tell: () -> Void) -> Void) { (self.bridge, self.heard) = (bridge, heard) }
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            heard { bridge.webView(webView, didStartProvisionalNavigation: navigation) }
+        }
+    }
+
+    /// Between a page's going and the next one's having its text, it says
+    /// nothing, rather than that the writing is empty.
+    @MainActor func testAPageLoadingAgainAnswersNothingUntilItHasItsText() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Needs Task.immediate") }
+        let shown = PageHost.Shown(text: "Mercy came.", mode: .visual)
+        let hosted = Hosted(PageHost(shown: shown))
+        defer { hosted.close() }
+        try await hosted.eventually("the page") { await hosted.pageText() == "Mercy came." && shown.coordinator != nil }
+        let bridge = try XCTUnwrap(shown.coordinator), web = try XCTUnwrap(hosted.find(WKWebView.self))
+        shown.reading = true
+        try await hosted.eventually("reading") { await hosted.pageTakesTyping() == false }
+        var overtaken: [String?] = [], loading: [String?] = [], between: [String?] = [], ready: [String?] = [], handedOn: Bool?
+        let watched = LoadsWatched(bridge) { tell in
+            bridge.getContent { overtaken.append($0) }
+            tell()
+            bridge.getContent { loading.append($0) }
+            Task.immediate { handedOn = await bridge.hasReportedItsEdits() }
+        }
+        web.navigationDelegate = watched
+        let give = bridge.onReady
+        bridge.onReady = {
+            give?()
+            bridge.getContent { ready.append($0) }
+        }
+        web.reload()
+        try await hosted.eventually("its text") {
+            bridge.getContent { between.append($0) }
+            return !ready.isEmpty && !overtaken.isEmpty
+        }
+        withExtendedLifetime(watched) {}
+        XCTAssertEqual(overtaken, [nil])
+        XCTAssertEqual(loading, [nil])
+        XCTAssertEqual(handedOn, false)
+        XCTAssertEqual(ready, ["Mercy came."])
+        XCTAssertTrue(between.allSatisfy { $0 == nil || $0 == "Mercy came." }, "\(between)")
+        XCTAssertEqual(shown.text, "Mercy came.")
+    }
+
     /// A page can be given another document only once it's told that editing
     /// is over, and what it was holding has been handed on.
     @MainActor func testAPageHandsOnItsEditsBeforeItSaysItHas() async throws {
@@ -1729,6 +1880,11 @@ final class WritingStoreTests: XCTestCase {
             """#
         let linked = try JSONDecoder().decode(DevotionalTextField.self, from: Data(link.utf8))
         XCTAssertEqual(MarkdownDevotionalConverter.fieldToMarkdown(linked), "[^a][Read more](https://example.org)[^b][^c][^d] of[^e] it.")
+
+        // Two at one place keep the list's order.
+        let pair = #"{"footnote_refs":[{"id":"c","offset":4},{"id":"b","offset":4},{"id":"a","offset":0}],"text":"word"}"#
+        let paired = try JSONDecoder().decode(DevotionalTextField.self, from: Data(pair.utf8))
+        XCTAssertEqual(MarkdownDevotionalConverter.fieldToMarkdown(paired), "[^a]word[^c][^b]")
     }
 
     /// A reference past the end of its text is nowhere, however far.
@@ -2892,6 +3048,32 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(still, false)
         let kept = try XCTUnwrap(documents.documents(writingID: "kept").first { $0.name != "outline.md" }?.text)
         XCTAssertTrue(kept.contains("[^1]") && kept.contains("[^2]"), kept)
+    }
+
+    /// Typed and not yet saved when its page is loaded again, a file's text
+    /// is still an edit.
+    @MainActor func testAFilesPageLoadedAgainKeepsWhatWasTyped() async throws {
+        let store = try await claimedStore()
+        let documents = store.database.roots.documentStore
+        XCTAssertTrue(try documents.write(Data("First".utf8), writingID: "again", name: "outline.md", replacing: nil))
+        let file = WritingFile(try XCTUnwrap(documents.documents(writingID: "again").first))
+        let shown = Hosted(NavigationStack {
+            WritingDocumentPage(writingID: "again", name: "outline.md", file: file, canEdit: true, showsMarks: false,
+                                fontSize: 16, store: store, since: 0)
+        })
+        defer { shown.close() }
+        try await shown.eventually("the page") { await shown.pageText() == "First" }
+        try await shown.press("Edit")
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+        try await shown.typeOnPage(1)
+        // Reported, and its save still to come.
+        try await Task.sleep(for: .milliseconds(450))
+        try await reload(shown)
+        let page = await shown.pageText()
+        XCTAssertEqual(page?.contains("[^1]"), true, page ?? "")
+        try await shown.eventually("the save") {
+            try documents.documents(writingID: "again").first?.text?.contains("[^1]") == true
+        }
     }
 
     /// The Files sheet over a view that holds its writing's files as the

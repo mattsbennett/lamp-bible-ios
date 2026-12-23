@@ -787,9 +787,13 @@ struct WritingDocumentPage: View {
         // empty page; one taken in while the page was loading replaces what
         // it was made with.
         coordinator.load(text)
-        Task {
-            let initial = await pageText()
-            if self.coordinator === coordinator { baseline = initial }
+        // Typed and not yet saved, in a page this one takes the place of, it's
+        // an edit still.
+        if !isEdit(text) {
+            Task {
+                let initial = await pageText()
+                if self.coordinator === coordinator { baseline = initial }
+            }
         }
         // No header over it: the page under the bar, not the space kept for
         // the writing's.
