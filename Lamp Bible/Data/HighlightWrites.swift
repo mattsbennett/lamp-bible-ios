@@ -62,7 +62,12 @@ final class HighlightWrites: ObservableObject {
     private var syncWorkItems: [LampExactID: DispatchWorkItem] = [:]
     private let syncDebounceInterval: TimeInterval = 2.0  // Wait 2 seconds before syncing
 
-    init(database: ModuleDatabase, preferences: UserDefaults? = nil, afterRead: @escaping @Sendable () async -> Void = {}) {
+    /// Only the app's own hears of every sync and import. Another hears those
+    /// of the `notices` it is given.
+    init(
+        database: ModuleDatabase, preferences: UserDefaults? = nil, notices: NotificationCenter? = nil,
+        afterRead: @escaping @Sendable () async -> Void = {}
+    ) {
         store = HighlightStore(database: database, afterRead: afterRead)
         since = database.personalWrites.count
         isAppDatabase = database.isAppDatabase
@@ -80,8 +85,8 @@ final class HighlightWrites: ObservableObject {
         wiped = NotificationCenter.default.publisher(for: .personalDataWiped, object: database).sink { [weak self] _ in
             MainActor.assumeIsolated { self?.forget() }
         }
-        guard isAppDatabase else { return }
-        modulesChanged = NotificationCenter.default.publisher(for: .libraryModulesDidChange).sink { [weak self] notice in
+        guard let notices = notices ?? (isAppDatabase ? .default : nil) else { return }
+        modulesChanged = notices.publisher(for: .libraryModulesDidChange).sink { [weak self] notice in
             guard LibraryModulesChange.types(in: notice).contains(.highlights) else { return }
             Task { @MainActor in await self?.externalChange() }
         }

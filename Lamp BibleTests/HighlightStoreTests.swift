@@ -1663,6 +1663,45 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertNil(a.pendingReload)
     }
 
+    /// The notice a sync pass or an import gives, which the app's own readers
+    /// hear. These are given a notification centre with nobody else in it.
+    func testASyncsNoticeOfHighlightsIsReadByOpenReaders() async throws {
+        let database = try fixture()
+        let notices = NotificationCenter()
+        let writes = HighlightWrites(database: database, notices: notices)
+        let reader = HighlightManager(writes: writes)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        try database.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8))
+        func post(_ type: ModuleType) {
+            notices.post(name: .libraryModulesDidChange, object: nil,
+                         userInfo: [LibraryModulesChange.typesKey: Set([type])])
+        }
+        post(.dictionary)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(writes.externalGeneration, 0, "Nothing of theirs")
+        post(.highlights)
+        try await settled { reader.getHighlights(for: 1001001).map(\.ec) == [4, 8] }
+    }
+
+    /// Marks made after a wipe can be removed from Search, without a relaunch.
+    func testAMarkMadeAfterAWipeIsRemovedInSearch() async throws {
+        for claimed in [false, true] {
+            let store = try await oneSet([], claimed: claimed)
+            let (writes, reader, _) = twoReaders(store)
+            await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+            store.personalWrites.commit()
+            NotificationCenter.default.post(name: .personalDataWiped, object: store)
+            await reader.pendingReload?.value
+            try reader.addHighlight(ref: 1001001, startChar: 0, endChar: 3, style: .highlight, color: .pink, to: reader.target)
+            await writes.writeTail?.value
+            let found = try await HighlightStore(database: store).marks(setId: "a", refs: [1001001])
+            let hit = try XCTUnwrap(found[1001001]?.first)
+            let removed = try await writes.removeSearchHit(hit, setId: "a")
+            XCTAssertTrue(removed, "claimed=\(claimed)")
+            XCTAssertFalse(reader.hasHighlights(for: 1001001), "claimed=\(claimed)")
+        }
+    }
+
     func testAWipeEmptiesEveryReader() async throws {
         let database = try withAnotherTranslation()
         let (writes, a, b) = twoReaders(database)

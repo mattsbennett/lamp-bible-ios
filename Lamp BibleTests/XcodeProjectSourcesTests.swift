@@ -1220,6 +1220,15 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    /// A test can't make the app's own highlight writes, and gives others a
+    /// notification centre of its own. The app's hear the one syncs post to.
+    func testTheAppsHighlightsHearSyncsNotices() throws {
+        let source = try strippingTrivia(String(
+            contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/Data/HighlightWrites.swift"), encoding: .utf8
+        ))
+        XCTAssertTrue(source.contains("notices ?? (isAppDatabase ? .default : nil)"))
+    }
+
     /// Publishing the passage before asking for its marks lets SwiftUI
     /// draw the words once without them. Both sorts of navigation wait.
     func testReaderWaitsForMarksBeforePublishingThePassage() throws {
