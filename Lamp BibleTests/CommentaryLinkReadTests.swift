@@ -241,7 +241,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     func testTheNoteSheetDrawsItsArrow() async throws {
         let id = try await installBoth("LNKR")[0]
         guard case .note(let note)? = try Self.read(Self.link(id, 43_002_001)) else { return XCTFail(id) }
-        let reader = bundledID("KJV")
+        let reader = bundledID("ASV")
         let start = await Task.detached { ReaderPlaces.opens(43_002_001, in: reader)?.start }.value
         XCTAssertEqual(start, 43_002_001, "the arrow's verse in \(reader)")
         XCTAssertNotNil(note.book.seriesFull)
@@ -450,7 +450,7 @@ final class CommentaryLinkReadTests: XCTestCase {
             manager.clearPending()
         }
         let url = try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue&anchor=sign-jars"))
-        manager.handleURL(url, readerTranslationID: bundledID("KJV"))
+        manager.handleURL(url, readerTranslationID: bundledID("ASV"))
         let deadline = Date().addingTimeInterval(10)
         while manager.pendingCommentaryPage == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(50))

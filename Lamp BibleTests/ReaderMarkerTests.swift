@@ -1139,7 +1139,7 @@ final class ReaderApparatusDecodingTests: XCTestCase {
 
     /// Both loads decode the apparatus with the verses: a chapter, and a
     /// plan reading. Bundled BSB Psalm 34:1 has two footnotes at its start;
-    /// KJV's has one no reference names, marked at its end.
+    /// a note no reference names is marked at its verse's end.
     func testTheLoadsDecodeTheApparatus() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         let ref = 19_034_001
@@ -1155,10 +1155,18 @@ final class ReaderApparatusDecodingTests: XCTestCase {
         XCTAssertEqual(reading.markers[ref], chapter.markers[ref])
         XCTAssertTrue(reading.apparatus.keys.allSatisfy { (ref...19_034_010).contains($0) })
 
-        let range = try await ReaderView.VerseFetch.range(translationId: "KJV", startRef: ref, endRef: ref).run()
-        let kjv = try XCTUnwrap(range.verses.first)
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            try UserModulesFixture.addTranslation("NOTED", in: db)
+            try db.execute(sql: """
+                INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text, footnotes_json)
+                VALUES ('NOTED', ?, 19, 34, 1, 'I will bless the Lord', '[{"id":"1","type":"translation","content":"Or praise"}]')
+                """, arguments: [ref])
+        }
+        let range = try await ReaderView.VerseFetch.range(translationId: "NOTED", startRef: ref, endRef: ref)
+            .run(database: TranslationDatabase(userDb: store))
         XCTAssertEqual(range.markers[ref], [
-            .init(location: (kjv.text as NSString).length, index: 0, label: "1"),
+            .init(location: ("I will bless the Lord" as NSString).length, index: 0, label: "1"),
         ])
     }
 }
