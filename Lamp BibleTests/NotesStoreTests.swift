@@ -251,6 +251,75 @@ final class NotesStoreTests: XCTestCase {
         }
     }
 
+    /// A sheet names the note it is about, and the chapter one is added to.
+    /// Under it the panel can come to another chapter's notes, or another
+    /// module's, with a note of the same name or in the same place.
+    @MainActor func testASheetsAnswerNeverReachesAnotherChaptersNotes() async throws {
+        let store = try await claimedNotes()
+        let own: [NoteSection] = [.general(content: ""), .verse(5, content: "Own five"), .verse(9, content: "Own nine")]
+        let others: [NoteSection] = [.general(content: ""), .verse(1, content: "Other one"), .verse(5, content: "Other five")]
+        let pane = NotesPane()
+        func show(_ sections: [NoteSection], in scope: NotesScope, isReadOnly: Bool = false) {
+            pane.load.apply(.success(.init(sections: sections, isReadOnly: isReadOnly, since: 0)), for: scope)
+            pane.sections = pane.load.displaySections
+        }
+        func texts() -> [String] { pane.sections.map { "\($0.id) \($0.content)" } }
+        let write = try await store.database.personalWrites.entry(since: store.database.personalWrites.count)
+        defer { write.end() }
+        let five = NoteTarget(scope: scope, sectionID: "v5")
+        let elsewhere = [NotesScope(moduleId: "notes", book: 1, chapter: 2), NotesScope(moduleId: "other", book: 1, chapter: 1)]
+
+        for (sections, place, isReadOnly) in elsewhere.map({ (others, $0, false) }) + [(own, scope, true)] {
+            show(sections, in: place, isReadOnly: isReadOnly)
+            let before = texts()
+            XCTAssertFalse(pane.canChange(five))
+            XCTAssertFalse(pane.changeVerses(of: five, to: 7, 8, store: store, in: write))
+            XCTAssertEqual(texts(), before, "\(place)")
+            show(sections, in: place, isReadOnly: isReadOnly)
+            XCTAssertFalse(pane.delete(five))
+            XCTAssertFalse(pane.canAdd(7, 7, in: scope))
+            XCTAssertNil(pane.addSection(7, 7, in: scope))
+            XCTAssertEqual(texts(), before, "\(place)")
+        }
+        XCTAssertNil(pane.addSection(7, 7, in: nil))
+
+        // Back in its own chapter, each does what was asked.
+        show(own, in: scope)
+        XCTAssertNil(pane.section(overlapping: 5, 8, besides: five), "Its own verses")
+        XCTAssertEqual(pane.section(overlapping: 5, 9, besides: five)?.id, "v9")
+        XCTAssertFalse(pane.changeVerses(of: five, to: 6, 9, store: store, in: write), "Onto another note")
+        XCTAssertNil(pane.addSection(3, 5, in: scope), "Onto another note")
+        XCTAssertEqual(texts(), ["general ", "v5 Own five", "v9 Own nine"])
+        XCTAssertTrue(pane.changeVerses(of: five, to: 10, 12, store: store, in: write))
+        XCTAssertFalse(pane.delete(five), "It has other verses now")
+        XCTAssertEqual(pane.addSection(2, 3, in: scope), "v2-3")
+        XCTAssertEqual(pane.addSection(4, 4, in: scope), "v4")
+        XCTAssertEqual(texts(), ["general ", "v2-3 ", "v4 ", "v9 Own nine", "v10-12 Own five"])
+        XCTAssertTrue(pane.delete(.init(scope: scope, sectionID: "v9")))
+        XCTAssertEqual(texts(), ["general ", "v2-3 ", "v4 ", "v10-12 Own five"])
+    }
+
+    /// Two notes moved from one verse: the last words of the second, handed
+    /// back once it has moved, are its own.
+    @MainActor func testLateWordsGoToTheNoteTheyWereTypedInOfTwoMovedFromOneVerse() async throws {
+        let store = try await claimedNotes()
+        try await store.saveChapter([.verse(3, content: "First")], base: [], in: scope)
+        let pane = try await pane(on: store)
+        let write = try await store.database.personalWrites.entry(since: store.database.personalWrites.count)
+        let target = NoteTarget(scope: scope, sectionID: "v3")
+        XCTAssertTrue(pane.changeVerses(of: target, to: 5, 5, store: store, in: write))
+        XCTAssertEqual(pane.addSection(3, 3, in: scope), "v3")
+        let index = try XCTUnwrap(pane.sections.firstIndex { $0.id == "v3" })
+        pane.sections[index].content = "Second"
+        let editor = pane.editing(pane.sections[index], store: store)
+        XCTAssertTrue(pane.changeVerses(of: target, to: 7, 7, store: store, in: write))
+        write.end()
+        editor.wrote("Second, and more")
+        await save(pane, to: store)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertEqual(rows.map { "\($0.verse) \($0.content)" }, ["5 First", "7 Second, and more"])
+    }
+
     @MainActor func testANoteOnAVerseIsItsOwnOrOneAddedInOrder() {
         let pane = NotesPane()
         pane.sections = [.general(content: ""), .verseRange(start: 2, end: 4, content: "Range"), .verse(9, content: "Nine")]

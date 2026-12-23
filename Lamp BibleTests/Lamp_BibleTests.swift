@@ -16990,6 +16990,33 @@ final class NoteEditorPageTests: XCTestCase {
         XCTAssertEqual(two.sections.map(\.content), ["Five"])
     }
 
+    /// A note can stay open under the Change Verses sheet, with words its
+    /// editor hasn't reported yet. Deleted there it stays deleted, and moved
+    /// it takes them along, leaving nothing at its old verse.
+    func testChangeVersesSettlesTheWordsOfANoteOpenUnderIt() async throws {
+        let target = NoteTarget(scope: chapter, sectionID: "v3")
+        for (moves, closing) in [(false, false), (false, true), (true, false), (true, true)] {
+            let name = "moves: \(moves), closing: \(closing)"
+            let (pane, store) = try await pane([.verse(3, content: "Old")])
+            let view = try await openEditor(on: "v3", of: pane, store)
+            run("insertFootnoteRef('9')", on: view)
+            if closing { view.detach() }
+            if moves {
+                let write = try await store.database.personalWrites.entry(since: store.database.personalWrites.count)
+                XCTAssertTrue(pane.changeVerses(of: target, to: 5, 5, store: store, in: write), name)
+                write.end()
+            } else {
+                XCTAssertTrue(pane.delete(target), name)
+            }
+            if !closing { view.detach() }
+            await settle()
+            let rows = try await saved(pane, store)
+            XCTAssertEqual(pane.sections.map(\.id), moves ? ["v5"] : ["general"], name)
+            XCTAssertEqual(rows.count, moves ? 1 : 0, "\(name): \(rows)")
+            if moves { XCTAssertEqual(rows.first?.contains("[^9]"), true, "\(name): \(rows)") }
+        }
+    }
+
     /// A note as the pane's list draws it, open in its editor.
     private final class OpenNote: ObservableObject {
         @Published var section: NoteSection
@@ -17003,7 +17030,7 @@ final class NoteEditorPageTests: XCTestCase {
         let handle: NoteEditorHandle
         var body: some View {
             NoteSectionCell(
-                data: .init(verse: 3, section: note.section, sectionIndex: 0), fontSize: 16, translationId: "KJV",
+                data: .init(verse: 3, section: note.section), fontSize: 16, translationId: "KJV",
                 editorKey: note.editing.scope?.editorKey(note.section.id) ?? "", isEditorOpen: note.isOpen,
                 noteEditor: handle, passageReference: nil, onOpenEditor: nil, editing: note.editing,
                 onNavigateToVerseId: nil, onDictionary: { _ in }, onStrongs: { _ in },
@@ -17021,7 +17048,7 @@ final class NoteEditorPageTests: XCTestCase {
         let (pane, store) = try await pane([section])
         var opened: [Int] = []
         let cell = NoteSectionCell(
-            data: .init(verse: 16, section: section, sectionIndex: 0), fontSize: 16, translationId: "BSB",
+            data: .init(verse: 16, section: section), fontSize: 16, translationId: "BSB",
             editorKey: "", isEditorOpen: false, noteEditor: NoteEditorHandle(), passageReference: nil, onOpenEditor: nil,
             editing: pane.editing(section, store: store), onNavigateToVerseId: { opened.append($0) },
             onDictionary: { _ in }, onStrongs: { _ in }, onEditVerseRange: nil, onShowFootnotePicker: nil,

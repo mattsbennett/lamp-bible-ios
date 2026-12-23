@@ -481,6 +481,10 @@ final class ReaderLoadTests: XCTestCase {
     @Observable @MainActor fileprivate final class Request {
         var place = 0
         var note: Int?
+        var isPanelVisible = true
+        @ObservationIgnored let source = PhoneVerseSource()
+        @ObservationIgnored let notes = NotesPane()
+        @ObservationIgnored let editor = NoteEditorHandle()
     }
 
     fileprivate struct Panel: View {
@@ -488,14 +492,258 @@ final class ReaderLoadTests: XCTestCase {
         let pane: PhoneStudyPane
 
         var body: some View {
-            ToolPanelView(
-                verseSource: PhoneVerseSource(), highlightManager: HighlightManager(writes: .shared),
+            if request.isPanelVisible {
+                ToolPanelView(
+                    verseSource: request.source, highlightManager: HighlightManager(writes: .shared),
                     book: request.place / 1_000_000, chapter: request.place / 1_000 % 1_000,
-                currentVerse: request.place % 1_000, readerTranslationId: "BSB",
-                toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
-                requestAddNoteForVerse: $request.note, pane: pane
-            )
+                    currentVerse: request.place % 1_000, readerTranslationId: "BSB",
+                    toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
+                    requestAddNoteForVerse: $request.note, pane: pane, notesPane: request.notes,
+                    noteEditor: request.editor
+                )
+                .modifier(PlaceAfterNote(
+                    source: request.source, place: { request.place }, take: { request.place = $0 }, leave: { request.place = $0 }
+                ))
+            }
         }
+    }
+
+    private func show(_ view: some View) -> UIWindow {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = UIHostingController(rootView: view)
+        window.makeKeyAndVisible()
+        return window
+    }
+
+    private func settle() async throws { try await Task.sleep(for: .milliseconds(300)) }
+
+    private func editorKeys(in view: UIView) -> [String] {
+        [(view as? NoteEditorHostView)?.page?.documentKey].compactMap(\.self) + view.subviews.flatMap(editorKeys)
+    }
+
+    private func editorKey(in window: UIWindow) -> String? { editorKeys(in: window).first }
+
+    private func wait(_ seconds: Double, for condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+    }
+
+    /// With the page left at another chapter, the place stays while a note is
+    /// open or a sheet asks about one, though the note under the sheet loses
+    /// the focus and closes.
+    func testThePlaceStaysUntilTheNoteAndItsSheetsClose() async throws {
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        let place = 1_002_005, left = 1_003_001
+        let scope = { (notes: NotesPane) in notes.load.scope }
+        let sheets: [(String, ((NotesPane) -> Void)?)] = [
+            ("none", nil),
+            ("Change Verses", { $0.versesAsked = scope($0).map { NoteTarget(scope: $0, sectionID: "v5") } }),
+            ("Note on Verses", { $0.addAsked = scope($0) }),
+            ("Delete", { $0.deletionAsked = scope($0).map { NoteDeletion(scope: $0, sectionID: "v5", maximized: false) } })
+        ]
+        let focus = NoteEditorFocus.shared
+        for (name, ask) in sheets {
+            let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+            pane.mode = .notes
+            let request = Request()
+            request.place = place
+            request.note = place
+            request.source.publish(.empty, translationID: "BSB")
+            let window = show(Panel(request: request, pane: pane))
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            try await wait(30) { editorKey(in: window)?.hasSuffix("|2|v5") == true && request.source.isNoteOpen }
+            XCTAssertTrue(request.source.isNoteOpen, name)
+            XCTAssertTrue(request.source.keepsPlace(place, from: left), name)
+
+            ask?(request.notes)
+            try await settle()
+            // The note loses the focus, to the sheet if there is one.
+            focus.isEditing = true
+            try await settle()
+            focus.lastBlurredKey = scope(request.notes)?.editorKey("v5")
+            focus.isEditing = false
+            try await wait(10) { editorKey(in: window) == nil }
+            XCTAssertNil(editorKey(in: window), "\(name): the note is still open")
+            if ask != nil {
+                try await Task.sleep(for: .seconds(1))
+                XCTAssertTrue(request.source.isNoteOpen, name)
+                XCTAssertEqual(request.place, place, name)
+                XCTAssertEqual(scope(request.notes)?.chapter, 2, name)
+                XCTAssertTrue(request.notes.isAsking, name)
+                (request.notes.versesAsked, request.notes.addAsked, request.notes.deletionAsked) = (nil, nil, nil)
+            }
+            try await wait(30) { scope(request.notes)?.chapter == 3 }
+            XCTAssertFalse(request.source.isNoteOpen, name)
+            XCTAssertEqual(request.place, left, name)
+            XCTAssertEqual(scope(request.notes)?.chapter, 3, name)
+        }
+    }
+
+    /// A panel with the note on Genesis 2:5 open, and the page left at
+    /// Genesis 3.
+    private func holding(_ body: (Hosted, Request, PhoneStudyPane) async throws -> Void) async throws {
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        pane.mode = .notes
+        let request = Request()
+        request.place = 1_002_005
+        request.note = 1_002_005
+        request.source.publish(.empty, translationID: "BSB")
+        let shown = Hosted(Panel(request: request, pane: pane))
+        defer { shown.close() }
+        try await shown.eventually("the note") {
+            editorKey(in: shown.window)?.hasSuffix("|2|v5") == true && request.source.isNoteOpen
+        }
+        XCTAssertTrue(request.source.keepsPlace(request.place, from: 1_003_001))
+        try await body(shown, request, pane)
+    }
+
+    /// The note open loses the focus, which closes it.
+    private func blur(_ request: Request) async throws {
+        NoteEditorFocus.shared.isEditing = true
+        try await settle()
+        NoteEditorFocus.shared.lastBlurredKey = request.notes.load.scope?.editorKey("v5")
+        NoteEditorFocus.shared.isEditing = false
+    }
+
+    private func isUp(_ shown: Hosted) -> Bool { shown.window.rootViewController?.presentedViewController != nil }
+
+    /// Its verses changed, the note open under the sheet has another name:
+    /// the panel closes it and lets the place go.
+    func testChangingTheVersesOfAnOpenNoteLetsThePlaceGo() async throws {
+        try await holding { shown, request, _ in
+            request.notes.versesAsked = request.notes.load.scope.map { NoteTarget(scope: $0, sectionID: "v5") }
+            try await shown.eventually("the sheet") { isUp(shown) }
+            // The sheet was asked for without its verses, so they are verse 1.
+            try await shown.press("Save")
+            XCTAssertEqual(request.notes.sections.map(\.id), ["general", "v1"])
+            try await shown.eventually("the place to be let go") { !request.source.isNoteOpen }
+            try await shown.eventually("the next chapter") { request.notes.load.scope?.chapter == 3 }
+            XCTAssertEqual(request.place, 1_003_001)
+        }
+    }
+
+    /// A reader left with a note open reopens at the verse its page was at.
+    /// One a link has replaced leaves the place to the link's.
+    func testAReaderLeftWithANoteOpenLeavesThePagesVerse() async throws {
+        for isReplaced in [false, true] {
+            try await holding { shown, request, _ in
+                if isReplaced { request.place = 43_003_016 }
+                request.isPanelVisible = false
+                try await shown.eventually("the panel to go") { !request.source.isNoteOpen }
+                try await settle()
+                XCTAssertEqual(request.place, isReplaced ? 43_003_016 : 1_003_001)
+            }
+        }
+    }
+
+    /// The footnote sheet keeps the place by itself, whatever tool shows.
+    func testTheFootnoteSheetKeepsThePlaceUntilItCloses() async throws {
+        try await holding { shown, request, pane in
+            request.editor.onFootnote?()
+            try await shown.eventually("the sheet") { isUp(shown) }
+            pane.mode = .verse
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertTrue(request.source.isNoteOpen)
+            XCTAssertEqual(request.place, 1_002_005)
+            try await shown.press("Cancel")
+            try await shown.eventually("the place to be let go") { !request.source.isNoteOpen }
+            try await shown.eventually("the page's place") { request.place == 1_003_001 }
+        }
+    }
+
+    /// Notes shown over the reader stay in their chapter as a note closes,
+    /// go to one the reader is sent to, and let the place go however they
+    /// are left.
+    func testNotesShownOverTheReaderKeepThePlaceUntilTheyAreLeft() async throws {
+        let ways: [(String, (Hosted, Request) -> Void)] = [
+            ("put back", { $1.notes.isMaximized = false }),
+            ("swiped away", { shown, _ in
+                guard let sheet = shown.window.rootViewController?.presentedViewController,
+                      let presentation = sheet.presentationController else { return XCTFail("No sheet") }
+                sheet.dismiss(animated: false) { presentation.delegate?.presentationControllerDidDismiss?(presentation) }
+            })
+        ]
+        for (name, leave) in ways {
+            for isSent in [false, true] {
+                try await holding { shown, request, _ in
+                    request.notes.isMaximized = true
+                    try await shown.eventually("the sheet") { isUp(shown) }
+                    try await blur(request)
+                    try await Task.sleep(for: .seconds(1))
+                    XCTAssertTrue(request.source.isNoteOpen, name)
+                    XCTAssertEqual(request.place, 1_002_005, name)
+                    XCTAssertEqual(request.notes.load.scope?.chapter, 2, name)
+                    if isSent {
+                        request.place = 1_004_001
+                        try await shown.eventually("the chapter sent to") { request.notes.load.scope?.chapter == 4 }
+                        XCTAssertTrue(request.notes.isMaximized, name)
+                    }
+                    leave(shown, request)
+                    try await shown.eventually("the place to be let go") { !request.source.isNoteOpen }
+                    XCTAssertFalse(request.notes.isMaximized, name)
+                    try await settle()
+                    XCTAssertEqual(request.place, isSent ? 1_004_001 : 1_003_001, name)
+                }
+            }
+        }
+        // The panel closed under them.
+        try await holding { shown, request, _ in
+            request.notes.isMaximized = true
+            try await shown.eventually("the sheet") { isUp(shown) }
+            request.isPanelVisible = false
+            try await shown.eventually("the place to be let go") { !request.source.isNoteOpen }
+        }
+    }
+
+    /// The note a sheet's verses overlap opens as the sheet closes, scrolled
+    /// to, in the chapter the place has stayed at.
+    func testEditingTheNoteInTheWayOpensIt() async throws {
+        for changing in [false, true] {
+            try await holding { shown, request, _ in
+                ScrollSyncCoordinator.shared.readerDidScrollToVerse(1_002_002)
+                if changing {
+                    request.notes.versesAsked = request.notes.load.scope.map { NoteTarget(scope: $0, sectionID: "v5") }
+                } else {
+                    request.notes.addAsked = request.notes.load.scope
+                }
+                // Out of order, the note on verse 1 is far out of sight.
+                request.notes.sections = (2...40).map { .verse($0, content: "") } + [.verse(1, content: "")]
+                try await shown.eventually("the sheet") { isUp(shown) }
+                request.notes.editInstead(.verse(1, content: ""))
+                try await shown.eventually("the note") { editorKeys(in: shown.window).contains { $0.hasSuffix("|2|v1") } }
+                try await shown.eventually("the sheet to close") { !isUp(shown) }
+                XCTAssertTrue(request.source.isNoteOpen)
+                XCTAssertEqual(request.place, 1_002_005)
+            }
+        }
+    }
+
+    /// Another tool over an open note lets the place go.
+    func testANoteUnderAnotherToolDoesNotKeepThePlace() async throws {
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        pane.mode = .notes
+        let request = Request()
+        request.place = 1_002_005
+        request.note = 1_002_005
+        let window = show(Panel(request: request, pane: pane))
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        try await wait(30) { request.source.isNoteOpen }
+        XCTAssertTrue(request.source.isNoteOpen)
+        pane.mode = .verse
+        try await wait(10) { !request.source.isNoteOpen }
+        XCTAssertFalse(request.source.isNoteOpen)
     }
 
     /// The panel holds a request until it has the notes of that verse's
@@ -509,30 +757,20 @@ final class ReaderLoadTests: XCTestCase {
             pane.mode = .notes
             let request = Request()
             request.place = first
-            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-            let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
-            window.rootViewController = UIHostingController(rootView: Panel(request: request, pane: pane))
-            window.makeKeyAndVisible()
+            let otherWindow = PhoneVerseSource()
+            let window = show(Panel(request: request, pane: pane))
             defer {
                 window.isHidden = true
                 window.rootViewController = nil
             }
-            func key() -> String? {
-                func search(_ view: UIView) -> String? {
-                    (view as? NoteEditorHostView)?.page?.documentKey ?? view.subviews.lazy.compactMap(search).first
-                }
-                return search(window)
-            }
-            func wait(_ seconds: Double, for condition: () -> Bool) async throws {
-                let deadline = Date().addingTimeInterval(seconds)
-                while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
-            }
+            func key() -> String? { editorKey(in: window) }
 
             // Its own chapter's notes are in once a note there opens.
             request.note = first
             try await wait(30) { key() != nil && request.note == nil }
             XCTAssertNil(request.note)
             XCTAssertTrue(try XCTUnwrap(key()).hasSuffix("|v1"))
+            XCTAssertTrue(request.source.isNoteOpen)
 
             request.note = asked
             try await wait(2) { request.note == nil }
@@ -542,6 +780,13 @@ final class ReaderLoadTests: XCTestCase {
             try await wait(30) { key()?.hasSuffix(note) == true }
             XCTAssertNil(request.note)
             XCTAssertTrue(try XCTUnwrap(key()).hasSuffix(note), "\(asked) opened \(key() ?? "none")")
+            XCTAssertTrue(request.source.isNoteOpen)
+            XCTAssertFalse(otherWindow.isNoteOpen)
+
+            // Closing the panel closes its note.
+            request.isPanelVisible = false
+            try await wait(10) { !request.source.isNoteOpen }
+            XCTAssertFalse(request.source.isNoteOpen)
         }
     }
 }
@@ -720,6 +965,52 @@ final class PhoneVerseToolTests: XCTestCase {
         source.begin(translationID: "TEST", refreshing: false)
         source.publish(.empty, translationID: "TEST")
         XCTAssertEqual(source.request(visible: 1_002_001, canonical: false)?.reference, 1_002_001)
+    }
+
+    /// While a note is open, a page left at another chapter doesn't take the
+    /// place, and with it the panel, there until the note closes.
+    func testThePlaceStaysWithAnOpenNoteUntilItCloses() {
+        let source = PhoneVerseSource(), place = 1_002_001
+        func open() { source.isNoteOpen = true }
+        func close(at place: Int) -> Int? {
+            source.isNoteOpen = false
+            return source.verseWaiting(at: place)
+        }
+        source.publish(.empty, translationID: "TEST")
+        XCTAssertFalse(source.keepsPlace(place, from: 1_001_030), "No note is open")
+        XCTAssertNil(close(at: place))
+
+        open()
+        XCTAssertFalse(source.keepsPlace(place, from: 1_002_009), "An ordinary scroll in the note's chapter")
+        XCTAssertNil(close(at: place))
+
+        open()
+        XCTAssertTrue(source.keepsPlace(place, from: 1_001_030))
+        XCTAssertTrue(source.keepsPlace(place, from: 1_001_031))
+        XCTAssertEqual(source.request(visible: place, canonical: false)?.reference, 1_001_031, "Verse follows the page")
+        XCTAssertEqual(close(at: place), 1_001_031, "The page's verse is the place now")
+        XCTAssertNil(close(at: place))
+
+        // Another verse was scrolled to meanwhile, by a link perhaps.
+        open()
+        XCTAssertTrue(source.keepsPlace(place, from: 1_001_030))
+        source.read(1_002_002, linked: false)
+        XCTAssertEqual(close(at: place), 1_002_002)
+
+        // Back in the note's chapter by hand, which is an ordinary scroll.
+        open()
+        XCTAssertTrue(source.keepsPlace(place, from: 1_001_030))
+        XCTAssertFalse(source.keepsPlace(place, from: place))
+        XCTAssertNil(close(at: place))
+
+        // The note closed because the reader went elsewhere, or the text changed.
+        open()
+        XCTAssertTrue(source.keepsPlace(place, from: 1_001_030))
+        XCTAssertNil(close(at: 1_003_001))
+        open()
+        XCTAssertTrue(source.keepsPlace(place, from: 1_001_030))
+        source.begin(translationID: "OTHER", refreshing: true)
+        XCTAssertNil(close(at: place))
     }
 
     func testVerseWordColorForSurfaceFormsAndLexiconLinks() {

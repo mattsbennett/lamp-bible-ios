@@ -4406,6 +4406,10 @@ struct ReaderView: View {
             .statusBarHidden(toolbarsHidden)
         }
         .onChange(of: showStrongsHints, initial: true) { verseSource.showStrongsHints = showStrongsHints }
+        .modifier(PlaceAfterNote(source: verseSource, place: { currentVerseId }, take: commitVisibleVerseIfNeeded) {
+            currentVerseId = $0
+            NavigationHistory.shared.updateCurrentPosition(to: $0)
+        })
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { notice in
             let previous = translationId
             if let replacement = Self.sceneReplacement(
@@ -4618,6 +4622,7 @@ struct ReaderView: View {
             // it can kick off a spurious chapter load that cancels the real one.
             // One outside the passage would reopen the reader somewhere else.
             guard loadState.isPlace(verseId, translationId: translationId) else { return }
+            guard !verseSource.keepsPlace(currentVerseId, from: verseId) else { return }
             // Once the reader commits its position it supersedes any
             // reading line measured before a different reader took focus.
             verseSource.settled()

@@ -1293,6 +1293,18 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(action.contains("pendingAddNoteVerse = verse"))
     }
 
+    /// Both sheets about a note's verses offer the note in the way, and
+    /// open it as `testEditingTheNoteInTheWayOpensIt` does.
+    func testBothVerseSheetsOpenTheNoteInTheWay() throws {
+        let source = try strippingTrivia(viewSource("ToolPanelView"), keepingStrings: true)
+        for overlap in ["overlappingSection", "editOverlappingSection"] {
+            XCTAssertEqual(try capture(
+                #"if let \#(overlap) \{\s*Section \{\s*Button \{[^}]*notesPane\.editInstead\(\#(overlap)\)\s*\} label: \{\s*Label\("Edit existing note instead""#,
+                in: source, acrossLines: true
+            ).count, 1, overlap)
+        }
+    }
+
     /// A psalm's title, verse 0, has the chapter note: the add menu offers
     /// no verse note there, and a range starts at a verse.
     func testTheAddNoteMenuOffersNoNoteOnVerseZero() throws {
@@ -1301,6 +1313,25 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try capture(#"openNote\(forVerse: currentVerse\)"#, in: panel).count, 1)
         XCTAssertEqual(try capture(#"newVerseStart = max\(currentVerse, 1\)"#, in: panel).count, 1)
         XCTAssertEqual(try capture(#"newVerseStart = currentVerse"#, in: panel).count, 0)
+    }
+
+    /// A scroll asks whether an open note keeps the place before it moves
+    /// it, and the note's closing lets the verse that waited take it.
+    func testAScrollDoesNotMoveThePlaceFromAnOpenNote() throws {
+        let source = try strippingTrivia(viewSource("ReaderView"))
+        let commit = try XCTUnwrap(capture(#"private func commitVisibleVerseIfNeeded\(.*?\n    \}"#, in: source, acrossLines: true).first?[0])
+        XCTAssertEqual(try capture(
+            #"guard !verseSource\.keepsPlace\(currentVerseId, from: verseId\) else \{ return \}.*currentVerseId = verseId"#,
+            in: commit, acrossLines: true
+        ).count, 1)
+        XCTAssertTrue(source.contains(
+            ".modifier(PlaceAfterNote(source: verseSource, place: { currentVerseId }, take: commitVisibleVerseIfNeeded) {\n"
+                + "            currentVerseId = $0\n"
+        ))
+        // A note left open under another tool, or under Chat, keeps nothing.
+        XCTAssertTrue(try strippingTrivia(viewSource("ToolPanelView")).contains(
+            "editingNoteSectionId != nil && panelMode == .notes && !pane.study.isChatOpen"
+        ))
     }
 
     /// Publishing the passage before asking for its marks lets SwiftUI

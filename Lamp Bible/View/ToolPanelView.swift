@@ -1834,13 +1834,27 @@ final class NotesPane {
     /// The rest an edit waits for before it is saved.
     @ObservationIgnored var debounce: () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }
     private(set) var hasUnsavedNotes = false
-    /// The notes are up in a sheet of their own, over the reader.
-    var isMaximized = false
     /// Counts saves that left the store with a note this pane hasn't shown,
     /// its own or another window's, for the view to read the chapter again.
     private(set) var unseenNotes = 0
     /// The note whose deletion is being confirmed.
     var deletionAsked: NoteDeletion?
+    /// The note whose verses are being changed, in a sheet.
+    var versesAsked: NoteTarget?
+    /// The chapter a note on verses is being added to, in a sheet.
+    var addAsked: NotesScope?
+
+    /// The note open in the editor.
+    var openNoteID: String?
+    /// A note opened from a sheet, for the list to scroll to: closed in the
+    /// list, it can be out of sight. Each is numbered, to be shown once.
+    var noteToShow: String?
+    private(set) var notesShown = 0
+    /// The notes are up in a sheet of their own, over the reader.
+    var isMaximized = false
+
+    /// A question about this chapter's notes is on screen.
+    var isAsking: Bool { deletionAsked != nil || versesAsked != nil || addAsked != nil }
 
     /// The notes must stay as they are for now: what is on its way to the
     /// store, or asked about, is the note on screen.
@@ -2098,9 +2112,88 @@ final class NotesPane {
             return existing.id
         }
         let section: NoteSection = verse < 1 ? .general(content: "") : .verse(verse, content: "")
-        let index = sections.firstIndex { ($0.verseStart ?? 0) > verse } ?? sections.count
-        sections.insert(section, at: index)
+        insert(section)
         return section.id
+    }
+
+    /// Where a note is in the list now; nil once the pane has another
+    /// chapter's notes, or the note has gone.
+    func index(of target: NoteTarget?) -> Int? {
+        guard let target, target.scope == load.scope else { return nil }
+        return sections.firstIndex { $0.id == target.sectionID }
+    }
+
+    /// The note these verses overlap, other than the one being changed.
+    func section(overlapping start: Int, _ end: Int, besides target: NoteTarget? = nil) -> NoteSection? {
+        let own = index(of: target)
+        return sections.indices.first { index in
+            guard index != own, let first = sections[index].verseStart else { return false }
+            return start <= sections[index].verseEnd ?? first && end >= first
+        }.map { sections[$0] }
+    }
+
+    /// Closes the sheet and opens the note its verses overlap, both at once:
+    /// between them the place would be let go, and the notes with it.
+    func editInstead(_ section: NoteSection) {
+        addAsked = nil
+        versesAsked = nil
+        openNoteID = section.id
+        noteToShow = section.id
+        notesShown += 1
+    }
+
+    func canAdd(_ start: Int, _ end: Int, in scope: NotesScope?) -> Bool {
+        scope != nil && scope == load.scope && !isReadOnly && section(overlapping: start, end) == nil
+    }
+
+    func canChange(_ target: NoteTarget?) -> Bool { !isReadOnly && index(of: target) != nil }
+
+    /// Adds a blank note on these verses to the chapter it was asked for in,
+    /// and to no other.
+    func addSection(_ start: Int, _ end: Int, in scope: NotesScope?) -> String? {
+        guard canAdd(start, end, in: scope) else { return nil }
+        let section: NoteSection = end > start
+            ? .verseRange(start: start, end: end, content: "") : .verse(start, content: "")
+        insert(section)
+        return section.id
+    }
+
+    /// Moves a note to other verses, in the chapter it was opened in. Its
+    /// pictures go with it, filed under the verse it starts at.
+    func changeVerses(
+        of target: NoteTarget?, to start: Int, _ end: Int, store: NotesStore, in write: PersonalWriteDoor.Entry
+    ) -> Bool {
+        guard canChange(target), let scope = target?.scope, let index = index(of: target),
+              section(overlapping: start, end, besides: target) == nil else { return false }
+        let section = sections[index]
+        if let old = section.verseStart, old != start,
+           store.claimed || !store.pictures(section.mediaJson, moduleId: scope.moduleId, verseId: scope.verseId(old)).isEmpty {
+            do {
+                try store.movePictures(
+                    moduleId: scope.moduleId, from: scope.verseId(old), to: scope.verseId(start),
+                    mediaJson: section.mediaJson, in: write
+                )
+            } catch {
+                print("[Notes] Failed to move a note's pictures: \(error)")
+                if store.claimed { return false }
+            }
+        }
+        forgetPage(of: section.id)
+        sections.remove(at: index)
+        insert(section.changingVerses(start: start, end: end))
+        return true
+    }
+
+    func delete(_ target: NoteTarget?) -> Bool {
+        guard canChange(target), let index = index(of: target) else { return false }
+        deleteSection(at: index)
+        return true
+    }
+
+    /// Among the others by its first verse, after the chapter note.
+    private func insert(_ section: NoteSection) {
+        let start = section.verseStart ?? 0
+        sections.insert(section, at: sections.firstIndex { ($0.verseStart ?? 0) > start } ?? sections.count)
     }
 
     /// Deletes a verse note; the chapter note is emptied, as it is always
@@ -2219,7 +2312,11 @@ final class NotesPane {
     ) {
         guard let scope else { return }
         if scope == load.scope, since == load.since, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
-           let index = Self.index(of: section, in: sections),
+           let index = Self.index(of: section, in: sections) ?? sections.firstIndex(where: { moved in
+               // Given other verses while its editor was open, not another
+               // note that was once at the same verse.
+               section.verseStart.map(moved.movedFrom.contains) == true && moved.content == section.content
+           }),
            number == load.number || Self.same(sections[index], section) {
             guard sections[index].content != content else { return }
             sections[index].content = content
@@ -2483,11 +2580,9 @@ final class NotesPane {
 struct NoteSectionData: Equatable {
     let verse: Int  // verseStart or 0 for general section
     let section: NoteSection
-    let sectionIndex: Int
 
     static func == (lhs: NoteSectionData, rhs: NoteSectionData) -> Bool {
         lhs.verse == rhs.verse &&
-        lhs.sectionIndex == rhs.sectionIndex &&
         lhs.section.id == rhs.section.id &&
         lhs.section.content == rhs.section.content &&
         lhs.section.mediaJson == rhs.section.mediaJson &&
@@ -2627,6 +2722,13 @@ struct ChapterHighlightsSection: View {
     }
 }
 
+/// A note a sheet is about, by its chapter and its name there. Its place in
+/// the list can be another note's by the time the sheet is answered.
+struct NoteTarget: Equatable {
+    let scope: NotesScope
+    let sectionID: String
+}
+
 struct NoteDeletion: Equatable {
     let scope: NotesScope
     let sectionID: String
@@ -2695,17 +2797,17 @@ struct NoteSectionCell: View {
     let onNavigateToVerseId: ((Int) -> Void)?
     let onDictionary: (DictionaryArticlePlace) -> Void
     let onStrongs: (String) -> Void
-    let onEditVerseRange: ((Int) -> Void)?  // (sectionIndex)
-    let onShowFootnotePicker: ((Int, Int?) -> Void)?  // (sectionIndex, cursorPosition?)
-    let onEditFootnote: ((Int, UserNotesFootnote) -> Void)?  // (sectionIndex, footnote)
+    let onEditVerseRange: (() -> Void)?
+    let onShowFootnotePicker: (() -> Void)?
+    let onEditFootnote: ((UserNotesFootnote) -> Void)?
     @Binding var isDeleting: Bool
     let onDelete: () -> Void
     /// Opens the passage, with what surrounds it, in a sheet.
-    let onShowPassage: ((Int) -> Void)?
+    let onShowPassage: (() -> Void)?
     /// Where the note's pictures are on this device, by id.
     var media: NotePictureMap = [:]
     /// Asks for a picture to put in the note open in the editor.
-    var onAddPicture: ((Int) -> Void)? = nil
+    var onAddPicture: (() -> Void)? = nil
 
     /// The editor's page sets its text this far in from the section's edges;
     /// the note drawn here does the same, so a tap on it carries over.
@@ -2723,9 +2825,9 @@ struct NoteSectionCell: View {
                     handle: noteEditor,
                     onContent: editing.wrote,
                     notes: editing.scope,
-                    onFootnote: { onShowFootnotePicker?(data.sectionIndex, nil) },
+                    onFootnote: { onShowFootnotePicker?() },
                     media: media,
-                    onPicture: onAddPicture.map { add in { add(data.sectionIndex) } }
+                    onPicture: onAddPicture
                 )
             } else if data.section.content.isEmpty && onOpenEditor != nil {
                 Text(data.section.isGeneral ? "Add a note on this chapter…" : "Add a note…")
@@ -2771,7 +2873,7 @@ struct NoteSectionCell: View {
                 // verse reference has: open, while the reader may be out of
                 // sight, it names them in full.
                 Button {
-                    onShowPassage?(data.sectionIndex)
+                    onShowPassage?()
                 } label: {
                     Text(isEditorOpen ? passageReference ?? data.section.displayTitle : data.section.displayTitle)
                         .font(.system(size: CGFloat(fontSize) * 0.85, weight: .medium))
@@ -2786,7 +2888,7 @@ struct NoteSectionCell: View {
                 Menu {
                     if !data.section.isGeneral {
                         Button {
-                            onEditVerseRange?(data.sectionIndex)
+                            onEditVerseRange?()
                         } label: {
                             Label("Change Verses…", systemImage: "text.line.first.and.arrowtriangle.forward")
                         }
@@ -2836,7 +2938,7 @@ struct NoteSectionCell: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        onEditFootnote?(data.sectionIndex, footnote)
+                        onEditFootnote?(footnote)
                     }
                 }
             }
@@ -2935,22 +3037,32 @@ struct ToolPanelView: View {
         nonmutating set { notesPane.sections = newValue }
     }
     private var isLoading: Bool { notesPane.isLoading }
-    @State private var showingAddVerseSheet: Bool = false
+    private var showingAddVerseSheet: Binding<Bool> {
+        Binding(get: { notesPane.addAsked != nil }, set: { if !$0 { notesPane.addAsked = nil } })
+    }
     @State private var newVerseStart: Int = 1
     @State private var newVerseEnd: Int? = nil
-    @State private var overlappingSection: NoteSection? = nil
+    private var overlappingSection: NoteSection? {
+        guard notesPane.addAsked == loadedNotes else { return nil }
+        return notesPane.section(overlapping: newVerseStart, newVerseEnd ?? newVerseStart)
+    }
 
     // Editing state
-    @State private var editingSection: NoteSection? = nil
-    @State private var editingSectionIndex: Int? = nil
+    private var showingEditVerseSheet: Binding<Bool> {
+        Binding(get: { notesPane.versesAsked != nil }, set: { if !$0 { notesPane.versesAsked = nil } })
+    }
     @State private var editVerseStart: Int = 1
     @State private var editVerseEnd: Int? = nil
-    @State private var editOverlappingSection: NoteSection? = nil
+    private var editOverlappingSection: NoteSection? {
+        guard notesPane.versesAsked?.scope == loadedNotes else { return nil }
+        return notesPane.section(overlapping: editVerseStart, editVerseEnd ?? editVerseStart, besides: notesPane.versesAsked)
+    }
 
     // Footnote editing state
     @State private var showingFootnoteEditor: Bool = false
     @State private var editingFootnoteId: String? = nil
-    @State private var editingFootnoteSectionIndex: Int? = nil
+    /// The note it is in.
+    @State private var footnoteNote: NoteTarget? = nil
     @State private var footnoteContent: String = ""
 
     // Footnote insert mode (create new vs use existing)
@@ -2971,7 +3083,16 @@ struct ToolPanelView: View {
     /// The controls of the list in front: with the notes maximized, an open
     /// note has an editor there and another in the panel underneath.
     private var noteEditor: NoteEditorHandle { isMaximized ? maximizedNoteEditor : panelNoteEditor }
-    @State private var editingNoteSectionId: String? = nil
+    private var editingNoteSectionId: String? {
+        get { notesPane.openNoteID }
+        nonmutating set { notesPane.openNoteID = newValue }
+    }
+    /// The place stays with the chapter whose notes are being written in,
+    /// asked about in a sheet, or shown over the reader.
+    private var holdsPlace: Bool {
+        editingNoteSectionId != nil && panelMode == .notes && !pane.study.isChatOpen
+            || notesPane.isAsking || showingFootnoteEditor || isMaximized
+    }
     private var loadedNotes: NotesScope? { notesPane.load.scope }
     private var requestedNotes: NotesScope {
         NotesScope(moduleId: notesModuleId, book: book, chapter: chapter)
@@ -3408,6 +3529,8 @@ struct ToolPanelView: View {
         }
         // In horizontal split mode, extend to top of screen so content scrolls under the shared toolbar
         .ignoresSafeArea(edges: hideHeader ? .top : [])
+        .onChange(of: holdsPlace) { _, isOpen in verseSource.isNoteOpen = isOpen }
+        .onDisappear { verseSource.isNoteOpen = false }
     }
 
     private var panelWithSheets: some View {
@@ -3442,15 +3565,15 @@ struct ToolPanelView: View {
                 .environment(\.leaveStudySheet, StudySheetExit { isMaximized = false })
         }
         .lampSheet(isPresented: Binding(
-            get: { !isMaximized && showingAddVerseSheet },
-            set: { showingAddVerseSheet = $0 }
+            get: { !isMaximized && showingAddVerseSheet.wrappedValue },
+            set: { showingAddVerseSheet.wrappedValue = $0 }
         )) {
             addVerseSheet
         }
-        .lampSheet(item: Binding(
-            get: { isMaximized ? nil : editingSection },
-            set: { editingSection = $0 }
-        )) { _ in
+        .lampSheet(isPresented: Binding(
+            get: { !isMaximized && showingEditVerseSheet.wrappedValue },
+            set: { showingEditVerseSheet.wrappedValue = $0 }
+        )) {
             editVerseSheet
         }
         .lampSheet(isPresented: Binding(
@@ -3487,9 +3610,9 @@ struct ToolPanelView: View {
         .task { await loadNote() }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
             notesPane.forget()
-            editingSection = nil
+            notesPane.versesAsked = nil
             showingFootnoteEditor = false
-            showingAddVerseSheet = false
+            notesPane.addAsked = nil
             showingNotePicturePicker = false
             showingConflictSheet = false
             Task { await loadNote() }
@@ -3641,7 +3764,7 @@ struct ToolPanelView: View {
             Button {
                 newVerseStart = max(currentVerse, 1)
                 newVerseEnd = nil
-                showingAddVerseSheet = true
+                notesPane.addAsked = loadedNotes
             } label: {
                 Label("Note on Verses…", systemImage: "text.line.first.and.arrowtriangle.forward")
             }
@@ -3679,7 +3802,7 @@ struct ToolPanelView: View {
                         .accessibilityIdentifier("lamp.study.minimize")
                     }
                 }
-                .lampSheet(isPresented: $showingAddVerseSheet) {
+                .lampSheet(isPresented: showingAddVerseSheet) {
                     addVerseSheet
                 }
                 .lampSheet(item: $passagePreview, onDismiss: {
@@ -3687,7 +3810,7 @@ struct ToolPanelView: View {
                 }) { _ in
                     notePassageSheet
                 }
-                .lampSheet(item: $editingSection) { _ in
+                .lampSheet(isPresented: showingEditVerseSheet) {
                     editVerseSheet
                 }
                 .lampSheet(isPresented: $showingFootnoteEditor) {
@@ -3801,7 +3924,9 @@ struct ToolPanelView: View {
                         // Notes are written here: scrolling them keeps the
                         // headers, as scrolling the passage does not.
                         onToolbarCollapseChange: nil,
-                        toolbarsCollapsed: toolbarsCollapsed
+                        toolbarsCollapsed: toolbarsCollapsed,
+                        landing: maximized == isMaximized ? noteLanding(in: items) : nil,
+                        onLanded: { _ in notesPane.noteToShow = nil }
                     )
                     .ignoresSafeArea(.container, edges: hideHeader ? [] : .top)
 
@@ -4569,10 +4694,11 @@ struct ToolPanelView: View {
                     }
                 }
 
-                if overlappingSection != nil {
+                if let overlappingSection {
                     Section {
                         Button {
-                            scrollToOverlappingSection()
+                            noteEditor.focusOnOpen = Self.afterLastWord
+                            notesPane.editInstead(overlappingSection)
                         } label: {
                             Label("Edit existing note instead", systemImage: "square.and.pencil")
                         }
@@ -4584,15 +4710,17 @@ struct ToolPanelView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        showingAddVerseSheet = false
+                        notesPane.addAsked = nil
                         resetAddVerseForm()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
+                    // Off too while the panel has another chapter's notes:
+                    // the sheet keeps the verses chosen until it's back.
                     Button("Add") {
                         addVerseSection()
                     }
-                    .disabled(overlappingSection != nil)
+                    .disabled(!notesPane.canAdd(newVerseStart, newVerseEnd ?? newVerseStart, in: notesPane.addAsked))
                 }
             }
             .onChange(of: newVerseStart) { _, _ in
@@ -4600,13 +4728,6 @@ struct ToolPanelView: View {
                 if let end = newVerseEnd, end <= newVerseStart {
                     newVerseEnd = nil
                 }
-                checkForOverlap()
-            }
-            .onChange(of: newVerseEnd) { _, _ in
-                checkForOverlap()
-            }
-            .onAppear {
-                checkForOverlap()
             }
         }
         .presentationDetents([.medium])
@@ -4720,15 +4841,13 @@ struct ToolPanelView: View {
     }
 
     /// Something in the pane holds the notes as they are: one being typed,
-    /// edits not yet saved, a deletion being confirmed, or a sheet that names
-    /// a note by its place in the list, which a synced copy could shift.
+    /// edits not yet saved, a deletion being confirmed, or a sheet that is
+    /// about a note, which a synced copy could take away.
     private var notesAreBusy: Bool {
-        // `editingSection` is the Change Verses sheet's; its index can be
-        // left behind when the sheet is swiped away.
         // A load in flight may have read before the pass: what it brought is
         // read again once the load lands.
-        notesPane.holdsNotes || editingNoteSectionId != nil || editingSection != nil
-            || showingFootnoteEditor || showingAddVerseSheet || showingNotePicturePicker
+        notesPane.holdsNotes || editingNoteSectionId != nil || notesPane.isAsking
+            || showingFootnoteEditor || showingNotePicturePicker
             || showingConflictSheet
     }
 
@@ -4755,10 +4874,10 @@ struct ToolPanelView: View {
     /// The notes list: the chapter's highlights first, at their own place
     /// before verse 1, then each note.
     private var notesListItems: [(verse: Int, data: NotesListItem)] {
-        var items: [(verse: Int, data: NotesListItem)] = sections.enumerated().map { index, section in
+        var items: [(verse: Int, data: NotesListItem)] = sections.map { section in
             let verseNum = section.verseStart ?? 0
             let verse = book * 1000000 + chapter * 1000 + verseNum
-            return (verse: verse, data: .section(NoteSectionData(verse: verseNum, section: section, sectionIndex: index)))
+            return (verse: verse, data: .section(NoteSectionData(verse: verseNum, section: section)))
         }
         if !chapterHighlights.isEmpty {
             items.insert((verse: book * 1000000 + chapter * 1000, data: .highlights(chapterHighlights)), at: 0)
@@ -4829,6 +4948,7 @@ struct ToolPanelView: View {
         let sectionId = data.section.id
         let readOnly = notesPane.isReadOnly
         let target = NoteDeletion(scope: requestedNotes, sectionID: sectionId, maximized: maximized)
+        let note = NoteTarget(scope: requestedNotes, sectionID: sectionId)
         return NoteSectionCell(
             data: data,
             fontSize: toolFontSize,
@@ -4857,17 +4977,9 @@ struct ToolPanelView: View {
                     else { sheetWord = lookup }
                 }
             },
-            onEditVerseRange: { sectionIndex in
-                if sectionIndex < sections.count && !sections[sectionIndex].isGeneral {
-                    startEditingSection(sections[sectionIndex], at: sectionIndex)
-                }
-            },
-            onShowFootnotePicker: { sectionIndex, cursorPosition in
-                showFootnotePicker(forSectionAt: sectionIndex, cursorPosition: cursorPosition)
-            },
-            onEditFootnote: readOnly ? nil : { sectionIndex, footnote in
-                editFootnote(footnote, inSectionAt: sectionIndex)
-            },
+            onEditVerseRange: { startChangingVerses(of: note) },
+            onShowFootnotePicker: { showFootnotePicker(for: note) },
+            onEditFootnote: readOnly ? nil : { editFootnote($0, in: note) },
             isDeleting: Binding(
                 get: { noteToDelete == target },
                 set: { presented in
@@ -4880,15 +4992,13 @@ struct ToolPanelView: View {
                 }
             ),
             onDelete: { deleteNote(target) },
-            onShowPassage: { sectionIndex in
-                showPassage(ofSectionAt: sectionIndex)
-            },
+            onShowPassage: { showPassage(of: note) },
             media: scope.map {
                 notesStore.pictures(data.section.mediaJson, moduleId: $0.moduleId, verseId: $0.verseId(data.section.verseStart ?? 0))
             } ?? [:],
-            onAddPicture: { sectionIndex in
-                guard sectionIndex < sections.count else { return }
-                notesPane.askForPicture(in: sections[sectionIndex].id)
+            onAddPicture: {
+                guard notesPane.index(of: note) != nil else { return }
+                notesPane.askForPicture(in: sectionId)
                 pictureInserted = false
                 showingNotePicturePicker = true
             }
@@ -4962,8 +5072,8 @@ struct ToolPanelView: View {
 
     /// The verses a note is about, with what surrounds them, in a sheet. The
     /// note keeps its caret, and typing carries on when the sheet closes.
-    private func showPassage(ofSectionAt index: Int) {
-        guard index < sections.count, let start = sections[index].verseStart else { return }
+    private func showPassage(of note: NoteTarget) {
+        guard let index = notesPane.index(of: note), let start = sections[index].verseStart else { return }
         let end = sections[index].verseEnd ?? start
         let first = book * 1_000_000 + chapter * 1000 + start
         let last = book * 1_000_000 + chapter * 1000 + end
@@ -4996,9 +5106,11 @@ struct ToolPanelView: View {
         openEditor(on: notesPane.section(forVerse: 0))
     }
 
+    /// Past the end of any text, for the caret to go after the last word.
+    private static let afterLastWord = CGPoint(x: 100_000, y: 100_000)
+
     private func openEditor(on sectionId: String) {
-        // Past the end of any text: the caret goes after the last word.
-        noteEditor.focusOnOpen = CGPoint(x: 100_000, y: 100_000)
+        noteEditor.focusOnOpen = Self.afterLastWord
         editingNoteSectionId = sectionId
     }
 
@@ -5017,71 +5129,20 @@ struct ToolPanelView: View {
     }
 
     private func addVerseSection() {
-        let start = newVerseStart
-        let end = newVerseEnd ?? start
-        let newSection: NoteSection
-
-        if end != start && end > start {
-            newSection = .verseRange(start: start, end: end, content: "")
-        } else {
-            newSection = .verse(start, content: "")
-        }
-
-        // Insert in sorted order (after general, sorted by verse number)
-        var insertIndex = sections.count
-        for (index, section) in sections.enumerated() {
-            if let existingStart = section.verseStart {
-                if start < existingStart {
-                    insertIndex = index
-                    break
-                }
-            }
-        }
-
-        sections.insert(newSection, at: insertIndex)
-
-        showingAddVerseSheet = false
+        guard let id = notesPane.addSection(newVerseStart, newVerseEnd ?? newVerseStart, in: notesPane.addAsked) else { return }
+        notesPane.addAsked = nil
         resetAddVerseForm()
-        openEditor(on: newSection.id)
+        openEditor(on: id)
     }
 
     private func resetAddVerseForm() {
         newVerseStart = 1
         newVerseEnd = nil
-        overlappingSection = nil
     }
 
-    private func checkForOverlap() {
-        let start = newVerseStart
-        let end = newVerseEnd ?? start
-
-        // Check if any existing section overlaps with this range
-        for section in sections {
-            guard let sectionStart = section.verseStart else { continue }
-            let sectionEnd = section.verseEnd ?? sectionStart
-
-            // Check for overlap: ranges overlap if one starts before the other ends
-            let overlaps = start <= sectionEnd && end >= sectionStart
-
-            if overlaps {
-                overlappingSection = section
-                return
-            }
-        }
-
-        overlappingSection = nil
-    }
-
-    private func scrollToOverlappingSection() {
-        if let section = overlappingSection {
-            let targetVerse = section.verseStart
-            showingAddVerseSheet = false
-            resetAddVerseForm()
-            // Delay scroll until after sheet dismissal animation completes
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                scrollPosition = targetVerse
-            }
-        }
+    private func noteLanding(in items: [(verse: Int, data: NotesListItem)]) -> VerseListLanding? {
+        guard let id = notesPane.noteToShow, let index = items.firstIndex(where: { $0.data.rowID == id }) else { return nil }
+        return VerseListLanding(index: index, serial: notesPane.notesShown)
     }
 
     /// The panel's own More menu.
@@ -5208,10 +5269,11 @@ struct ToolPanelView: View {
                     }
                 }
 
-                if editOverlappingSection != nil {
+                if let editOverlappingSection {
                     Section {
                         Button {
-                            scrollToEditOverlappingSection()
+                            noteEditor.focusOnOpen = Self.afterLastWord
+                            notesPane.editInstead(editOverlappingSection)
                         } label: {
                             Label("Edit existing note instead", systemImage: "square.and.pencil")
                         }
@@ -5224,6 +5286,7 @@ struct ToolPanelView: View {
                     } label: {
                         Label("Delete this verse note", systemImage: "trash")
                     }
+                    .disabled(!notesPane.canChange(notesPane.versesAsked))
                 }
             }
             .navigationTitle("Edit Verse Note")
@@ -5231,15 +5294,17 @@ struct ToolPanelView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        editingSection = nil
+                        notesPane.versesAsked = nil
                         resetEditVerseForm()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
+                    // As Delete is, off too while the panel hasn't the note:
+                    // the sheet keeps the verses chosen until it's back.
                     Button("Save") {
                         saveEditedVerseRange()
                     }
-                    .disabled(editOverlappingSection != nil)
+                    .disabled(!notesPane.canChange(notesPane.versesAsked) || editOverlappingSection != nil)
                 }
             }
             .onChange(of: editVerseStart) { _, _ in
@@ -5247,117 +5312,45 @@ struct ToolPanelView: View {
                 if let end = editVerseEnd, end <= editVerseStart {
                     editVerseEnd = nil
                 }
-                checkForEditOverlap()
-            }
-            .onChange(of: editVerseEnd) { _, _ in
-                checkForEditOverlap()
             }
         }
         .presentationDetents([.medium])
     }
 
-    private func startEditingSection(_ section: NoteSection, at index: Int) {
-        editingSectionIndex = index
-        editVerseStart = section.verseStart ?? 1
-        editVerseEnd = section.verseEnd != section.verseStart ? section.verseEnd : nil
-        editOverlappingSection = nil
-        editingSection = section
+    private func startChangingVerses(of note: NoteTarget) {
+        guard let index = notesPane.index(of: note), let start = sections[index].verseStart else { return }
+        editVerseStart = start
+        editVerseEnd = sections[index].verseEnd != start ? sections[index].verseEnd : nil
+        notesPane.versesAsked = note
     }
 
     private func resetEditVerseForm() {
-        editingSectionIndex = nil
         editVerseStart = 1
         editVerseEnd = nil
-        editOverlappingSection = nil
-    }
-
-    private func checkForEditOverlap() {
-        guard let editingIndex = editingSectionIndex else { return }
-        let start = editVerseStart
-        let end = editVerseEnd ?? start
-
-        // Check if any OTHER existing section overlaps with this range
-        for (index, section) in sections.enumerated() {
-            guard index != editingIndex else { continue }
-            guard let sectionStart = section.verseStart else { continue }
-            let sectionEnd = section.verseEnd ?? sectionStart
-
-            let overlaps = start <= sectionEnd && end >= sectionStart
-
-            if overlaps {
-                editOverlappingSection = section
-                return
-            }
-        }
-
-        editOverlappingSection = nil
-    }
-
-    private func scrollToEditOverlappingSection() {
-        if let section = editOverlappingSection {
-            let targetVerse = section.verseStart
-            editingSection = nil
-            resetEditVerseForm()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                scrollPosition = targetVerse
-            }
-        }
     }
 
     private func saveEditedVerseRange() {
-        writeFiles(since: notesPane.load.since) { saveEditedVerseRange(in: $0) }
-    }
+        let note = notesPane.versesAsked, start = editVerseStart, end = editVerseEnd ?? editVerseStart
+        writeFiles(since: notesPane.load.since) { write in
+            // A wipe can keep it waiting, and the sheet be closed meanwhile.
+            guard notesPane.versesAsked == note,
+                  notesPane.changeVerses(of: note, to: start, end, store: notesStore, in: write) else { return }
+            // Its verses are its name, so no note has the old one now.
+            if note?.sectionID == editingNoteSectionId { editingNoteSectionId = nil }
+            scheduleSave()
 
-    private func saveEditedVerseRange(in write: PersonalWriteDoor.Entry) {
-        guard let index = editingSectionIndex, index < sections.count else { return }
-        let start = editVerseStart
-        let end = editVerseEnd ?? start
-        let mediaJson = sections[index].mediaJson
-        let updatedSection = sections[index].changingVerses(start: start, end: end)
-
-        // Its pictures are filed under the verse it starts at.
-        if let scope = loadedNotes, let oldStart = sections[index].verseStart, oldStart != start,
-           notesStore.claimed || !notesStore.pictures(mediaJson, moduleId: scope.moduleId, verseId: scope.verseId(oldStart)).isEmpty {
-            do {
-                try notesStore.movePictures(
-                    moduleId: scope.moduleId, from: scope.verseId(oldStart), to: scope.verseId(start), mediaJson: mediaJson,
-                    in: write
-                )
-            } catch {
-                print("[Notes] Failed to move a note's pictures: \(error)")
-                if notesStore.claimed { return }
-            }
+            notesPane.versesAsked = nil
+            resetEditVerseForm()
         }
-
-        // Remove old section
-        notesPane.forgetPage(of: sections[index].id)
-        sections.remove(at: index)
-
-        // Insert in sorted order
-        var insertIndex = sections.count
-        for (i, section) in sections.enumerated() {
-            if let existingStart = section.verseStart {
-                if start < existingStart {
-                    insertIndex = i
-                    break
-                }
-            }
-        }
-
-        sections.insert(updatedSection, at: insertIndex)
-        scheduleSave()
-
-        editingSection = nil
-        resetEditVerseForm()
     }
 
     private func deleteEditingSection() {
-        guard let index = editingSectionIndex, index < sections.count else { return }
-        if sections[index].id == editingNoteSectionId { editingNoteSectionId = nil }
-        notesPane.deleteSection(at: index)
+        let note = notesPane.versesAsked
+        guard notesPane.delete(note) else { return }
+        if note?.sectionID == editingNoteSectionId { editingNoteSectionId = nil }
         scheduleSave()
 
-        editingSection = nil
+        notesPane.versesAsked = nil
         resetEditVerseForm()
     }
 
@@ -5366,9 +5359,8 @@ struct ToolPanelView: View {
     private var footnoteEditorSheet: some View {
         // Check if we're editing an existing footnote (vs inserting new)
         let isEditingExisting: Bool = {
-            guard let sectionIndex = editingFootnoteSectionIndex,
+            guard let sectionIndex = notesPane.index(of: footnoteNote),
                   let footnoteId = editingFootnoteId,
-                  sectionIndex < sections.count,
                   let footnotes = sections[sectionIndex].footnotes,
                   let footnote = footnotes.first(where: { $0.id == footnoteId }) else {
                 return false
@@ -5379,8 +5371,7 @@ struct ToolPanelView: View {
 
         // Get existing footnotes for the picker
         let existingFootnotes: [UserNotesFootnote] = {
-            guard let sectionIndex = editingFootnoteSectionIndex,
-                  sectionIndex < sections.count else { return [] }
+            guard let sectionIndex = notesPane.index(of: footnoteNote) else { return [] }
             return sections[sectionIndex].footnotes ?? []
         }()
 
@@ -5430,10 +5421,11 @@ struct ToolPanelView: View {
                     }
 
                     // Delete button for existing footnotes
-                    if isEditingExisting, let sectionIndex = editingFootnoteSectionIndex, let footnoteId = editingFootnoteId {
+                    if isEditingExisting, let footnoteId = editingFootnoteId {
                         Section {
                             Button(role: .destructive) {
-                                deleteFootnote(id: footnoteId, fromSectionAt: sectionIndex)
+                                guard notesPane.canChange(footnoteNote), let index = notesPane.index(of: footnoteNote) else { return }
+                                deleteFootnote(id: footnoteId, fromSectionAt: index)
                                 showingFootnoteEditor = false
                                 resetFootnoteForm()
                             } label: {
@@ -5463,9 +5455,11 @@ struct ToolPanelView: View {
                             saveFootnote()
                         }
                     }
-                    .disabled(footnoteInsertMode == .useExisting && !isEditingExisting
+                    // Off too while the panel hasn't the note, so what was
+                    // typed stays here until it's back.
+                    .disabled(!notesPane.canChange(footnoteNote) || (footnoteInsertMode == .useExisting && !isEditingExisting
                               ? selectedExistingFootnoteId == nil
-                              : footnoteContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                              : footnoteContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
             }
         }
@@ -5474,13 +5468,8 @@ struct ToolPanelView: View {
     }
 
     private func insertSelectedExistingFootnote() {
-        guard let sectionIndex = editingFootnoteSectionIndex,
-              let footnoteId = selectedExistingFootnoteId,
-              sectionIndex < sections.count else {
-            showingFootnoteEditor = false
-            resetFootnoteForm()
-            return
-        }
+        guard notesPane.canChange(footnoteNote), let sectionIndex = notesPane.index(of: footnoteNote),
+              let footnoteId = selectedExistingFootnoteId else { return }
 
         let marker = "[^\(footnoteId)]"
 
@@ -5507,9 +5496,8 @@ struct ToolPanelView: View {
 
     private func cancelFootnoteEditor() {
         // If we created an empty footnote (from long-press), delete it and its marker
-        if let sectionIndex = editingFootnoteSectionIndex,
-           let footnoteId = editingFootnoteId,
-           sectionIndex < sections.count {
+        if let sectionIndex = notesPane.index(of: footnoteNote),
+           let footnoteId = editingFootnoteId {
             // Check if this footnote is empty (just created)
             if let footnotes = sections[sectionIndex].footnotes,
                let footnote = footnotes.first(where: { $0.id == footnoteId }),
@@ -5524,13 +5512,13 @@ struct ToolPanelView: View {
     }
 
     /// Show footnote editor to insert existing or create new footnote
-    private func showFootnotePicker(forSectionAt index: Int, cursorPosition: Int? = nil) {
-        guard index < sections.count else { return }
+    private func showFootnotePicker(for note: NoteTarget, cursorPosition: Int? = nil) {
+        guard notesPane.index(of: note) != nil else { return }
         // The section in the editor takes the reference at its caret, kept
         // while the sheet has the focus; any other has it added at its end.
-        footnoteGoesThroughEditor = sections[index].id == editingNoteSectionId
+        footnoteGoesThroughEditor = note.sectionID == editingNoteSectionId
         if footnoteGoesThroughEditor { noteEditor.saveSelection() }
-        editingFootnoteSectionIndex = index
+        footnoteNote = note
         editingFootnoteId = nil
         footnoteContent = ""
         footnoteInsertMode = .createNew
@@ -5539,8 +5527,8 @@ struct ToolPanelView: View {
         showingFootnoteEditor = true
     }
 
-    private func editFootnote(_ footnote: UserNotesFootnote, inSectionAt index: Int) {
-        editingFootnoteSectionIndex = index
+    private func editFootnote(_ footnote: UserNotesFootnote, in note: NoteTarget) {
+        footnoteNote = note
         editingFootnoteId = footnote.id
         footnoteContent = footnote.content.plainText
         showingFootnoteEditor = true
@@ -5553,12 +5541,7 @@ struct ToolPanelView: View {
     }
 
     private func saveFootnote() {
-        guard let sectionIndex = editingFootnoteSectionIndex,
-              sectionIndex < sections.count else {
-            showingFootnoteEditor = false
-            resetFootnoteForm()
-            return
-        }
+        guard notesPane.canChange(footnoteNote), let sectionIndex = notesPane.index(of: footnoteNote) else { return }
 
         let trimmedContent = footnoteContent.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedContent.isEmpty else { return }
@@ -5601,7 +5584,7 @@ struct ToolPanelView: View {
     }
 
     private func resetFootnoteForm() {
-        editingFootnoteSectionIndex = nil
+        footnoteNote = nil
         editingFootnoteId = nil
         footnoteContent = ""
         footnoteInsertMode = .createNew
@@ -5651,8 +5634,7 @@ struct ToolPanelView: View {
     private func addVerseSectionWithRange(start: Int, end: Int?) {
         newVerseStart = start
         newVerseEnd = end
-        overlappingSection = nil
-        showingAddVerseSheet = true
+        notesPane.addAsked = loadedNotes
     }
 }
 

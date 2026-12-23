@@ -19,6 +19,11 @@ final class PhoneVerseSource {
     var destination: Int?
     /// What this reader scrolls in, for a scroll of its own.
     @ObservationIgnored weak var scrollView: UIScrollView?
+    /// A note is open to write in, or a sheet shows notes or asks about one,
+    /// in this reader's own panel.
+    var isNoteOpen = false
+    /// The place while the page is at another chapter, for the note's sake.
+    @ObservationIgnored private var placeKept: Int?
 
     func clearSelection() {
         if selected != nil { selected = nil }
@@ -32,6 +37,23 @@ final class PhoneVerseSource {
 
     func settled() {
         readingLine = nil
+    }
+
+    /// Whether the verse a scroll ended at waits for the open note to close
+    /// before it becomes the place. A place in another chapter would load
+    /// that chapter's notes, closing the one being written.
+    func keepsPlace(_ place: Int, from verse: Int) -> Bool {
+        placeKept = isNoteOpen && verse / 1_000 != place / 1_000 ? place : nil
+        guard placeKept != nil else { return false }
+        readingLine = verse
+        return true
+    }
+
+    /// The verse the page is at once the note has closed, if it waited and
+    /// the reader hasn't gone anywhere else since.
+    func verseWaiting(at place: Int) -> Int? {
+        defer { placeKept = nil }
+        return placeKept == place ? readingLine : nil
     }
 
     func begin(translationID: String, refreshing: Bool) {
@@ -55,6 +77,28 @@ final class PhoneVerseSource {
         guard case .passage(let translation, _) = content else { return nil }
         return PhoneVerseRequest(translation: translation, reference: selected ?? readingLine ?? visible,
                                  revision: revision, canonical: canonical)
+    }
+}
+
+/// Hands on the verse the page was left at, for the reader to take as the
+/// place, once the panel is done with the note that kept it, or as the
+/// reader goes with the note still open.
+struct PlaceAfterNote: ViewModifier {
+    let source: PhoneVerseSource
+    /// Read as it's needed: a link can put another reader here, and its
+    /// verse is the place by the time this one goes.
+    let place: () -> Int
+    let take: (Int) -> Void
+    let leave: (Int) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: source.isNoteOpen) { _, isOpen in
+                if !isOpen, let verse = source.verseWaiting(at: place()) { take(verse) }
+            }
+            .onDisappear {
+                if let verse = source.verseWaiting(at: place()) { leave(verse) }
+            }
     }
 }
 
