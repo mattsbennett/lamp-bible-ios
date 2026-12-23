@@ -17006,11 +17006,31 @@ final class NoteEditorPageTests: XCTestCase {
                 data: .init(verse: 3, section: note.section, sectionIndex: 0), fontSize: 16, translationId: "KJV",
                 editorKey: note.editing.scope?.editorKey(note.section.id) ?? "", isEditorOpen: note.isOpen,
                 noteEditor: handle, passageReference: nil, onOpenEditor: nil, editing: note.editing,
-                onNavigateToVerse: nil, onNavigateToVerseId: nil, onDictionary: { _ in }, onStrongs: { _ in },
+                onNavigateToVerseId: nil, onDictionary: { _ in }, onStrongs: { _ in },
                 onEditVerseRange: nil, onShowFootnotePicker: nil, onEditFootnote: nil,
                 isDeleting: .constant(false), onDelete: {}, onShowPassage: nil
             )
         }
+    }
+
+    /// A verse named in a footnote goes where it says, as one in the note's
+    /// own text does, whatever chapter the note is on.
+    func testAFootnotesVerseOpensAsItIsNamed() async throws {
+        let footnote = UserNotesFootnote(id: "1", content: .text("See [Genesis 1:1](lampbible://verse/1001001)"))
+        let section = NoteSection.verse(16, content: "So loved", footnotes: [footnote])
+        let (pane, store) = try await pane([section])
+        var opened: [Int] = []
+        let cell = NoteSectionCell(
+            data: .init(verse: 16, section: section, sectionIndex: 0), fontSize: 16, translationId: "BSB",
+            editorKey: "", isEditorOpen: false, noteEditor: NoteEditorHandle(), passageReference: nil, onOpenEditor: nil,
+            editing: pane.editing(section, store: store), onNavigateToVerseId: { opened.append($0) },
+            onDictionary: { _ in }, onStrongs: { _ in }, onEditVerseRange: nil, onShowFootnotePicker: nil,
+            onEditFootnote: nil, isDeleting: .constant(false), onDelete: {}, onShowPassage: nil
+        )
+        let text = cell.text(of: footnote)
+        let item = try XCTUnwrap(NoteContentRenderer.cached(text.content, fontSize: 14, media: [:]).previewItems.first)
+        text.onNavigateToVerse?(try XCTUnwrap(item.verseId))
+        XCTAssertEqual(opened, [1_001_001])
     }
 
     /// The ways an open note's editor goes.

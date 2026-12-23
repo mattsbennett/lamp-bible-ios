@@ -2676,7 +2676,7 @@ struct NoteSectionCell: View {
     /// With where the section was tapped, for the caret.
     let onOpenEditor: ((CGPoint) -> Void)?
     let editing: NotesPane.Editing
-    let onNavigateToVerse: ((Int) -> Void)?
+    /// With the verse's whole reference: a note names verses of any book.
     let onNavigateToVerseId: ((Int) -> Void)?
     let onDictionary: (DictionaryArticlePlace) -> Void
     let onStrongs: (String) -> Void
@@ -2815,14 +2815,9 @@ struct NoteSectionCell: View {
                             .font(.system(size: CGFloat(fontSize) * 0.8))
                             .foregroundStyle(.secondary)
                             .frame(width: 24, alignment: .trailing)
-                        InteractiveNoteContentView(
-                            content: footnote.content.plainText,
-                            fontSize: Int(Double(fontSize) * 0.9),
-                            translationId: translationId,
-                            onNavigateToVerse: onNavigateToVerse, onDictionary: onDictionary, onStrongs: onStrongs
-                        )
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        text(of: footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -2833,6 +2828,15 @@ struct NoteSectionCell: View {
             .padding(.horizontal, Self.textInset.leading)
             .padding(.top, 2)
         }
+    }
+
+    func text(of footnote: UserNotesFootnote) -> InteractiveNoteContentView {
+        InteractiveNoteContentView(
+            content: footnote.content.plainText,
+            fontSize: Int(Double(fontSize) * 0.9),
+            translationId: translationId,
+            onNavigateToVerse: onNavigateToVerseId, onDictionary: onDictionary, onStrongs: onStrongs
+        )
     }
 }
 
@@ -4820,11 +4824,6 @@ struct ToolPanelView: View {
                 editingNoteSectionId = sectionId
             },
             editing: notesPane.editing(data.section, store: notesStore, didSave: notesDidSave),
-            onNavigateToVerse: { verse in
-                if isMaximized { isMaximized = false }
-                let verseId = book * 1000000 + chapter * 1000 + verse
-                onNavigateToVerse?(verseId)
-            },
             onNavigateToVerseId: { verseId in
                 if isMaximized { isMaximized = false }
                 onNavigateToVerse?(verseId)
