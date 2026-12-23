@@ -1293,6 +1293,16 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(action.contains("pendingAddNoteVerse = verse"))
     }
 
+    /// A psalm's title, verse 0, has the chapter note: the add menu offers
+    /// no verse note there, and a range starts at a verse.
+    func testTheAddNoteMenuOffersNoNoteOnVerseZero() throws {
+        let panel = try strippingTrivia(viewSource("ToolPanelView"))
+        XCTAssertEqual(try capture(#"if currentVerse > 0 \{\s*Button \{\s*openNote\(forVerse: currentVerse\)"#, in: panel).count, 1)
+        XCTAssertEqual(try capture(#"openNote\(forVerse: currentVerse\)"#, in: panel).count, 1)
+        XCTAssertEqual(try capture(#"newVerseStart = max\(currentVerse, 1\)"#, in: panel).count, 1)
+        XCTAssertEqual(try capture(#"newVerseStart = currentVerse"#, in: panel).count, 0)
+    }
+
     /// Publishing the passage before asking for its marks lets SwiftUI
     /// draw the words once without them. Both sorts of navigation wait.
     func testReaderWaitsForMarksBeforePublishingThePassage() throws {

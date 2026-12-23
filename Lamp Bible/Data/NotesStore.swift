@@ -552,8 +552,9 @@ struct NotesStore {
             shown[row] = NoteEntry(moduleId: entry.moduleId, verseId: row, title: entry.title, content: entry.content,
                                    verseRefs: entry.verseRefs, footnotes: entry.footnotes).shown
         }
+        // Of two sections at one verse, the one with something in it is saved.
         let drafts = Dictionary(sections.map { (scope.verseId($0.verseStart ?? 0), $0) },
-                                uniquingKeysWith: { first, _ in first })
+                                uniquingKeysWith: { first, second in first.holdsText ? first : second })
         let drafted = NoteSection.rowsHeld(by: sections, of: base, in: scope)
         var held = drafted
         var kept: [Int] = []

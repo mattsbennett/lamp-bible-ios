@@ -2088,6 +2088,21 @@ final class NotesPane {
         return true
     }
 
+    /// The section for a note on a verse, added if there is none. Verse 0, a
+    /// psalm's title, has the chapter note: both are stored there.
+    func section(forVerse verse: Int) -> String {
+        if let existing = sections.first(where: { section in
+            guard let start = section.verseStart else { return verse < 1 }
+            return (start...(section.verseEnd ?? start)).contains(verse)
+        }) {
+            return existing.id
+        }
+        let section: NoteSection = verse < 1 ? .general(content: "") : .verse(verse, content: "")
+        let index = sections.firstIndex { ($0.verseStart ?? 0) > verse } ?? sections.count
+        sections.insert(section, at: index)
+        return section.id
+    }
+
     /// Deletes a verse note; the chapter note is emptied, as it is always
     /// there. The last note leaves an empty chapter note, as a load shows a
     /// chapter with none. A warm editor page can still hold a deleted note's
@@ -3615,13 +3630,16 @@ struct ToolPanelView: View {
     @ViewBuilder
     private var notesHeaderButton: some View {
         Menu {
-            Button {
-                openNote(forVerse: currentVerse)
-            } label: {
-                Label("Note on Verse \(currentVerse)", systemImage: "text.badge.plus")
+            // A psalm's title has the chapter note, offered below.
+            if currentVerse > 0 {
+                Button {
+                    openNote(forVerse: currentVerse)
+                } label: {
+                    Label("Note on Verse \(currentVerse)", systemImage: "text.badge.plus")
+                }
             }
             Button {
-                newVerseStart = currentVerse
+                newVerseStart = max(currentVerse, 1)
                 newVerseEnd = nil
                 showingAddVerseSheet = true
             } label: {
@@ -4971,26 +4989,11 @@ struct ToolPanelView: View {
     /// Opens the note on a verse in the editor, the keyboard up and the caret
     /// at its end, adding one if there is none.
     private func openNote(forVerse verse: Int) {
-        let id: String
-        if let existing = sections.first(where: { section in
-            guard let start = section.verseStart else { return false }
-            return (start...(section.verseEnd ?? start)).contains(verse)
-        }) {
-            id = existing.id
-        } else {
-            let section = NoteSection.verse(verse, content: "")
-            let index = sections.firstIndex { ($0.verseStart ?? 0) > verse } ?? sections.count
-            sections.insert(section, at: max(index, sections.first?.isGeneral == true ? 1 : 0))
-            id = section.id
-        }
-        openEditor(on: id)
+        openEditor(on: notesPane.section(forVerse: verse))
     }
 
     private func openChapterNote() {
-        if !sections.contains(where: { $0.isGeneral }) {
-            sections.insert(.general(content: ""), at: 0)
-        }
-        openEditor(on: "general")
+        openEditor(on: notesPane.section(forVerse: 0))
     }
 
     private func openEditor(on sectionId: String) {

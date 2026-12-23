@@ -503,7 +503,8 @@ final class ReaderLoadTests: XCTestCase {
     func testThePanelOpensARequestedNoteOnlyInItsOwnChapter() async throws {
         let suite = TemporaryDefaults()
         defer { withExtendedLifetime(suite) {} }
-        for (first, asked, note) in [(1_001_001, 1_002_001, "|1|2|v1"), (31_001_001, 32_001_002, "|32|1|v2")] {
+        for (first, asked, note) in [(1_001_001, 1_002_001, "|1|2|v1"), (31_001_001, 32_001_002, "|32|1|v2"),
+                                    (19_002_001, 19_003_000, "|19|3|general")] {
             let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
             pane.mode = .notes
             let request = Request()

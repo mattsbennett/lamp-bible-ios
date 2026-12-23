@@ -228,6 +228,53 @@ final class NotesStoreTests: XCTestCase {
         await pane.waitForSaves()
     }
 
+    /// A psalm's title is verse 0, where the chapter note is stored.
+    @MainActor func testANoteOnAPsalmsTitleIsTheChapterNote() async throws {
+        let chapter = NoteSection.general(content: "Chapter"), verses = [NoteSection.verse(2, content: "Two"), .verse(5, content: "Five")]
+        for claimed in [false, true] {
+            for stored in [[], [chapter], verses, [chapter] + verses] {
+                let store = claimed ? try await claimedNotes() : try fixture()
+                try await store.saveChapter(stored, base: [], in: scope)
+                let pane = try await pane(on: store)
+                let id = pane.section(forVerse: 0)
+                let index = try XCTUnwrap(pane.sections.firstIndex { $0.id == id })
+                XCTAssertEqual(index, 0)
+                XCTAssertEqual(pane.sections.filter { ($0.verseStart ?? 0) == 0 }.count, 1)
+                pane.sections[index].content += "Title"
+                await save(pane, to: store)
+                let rows = try await store.all(moduleId: "notes")
+                XCTAssertEqual(rows.map(\.verse), [0] + stored.compactMap(\.verseStart))
+                let kept = stored.first?.isGeneral == true ? "Chapter" : ""
+                XCTAssertEqual(rows.first?.content, kept + "Title", "claimed: \(claimed)")
+                XCTAssertEqual(rows.dropFirst().map(\.content), stored.filter { !$0.isGeneral }.map(\.content))
+            }
+        }
+    }
+
+    @MainActor func testANoteOnAVerseIsItsOwnOrOneAddedInOrder() {
+        let pane = NotesPane()
+        pane.sections = [.general(content: ""), .verseRange(start: 2, end: 4, content: "Range"), .verse(9, content: "Nine")]
+        XCTAssertEqual(pane.section(forVerse: 3), "v2-4")
+        XCTAssertEqual(pane.section(forVerse: 9), "v9")
+        XCTAssertEqual(pane.section(forVerse: 1), "v1")
+        XCTAssertEqual(pane.section(forVerse: 12), "v12")
+        XCTAssertEqual(pane.sections.map(\.id), ["general", "v1", "v2-4", "v9", "v12"])
+    }
+
+    /// Two sections at one verse, in either order: a blank one never takes
+    /// the place of the one with words.
+    func testABlankSectionNeverHidesOneWithWordsAtItsVerse() async throws {
+        for claimed in [false, true] {
+            for blankFirst in [true, false] {
+                let store = claimed ? try await claimedNotes() : try fixture()
+                let sections = [NoteSection.general(content: ""), .verse(0, content: "Title")]
+                try await store.saveChapter(blankFirst ? sections : sections.reversed(), base: [.general(content: "")], in: scope)
+                let rows = try await store.all(moduleId: "notes")
+                XCTAssertEqual(rows.map(\.content), ["Title"], "claimed: \(claimed), blank first: \(blankFirst)")
+            }
+        }
+    }
+
     private func titledNotes(_ titles: [Int: String]) async throws -> NotesStore {
         let store = try await claimedNotes()
         for (verse, title) in titles {
