@@ -11,6 +11,8 @@ import os
 final class HighlightStoreTests: XCTestCase {
     private let first = HighlightManager.Chapter(book: 1, chapter: 1)
     private let second = HighlightManager.Chapter(book: 1, chapter: 2)
+    /// Held for the test: nothing else keeps a window.
+    private var shownWindow: UIWindow?
 
     private class Probe: ModuleDatabase {
         var refuse = false
@@ -219,37 +221,8 @@ final class HighlightStoreTests: XCTestCase {
         await reader.loadHighlights(forChapters: [first], translation: "DEMO")
         await other.loadHighlights(forChapters: [first], translation: "DEMO")
         other.selectSet("b")
-        let verse = TranslationVerse(
-            translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning God created"
-        )
-        let view = ChapterTextView(
-            verses: [verse], headings: [], fontSize: 22, bookName: "Genesis", translationId: "DEMO", chapter: 1,
-            showBookTitle: false, showStrongsHints: false, highlightsByVerse: reader.highlightsByVerse,
-            highlightManager: reader, onAddNote: { _ in }, onShowStrongs: { _ in },
-            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
-            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
-        )
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
-        let hosting = UIHostingController(rootView: view.frame(width: 390, height: 600))
-        window.rootViewController = hosting
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true }
-        hosting.view.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(300))
-        let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
-        let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
-        let whole = try XCTUnwrap(coordinator.verseTextRanges[verse.ref])
-        // "the beginning"
-        let range = NSRange(location: whole.location + 3, length: 13)
-        let menu = coordinator.textView(textView, editMenuForTextIn: range, suggestedActions: [])
-        let highlight = try XCTUnwrap(menu?.children.first { $0.title == "Highlight" } as? UIAction)
-        func settled(_ done: () -> Bool) async throws {
-            let deadline = Date().addingTimeInterval(5)
-            while !done(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
-            XCTAssertTrue(done())
-        }
+        let (hosting, highlight) = try await menuItem(over: reader)
+        defer { hosting.view.window?.isHidden = true }
 
         highlight.performWithSender(nil, target: nil)
         let panel = try XCTUnwrap(hosting.presentedViewController as? UIHostingController<HighlightPanel>)
@@ -264,11 +237,106 @@ final class HighlightStoreTests: XCTestCase {
         let kept = try await saved("a"), chosen = try await saved("b")
         XCTAssertEqual(kept, [[2, 4], [7, 20]])
         XCTAssertEqual(chosen, [[0, 2], [17, 20], [17, 28]])
-        XCTAssertEqual(reader.getHighlights(for: verse.ref).map(\.setId), ["b", "b", "b"])
+        XCTAssertEqual(reader.getHighlights(for: 1001001).map(\.setId), ["b", "b", "b"])
 
         reader.beginTranslation("OTHER")
         highlight.performWithSender(nil, target: nil)
         XCTAssertNil(hosting.presentedViewController)
+    }
+
+    /// The reader's own text view over "In the beginning God created", and the
+    /// Highlight item of the menu for "the beginning".
+    private func menuItem(over reader: HighlightManager) async throws -> (UIViewController, UIAction) {
+        let verse = TranslationVerse(
+            translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning God created"
+        )
+        let view = ChapterTextView(
+            verses: [verse], headings: [], fontSize: 22, bookName: "Genesis", translationId: "DEMO", chapter: 1,
+            showBookTitle: false, showStrongsHints: false, highlightsByVerse: reader.highlightsByVerse,
+            highlightManager: reader, onAddNote: { _ in }, onShowStrongs: { _ in },
+            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
+            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
+        )
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        shownWindow = window
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        let hosting = UIHostingController(rootView: view.frame(width: 390, height: 600))
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+        hosting.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
+        let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
+        let whole = try XCTUnwrap(coordinator.verseTextRanges[verse.ref])
+        let range = NSRange(location: whole.location + 3, length: 13)
+        let menu = coordinator.textView(textView, editMenuForTextIn: range, suggestedActions: [])
+        return (hosting, try XCTUnwrap(menu?.children.first { $0.title == "Highlight" } as? UIAction))
+    }
+
+    private func settled(_ done: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !done(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertTrue(done())
+    }
+
+    /// One set, "a", with the marks given over 1001001, in either store.
+    private func oneSet(_ marks: [(sc: Int, ec: Int)], claimed: Bool) async throws -> ModuleDatabase {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.saveModule(Module(id: "a", type: .highlights, name: "a", filePath: "a.lamp", isEditable: true))
+        try store.saveHighlightSet(HighlightSet(id: "a", moduleId: "a", name: "a", translationId: "DEMO"))
+        for mark in marks {
+            try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: mark.sc, ec: mark.ec, color: .yellow))
+        }
+        if claimed { await flip(store) }
+        return store
+    }
+
+    private func extents(in store: ModuleDatabase) async throws -> [[Int]] {
+        try await HighlightStore(database: store).marks(setId: "a", refs: [1001001])[1001001, default: []]
+            .map { [$0.sc, $0.ec] }.sorted { $0.lexicographicallyPrecedes($1) }
+    }
+
+    /// A panel left open while one of its marks is shortened, by another
+    /// window or by a sync. Remove takes the others and leaves that one: its
+    /// words aren't those it had, and what was cut from it stays cut.
+    func testRemoveLeavesAMarkChangedSinceThePanelOpened() async throws {
+        for (claimed, bySync) in [(false, false), (true, false), (true, true)] {
+            let label = "claimed=\(claimed) bySync=\(bySync)"
+            // The first runs past the words both ways, the second is within them.
+            let store = try await oneSet([(0, 28), (5, 14)], claimed: claimed)
+            let (writes, reader, other) = twoReaders(store)
+            for each in [reader, other] { await each.loadHighlights(forChapters: [first], translation: "DEMO") }
+            let (hosting, highlight) = try await menuItem(over: reader)
+            defer { hosting.view.window?.isHidden = true }
+            highlight.performWithSender(nil, target: nil)
+            let panel = try XCTUnwrap(hosting.presentedViewController as? UIHostingController<HighlightPanel>, label)
+            XCTAssertEqual(panel.rootView.model.current.count, 2, label)
+            try await settled { !panel.isBeingPresented }
+
+            let long = try XCTUnwrap(other.getHighlights(for: 1001001).first { $0.ec == 28 })
+            if bySync {
+                var short = long
+                short.ec = 10
+                let moved = try await store.phone.library.moveVerseHighlight(
+                    from: XCTUnwrap(long.libraryKey), to: XCTUnwrap(short.libraryKey)
+                )
+                XCTAssertTrue(moved)
+                await writes.externalChange()
+            } else {
+                try other.updateHighlight(long, newSc: 0, newEc: 10, since: other.since)
+            }
+            panel.rootView.model.remove()
+            try await settled { hosting.presentedViewController == nil }
+            await writes.writeTail?.value
+            let kept = try await extents(in: store)
+            XCTAssertEqual(kept, [[0, 10]], label)
+            XCTAssertNil(writes.writeFailure, label)
+            for each in [reader, other] {
+                await each.pendingReload?.value
+                XCTAssertEqual(each.getHighlights(for: 1001001).map(\.ec), [10], label)
+            }
+        }
     }
 
     /// Interleave imports and edits after the snapshot, before publication.
@@ -1251,6 +1319,33 @@ final class HighlightStoreTests: XCTestCase {
         let hidden = panel(manager)
         hidden.useSet("b")
         XCTAssertTrue(hidden.current.isEmpty)
+    }
+
+    /// The mark a panel made, shortened by another window while it is open.
+    /// Remove leaves it. A colour goes on the panel's words, in place of what
+    /// they have now, so none is left beneath another.
+    func testAPanelsOwnMarkChangedElsewhereIsLeftByRemoveAndReplacedByAColour() async throws {
+        for (claimed, recolours) in [(false, false), (true, false), (false, true), (true, true)] {
+            let label = "claimed=\(claimed) recolours=\(recolours)"
+            let store = try await oneSet([(2, 4)], claimed: claimed)
+            let (writes, reader, other) = twoReaders(store)
+            for each in [reader, other] { await each.loadHighlights(forChapters: [first], translation: "DEMO") }
+            let model = panel(reader)
+            model.onRemove = { _ in XCTFail("It was made here") }
+            model.apply(color: .green, style: .highlight)
+            let made = try XCTUnwrap(other.getHighlights(for: 1001001).first)
+            XCTAssertEqual([made.sc, made.ec], [0, 10], label)
+            try other.updateHighlight(made, newSc: 5, newEc: 10, since: other.since)
+            if recolours { model.apply(color: .pink, style: .highlight) } else { model.remove() }
+            await writes.writeTail?.value
+            let kept = try await extents(in: store)
+            XCTAssertEqual(kept, [recolours ? [0, 10] : [5, 10]], label)
+            XCTAssertNil(model.highlightError, label)
+            XCTAssertNil(writes.writeFailure, label)
+            for each in [reader, other] {
+                XCTAssertEqual(each.getHighlights(for: 1001001).map(\.sc), [recolours ? 0 : 5], label)
+            }
+        }
     }
 
     func testAThemeIsEditedOnlyInASetItsReaderHasRead() async throws {

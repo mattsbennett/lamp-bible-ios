@@ -509,6 +509,16 @@ class HighlightManager: ObservableObject {
         return rows
     }
 
+    /// A mark shown a while ago, as it is now. Nil if it has since been
+    /// removed, or changed to cover other words. Where the reader can't say,
+    /// it is taken to be there still.
+    func asItIs(_ shown: HighlightEntry) -> HighlightEntry? {
+        let shown = writes.live(shown)
+        guard let rows = rows(of: shown.setId, refs: [shown.ref]) else { return shown }
+        let same = (rows[shown.ref] ?? []).filter { $0.key == shown.key }
+        return same.first { $0.id == shown.id } ?? same.first
+    }
+
     private func marks(for target: Target, refs: [Int]) async throws -> [Int: [HighlightEntry]] {
         guard let setId = target.setId else { throw HighlightError.noActiveSet }
         // The cached sets are all of the translation shown. Another's

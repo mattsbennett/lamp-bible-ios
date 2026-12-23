@@ -1762,18 +1762,24 @@ struct ChapterTextView: UIViewRepresentable {
         /// Remove `shown` where they overlap the parts of verses given
         /// (supports partial removal with whitespace trimming): the highlights
         /// the panel showed, and no other beneath or beside them, whichever
-        /// set the reader shows by now
+        /// set the reader shows by now. One that another window or a sync has
+        /// changed since is left as it is.
         private func removeHighlights(in selections: [(ref: Int, text: [Character], sc: Int, ec: Int)], of shown: [HighlightEntry], since: Int) {
             guard let manager = parent.highlightManager else { return }
             Task { @MainActor in
+                var changed = false
                 for selection in selections {
                     let verseText = selection.text
                     let selScInVerse = selection.sc
                     let selEcInVerse = selection.ec
 
-                    for highlight in shown where highlight.ref == selection.ref {
+                    for shown in shown where shown.ref == selection.ref {
                         // Check if selection overlaps with this highlight
-                        guard selScInVerse < highlight.ec && selEcInVerse > highlight.sc else { continue }
+                        guard selScInVerse < shown.ec && selEcInVerse > shown.sc else { continue }
+                        guard let highlight = manager.asItIs(shown) else {
+                            changed = true
+                            continue
+                        }
 
                         guard let highlightId = highlight.id else {
                             print("[Highlight] WARNING: Highlight has no ID - reloading...")
@@ -1839,6 +1845,7 @@ struct ChapterTextView: UIViewRepresentable {
                         }
                     }
                 }
+                if changed { await manager.reloadShownChapters() }
             }
 
             // Clear selection

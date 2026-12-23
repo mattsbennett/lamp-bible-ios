@@ -280,7 +280,10 @@ final class HighlightPanelModel: ObservableObject {
     func remove() {
         if madeHere {
             do {
-                for highlight in current { try manager.removeHighlight(highlight, since: target.since) }
+                // One changed in another window since is no longer what's shown.
+                for highlight in current.compactMap(manager.asItIs) {
+                    try manager.removeHighlight(highlight, since: target.since)
+                }
             } catch PersonalWriteEnded.wiped {
             } catch {
                 highlightError = "Couldn’t remove the highlight. \(error.localizedDescription)"
