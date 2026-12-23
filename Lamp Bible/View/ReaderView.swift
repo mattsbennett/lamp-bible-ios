@@ -1919,13 +1919,13 @@ struct ChapterTextView: UIViewRepresentable {
             lookUp word: AnnotatedWord? = nil,
             at range: NSRange
         ) {
-            guard !spans.isEmpty, let textView else { return }
+            guard !spans.isEmpty, let textView, let manager = parent.highlightManager else { return }
             let words = spans.compactMap { span -> String? in
                 guard let text = texts[span.ref], span.ec <= text.count else { return nil }
                 return String(text[span.sc..<span.ec])
             }.joined(separator: " ")
             let model = HighlightPanelModel(
-                manager: HighlightManager.shared,
+                manager: manager,
                 spans: spans,
                 target: target,
                 text: words,

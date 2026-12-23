@@ -105,7 +105,9 @@ final class HighlightWrites: ObservableObject {
     enum Change {
         case marks(setId: String, ref: Int, (inout [HighlightEntry]) -> Void)
         case themes(setId: String, (inout [HighlightTheme]) -> Void)
-        case madeSet(HighlightSet, selecting: Selecting)
+        /// One not known to be `empty` is read before its marks or themes
+        /// are answered for.
+        case madeSet(HighlightSet, empty: Bool, selecting: Selecting)
         case deletedSet(id: String)
         case folded(from: String, into: String)
         /// A save that waited landed or failed: what's drawn is read again.
@@ -351,7 +353,11 @@ final class HighlightWrites: ObservableObject {
         #endif
         // The first-set lookup may have returned an existing set just
         // as it folded. Publish the survivor, including its name and path.
+        // An existing one can have marks and themes, from a sync no reader
+        // has read. A first mark is to replace those it covers.
+        var empty = !(forFirstHighlight && store.claimed)
         while !LampExactID.same(set.id, live(set.id)) {
+            empty = false
             let id = live(set.id)
             if let loaded = loadedSet(id) {
                 set = loaded
@@ -377,8 +383,9 @@ final class HighlightWrites: ObservableObject {
             } else {
                 selecting = .ifNone
             }
-            member.receive(.madeSet(set, selecting: selecting))
+            member.receive(.madeSet(set, empty: empty, selecting: selecting))
         }
+        if !empty { await readAgain() }
 
         guard isAppDatabase else { return set }
         Task {

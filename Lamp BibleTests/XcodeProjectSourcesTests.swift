@@ -1200,8 +1200,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             let count = try capture(#"\bHighlightManager\s*(?:\.\s*init\s*)?\(|:\s*HighlightManager\??\s*=\s*\.\s*init\s*\("#, in: code).count
             if count > 0 { made[file.lastPathComponent] = count }
         }
-        // The other is `shared`, which only the highlight panel still uses.
-        XCTAssertEqual(made, ["SplitReaderView.swift": 1, "HighlightManager.swift": 1])
+        XCTAssertEqual(made, ["SplitReaderView.swift": 1])
 
         // `ChapterTextView` does without one in a test, and then marks nothing.
         let text = try XCTUnwrap(capture(#"\bChapterTextView\(\s*verses:.*?scrollToVerseId:"#,

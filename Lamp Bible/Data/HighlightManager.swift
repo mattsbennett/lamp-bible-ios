@@ -17,7 +17,6 @@ import LampModuleKit
 /// which `HighlightWrites` tells every reader of.
 @MainActor
 class HighlightManager: ObservableObject {
-    static let shared = HighlightManager(writes: .shared)
     let writes: HighlightWrites
     private var store: HighlightStore { writes.store }
     #if DEBUG
@@ -132,8 +131,8 @@ class HighlightManager: ObservableObject {
                 passage.themes[LampExactID(setId)] = themes
             }
             themesChanged()
-        case .madeSet(let set, let selecting):
-            show(made: set, selecting: selecting)
+        case .madeSet(let set, let empty, let selecting):
+            show(made: set, empty: empty, selecting: selecting)
         case .deletedSet(let id):
             availableSets.removeAll { LampExactID.same($0.id, id) }
             passage.marks[LampExactID(id)] = nil
@@ -161,12 +160,12 @@ class HighlightManager: ObservableObject {
         }
     }
 
-    private func show(made set: HighlightSet, selecting: HighlightWrites.Selecting) {
+    private func show(made set: HighlightSet, empty: Bool, selecting: HighlightWrites.Selecting) {
         guard let currentTranslationId, HighlightWrites.translationKey(currentTranslationId)
                 == HighlightWrites.translationKey(set.translationId) else { return }
         if !availableSets.contains(where: { LampExactID.same($0.id, set.id) }) {
-            passage.marks[LampExactID(set.id)] = [:]
-            passage.themes[LampExactID(set.id)] = []
+            passage.marks[LampExactID(set.id)] = empty ? [:] : nil
+            passage.themes[LampExactID(set.id)] = empty ? [] : nil
             let index = availableSets.firstIndex { LampExactID(set.name) < LampExactID($0.name) }
             availableSets.insert(set, at: index ?? availableSets.endIndex)
         }

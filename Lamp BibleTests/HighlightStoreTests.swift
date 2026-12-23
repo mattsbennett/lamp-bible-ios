@@ -142,12 +142,21 @@ final class HighlightStoreTests: XCTestCase {
 
     /// Marks for every chapter of the words shown, and, once a translation is
     /// renamed under the reader, under its new name.
+    /// The panel can then choose another set for words in all of them.
     func testAPassagesMarksAreOfItsWords() async throws {
+        for navigation in [ReaderView.Navigation.chapterOrRange("current", nil), .plan(scrollToEnd: false)] {
+            try await checkMarksOfSeveralChapters(navigation)
+        }
+    }
+
+    private func checkMarksOfSeveralChapters(_ navigation: ReaderView.Navigation) async throws {
         let store = try fixture()
         try await Task.detached {
-            try store.saveModule(Module(id: "c", type: .highlights, name: "c", filePath: "c.lamp", isEditable: true))
-            try store.saveHighlightSet(HighlightSet(id: "c", moduleId: "c", name: "c", translationId: "BSBs"))
-            for ref in [1001001, 1002001] { try store.saveHighlight(HighlightEntry(setId: "c", ref: ref, sc: 0, ec: 2)) }
+            for id in ["c", "d"] {
+                try store.saveModule(Module(id: id, type: .highlights, name: id, filePath: "\(id).lamp", isEditable: true))
+                try store.saveHighlightSet(HighlightSet(id: id, moduleId: id, name: id, translationId: "BSBs"))
+                for ref in [1001001, 1002001] { try store.saveHighlight(HighlightEntry(setId: id, ref: ref, sc: 0, ec: 2)) }
+            }
         }.value
         let manager = HighlightManager(database: store)
         var state = ReaderView.LoadState()
@@ -168,8 +177,15 @@ final class HighlightStoreTests: XCTestCase {
             )
             XCTAssertTrue(published)
         }
-        try await load("BSBs", .chapterOrRange("current", nil))
+        try await load("BSBs", navigation)
         XCTAssertEqual(manager.highlightsByVerse.keys.sorted(), [1001001, 1002001])
+        let model = HighlightPanelModel(
+            manager: manager, spans: [.init(ref: 1001001, sc: 0, ec: 9), .init(ref: 1002001, sc: 0, ec: 9)],
+            target: manager.target, text: "", citation: "", current: []
+        )
+        model.useSet("d")
+        XCTAssertEqual(model.target.setId, "d", "\(navigation)")
+        XCTAssertEqual(model.current.map(\.ref), [1001001, 1002001])
         let reads = store.reads
         try await load("BSBs", .refresh)
         XCTAssertEqual(store.reads, reads, "A refresh keeps the marks it has")
@@ -178,17 +194,34 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertNotNil(manager.target(in: "BSB", chapters: [first, second]))
     }
 
-    /// The panel's set and marks are those of the reader it opens over, and
-    /// its changes go through that one. It doesn't open once that reader is on
-    /// its way to another translation.
-    func testThePanelIsItsOwnReaders() async throws {
+    /// The panel opened from the reader's own menu, on words with marks in two
+    /// sets. Remove, once the other is chosen, takes that one's from the words
+    /// and leaves what each has beyond them. The first set keeps its own.
+    ///
+    /// The panel is the reader's it opens over, whatever another shows, and it
+    /// doesn't open once that reader is on its way to another translation.
+    func testRemoveInTheReaderTakesTheMarksOfTheSetChosen() async throws {
         let store = try fixture()
+        try await Task.detached {
+            // Within the words, past their end, and past both.
+            for (sc, ec) in [(7, 10), (10, 20), (0, 28)] {
+                try store.saveHighlight(HighlightEntry(setId: "b", ref: 1001001, sc: sc, ec: ec, color: .pink))
+            }
+            try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 7, ec: 20, color: .green))
+        }.value
+        func saved(_ set: String) async throws -> [[Int]] {
+            try await Task.detached {
+                try store.getHighlights(setId: set, ref: 1001001).map { [$0.sc, $0.ec] }.sorted { $0.lexicographicallyPrecedes($1) }
+            }.value
+        }
         let writes = HighlightWrites(database: store)
         let reader = HighlightManager(writes: writes), other = HighlightManager(writes: writes)
         await reader.loadHighlights(forChapters: [first], translation: "DEMO")
         await other.loadHighlights(forChapters: [first], translation: "DEMO")
-        reader.selectSet("b")
-        let verse = TranslationVerse(translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning")
+        other.selectSet("b")
+        let verse = TranslationVerse(
+            translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning God created"
+        )
         let view = ChapterTextView(
             verses: [verse], headings: [], fontSize: 22, bookName: "Genesis", translationId: "DEMO", chapter: 1,
             showBookTitle: false, showStrongsHints: false, highlightsByVerse: reader.highlightsByVerse,
@@ -207,7 +240,9 @@ final class HighlightStoreTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(300))
         let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
         let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
-        let range = try XCTUnwrap(coordinator.verseTextRanges[verse.ref])
+        let whole = try XCTUnwrap(coordinator.verseTextRanges[verse.ref])
+        // "the beginning"
+        let range = NSRange(location: whole.location + 3, length: 13)
         let menu = coordinator.textView(textView, editMenuForTextIn: range, suggestedActions: [])
         let highlight = try XCTUnwrap(menu?.children.first { $0.title == "Highlight" } as? UIAction)
         func settled(_ done: () -> Bool) async throws {
@@ -219,12 +254,17 @@ final class HighlightStoreTests: XCTestCase {
         highlight.performWithSender(nil, target: nil)
         let panel = try XCTUnwrap(hosting.presentedViewController as? UIHostingController<HighlightPanel>)
         let model = panel.rootView.model
-        XCTAssertEqual(model.target.setId, "b")
-        XCTAssertEqual(model.current.map(\.setId), ["b"])
+        XCTAssertEqual(model.target.setId, "a")
+        XCTAssertEqual(model.current.map(\.setId), ["a", "a"])
         try await settled { !panel.isBeingPresented }
+        model.useSet("b")
+        XCTAssertEqual(model.current.map(\.setId), ["b", "b", "b", "b"])
         model.remove()
-        try await settled { !reader.hasHighlights(for: verse.ref) && hosting.presentedViewController == nil }
-        XCTAssertEqual(other.getHighlights(for: verse.ref).map(\.setId), ["a"])
+        try await settled { hosting.presentedViewController == nil }
+        let kept = try await saved("a"), chosen = try await saved("b")
+        XCTAssertEqual(kept, [[2, 4], [7, 20]])
+        XCTAssertEqual(chosen, [[0, 2], [17, 20], [17, 28]])
+        XCTAssertEqual(reader.getHighlights(for: verse.ref).map(\.setId), ["b", "b", "b"])
 
         reader.beginTranslation("OTHER")
         highlight.performWithSender(nil, target: nil)
@@ -1291,6 +1331,64 @@ final class HighlightStoreTests: XCTestCase {
         let open = panel(manager)
         open.useSet("x")
         XCTAssertEqual(open.target.setId, manager.activeSetId)
+    }
+
+    /// The set a first mark goes to can be one a sync has just brought, which
+    /// no reader has read. Naming a mark there must find the theme it has.
+    func testAFirstMarksSetComesWithItsThemes() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        await flip(store)
+        let manager = HighlightManager(database: store)
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertTrue(manager.availableSets.isEmpty)
+        let library = store.phone.library
+        let set = try await library.ensureDefaultHighlightSet(translationID: "DEMO")
+        try await library.saveHighlightTheme(
+            .init(setID: set.id, color: HighlightColor.yellow.hex, style: .highlight, name: "Promise")
+        )
+        let target = try await manager.resolved(manager.target)
+        XCTAssertEqual(target.setId, set.id)
+        let edit = try XCTUnwrap(manager.themeEdit(setId: set.id, color: .yellow, style: .highlight))
+        XCTAssertEqual(edit.existing?.name, "Promise")
+    }
+
+    /// The marks in such a set are there to be replaced too, whether the
+    /// reader has read its passage or is still reading it.
+    func testAFirstMarkReplacesWhatItCoversInASetASyncBrought() async throws {
+        for loading in [false, true] {
+            let label = "loading=\(loading)"
+            let store = try UserModulesFixture.empty(in: self)
+            await flip(store)
+            let pause = Pause()
+            let (writes, reader, other) = twoReaders(store) { if loading { await pause.once() } }
+            let reading = Task {
+                defer { pause.started.continuation.finish() }
+                await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+            }
+            if loading { for await _ in pause.started.stream {} } else { await reading.value }
+            await other.loadHighlights(forChapters: [first], translation: "DEMO")
+            let library = store.phone.library
+            let set = try await library.ensureDefaultHighlightSet(translationID: "DEMO")
+            for (sc, ec) in [(3, 5), (8, 14)] {
+                _ = try await library.saveVerseHighlight(inExistingSet: .init(
+                    setID: set.id, reference: 1001001, startOffset: sc, endOffset: ec, style: .highlight,
+                    color: HighlightColor.pink.hex
+                ))
+            }
+
+            let target = try await reader.resolved(reader.target)
+            XCTAssertEqual(target.setId, set.id, label)
+            XCTAssertEqual(other.getHighlights(for: 1001001).map(\.sc), [3, 8], label)
+            try await reader.mark([.init(ref: 1001001, sc: 0, ec: 10)], style: .highlight, color: .green, to: target)
+            await pause.resume()
+            await reading.value
+            await writes.writeTail?.value
+            let saved = try await library.verseHighlights(setIDs: [set.id], references: [1001001])
+            XCTAssertEqual(saved.map(\.startOffset).sorted(), [0, 8], label)
+            for each in [reader, other] {
+                XCTAssertEqual(each.getHighlights(for: 1001001).map(\.sc).sorted(), [0, 8], label)
+            }
+        }
     }
 
     // MARK: Two readers on one line
