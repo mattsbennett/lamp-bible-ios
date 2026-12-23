@@ -209,7 +209,7 @@ struct HighlightSet: Codable, FetchableRecord, PersistableRecord, Identifiable {
 // MARK: - Highlight Entry
 
 /// Individual highlight on a verse
-struct HighlightEntry: Codable, FetchableRecord, MutablePersistableRecord, Identifiable {
+struct HighlightEntry: Codable, Equatable, FetchableRecord, MutablePersistableRecord, Identifiable {
     static let databaseTableName = "highlights"
 
     // Tell GRDB that id is auto-generated

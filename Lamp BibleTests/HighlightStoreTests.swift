@@ -1052,4 +1052,360 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertNil(source.marks[LampExactID(composed)])
         XCTAssertEqual(source.marks[LampExactID(decomposed)]?.map(\.reference), [1001000])
     }
+
+    // MARK: Two readers on one line
+
+    /// The fixture with a set of another translation, "o", whose mark covers
+    /// more of the same verse.
+    private func withAnotherTranslation() throws -> Probe {
+        let database = try fixture()
+        try database.saveModule(Module(id: "o", type: .highlights, name: "o", filePath: "o.lamp", isEditable: true))
+        try database.saveHighlightSet(HighlightSet(id: "o", moduleId: "o", name: "o", translationId: "OTHER"))
+        try database.saveHighlight(HighlightEntry(setId: "o", ref: 1001001, sc: 0, ec: 9, color: .blue))
+        return database
+    }
+
+    private func twoReaders(
+        _ database: ModuleDatabase, preferences: UserDefaults? = nil, afterRead: @escaping @Sendable () async -> Void = {}
+    ) -> (HighlightWrites, HighlightManager, HighlightManager) {
+        let writes = HighlightWrites(database: database, preferences: preferences, afterRead: afterRead)
+        return (writes, HighlightManager(writes: writes), HighlightManager(writes: writes))
+    }
+
+    private func saved(_ set: String, in database: ModuleDatabase, ref: Int = 1001001) async throws -> [Int] {
+        try await Task.detached { try database.getHighlights(setId: set, ref: ref).map(\.ec) }.value
+    }
+
+    func testAnotherReadersMovesLeaveTheSetThisOneShows() async throws {
+        let database = try withAnotherTranslation()
+        let (_, a, b) = twoReaders(database)
+        XCTAssertNil(a.target(in: "DEMO", chapters: [first]), "Nothing is loaded")
+        await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        a.selectSet("b")
+        await b.loadHighlights(forChapters: [first], translation: "OTHER")
+        await b.loadHighlights(forChapters: [second], translation: "OTHER")
+        XCTAssertEqual(b.activeSetId, "o")
+
+        XCTAssertNil(a.target(in: "OTHER", chapters: [first]))
+        XCTAssertNil(a.target(in: "DEMO", chapters: [first, second]))
+        let target = try XCTUnwrap(a.target(in: "DEMO", chapters: [first]))
+        XCTAssertEqual(target.setId, "b")
+        XCTAssertEqual(target.translationId, "DEMO")
+        try await a.mark([HighlightSpan(ref: 1001001, sc: 0, ec: 10)], style: .highlight, color: .pink, to: target)
+        XCTAssertEqual(a.getHighlights(for: 1001001).map(\.ec), [10])
+        let rows = try await [saved("a", in: database), saved("b", in: database), saved("o", in: database)]
+        XCTAssertEqual(rows, [[4], [10], [9]])
+        a.beginTranslation("OTHER")
+        XCTAssertNil(a.target(in: "DEMO", chapters: [first]), "On its way elsewhere")
+        XCTAssertNil(a.target(in: "OTHER", chapters: [first]), "Not there yet")
+    }
+
+    func testAReadersLoadIsNotEndedByAnothers() async throws {
+        let pause = Pause()
+        let (_, a, b) = twoReaders(try withAnotherTranslation()) { await pause.once() }
+        let reading = Task {
+            defer { pause.started.continuation.finish() }
+            await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        }
+        for await _ in pause.started.stream {}
+        await b.loadHighlights(forChapters: [first], translation: "OTHER")
+        XCTAssertEqual(b.getHighlights(for: 1001001).map(\.ec), [9])
+        await pause.resume()
+        await reading.value
+        XCTAssertEqual(a.currentTranslationId, "DEMO")
+        XCTAssertEqual(a.getHighlights(for: 1001001).map(\.ec), [4])
+        XCTAssertEqual(b.getHighlights(for: 1001001).map(\.ec), [9])
+    }
+
+    func testAMarkRemovedInSearchGoesFromEveryReader() async throws {
+        let (writes, a, b) = twoReaders(try fixture())
+        await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        let entry = try XCTUnwrap(a.getHighlights(for: 1001001).first)
+        await b.loadHighlights(forChapters: [second], translation: "DEMO")
+        b.selectSet("b")
+        let removed = try await writes.removeSearchHit(entry, setId: "a")
+        XCTAssertTrue(removed)
+        XCTAssertFalse(a.hasHighlights(for: 1001001))
+        XCTAssertEqual(b.getHighlights(for: 1002001).map(\.ec), [2], "The other's are its own")
+    }
+
+    func testAnEditDrawsInEveryReaderInTheSameTurn() async throws {
+        for claimed in [false, true] {
+            let label = "claimed=\(claimed)"
+            let (database, _) = try UserModulesFixture.personal(in: self)
+            if claimed { await flip(database) }
+            let ref = 1001000
+            let (writes, a, b) = twoReaders(database)
+            for reader in [a, b] {
+                await reader.loadHighlights(forChapters: [first], translation: "HEB1")
+                reader.selectSet("verbs")
+            }
+            // Nothing below waits until the turn is over.
+            let mark = try a.addHighlight(ref: ref, startChar: 0, endChar: 4, style: .highlight, color: .pink, to: a.target)
+            XCTAssertEqual(b.getHighlights(for: ref).map(\.ec), [4], label)
+            try b.updateHighlight(XCTUnwrap(b.getHighlights(for: ref).first), newSc: 1, newEc: 3)
+            XCTAssertEqual(a.getHighlights(for: ref).map(\.ec), [3], label)
+            try b.removeHighlight(XCTUnwrap(b.getHighlights(for: ref).first))
+            XCTAssertFalse(a.hasHighlights(for: ref), label)
+            XCTAssertNotNil(mark.id, label)
+            let theme = HighlightTheme(setId: "verbs", color: .blue, style: .underlineDotted, name: "Blue")
+            let revision = b.themesRevision
+            a.changeTheme(theme)
+            XCTAssertEqual(b.themes(for: "verbs").contains(theme), true, label)
+            XCTAssertGreaterThan(b.themesRevision, revision, label)
+            await writes.writeTail?.value
+            XCTAssertNil(b.writeFailure, label)
+            let held = try await HighlightStore(database: database).marks(setId: "verbs", refs: [ref])
+            XCTAssertEqual(held[ref, default: []].count, 0, label)
+        }
+    }
+
+    /// Its snapshot is from before the mark, whoever made it.
+    func testAMarkMadeDuringAnotherReadersLoadSurvivesIt() async throws {
+        let pause = Pause()
+        let (_, a, b) = twoReaders(try fixture()) { await pause.once() }
+        let reading = Task {
+            defer { pause.started.continuation.finish() }
+            await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        }
+        for await _ in pause.started.stream {}
+        await b.loadHighlights(forChapters: [first], translation: "DEMO")
+        try b.addHighlight(ref: 1001001, startChar: 5, endChar: 8, style: .highlight, color: .pink, to: b.target)
+        await pause.resume()
+        await reading.value
+        XCTAssertEqual(a.getHighlights(for: 1001001).map(\.ec), [4, 8])
+    }
+
+    func testEachReaderHasItsOwnTranslationsSetsAndChoice() async throws {
+        let (_, a, b) = twoReaders(try withAnotherTranslation())
+        await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        await b.loadHighlights(forChapters: [first], translation: "DEMO")
+        a.selectSet("b")
+        XCTAssertEqual(b.activeSetId, "a", "Another reader's choice")
+        XCTAssertEqual(b.getHighlights(for: 1001001).map(\.setId), ["a"])
+
+        await b.loadHighlights(forChapters: [first], translation: "OTHER")
+        XCTAssertEqual(a.availableSets.map(\.id), ["a", "b"])
+        XCTAssertEqual(b.availableSets.map(\.id), ["o"])
+        b.selectSet("a")
+        XCTAssertEqual(b.activeSetId, "o", "Not one of the translation shown")
+        b.selectSet(nil)
+        XCTAssertEqual(a.activeSetId, "b")
+    }
+
+    /// A target can be put together by hand, or outlive its passage. A set
+    /// of another translation must not take its characters.
+    func testAMarkNeverGoesToASetOfAnotherTranslation() async throws {
+        let database = try withAnotherTranslation()
+        let manager = HighlightManager(database: database)
+        let span = [HighlightSpan(ref: 1001001, sc: 0, ec: 10)]
+        for shown in ["DEMO", "OTHER"] {
+            await manager.loadHighlights(forChapters: [first], translation: shown)
+            let wrong = HighlightManager.Target(setId: "o", translationId: "DEMO", since: manager.since)
+            XCTAssertNil(manager.cachedMarks(for: wrong, refs: [1001001]), shown)
+            do {
+                try await manager.mark(span, style: .highlight, color: .pink, to: wrong)
+                XCTFail("Saved over the other translation's with \(shown) shown")
+            } catch HighlightError.noActiveSet {}
+            let others = try await saved("o", in: database)
+            XCTAssertEqual(others, [9], shown)
+        }
+        // A set of its own still takes one, whatever is shown.
+        try await manager.mark(span, style: .highlight, color: .pink,
+                               to: .init(setId: "b", translationId: "DEMO", since: manager.since))
+        let own = try await saved("b", in: database)
+        XCTAssertEqual(own, [10])
+    }
+
+    func testAnExternalChangeIsReadByEveryReader() async throws {
+        let database = try withAnotherTranslation()
+        let (writes, a, b) = twoReaders(database)
+        await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        await b.loadHighlights(forChapters: [first], translation: "OTHER")
+        try database.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8))
+        try database.saveHighlight(HighlightEntry(setId: "o", ref: 1001001, sc: 10, ec: 12))
+        await writes.externalChange()
+        XCTAssertEqual(a.getHighlights(for: 1001001).map(\.ec), [4, 8])
+        XCTAssertEqual(b.getHighlights(for: 1001001).map(\.ec), [9, 12])
+        XCTAssertNil(a.pendingReload)
+    }
+
+    func testAWipeEmptiesEveryReader() async throws {
+        let database = try withAnotherTranslation()
+        let (writes, a, b) = twoReaders(database)
+        await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        a.selectSet("b")
+        let before = a.target
+        await b.loadHighlights(forChapters: [first], translation: "OTHER")
+        database.personalWrites.commit()
+        NotificationCenter.default.post(name: .personalDataWiped, object: database)
+        for reader in [a, b] {
+            XCTAssertTrue(reader.highlightsByVerse.isEmpty)
+            XCTAssertTrue(reader.availableSets.isEmpty)
+            XCTAssertNil(reader.activeSetId)
+            XCTAssertEqual(reader.since, database.personalWrites.count)
+        }
+        XCTAssertNil(writes.rememberedSetId)
+        XCTAssertThrowsError(try b.addHighlight(ref: 1001001, startChar: 0, endChar: 2, style: .highlight, color: .pink,
+                                                to: before)) { XCTAssertEqual($0 as? PersonalWriteEnded, .wiped) }
+        await a.pendingReload?.value
+        await b.pendingReload?.value
+    }
+
+    func testTwoReadersFirstMarksGoToOneSetBothShow() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let (writes, a, b) = twoReaders(store)
+        let away = HighlightManager(writes: writes), idle = HighlightManager(writes: writes)
+        await away.loadHighlights(forChapters: [first], translation: "OTHER")
+        for reader in [a, b, idle] { await reader.loadHighlights(forChapters: [first], translation: "DEMO") }
+        // A set sync selects in the meantime would hide the mark b is making.
+        writes.afterMakingSet = { [weak b] in b?.activeSetId = "from-sync" }
+        let asked = [a, b].map { reader in Task { try await reader.resolved(reader.target) } }
+        let forA = try await asked[0].value, forB = try await asked[1].value
+        let id = try XCTUnwrap(forA.setId)
+        XCTAssertEqual(forB.setId, id)
+        XCTAssertEqual(try store.getAllHighlightSets().map(\.id), [id])
+        XCTAssertEqual([a, b, idle].map(\.activeSetId), [id, id, id])
+        XCTAssertNil(away.activeSetId)
+        XCTAssertTrue(away.availableSets.isEmpty)
+        try a.addHighlight(ref: 1001001, startChar: 0, endChar: 3, style: .highlight, color: .green, to: forA)
+        try b.addHighlight(ref: 1001002, startChar: 0, endChar: 4, style: .highlight, color: .pink, to: forB)
+        for reader in [a, b, idle] {
+            XCTAssertEqual(reader.highlightsByVerse.keys.sorted(), [1001001, 1001002])
+        }
+    }
+
+    func testAClaimedMarkWaitingToSaveIsInAnotherReadersLoad() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let pause = Pause()
+        let (writes, a, b) = twoReaders(database)
+        await a.loadHighlights(forChapters: [first], translation: "HEB1")
+        a.selectSet("verbs")
+        writes.beforeLibraryWrite = { await pause.once() }
+        try a.addHighlight(ref: 1001000, startChar: 0, endChar: 2, style: .highlight, color: .pink, to: a.target)
+        for await _ in pause.started.stream {}
+        let reading = Task {
+            await b.loadHighlights(forChapters: [first], translation: "HEB1")
+            b.selectSet("verbs")
+        }
+        // Long enough for a load that didn't wait to finish without the mark.
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(b.availableSets.isEmpty, "Read before the mark was saved")
+        await pause.resume()
+        await reading.value
+        XCTAssertEqual(b.getHighlights(for: 1001000).map(\.ec), [2])
+        XCTAssertGreaterThan(try XCTUnwrap(b.getHighlights(for: 1001000).first?.id), 0)
+    }
+
+    func testAFailedSaveIsTakenBackInEveryReader() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let (writes, a, b) = twoReaders(database)
+        for reader in [a, b] { await reader.loadHighlights(forChapters: [first], translation: "OTHER") }
+        try await database.phone.library.deleteHighlightSet(id: "blank")
+        try a.addHighlight(ref: 1001001, startChar: 0, endChar: 2, style: .highlight, color: .pink, to: a.target)
+        XCTAssertTrue(b.hasHighlights(for: 1001001))
+        await writes.writeTail?.value
+        for reader in [a, b] {
+            await reader.pendingReload?.value
+            XCTAssertNotNil(reader.writeFailure)
+            XCTAssertFalse(reader.hasHighlights(for: 1001001))
+        }
+    }
+
+    /// Only a set chosen or made is remembered. Another translation's first
+    /// set, shown for want of one, is not.
+    func testOnlyAChosenSetIsRememberedAndComesBackWithItsTranslation() async throws {
+        let kept = TemporaryDefaults(), key = "highlight_active_set_id"
+        let database = try withAnotherTranslation()
+        let (writes, a, b) = twoReaders(database, preferences: kept.defaults)
+        await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        a.selectColor(.green)
+        XCTAssertNil(kept.defaults.string(forKey: key))
+        a.selectSet("b")
+        await a.loadHighlights(forChapters: [first], translation: "OTHER")
+        XCTAssertEqual(a.activeSetId, "o")
+        a.selectColor(.pink)
+        a.selectStyle(.underlineSolid)
+        XCTAssertEqual(kept.defaults.string(forKey: key), "b")
+        XCTAssertEqual(b.selectedColor, .pink)
+
+        await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertEqual(a.activeSetId, "b", "The set chosen, not the first")
+        XCTAssertEqual(a.getHighlights(for: 1001001).map(\.setId), ["b"])
+
+        let next = HighlightManager(database: database, preferences: kept.defaults)
+        XCTAssertEqual(next.selectedColor, .pink)
+        XCTAssertEqual(next.selectedStyle, .underlineSolid)
+        await next.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertEqual(next.activeSetId, "b")
+
+        // Deleted, it gives way in each reader to what's left.
+        await b.loadHighlights(forChapters: [first], translation: "OTHER")
+        try await writes.deleteSet(id: "b", since: writes.since)
+        XCTAssertEqual(a.availableSets.map(\.id), ["a"])
+        XCTAssertEqual(a.activeSetId, "a")
+        XCTAssertEqual(b.activeSetId, "o")
+        XCTAssertEqual(kept.defaults.string(forKey: key), "a")
+    }
+
+    /// Module Manager's, which has no reader.
+    func testASetMadeOutsideTheReadersIsShownByThoseInItsTranslation() async throws {
+        let database = try withAnotherTranslation()
+        let (writes, a, b) = twoReaders(database)
+        let c = HighlightManager(writes: writes)
+        await a.loadHighlights(forChapters: [first], translation: "DEMO")
+        await b.loadHighlights(forChapters: [first], translation: "OTHER")
+        await c.loadHighlights(forChapters: [first], translation: "DEMO")
+        writes.afterMakingSet = { [weak c] in c?.selectSet("b") }
+        let made = try await writes.makeSet(name: "New", translationId: "DEMO", since: writes.since)
+        XCTAssertEqual(a.activeSetId, made.id)
+        XCTAssertEqual(writes.rememberedSetId, made.id)
+        XCTAssertEqual(b.activeSetId, "o")
+        XCTAssertEqual(c.activeSetId, "b", "Chosen as it was being made")
+        XCTAssertTrue(c.availableSets.contains { $0.id == made.id })
+
+        // One reader's own leaves the others where they are.
+        writes.afterMakingSet = nil
+        let own = try await c.createHighlightSet(name: "Own")
+        XCTAssertEqual(c.activeSetId, own.id)
+        XCTAssertEqual(a.activeSetId, made.id)
+        XCTAssertTrue(a.availableSets.contains { $0.id == own.id })
+    }
+
+    func testHidingIsKeptAndRedrawsEveryReaderAndShowingReadsAFailedLoadAgain() async throws {
+        let kept = TemporaryDefaults()
+        let database = try fixture()
+        let app = UserDefaults.standard.object(forKey: "highlightsHidden") as? Bool
+        let (_, a, b) = twoReaders(database, preferences: kept.defaults)
+        var redraws = 0
+        let observer = b.objectWillChange.sink { redraws += 1 }
+        defer { observer.cancel() }
+        a.highlightsHidden = true
+        XCTAssertEqual(redraws, 1)
+        XCTAssertTrue(b.highlightsHidden)
+        XCTAssertTrue(kept.defaults.bool(forKey: "highlightsHidden"))
+        XCTAssertEqual(UserDefaults.standard.object(forKey: "highlightsHidden") as? Bool, app)
+        XCTAssertTrue(HighlightManager(database: database, preferences: kept.defaults).highlightsHidden)
+
+        database.refuse = true
+        await b.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertTrue(b.loadFailed)
+        database.refuse = false
+        a.highlightsHidden = false
+        let limit = ContinuousClock.now + .seconds(10)
+        while b.loadFailed, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(b.hasHighlights(for: 1001001))
+    }
+
+    func testAPassagesChaptersAreInItsOrder() {
+        func verse(_ ref: Int) -> TranslationVerse {
+            TranslationVerse(translationId: "DEMO", ref: ref, book: ref / 1_000_000, chapter: ref / 1000 % 1000,
+                             verse: ref % 1000, text: "")
+        }
+        XCTAssertEqual(HighlightManager.chapters(of: [1001001, 1001002, 1002001, 2001001].map(verse)),
+                       [first, second, .init(book: 2, chapter: 1)])
+        XCTAssertEqual(HighlightManager.chapters(of: []), [])
+    }
 }

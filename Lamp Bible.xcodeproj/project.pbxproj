@@ -124,6 +124,7 @@
 		B85B89C02F21E000004B4F61 /* HighlightModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89BF2F21E000004B4F61 /* HighlightModels.swift */; };
 		B85B89C22F21E000004B4F61 /* HighlightManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89C12F21E000004B4F61 /* HighlightManager.swift */; };
 		C30500000000000000000002 /* HighlightStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30500000000000000000001 /* HighlightStore.swift */; };
+		C30510000000000000000002 /* HighlightWrites.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30510000000000000000001 /* HighlightWrites.swift */; };
 		C70500000000000000000002 /* NotesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C70500000000000000000001 /* NotesStore.swift */; };
 		CA1000000000000000000002 /* WritingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1000000000000000000001 /* WritingStore.swift */; };
 		B85B89C62F21E000004B4F61 /* HighlightControlsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89C52F21E000004B4F61 /* HighlightControlsView.swift */; };
@@ -412,6 +413,7 @@
 		B85B89BF2F21E000004B4F61 /* HighlightModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightModels.swift; sourceTree = "<group>"; };
 		B85B89C12F21E000004B4F61 /* HighlightManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightManager.swift; sourceTree = "<group>"; };
 		C30500000000000000000001 /* HighlightStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightStore.swift; sourceTree = "<group>"; };
+		C30510000000000000000001 /* HighlightWrites.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightWrites.swift; sourceTree = "<group>"; };
 		C70500000000000000000001 /* NotesStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesStore.swift; sourceTree = "<group>"; };
 		CA1000000000000000000001 /* WritingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritingStore.swift; sourceTree = "<group>"; };
 		B85B89C52F21E000004B4F61 /* HighlightControlsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightControlsView.swift; sourceTree = "<group>"; };
@@ -647,6 +649,7 @@
 				B85B89BF2F21E000004B4F61 /* HighlightModels.swift */,
 				B85B89C12F21E000004B4F61 /* HighlightManager.swift */,
 				C30500000000000000000001 /* HighlightStore.swift */,
+				C30510000000000000000001 /* HighlightWrites.swift */,
 				C70500000000000000000001 /* NotesStore.swift */,
 				CA1000000000000000000001 /* WritingStore.swift */,
 				B87B2ADA2F022F00006DC53D /* SearchResult.swift */,
@@ -1257,6 +1260,7 @@
 				B85B89C02F21E000004B4F61 /* HighlightModels.swift in Sources */,
 				B85B89C22F21E000004B4F61 /* HighlightManager.swift in Sources */,
 				C30500000000000000000002 /* HighlightStore.swift in Sources */,
+				C30510000000000000000002 /* HighlightWrites.swift in Sources */,
 				C70500000000000000000002 /* NotesStore.swift in Sources */,
 				CA1000000000000000000002 /* WritingStore.swift in Sources */,
 				B85B89C62F21E000004B4F61 /* HighlightControlsView.swift in Sources */,

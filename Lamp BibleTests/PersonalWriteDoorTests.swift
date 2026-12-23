@@ -208,6 +208,7 @@ final class PersonalWriteDoorTests: XCTestCase {
         "Data/HighlightManager": [
             "changeTheme", "createHighlightSet", "deleteHighlightSet", "removeHighlight", "updateHighlight",
         ],
+        "Data/HighlightWrites": ["changeTheme", "makeSet", "deleteSet", "firstSet", "persist"],
         "Data/DevotionalSharingManager": ["importFromFile", "importAndSave"],
         "Data/NotesImportExportManager": ["importNotesFromMarkdownString"],
         "Utility/MarkdownConverter": ["importNotesFromMarkdown", "importDevotionalsFromMarkdown"],
@@ -301,7 +302,7 @@ final class PersonalWriteDoorTests: XCTestCase {
     /// A list's count is renewed as the list is read again, so only what is
     /// built from the list reads it, and keeps it.
     func testAListsCountIsReadOnlyAsSomethingIsChosenFromIt() throws {
-        let held = try NSRegularExpression(pattern: #"\b(?:library|[hH]ighlightManager(?:\s*\.\s*shared)?)\s*\.\s*since\b"#)
+        let held = try NSRegularExpression(pattern: #"\b(?:library|writes|[hH]ighlight(?:Manager|Writes)(?:\s*\.\s*shared)?)\s*\.\s*since\b"#)
         let own = try NSRegularExpression(pattern: #"(?:since:|=)\s*since\b"#)
         let declared = try NSRegularExpression(pattern: #"(?m)^    (?:[\w@]+(?:\(set\))? )*(?:func|var) (\w+)"#)
         var found: [String: Set<String>] = [:]
@@ -310,7 +311,7 @@ final class PersonalWriteDoorTests: XCTestCase {
             let code = try String(contentsOf: url, encoding: .utf8), all = NSRange(code.startIndex..., in: code)
             let names = declared.matches(in: code, range: all)
             var reads = held.matches(in: code, range: all)
-            if file == "HighlightManager" { reads += own.matches(in: code, range: all) }
+            if ["HighlightManager", "HighlightWrites"].contains(file) { reads += own.matches(in: code, range: all) }
             for read in reads {
                 let name = names.last { $0.range.location < read.range.location }.flatMap { Range($0.range(at: 1), in: code) }
                 found[file, default: []].insert(name.map { String(code[$0]) } ?? "none")
@@ -323,8 +324,10 @@ final class PersonalWriteDoorTests: XCTestCase {
             "HighlightManager": [
                 "deletion", "target",
                 // What is on the page now, in the turn it was asked for.
-                "removeSearchHit", "removeHighlightsForVerse", "edit",
+                "removeHighlightsForVerse",
             ],
+            // What Search shows now, the same.
+            "HighlightWrites": ["removeSearchHit"],
         ])
     }
 
