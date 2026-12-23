@@ -704,7 +704,7 @@ private struct BookReaderReferences {
     @concurrent static func load() async -> Self {
         let books = (try? BundledModuleDatabase.shared.getAllBooks()) ?? []
         return Self(names: Dictionary(uniqueKeysWithValues: books.map { ($0.id, $0.name) }),
-                    preferred: UserDatabase.shared.getSettings().readerTranslationId)
+                    preferred: UserDatabase.shared.getSettings().readerTranslation)
     }
 }
 

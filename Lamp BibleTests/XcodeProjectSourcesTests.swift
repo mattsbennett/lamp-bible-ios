@@ -849,13 +849,54 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let reader = try strippingTrivia(viewSource("ReaderView"))
         let receive = try XCTUnwrap(capture(#"publisher\(for: \.translationsDidChange\).*?\n        \}"#,
                                             in: reader, acrossLines: true).first?[0])
+        for step in ["Self.sceneReplacement(", "waitingTranslationId = replacement.scene.waiting",
+                     "replaceTranslation(with: arrived, next: passage.fetch, landing: passage.landing"] {
+            XCTAssertTrue(receive.contains(step), step)
+        }
         XCTAssertTrue(receive.contains("Self.sceneTranslationUpdate("))
+        // Another reader in the window, or the window, can change it first.
+        XCTAssertTrue(receive.contains("guard !showSceneTranslation() else { return }"))
+        XCTAssertTrue(reader.contains(".onChange(of: translationId) { showSceneTranslation() }"))
         XCTAssertTrue(receive.contains("translationId = update"))
         XCTAssertTrue(receive.contains("fetch.shouldReload(for: update == nil ? notice.object : nil, translationId: previous)"))
         XCTAssertTrue(receive.contains("fetch.renamed(to:"))
         XCTAssertTrue(reader.contains("database.covers(place.book, translationId: place.translationId) == false"))
         XCTAssertTrue(reader.contains("covers(book, translationId: $0.id) == true"))
         XCTAssertTrue(reader.contains("covers(book, translationId: translationId) == false"))
+    }
+
+    /// The place a scroll by hand leaves is checked against the passage first.
+    func testAScrollIsKeptOnlyInThePassageShown() throws {
+        let reader = try strippingTrivia(viewSource("ReaderView"))
+        let commit = try XCTUnwrap(capture(#"func commitVisibleVerseIfNeeded.*?\n    \}"#, in: reader, acrossLines: true).first?[0])
+        let check = try XCTUnwrap(commit.range(of: "guard loadState.isPlace(verseId, translationId: translationId) else"))
+        XCTAssertLessThan(check.upperBound, try XCTUnwrap(commit.range(of: "currentVerseId = verseId")).lowerBound)
+    }
+
+    /// The verse a jump went to is kept once it ends, and a jump is measured
+    /// in this reader's own text, not that of the reader opened last.
+    func testAJumpIsMeasuredInItsOwnReaderAndItsVerseKept() throws {
+        let reader = try strippingTrivia(viewSource("ReaderView"))
+        let finish = try XCTUnwrap(capture(#"private func finishScroll\(\).*?\n    \}"#, in: reader, acrossLines: true).first?[0])
+        for step in ["let verse = loadState.finishScroll()", "currentVerseId = verse", "updateCurrentPosition(to: verse)"] {
+            XCTAssertTrue(finish.contains(step), step)
+        }
+        XCTAssertFalse(reader.contains("readerTextTop"))
+        XCTAssertFalse(reader.contains("ScrollSyncCoordinator.shared.readerScrollView"))
+        XCTAssertTrue(reader.contains("ScrollSyncCoordinator.textTop(of: positionTracker.textView, in: $0)"))
+    }
+
+    /// Every jump asked of the reader leaves a plan reading that hasn't the
+    /// verse, before it looks for the verse in the text on screen.
+    func testAJumpOutsideAPlanReadingLeavesIt() throws {
+        let reader = try strippingTrivia(viewSource("ReaderView"))
+        let jump = try XCTUnwrap(capture(#"onChange\(of: requestScrollToVerseId\).*?\n                \}"#,
+                                         in: reader, acrossLines: true).first?[0])
+        let leave = try XCTUnwrap(jump.range(of: "exitPlanMode(at: verseId)"))
+        XCTAssertTrue(jump[..<leave.lowerBound].contains("withinReading: isWithinCurrentPlanReading(verseId)"))
+        for step in ["positionTracker.positions[verseId]", "Self.nearestVerse(to: verseId", "loadVerses("] {
+            XCTAssertLessThan(leave.upperBound, try XCTUnwrap(jump.range(of: step)).lowerBound, step)
+        }
     }
 
     func testClaimedCatalogWaitIsBoundedBeforeIndexAndReader() throws {
@@ -919,7 +960,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             // The two sides of the facade, and its old-store queries.
             "StrongsIndex.swift": ["database.getAllTranslations", "database.getTranslation"],
             "RealmMigrator.swift": ["translations.getAllTranslations"],
-            "ReaderView.swift": ["database.getTranslation"],
+            "ReaderView.swift": Array(repeating: "database.getTranslation", count: 3),
             "BundledModuleDatabase.swift": ["reads.getTranslation", "reads.getAllTranslations",
                                             "reads.getTranslationBooks", "reads.getTranslationBook"],
             "TranslationReads.swift": ["TranslationRows.getAllTranslations", "TranslationRows.getTranslationsByLanguage",
@@ -1085,7 +1126,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let marks = try XCTUnwrap(publish.range(of: "await highlightManager.loadHighlights("))
         let finish = try XCTUnwrap(publish.range(of: "state.wrappedValue.finish("))
         XCTAssertLessThan(marks.lowerBound, finish.lowerBound)
-        XCTAssertTrue(publish[..<marks.lowerBound].contains("case .plan:"))
+        XCTAssertTrue(publish[..<marks.lowerBound].contains("case .plan, .inPlace:"))
         XCTAssertTrue(publish[marks.upperBound...].contains("state.wrappedValue.isCurrent(generation)"))
     }
 

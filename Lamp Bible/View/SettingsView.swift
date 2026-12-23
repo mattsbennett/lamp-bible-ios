@@ -162,8 +162,8 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var readAloudSection: some View {
-        ReadAloudSettingsSection(translationId: userSettings.readerTranslationId)
-            .id(userSettings.readerTranslationId)
+        ReadAloudSettingsSection(translationId: userSettings.readerTranslation)
+            .id(userSettings.readerTranslation)
     }
 
     func scheduleRecurringNotification(at date: Date) {

@@ -292,12 +292,7 @@ struct PlanView: View {
     }
 
     @concurrent private nonisolated static func loadPreviews(_ request: PreviewRequest) async -> [Int: ReadingsView.PreviewVerse] {
-        var result: [Int: ReadingsView.PreviewVerse] = [:]
-        for ref in request.refs {
-            guard !Task.isCancelled else { break }
-            result[ref] = .read(ref, translation: request.translation.string)
-        }
-        return result
+        ReadingsView.PreviewVerse.read(request.refs, preferred: request.translation.string)
     }
 
     /// Each tab has a distinct stack identity and restores its path from the navigator.

@@ -395,18 +395,94 @@ final class RealmMigrationTests: XCTestCase {
             }
         }
         let empty = EmptyCatalog(userDb: try UserModulesFixture.empty(in: self))
-        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("KJV", in: empty), "KJV")
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("YLT", in: empty), "YLT")
         empty.missingBundle = true
-        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("KJV", in: empty), "KJV")
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("YLT", in: empty), "YLT")
     }
 
     func testKnownTranslationSurvivesAnUnavailableListing() throws {
         final class FailedListing: TranslationDatabase {
             override func getAllTranslations() throws -> [TranslationModule] { throw PhoneLibrary.ReadError.unresolved }
-            override func resolvedID(_ id: String) throws -> String? { id == "KJV" ? id : nil }
+            override func resolvedID(_ id: String) throws -> String? { id == "YLT" ? id : nil }
         }
         let catalog = FailedListing(userDb: try UserModulesFixture.empty(in: self))
-        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("KJV", in: catalog), "KJV")
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("YLT", in: catalog), "YLT")
+    }
+
+    /// A 1.0.13 reader of the KJV, in a build whose bundle leaves it out.
+    func testAKJVReaderKeepsTheKJVStoredAndReadsTheBSB() throws {
+        let catalog = TranslationDatabase(
+            userDb: try UserModulesFixture.empty(in: self), bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self)
+        )
+        XCTAssertNil(try catalog.resolvedID("KJV"))
+        try writeRealm()
+        RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: catalog)
+        let stored = try database.syncSnapshot().settings.readerTranslationId
+        XCTAssertEqual(stored, "KJV")
+        XCTAssertEqual(catalog.reading(stored), "BSB")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    /// The Realm goes after one import, so a choice lost to a library not
+    /// yet listed would be lost for good.
+    func testAReaderKeepsTheirTranslationWhenNothingCanBeLookedUp() throws {
+        final class Unlisted: TranslationDatabase {
+            var listing: Result<[TranslationModule], Error> = .success([])
+            override func resolvedID(_ id: String) throws -> String? { throw PhoneLibrary.ReadError.unresolved }
+            override func getAllTranslations() throws -> [TranslationModule] { try listing.get() }
+        }
+        let catalog = Unlisted(userDb: try UserModulesFixture.empty(in: self))
+        let listed = TranslationModule(id: "ASV", name: "Test", abbreviation: "T", language: "en")
+        for id in ["KJV", "KJVs", "YLT", "ESVs"] {
+            for listing: Result<[TranslationModule], Error> in [.success([listed]), .failure(PhoneLibrary.ReadError.unresolved)] {
+                catalog.listing = listing
+                try database.updateSettings { $0.readerTranslationId = UserSettings().readerTranslationId }
+                try writeRealm(translationID: id)
+                RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: catalog)
+                XCTAssertEqual(try database.syncSnapshot().settings.readerTranslationId, id)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            }
+        }
+    }
+
+    /// What is read in its place never reaches the stored choice, nor what
+    /// the reader's other devices are sent.
+    @MainActor
+    func testTheKJVIsSentAsStoredWhateverIsRead() async throws {
+        for id in ["KJV", "KJVs"] {
+            try database.updateSettings { $0.readerTranslationId = id }
+            let settings = try database.syncSnapshot().settings
+            let held = try TranslationDatabase.shared.resolvedID("KJV")
+            XCTAssertEqual(settings.readerTranslation, held ?? TranslationDatabase.shared.held("BSB"))
+
+            var bundle = LampSyncSettingsBundle()
+            let suite = TemporaryDefaults()
+            let part = PhoneSettingsPart(
+                source: "kjv", defaults: suite.defaults, database: database,
+                reading: BookReadingState.store(defaults: suite.defaults)
+            )
+            try await part.receive(.init(bundle: bundle, revision: "first"))
+            try part.contribute(&bundle)
+            XCTAssertEqual(bundle.preferences.fields["reader.defaultTranslationID"]?.value, .string(id))
+            let sent = folder.appendingPathComponent("sent-\(id).db")
+            try XCTUnwrap(bundle.userSettings).write(to: sent)
+            let stored = try await DatabaseQueue(path: sent.path).read {
+                try String.fetchOne($0, sql: "SELECT reader_translation_id FROM user_settings")
+            }
+            XCTAssertEqual(stored, id)
+        }
+    }
+
+    func testADefaultOfTheKJVArrivingBySyncIsStoredAsGiven() throws {
+        for id in ["KJV", "KJVs"] {
+            let agreed = try database.syncSnapshot().settings
+            var remote = agreed
+            remote.readerTranslationId = id
+            _ = try UserSettingsSyncManager.shared.mergeRemoteRows(
+                remote, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: agreed), into: database
+            )
+            XCTAssertEqual(try database.syncSnapshot().settings.readerTranslationId, id)
+        }
     }
 
     func testRetiredLegacyTranslationSelectionFallsBackToBSB() throws {

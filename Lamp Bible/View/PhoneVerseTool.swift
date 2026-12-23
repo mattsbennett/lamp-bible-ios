@@ -17,6 +17,8 @@ final class PhoneVerseSource {
     private var readingLine: Int?
     var showStrongsHints = false
     var destination: Int?
+    /// What this reader scrolls in, for a scroll of its own.
+    @ObservationIgnored weak var scrollView: UIScrollView?
 
     func clearSelection() {
         if selected != nil { selected = nil }

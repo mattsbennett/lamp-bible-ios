@@ -333,8 +333,21 @@ struct ReadingsView: View {
         let reference: String
         let excerpt: String
 
-        nonisolated static func read(_ ref: Int, translation: String) -> Self? {
-            guard let text = (try? TranslationDatabase.shared.getVerse(translationId: translation, ref: ref))?.text,
+        /// From the translation read for the saved choice, `preferred`.
+        nonisolated static func read(
+            _ refs: Set<Int>, preferred: String, database: TranslationDatabase = .shared
+        ) -> [Int: Self] {
+            let translation = database.reading(preferred)
+            var result: [Int: Self] = [:]
+            for ref in refs {
+                guard !Task.isCancelled else { break }
+                result[ref] = read(ref, translation: translation, database: database)
+            }
+            return result
+        }
+
+        private nonisolated static func read(_ ref: Int, translation: String, database: TranslationDatabase) -> Self? {
+            guard let text = (try? database.getVerse(translationId: translation, ref: ref))?.text,
                   !text.isEmpty else { return nil }
             let book = BookOsisCache.shared.displayName(for: ref / 1_000_000)
             let chapter = ref % 1_000_000 / 1_000

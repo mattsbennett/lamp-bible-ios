@@ -34,7 +34,12 @@ struct PhoneBibles {
         return Self(shelf: LampBibleShelf(modules), choices: choices)
     }
 
-    @MainActor func open(_ id: LampExactID, at verse: Int, in navigator: AppNavigator) {
+    /// `choosing` hears what the window's next reader shows, waiting for no
+    /// other. A reader already open takes the choice itself.
+    @MainActor func open(
+        _ id: LampExactID, at verse: Int, in navigator: AppNavigator,
+        choosing: (ReaderView.SceneTranslation) -> Void
+    ) {
         guard let choice = choices[id] else { return }
         if case .passage = navigator.path.first {
             navigator.pendingBible = choice
@@ -50,6 +55,7 @@ struct PhoneBibles {
         } else {
             destination = verse
         }
+        choosing(.init(shown: choice.translation.id))
         navigator.open(.passage(.init(verseID: destination, translationID: id)))
     }
 }
@@ -57,6 +63,8 @@ struct PhoneBibles {
 struct BiblesView: View {
     @Environment(AppNavigator.self) private var navigator
     @SceneStorage("readerCurrentVerseId") private var verse = 1_001_001
+    @SceneStorage("readerTranslationId") private var shown = ""
+    @SceneStorage("readerWaitingTranslationId") private var waiting = ""
     @State private var revision = 0
     @State private var loaded: PhoneBibles?
     @State private var failed = false
@@ -74,7 +82,10 @@ struct BiblesView: View {
                         Section(section.title) {
                             ForEach(section.rows) { row in
                                 Button {
-                                    loaded.open(row.id, at: verse, in: navigator)
+                                    loaded.open(row.id, at: verse, in: navigator) {
+                                        shown = $0.shown
+                                        waiting = $0.waiting
+                                    }
                                 } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 3) {

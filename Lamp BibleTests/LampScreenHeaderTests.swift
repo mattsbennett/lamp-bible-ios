@@ -85,6 +85,35 @@ final class LampScreenHeaderTests: XCTestCase {
         XCTAssertFalse(state.bibleResultsVisible)
     }
 
+    /// A search made in a translation not here is read in another, and kept
+    /// as its own until the reader chooses what to search.
+    func testAReplayedSearchIsKeptUnderTheTranslationItWasMadeIn() {
+        let state = SearchStateManager()
+        XCTAssertEqual(state.replay("KJV") { _ in "BSB" }, "BSB")
+        XCTAssertEqual(state.asked(for: "BSB"), "KJV")
+        XCTAssertEqual(state.asked(for: "ASV"), "ASV")
+        state.bibleTranslationID = "BSB"
+        state.bibleResultsVisible = true
+        XCTAssertEqual(state.resumeTranslation(host: nil, installed: ["BSB"]), "BSB")
+        XCTAssertEqual(state.asked(for: "BSB"), "KJV", "Coming back to its results")
+        state.endStandIn()
+        XCTAssertEqual(state.asked(for: "BSB"), "BSB")
+        XCTAssertEqual(state.replay("KJV") { _ in "BSB" }, "BSB")
+        XCTAssertEqual(state.replay("KJV") { $0 }, "KJV", "It has come")
+        XCTAssertEqual(state.asked(for: "BSB"), "BSB")
+        for words in ["", "love"] {
+            XCTAssertEqual(state.replay("KJV") { _ in "BSB" }, "BSB")
+            state.bibleSearchText = "faith"
+            state.typeBibleSearch("faith")
+            XCTAssertEqual(state.asked(for: "BSB"), "KJV", "The field gave back the replay's words")
+            state.typeBibleSearch(words)
+            XCTAssertEqual(state.bibleSearchText, words)
+            XCTAssertEqual(state.asked(for: "BSB"), "BSB", "A search of its own")
+        }
+        XCTAssertEqual(state.replay("BSBs") { _ in "BSB" }, "BSB")
+        XCTAssertEqual(state.asked(for: "BSB"), "BSB", "A renamed one is itself")
+    }
+
     func testLeavingSearchDoesNotLeaveTheSpinnerOrStaleHits() {
         let state = SearchStateManager()
         state.bibleResultsVisible = true

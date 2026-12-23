@@ -33,9 +33,6 @@ class ScrollSyncCoordinator {
     private var readerVersePositions: [Int: CGFloat] = [:]
     // Sorted full verseIds for closest-preceding binary search
     private var sortedReaderVerseIds: [Int] = []
-    // Verses top to bottom, for finding the one at the reading line. Sorted once
-    // per update — positions can be large, so never during a scroll.
-    private var readerVersesByPosition: [(verseId: Int, yPos: CGFloat)] = []
 
     // Current state
     private(set) var currentVerse: Int = 1
@@ -76,9 +73,6 @@ class ScrollSyncCoordinator {
     func updateReaderVersePositions(_ positions: [Int: CGFloat]) {
         readerVersePositions = positions
         sortedReaderVerseIds = positions.keys.sorted()
-        readerVersesByPosition = positions
-            .map { (verseId: $0.key, yPos: $0.value) }
-            .sorted { $0.yPos < $1.yPos }
     }
 
     /// Whether the reader has laid out `verse`: the verses of its passage,
@@ -186,36 +180,15 @@ class ScrollSyncCoordinator {
         return true
     }
 
-    /// The verse being read: the last one to reach the reading line, just below
-    /// the top of the reader's visible text. Above the first verse — among the
-    /// chapter's titles — that is the first verse: the reader is at its start.
-    func readerVerseAtReadingLine(in scrollView: UIScrollView) -> Int? {
-        // Verse positions count from the top of the text, not of the scroll
-        // content, so move the line into the same terms.
-        let line = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
-            + Self.readingLineInset - readerTextTop
-
-        var low = 0
-        var high = readerVersesByPosition.count - 1
-        var best: Int?
-        while low <= high {
-            let mid = (low + high) / 2
-            if readerVersesByPosition[mid].yPos <= line {
-                best = readerVersesByPosition[mid].verseId
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-        return best ?? readerVersesByPosition.first?.verseId
-    }
-
     /// Where the reader's text starts in its scroll content: add it to a verse
     /// position to place the verse in the scroll view.
     var readerTextTop: CGFloat {
-        guard let scrollView = readerScrollView,
-              let textView = readerTextView,
-              textView.isDescendant(of: scrollView) else { return 0 }
+        readerScrollView.map { Self.textTop(of: readerTextView, in: $0) } ?? 0
+    }
+
+    /// The same of any reader's text in its own scroll view.
+    static func textTop(of textView: UIView?, in scrollView: UIScrollView) -> CGFloat {
+        guard let textView, textView.isDescendant(of: scrollView) else { return 0 }
         return textView.convert(CGPoint.zero, to: scrollView).y
     }
 
@@ -245,6 +218,43 @@ class ScrollSyncCoordinator {
 
     func toolPanelBeganScrolling() {
         activeScroller = .toolPanel
+    }
+}
+
+/// One reader's verses as its own text measured them, for finding the one at
+/// its reading line. Sorted once per update — positions can be large, so
+/// never during a scroll.
+struct ReaderReadingLine {
+    private let verses: [(verseId: Int, yPos: CGFloat)]
+
+    init(positions: [Int: CGFloat]) {
+        verses = positions
+            .map { (verseId: $0.key, yPos: $0.value) }
+            .sorted { $0.yPos < $1.yPos }
+    }
+
+    /// The verse being read: the last one to reach the reading line, just below
+    /// the top of the reader's visible text. Above the first verse — among the
+    /// chapter's titles — that is the first verse: the reader is at its start.
+    func verse(in scrollView: UIScrollView, textTop: CGFloat) -> Int? {
+        // Verse positions count from the top of the text, not of the scroll
+        // content, so move the line into the same terms.
+        let line = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+            + ScrollSyncCoordinator.readingLineInset - textTop
+
+        var low = 0
+        var high = verses.count - 1
+        var best: Int?
+        while low <= high {
+            let mid = (low + high) / 2
+            if verses[mid].yPos <= line {
+                best = verses[mid].verseId
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return best ?? verses.first?.verseId
     }
 }
 
@@ -412,11 +422,29 @@ class ReaderScrollSpyView: UIView, UIScrollViewDelegate {
 
     private let collapseTracker = ToolbarCollapseTracker()
 
+    /// This reader's text, which its verse positions are measured in.
+    weak var textView: UIView?
+    private var readingLine = ReaderReadingLine(positions: [:])
+
     // Verse position lookup - set by ReaderView
     var versePositions: [Int: CGFloat] = [:] {
         didSet {
-            coordinator.updateReaderVersePositions(versePositions)
+            if versePositions != oldValue {
+                readingLine = ReaderReadingLine(positions: versePositions)
+                // The passage has changed: a verse read in the last one isn't
+                // a place in this.
+                if versePositions[lastReportedVerseId] == nil { lastReportedVerseId = 0 }
+            }
+            shareVersePositions()
         }
+    }
+
+    /// The coordinator scrolls one reader, the last opened, so it takes that
+    /// reader's positions and no other window's.
+    private func shareVersePositions() {
+        guard coordinator.readerScrollView == nil || coordinator.readerScrollView === scrollView else { return }
+        coordinator.readerTextView = textView
+        coordinator.updateReaderVersePositions(versePositions)
     }
 
     override func didMoveToWindow() {
@@ -442,6 +470,8 @@ class ReaderScrollSpyView: UIView, UIScrollViewDelegate {
             if let sv = v as? UIScrollView {
                 scrollView = sv
                 coordinator.readerScrollView = sv
+                shareVersePositions()
+                verseSource?.scrollView = sv
                 originalDelegate = sv.delegate
                 sv.delegate = self
                 return
@@ -461,12 +491,12 @@ class ReaderScrollSpyView: UIView, UIScrollViewDelegate {
 
         updateToolbarCollapse(scrollView: scrollView)
 
-        guard let verseId = coordinator.readerVerseAtReadingLine(in: scrollView) else { return }
+        let textTop = ScrollSyncCoordinator.textTop(of: textView, in: scrollView)
+        guard let verseId = readingLine.verse(in: scrollView, textTop: textTop) else { return }
         // Verse follows the reading line even when another pane drove this
         // scroll. Only linked lists need to suppress the return trip.
-        if coordinator.readerScrollView === scrollView, versePositions[verseId] != nil {
-            verseSource?.read(verseId, linked: coordinator.activeScroller == .toolPanel)
-        }
+        verseSource?.read(verseId, linked: coordinator.readerScrollView === scrollView
+                                           && coordinator.activeScroller == .toolPanel)
         guard isReady, coordinator.activeScroller != .toolPanel, verseId != lastReportedVerseId else { return }
         lastReportedVerseId = verseId
         coordinator.readerDidScrollToVerse(verseId)
@@ -630,6 +660,7 @@ class ReaderScrollSpyView: UIView, UIScrollViewDelegate {
 struct ReaderScrollSpy: UIViewRepresentable {
     let verseSource: PhoneVerseSource
     let versePositions: [Int: CGFloat]
+    let textView: UIView?
     var onVerseIdChange: ((Int) -> Void)? = nil
     var onUserScrollEndedAtVerseId: ((Int) -> Void)? = nil
     var onScrollFullyStopped: (() -> Void)? = nil
@@ -651,6 +682,7 @@ struct ReaderScrollSpy: UIViewRepresentable {
 
     func updateUIView(_ uiView: ReaderScrollSpyView, context: Context) {
         uiView.verseSource = verseSource
+        uiView.textView = textView
         uiView.versePositions = versePositions
         uiView.onVerseIdChange = onVerseIdChange
         uiView.onUserScrollEndedAtVerseId = onUserScrollEndedAtVerseId
@@ -2689,6 +2721,10 @@ struct ToolPanelView: View {
         panelBody
             .holdsOpenFiles { [notesPane] in notesPane.openFiles }
             .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
+                settingsRevision &+= 1
+            }
+            // The default can be a translation that has only now arrived.
+            .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
                 settingsRevision &+= 1
             }
             .task(id: settingsRevision) { await loadSavedTranslation() }

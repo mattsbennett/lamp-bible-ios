@@ -268,7 +268,7 @@ final class StrongsIndex: @unchecked Sendable {
     static func translationsToIndex(
         in database: TranslationDatabase, readerTranslationId: String?, cache: DatabaseQueue
     ) throws -> [TranslationModule] {
-        let reader = readerTranslationId.map { LampExactID(database.held($0)) }
+        let reader = readerTranslationId.map { LampExactID(database.reading($0)) }
         let tagged = try database.getAllTranslations().filter { $0.features?.strongs == true }
             .sorted { (LampExactID($0.id) == reader ? 0 : 1) < (LampExactID($1.id) == reader ? 0 : 1) }
         try? cache.write { db in

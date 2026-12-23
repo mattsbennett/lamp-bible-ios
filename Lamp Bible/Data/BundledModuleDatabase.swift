@@ -50,6 +50,19 @@ class BundledModuleDatabase {
     init(database: DatabaseQueue) {
         dbQueue = database
         isAvailable = true
+        readTranslations()
+    }
+
+    private func readTranslations() {
+        bundledTranslations = try? getAllTranslations()
+        // The bundle opens on the bootstrap worker. Keep shape and
+        // coverage lookups off SQLite even on the reader's first frame.
+        summaries = Self.loadSummaries(bundledTranslations ?? []) { module in
+            #if DEBUG
+            self.summaryReadCounts[LampExactID(module.id), default: 0] += 1
+            #endif
+            return try self.read { try TranslationSummary.read(in: $0, module: module) }
+        }
     }
 
     private func setupDatabase() {
@@ -84,17 +97,9 @@ class BundledModuleDatabase {
             dbQueue = try DatabaseQueue(path: dbPath, configuration: config)
             databasePath = dbPath
             isAvailable = true
-            bundledTranslations = try? getAllTranslations()
-            // The bundle opens on the bootstrap worker. Keep shape and
-            // coverage lookups off SQLite even on the reader's first frame.
-            let modules = bundledTranslations ?? []
             let start = DispatchTime.now().uptimeNanoseconds
-            summaries = Self.loadSummaries(modules) { module in
-                #if DEBUG
-                self.summaryReadCounts[LampExactID(module.id), default: 0] += 1
-                #endif
-                return try self.read { try TranslationSummary.read(in: $0, module: module) }
-            }
+            readTranslations()
+            let modules = bundledTranslations ?? []
             let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             let refs = summaries.values.reduce(0) { $0 + $1.refs.count }
             let failed = modules.count - summaries.count
@@ -1305,11 +1310,18 @@ enum BundledModuleDatabaseError: Error {
 
 // MARK: - Unified Translation Access
 
+extension LampOfferedModule {
+    /// The offered module a saved translation ID means, under either of its IDs.
+    static func named(_ id: String) -> LampOfferedModule? {
+        all.first { $0.isHeld(among: [id]) }
+    }
+}
+
 /// Provides unified access to both bundled and user translations
 class TranslationDatabase {
     static let shared = TranslationDatabase()
 
-    private let bundledDb = BundledModuleDatabase.shared
+    private let bundledDb: BundledModuleDatabase
     private let userDb: ModuleDatabase
     private let suppliedIndex: StrongsIndex?
     private var index: StrongsIndex { suppliedIndex ?? .shared }
@@ -1328,8 +1340,9 @@ class TranslationDatabase {
     /// these must not be a query each.
     private var ownNames: [LampExactID: [Int: String]] = [:]
 
-    init(userDb: ModuleDatabase = .shared, index: StrongsIndex? = nil) {
+    init(userDb: ModuleDatabase = .shared, bundledDb: BundledModuleDatabase = .shared, index: StrongsIndex? = nil) {
         self.userDb = userDb
+        self.bundledDb = bundledDb
         suppliedIndex = index
     }
 
@@ -1526,6 +1539,20 @@ class TranslationDatabase {
     func held(_ id: String) -> String {
         guard LampTranslationID.equivalents(of: id).count > 1 else { return id }
         return (try? resolvedID(id)) ?? id
+    }
+
+    /// Whether an offered module is here, hidden or not. One that can't be
+    /// looked up yet counts as here, so it is never offered by mistake.
+    func mayHold(_ module: LampOfferedModule) -> Bool {
+        do { return try resolvedID(module.id) != nil } catch { return true }
+    }
+
+    /// The translation to read for a saved choice: as installed, but the
+    /// app's own default for an offered module nobody has downloaded. The
+    /// saved choice is left as it is, so the module is read once it is here.
+    func reading(_ id: String) -> String {
+        guard let module = LampOfferedModule.named(id), !mayHold(module) else { return held(id) }
+        return held(UserSettings().readerTranslationId)
     }
 
     func held(_ ids: [String]) -> [String] {

@@ -604,11 +604,18 @@ struct ModuleDeletion: Sendable {
         LampExactID.same(translations.held(stored), moduleID)
     }
 
+    /// One Lamp offers stays the default with its file gone: the reader's
+    /// other devices can still have it, and it can be downloaded again.
+    func resetsDefault(_ stored: String, in translations: TranslationDatabase) -> Bool {
+        LampOfferedModule.named(moduleID) == nil && wasDefault(stored, in: translations)
+    }
+
     /// `removed` hears of an installed module core didn't queue, for the
     /// caller to record. What a wipe would erase is recorded here, in the
     /// write that removes it.
     func perform(
-        in database: ModuleDatabase, source: String? = nil, removed: (String) async -> Void
+        in database: ModuleDatabase, source: String? = nil, settings user: UserDatabase = .shared,
+        removed: (String) async -> Void
     ) async throws {
         // A set goes through the door in its store.
         let write = [.notes, .devotional].contains(type)
@@ -627,16 +634,16 @@ struct ModuleDeletion: Sendable {
             return
         case .translation:
             // Resolve the default while this translation can still answer to it.
-            let settings = UserDatabase.shared.getSettings()
-            let wasDefault = self.wasDefault(settings.readerTranslationId, in: TranslationDatabase(userDb: database))
+            let settings = user.getSettings()
+            let resetsDefault = self.resetsDefault(settings.readerTranslationId, in: TranslationDatabase(userDb: database))
             if database.isClaimed(type) {
                 queuedByCore = database.isSyncClaimed
                 try await database.phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
             } else {
                 try database.deleteTranslation(id: moduleID)
             }
-            if wasDefault {
-                try? UserDatabase.shared.updateSettings {
+            if resetsDefault {
+                try? user.updateSettings {
                     if LampExactID.same($0.readerTranslationId, settings.readerTranslationId) {
                         $0.readerTranslationId = UserSettings().readerTranslationId
                     }

@@ -122,6 +122,9 @@ class SearchStateManager: ObservableObject {
     @Published var bibleScripture: SearchScripture? = nil
     /// A normal hit has no fallback scripture to name its translation.
     var bibleTranslationID: String?
+    /// The translation a replayed search was made in, and the one read in its
+    /// place while it isn't here. The search is still kept as its own.
+    private(set) var bibleStandIn: (asked: String, read: String)?
     @Published var bibleSearchFailed = false
     @Published var bibleUnsearched: [String] = []
     @Published var bibleResultsVisible: Bool = false
@@ -163,6 +166,30 @@ class SearchStateManager: ObservableObject {
             return nil
         }
         return id
+    }
+
+    /// Replays a search made in `id`: the translation to read for it.
+    func replay(_ id: String, reading: (String) -> String) -> String {
+        let read = reading(id)
+        bibleStandIn = LampTranslationID.sameTranslation(id, read) ? nil : (id, read)
+        return read
+    }
+
+    /// The translation a search read in `id` is kept under.
+    func asked(for id: String) -> String {
+        guard let bibleStandIn, LampExactID.same(bibleStandIn.read, id) else { return id }
+        return bibleStandIn.asked
+    }
+
+    /// The reader chose what to search.
+    func endStandIn() { bibleStandIn = nil }
+
+    /// Words the reader typed or cleared make a search of its own, in the
+    /// translation shown. A field also gives back the words it was given.
+    func typeBibleSearch(_ text: String) {
+        guard text != bibleSearchText else { return }
+        endStandIn()
+        bibleSearchText = text
     }
 
     func cancelPendingSearch() {
@@ -373,12 +400,13 @@ struct SearchView: View {
 
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @State private var settings: UserSettings?
+    @State private var defaultTranslationId = ""
     @State private var translations: [TranslationModule] = []
     @State private var aliases: [String: String] = [:]
     @State private var names: (id: LampExactID, books: [Int: String])?
 
     private var translationId: String {
-        providedTranslationId ?? selectedTranslationIdString ?? settings.map { heldTranslation($0.readerTranslationId) } ?? ""
+        providedTranslationId ?? selectedTranslationIdString ?? defaultTranslationId
     }
 
     private func heldTranslation(_ id: String) -> String {
@@ -512,7 +540,7 @@ struct SearchView: View {
                 if searchScope == .modules {
                     moduleSearchText = newValue
                 } else {
-                    bibleSearchText = newValue
+                    stateManager.typeBibleSearch(newValue)
                 }
             }
         )
@@ -612,7 +640,7 @@ struct SearchView: View {
             return LampSearchHistory.Entry(
                 query: isStrongs ? "" : query,
                 kinds: [.translation],
-                translationID: translationId,
+                translationID: isStandaloneMode ? stateManager.asked(for: translationId) : translationId,
                 bookRange: bookRange,
                 strongsKey: isStrongs ? (LampStrongsKey.typedKey(query) ?? LampStrongsKey.normalized(query)) : nil
             )
@@ -664,8 +692,10 @@ struct SearchView: View {
         if SearchHistoryStore.isBibleSearch(entry) {
             searchScope = .bible
             if isStandaloneMode, let translationId = entry.translationID {
-                // Remembered as it was then: as installed now.
-                selectedTranslationIdString = heldTranslation(translationId)
+                // Remembered as it was then: as read now.
+                selectedTranslationIdString = stateManager.replay(
+                    translationId, reading: TranslationDatabase.shared.reading
+                )
             }
             searchMode = entry.strongsKey == nil ? .text : .strongs
             bibleSearchText = entry.strongsKey ?? entry.query
@@ -804,14 +834,17 @@ struct SearchView: View {
                 let translations = (try? TranslationDatabase.shared.getAllTranslations()) ?? []
                 let renamed = Set(LampTranslationID.renamed.keys).union(LampTranslationID.renamed.values)
                 let aliases = Dictionary(uniqueKeysWithValues: renamed.map { ($0, TranslationDatabase.shared.held($0)) })
-                return (UserDatabase.shared.getSettings(), translations, aliases)
+                let settings = UserDatabase.shared.getSettings()
+                return (settings, translations, aliases, settings.readerTranslation)
             }.value
             guard !Task.isCancelled else { return }
             translations = loaded.1
             aliases = loaded.2
+            defaultTranslationId = loaded.3
             selectedTranslationIdString = stateManager.resumeTranslation(
                 host: providedTranslationId, installed: loaded.1.map(\.id)
             )
+            if isStandaloneMode, selectedTranslationIdString == nil { stateManager.endStandIn() }
             settings = loaded.0
         }
         .task(id: LampExactID(translationId)) {
@@ -1022,6 +1055,7 @@ struct SearchView: View {
                         ForEach(items, id: \.id) { trans in
                             Button {
                                 selectedTranslationIdString = trans.id
+                                stateManager.endStandIn()
                                 // Clear results when changing translation
                                 searchResults = []
                                 resultsVisible = false

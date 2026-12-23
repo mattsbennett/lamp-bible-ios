@@ -64,7 +64,9 @@ class RealmMigrator {
         return plan + id.dropFirst(parts[0].count)
     }
 
-    static func migrateIfNeeded(in folder: URL = documents, database: UserDatabase = .shared) {
+    static func migrateIfNeeded(
+        in folder: URL = documents, database: UserDatabase = .shared, translations: TranslationDatabase = .shared
+    ) {
         for (name, version) in realmFiles {
             let url = folder.appendingPathComponent(name)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
@@ -73,7 +75,7 @@ class RealmMigrator {
                 if let data {
                     let defaults = try database.factorySettings()
                     var imported = defaults
-                    settingsUpdate(from: data, translations: .shared)(&imported)
+                    settingsUpdate(from: data, translations: translations)(&imported)
                     try database.importRealm(plans: imported.planIds, readings: data.completedReadingIds) { settings in
                         merge(imported, into: &settings, defaults: defaults)
                     }
@@ -108,12 +110,14 @@ class RealmMigrator {
         restore(\.readerFontSize)
     }
 
-    /// A failed lookup leaves just the reader preference alone. A listed
-    /// translation keeps its identity even while its text is unavailable.
+    /// A failed lookup keeps the old spelling: the Realm goes after this, and
+    /// the choice with it. A listed translation keeps its identity even while
+    /// its text is unavailable.
     static func settingsUpdate(
         from legacy: LegacyRealmData, translations: TranslationDatabase
     ) -> (inout UserSettings) -> Void {
-        let choice = try? resolveMigratedTranslationId(legacy.readerTranslationId, in: translations)
+        let choice = (try? resolveMigratedTranslationId(legacy.readerTranslationId, in: translations))
+            ?? legacy.readerTranslationId
         return { settings in
             settings.selectedPlanIds = legacy.planIds
             settings.planInAppBible = legacy.planInAppBible
@@ -122,17 +126,20 @@ class RealmMigrator {
             settings.planNotification = legacy.planNotification
             settings.planNotificationHour = legacy.planNotificationHour
             settings.planNotificationMinute = legacy.planNotificationMinute
-            if let choice { settings.readerTranslationId = choice }
+            settings.readerTranslationId = choice
             settings.readerCrossReferenceSort = legacy.readerCrossReferenceSort
             // Leave the factory size in place for the old app's untouched default.
             if legacy.readerFontSize != 16 { settings.readerFontSize = legacy.readerFontSize }
         }
     }
 
-    /// An empty catalog can't tell us that a translation was retired.
+    /// An empty catalog can't tell us that a translation was retired. One
+    /// Lamp offers as a download wasn't, so it stays the reader's choice
+    /// without a lookup, which can fail before the library is listed.
     static func resolveMigratedTranslationId(
         _ preferredId: String, in translations: TranslationDatabase
     ) throws -> String {
+        if LampOfferedModule.named(preferredId) != nil { return preferredId }
         let resolved = Result {
             try translations.resolvedID(preferredId) ?? translations.resolvedID(fallbackTranslationId)
         }

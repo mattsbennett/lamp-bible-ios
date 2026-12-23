@@ -83,6 +83,41 @@ struct LinkedReferenceSheet<Content: View>: View {
     }
 }
 
+/// Keeps the window's translation one that can be read while no reader is
+/// open to do it: the screens that name it ask for its text. An open reader
+/// changes its own, with the passage it shows.
+struct SceneTranslationUpdates: ViewModifier {
+    @SceneStorage("readerTranslationId") private var shown = ""
+    @SceneStorage("readerWaitingTranslationId") private var waiting = ""
+    @SceneStorage("readerReturnsToVerse") private var returnsToVerse = false
+    let readerIsOpen: () -> Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear(perform: update)
+            .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in update() }
+    }
+
+    private func update() {
+        guard !readerIsOpen(),
+              let update = Self.update(.init(shown: shown, waiting: waiting), database: .shared) else { return }
+        if update.hasArrived { returnsToVerse = true }
+        shown = update.scene.shown
+        waiting = update.scene.waiting
+    }
+
+    /// Nil for a window that has had no reader, or whose choice isn't a
+    /// module Lamp offers.
+    nonisolated static func update(
+        _ window: ReaderView.SceneTranslation, database: TranslationDatabase
+    ) -> (scene: ReaderView.SceneTranslation, hasArrived: Bool)? {
+        guard !window.shown.isEmpty,
+              LampOfferedModule.named(window.waiting.isEmpty ? window.shown : window.waiting) != nil else { return nil }
+        let scene = ReaderView.sceneTranslation(restored: window, preferred: "", database: database)
+        return (scene, ReaderView.hasArrived(from: window, to: scene))
+    }
+}
+
 struct ContentView: View {
     @State private var showingPicker = false
     @State private var date = Date.now
@@ -197,6 +232,9 @@ struct ContentView: View {
             .bookPlaceAlert($deepLinkManager.pendingCommentaryAlert)
             .background { LinkedSheetHost(isRoot: true) }
             .environment(navigator)
+            .modifier(SceneTranslationUpdates { [navigator] in
+                navigator.path.contains { if case .passage = $0 { true } else { false } }
+            })
             .task { await offerDropFolderImport() }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }

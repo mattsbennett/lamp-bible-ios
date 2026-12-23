@@ -319,8 +319,10 @@ struct TranslationList: View {
     let editVisibility: (String, Bool) -> Void
     let onSetDefault: (String) -> Void
 
-    private var defaultTranslationId: String {
-        userSettings.readerTranslation
+    /// The one chosen, whether or not it is here: another read in its place
+    /// meanwhile isn't the default.
+    static func isDefault(_ id: String, stored: String, in database: TranslationDatabase = .shared) -> Bool {
+        LampExactID.same(id, database.held(stored))
     }
 
     /// The installed translations hidden, the stored list read through
@@ -360,7 +362,7 @@ struct TranslationList: View {
             ForEach(part.items) { translation in
                 TranslationRow(
                     translation: translation,
-                    isDefault: translation.id == defaultTranslationId,
+                    isDefault: Self.isDefault(translation.id, stored: userSettings.readerTranslationId),
                     onTap: { onSetDefault(translation.id) }
                 )
                 .swipeActions(edge: .trailing) {

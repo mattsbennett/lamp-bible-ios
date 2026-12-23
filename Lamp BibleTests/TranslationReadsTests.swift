@@ -443,7 +443,7 @@ final class TranslationReadsTests: XCTestCase {
             let passage = AppNavigator.Passage(verseID: 43_003_016, planMode: true, planID: LampExactID("plan"))
             navigator.open(.passage(passage))
             navigator.open(.bibles)
-            bibles.open(LampExactID("TAGNT"), at: 43_003_018, in: navigator)
+            bibles.open(LampExactID("TAGNT"), at: 43_003_018, in: navigator) { _ in XCTFail("The open reader takes it") }
             XCTAssertEqual(navigator.path, [.passage(passage)])
             let choice = try XCTUnwrap(navigator.pendingBible)
             let reading = ReaderView.VerseFetch.planReading(translationId: "BSB", startRef: 43_003_016, endRef: 43_004_002)
@@ -467,7 +467,9 @@ final class TranslationReadsTests: XCTestCase {
         await MainActor.run {
             let navigator = AppNavigator()
             navigator.open(.bibles)
-            bibles.open(LampExactID("TAGNT"), at: verse, in: navigator)
+            var chosen: ReaderView.SceneTranslation?
+            bibles.open(LampExactID("TAGNT"), at: verse, in: navigator) { chosen = $0 }
+            XCTAssertEqual(chosen, .init(shown: "TAGNT"))
             guard case .passage(let passage) = navigator.path.last else { return XCTFail("Reader did not open") }
             XCTAssertEqual(passage.translationID, LampExactID("TAGNT"))
             XCTAssertEqual(passage.verseID, expected)
@@ -781,6 +783,8 @@ final class TranslationReadsTests: XCTestCase {
             check("resolvedID", .identity) { try api.resolvedID(id) == (absent ? nil : held) }
             check("held", .drawing) { api.held(id) == held }
             check("held", .drawing) { api.held([id, id]) == (absent ? [] : [held]) }
+            check("reading", .drawing) { api.reading(id) == held }
+            check("mayHold", .drawing) { try api.mayHold(.kjv) == (api.resolvedID("KJV") != nil) }
             check("hiddenTranslationIDs", .drawing) { api.hiddenTranslationIDs(in: id) == (absent ? [] : [held]) }
             check("getTranslation", .metadata) { try api.getTranslation(id: id)?.id == (known ? held : nil) }
             check("isTranslationBundled", .metadata) { try api.isTranslationBundled(id: id) == bundled }
@@ -881,7 +885,7 @@ final class TranslationReadsTests: XCTestCase {
                 var settings = UserSettings()
                 settings.readerTranslationId = "stored"
                 RealmMigrator.settingsUpdate(from: legacy, translations: api)(&settings)
-                XCTAssertEqual(settings.readerTranslationId, id == "ASVs" ? "stored" : "ESV")
+                XCTAssertEqual(settings.readerTranslationId, id == "ASVs" ? "ASVs" : "ESV")
                 XCTAssertEqual(settings.selectedPlanIds, "legacy")
             }
             func deleting(_ id: String) -> ModuleDeletion { ModuleDeletion(type: .translation, moduleID: id, name: id) }
@@ -889,6 +893,7 @@ final class TranslationReadsTests: XCTestCase {
             XCTAssertTrue(deleting("ASVs").wasDefault("ASVs", in: api))
             XCTAssertTrue(deleting("ESV").wasDefault("ESVs", in: api))
             XCTAssertFalse(deleting("Café").wasDefault("Cafe\u{301}", in: api))
+            XCTAssertTrue(deleting("ESV").resetsDefault("ESVs", in: api))
         }
     }
 
@@ -962,6 +967,371 @@ final class TranslationReadsTests: XCTestCase {
         else { return XCTFail("The file is readable") }
         XCTAssertTrue(loaded.verses.isEmpty)
         XCTAssertNil(missing)
+    }
+
+    func testAnOfferedTranslationNobodyHoldsReadsAsTheDefault() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let without = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self))
+        for id in ["KJV", "KJVs"] {
+            XCTAssertEqual(without.reading(id), "BSB")
+            XCTAssertEqual(without.held(id), id, "Its marks are still named as its own")
+        }
+        XCTAssertEqual(without.reading("ASVs"), "ASV")
+        XCTAssertEqual(without.reading("ESV"), "ESV", "Only an offered module reads as another")
+        let bundled = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["BSB", "KJV"], in: self))
+        XCTAssertEqual(bundled.reading("KJV"), "KJV")
+        XCTAssertEqual(bundled.reading("KJVs"), "KJV")
+    }
+
+    /// A window on the KJV reads the BSB while none is held, through any
+    /// number of launches, and goes back once the KJV is installed.
+    func testAWindowOnTheKJVWaitsForItAndReturns() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        typealias Scene = ReaderView.SceneTranslation
+        func scene(_ restored: Scene, preferred: String = "BSB", opening: String? = nil) -> Scene {
+            ReaderView.sceneTranslation(restored: restored, preferred: preferred, opening: opening, database: api)
+        }
+        let waiting = Scene(shown: "BSB", waiting: "KJV")
+        XCTAssertEqual(scene(.init(shown: "KJV")), waiting)
+        XCTAssertEqual(scene(waiting), waiting, "The next launch")
+        XCTAssertEqual(scene(.init(shown: ""), preferred: "KJV"), waiting, "A new window, by the default")
+        XCTAssertEqual(scene(waiting, opening: "BSB"), waiting, "A screen opened the reader in the window's translation")
+        XCTAssertEqual(scene(waiting, opening: "ASV"), .init(shown: "ASV"), "The reader chose another")
+        XCTAssertEqual(scene(.init(shown: "ASV"), opening: "KJV"), .init(shown: "BSB"))
+        XCTAssertEqual(scene(.init(shown: "ESV")), .init(shown: "ESV"), "Another absent translation is left as it was")
+
+        let set = HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV")
+        try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
+        try store.saveHighlightSet(set)
+        XCTAssertEqual(try store.getHighlightSets(forTranslation: "KJV").map(\.id), ["marks"])
+
+        try await ModuleSyncManager(database: store)
+            .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
+        api.forgetCoverage()
+        XCTAssertEqual(scene(waiting), .init(shown: "KJV"))
+        XCTAssertEqual(scene(.init(shown: ""), preferred: "KJV"), .init(shown: "KJV"))
+        XCTAssertEqual(api.reading("KJV"), "KJV")
+        XCTAssertEqual(try api.getVerse(translationId: "KJV", ref: ref)?.text, "Made earth")
+        XCTAssertEqual(try store.getHighlightSets(forTranslation: "KJV").map(\.id), ["marks"])
+    }
+
+    /// The reader's own words for it: chosen in Bibles, the BSB is no longer
+    /// read in the KJV's place.
+    func testChoosingInBiblesEndsTheWait() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        let bibles = try await PhoneBibles.load(database: api, hidden: "")
+        await MainActor.run {
+            var window = ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV")
+            let navigator = AppNavigator()
+            navigator.open(.bibles)
+            bibles.open(LampExactID("BSB"), at: ref, in: navigator) { window = $0 }
+            guard case .passage(let passage) = navigator.path.last else { return XCTFail("Reader did not open") }
+            XCTAssertEqual(
+                ReaderView.sceneTranslation(restored: window, preferred: "KJV", opening: passage.translationID?.string, database: api),
+                .init(shown: "BSB")
+            )
+        }
+    }
+
+    /// A reader open in the BSB when the KJV comes: the same verse, with the
+    /// marks made in the KJV, in a chapter and in a plan's reading.
+    @MainActor
+    func testAnOpenReaderReturnsToItsVerseAndItsMarks() async throws {
+        for reading in [false, true] {
+            let store = try UserModulesFixture.empty(in: self)
+            let api = TranslationDatabase(
+                userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+            )
+            let verse = 1_001_003
+            let set = HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV")
+            try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
+            try store.saveHighlightSet(set)
+            let manager = HighlightManager(database: store)
+            try manager.addHighlight(
+                ref: verse, startChar: 0, endChar: 4, style: .highlight, color: .yellow,
+                to: .init(setId: "marks", translationId: "KJV", since: manager.since)
+            )
+
+            var state = ReaderView.LoadState()
+            var window = ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV")
+            func load(_ fetch: ReaderView.VerseFetch, _ navigation: ReaderView.Navigation) async throws {
+                guard case let .read(fetch, generation) = state.begin(fetch, navigation: navigation) else {
+                    return XCTFail("Expected a passage read")
+                }
+                let published = await ReaderView.publish(
+                    await fetch.read(refreshTranslation: false, database: api), generation: generation, navigation: navigation,
+                    state: Binding(get: { state }, set: { state = $0 }), translationId: window.shown,
+                    currentVerseId: verse, highlightManager: manager
+                )
+                XCTAssertTrue(published)
+            }
+            func replacement() -> ReaderView.SceneReplacement? {
+                ReaderView.sceneReplacement(of: window, preferred: "BSB", state: state, verse: verse, database: api)
+            }
+            if reading {
+                try await load(.planReading(translationId: "BSB", startRef: 1_001_001, endRef: 1_003_002), .plan(scrollToEnd: false))
+            } else {
+                try await load(.chapter(translationId: "BSB", book: 1, chapter: 1), .chapterOrRange("current", nil))
+            }
+            XCTAssertEqual(state.passage(for: "BSB").verses.map(\.text), ["Beginning"])
+            XCTAssertTrue(manager.getHighlights(for: verse).isEmpty, "Another translation's")
+            XCTAssertNil(replacement())
+
+            try await ModuleSyncManager(database: store)
+                .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
+            api.forgetCoverage()
+            let returned = try XCTUnwrap(replacement())
+            window = returned.scene
+            XCTAssertEqual(window, .init(shown: "KJV"))
+            let passage = try XCTUnwrap(returned.passage)
+            XCTAssertEqual(passage.landing, reading ? .plan(scrollToEnd: false, verse: verse) : .chapterOrRange("history", verse))
+            try await load(passage.fetch, passage.landing)
+            XCTAssertEqual(state.passage(for: "KJV").verses.first { $0.ref == verse }?.text, "Made earth again")
+            XCTAssertEqual(manager.getHighlights(for: verse).map(\.sc), [0])
+            XCTAssertEqual(manager.activeSetId, "marks")
+
+            // On its way to another verse, it goes there.
+            window = .init(shown: "BSB", waiting: "KJV")
+            func landing() -> Int? {
+                switch replacement()?.passage?.landing {
+                case .plan(_, let verse): verse
+                case .chapterOrRange(_, let verse): verse
+                default: nil
+                }
+            }
+            state.scrollTargetY = 10
+            XCTAssertEqual(landing(), verse, "A scroll that keeps the spoken verse in view")
+            state.scroll(to: 1_001_001, at: 10)
+            XCTAssertEqual(landing(), 1_001_001)
+            state.pendingScrollVerseId = 1_001_002
+            XCTAssertEqual(landing(), 1_001_002)
+        }
+    }
+
+    /// A reader opened from a book, over another in the window, when the KJV
+    /// comes and one of them, or the window, takes it up first.
+    @MainActor
+    func testEveryReaderInTheWindowReadsTheTranslationThatCame() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        let verse = 1_001_003, beneath = 1_003_002
+        try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
+        try store.saveHighlightSet(HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV"))
+        let manager = HighlightManager(database: store)
+        try manager.addHighlight(
+            ref: verse, startChar: 0, endChar: 4, style: .highlight, color: .yellow,
+            to: .init(setId: "marks", translationId: "KJV", since: manager.since)
+        )
+        try manager.addHighlight(
+            ref: beneath, startChar: 0, endChar: 3, style: .highlight, color: .yellow,
+            to: .init(setId: "marks", translationId: "KJV", since: manager.since)
+        )
+        var states = [ReaderView.LoadState(), ReaderView.LoadState()]
+        var shown = "BSB"
+        func load(_ reader: Int, _ fetch: ReaderView.VerseFetch, _ navigation: ReaderView.Navigation) async throws {
+            guard case let .read(fetch, generation) = states[reader].begin(fetch, navigation: navigation) else {
+                return XCTFail("Expected a passage read")
+            }
+            let published = await ReaderView.publish(
+                await fetch.read(refreshTranslation: false, database: api), generation: generation, navigation: navigation,
+                state: Binding(get: { states[reader] }, set: { states[reader] = $0 }), translationId: shown,
+                currentVerseId: verse, highlightManager: manager
+            )
+            XCTAssertTrue(published)
+        }
+        func mismatch(_ reader: Int, onScreen: Int?) -> ReaderView.SceneReplacement? {
+            ReaderView.sceneMismatch(shown: shown, state: states[reader], verse: verse, onScreen: onScreen, database: api)
+        }
+        XCTAssertNil(mismatch(0, onScreen: nil), "Still opening")
+        try await load(0, .chapter(translationId: "BSB", book: 1, chapter: 1), .chapterOrRange("current", nil))
+        try await load(1, .chapter(translationId: "BSB", book: 1, chapter: 3), .chapterOrRange("current", nil))
+        XCTAssertNil(mismatch(0, onScreen: verse))
+
+        try await ModuleSyncManager(database: store)
+            .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
+        api.forgetCoverage()
+        shown = "KJV"
+        XCTAssertTrue(states[0].passage(for: shown).verses.isEmpty)
+
+        // It isn't in this one's passage, which keeps to its own verse. Its
+        // marks stand until those of the reader in front are read.
+        let under = try XCTUnwrap(mismatch(1, onScreen: beneath)?.passage)
+        XCTAssertEqual(under.landing, .inPlace(verse: beneath))
+        XCTAssertEqual(manager.currentTranslationId, "BSB")
+        try await load(1, under.fetch, under.landing)
+        XCTAssertEqual(states[1].passage(for: shown).verses.map(\.text), ["Water"])
+        XCTAssertNil(mismatch(1, onScreen: beneath))
+
+        // It is in this one's.
+        let above = try XCTUnwrap(mismatch(0, onScreen: 1_001_001)?.passage)
+        XCTAssertEqual(above.landing, .inPlace(verse: verse))
+        try await load(0, above.fetch, above.landing)
+        XCTAssertEqual(states[0].passage(for: shown).verses.last?.text, "Made earth again")
+        XCTAssertEqual(manager.getHighlights(for: verse).map(\.sc), [0])
+        XCTAssertNil(mismatch(0, onScreen: verse))
+
+        // Read after that one, it leaves the marks in front alone.
+        try await load(1, under.fetch, under.landing)
+        XCTAssertEqual(manager.getHighlights(for: verse).map(\.sc), [0])
+        XCTAssertTrue(manager.getHighlights(for: beneath).isEmpty)
+
+        // Changed again while that is read, it still lands there.
+        _ = states[1].begin(under.fetch, navigation: under.landing)
+        shown = "ASV"
+        XCTAssertEqual(mismatch(1, onScreen: nil)?.passage?.landing, .inPlace(verse: beneath))
+        // One whose translation goes doesn't take the other's place either.
+        XCTAssertEqual(
+            under.fetch.navigationAfterRemoval(to: under.fetch.renamed(to: "BSB"), pending: .refresh, currentVerseId: verse, onScreen: beneath),
+            .inPlace(verse: beneath)
+        )
+        let reading = ReaderView.VerseFetch.planReading(translationId: "BSB", startRef: 1_001_002, endRef: 1_003_002)
+        XCTAssertEqual([1_001_001, 1_001_002, 1_002_009, 1_003_002, 1_003_003].map(reading.takesIn), [false, true, true, true, false])
+    }
+
+    /// The reader over it has closed, and left the window's place and marks
+    /// in another chapter, in the translation read until now.
+    @MainActor
+    func testAReaderInFrontAgainTakesItsMarksInTheTranslationThatCame() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        let left = 1_001_003, shownVerse = 1_003_002
+        try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
+        try store.saveHighlightSet(HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV"))
+        let manager = HighlightManager(database: store)
+        try manager.addHighlight(
+            ref: shownVerse, startChar: 0, endChar: 3, style: .highlight, color: .yellow,
+            to: .init(setId: "marks", translationId: "KJV", since: manager.since)
+        )
+        var state = ReaderView.LoadState()
+        var window = ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV")
+        func load(_ fetch: ReaderView.VerseFetch, _ navigation: ReaderView.Navigation) async throws {
+            guard case let .read(fetch, generation) = state.begin(fetch, navigation: navigation) else {
+                return XCTFail("Expected a passage read")
+            }
+            let published = await ReaderView.publish(
+                await fetch.read(refreshTranslation: false, database: api), generation: generation, navigation: navigation,
+                state: Binding(get: { state }, set: { state = $0 }), translationId: window.shown,
+                currentVerseId: left, highlightManager: manager
+            )
+            XCTAssertTrue(published)
+        }
+        try await load(.chapter(translationId: "BSB", book: 1, chapter: 3), .chapterOrRange("current", nil))
+        await manager.loadHighlights(forChapters: [.init(book: 1, chapter: 1)], translation: "BSB")
+
+        try await ModuleSyncManager(database: store)
+            .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
+        api.forgetCoverage()
+        let returned = try XCTUnwrap(ReaderView.sceneReplacement(
+            of: window, preferred: "BSB", state: state, verse: left, onScreen: shownVerse, database: api
+        ))
+        window = returned.scene
+        let passage = try XCTUnwrap(returned.passage)
+        XCTAssertEqual(passage.landing, .inPlace(verse: shownVerse))
+        try await load(passage.fetch, passage.landing)
+        XCTAssertEqual(state.passage(for: "KJV").verses.map(\.text), ["Water"])
+        XCTAssertEqual(manager.currentTranslationId, "KJV", "A new mark goes with the text it was made on")
+        XCTAssertEqual(manager.activeSetId, "marks")
+        XCTAssertEqual(manager.getHighlights(for: shownVerse).map(\.sc), [0])
+    }
+
+    /// The window itself, while no reader is open to do it.
+    func testAWindowWithNoReaderOpenTakesUpTheKJVThatComes() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        let waiting = ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV")
+        XCTAssertNil(SceneTranslationUpdates.update(.init(shown: ""), database: api), "No reader yet")
+        XCTAssertNil(SceneTranslationUpdates.update(.init(shown: "ASV"), database: api), "Not one Lamp offers")
+        let gone = try XCTUnwrap(SceneTranslationUpdates.update(.init(shown: "KJV"), database: api))
+        XCTAssertEqual(gone.scene, waiting)
+        XCTAssertFalse(gone.hasArrived)
+        let still = try XCTUnwrap(SceneTranslationUpdates.update(waiting, database: api))
+        XCTAssertEqual(still.scene, waiting)
+        XCTAssertFalse(still.hasArrived)
+
+        try await ModuleSyncManager(database: store)
+            .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
+        api.forgetCoverage()
+        let come = try XCTUnwrap(SceneTranslationUpdates.update(waiting, database: api))
+        XCTAssertEqual(come.scene, .init(shown: "KJV"))
+        XCTAssertTrue(come.hasArrived)
+        XCTAssertEqual(SceneTranslationUpdates.update(come.scene, database: api)?.hasArrived, false, "Once")
+    }
+
+    /// The KJV comes while no reader is open, downloaded from Today or from
+    /// Bibles, and Read then opens it.
+    func testAKJVThatComesWithTheReaderClosedOpensAtTheVerseLeft() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        func scene(_ restored: ReaderView.SceneTranslation) -> ReaderView.SceneTranslation {
+            ReaderView.sceneTranslation(restored: restored, preferred: "", database: api)
+        }
+        let closed = scene(.init(shown: "KJVs"))
+        XCTAssertEqual(closed.shown, "BSB")
+        XCTAssertFalse(ReaderView.hasArrived(from: .init(shown: "KJVs"), to: closed), "It has gone")
+        XCTAssertFalse(ReaderView.hasArrived(from: closed, to: scene(closed)), "Still waiting")
+
+        try await ModuleSyncManager(database: store)
+            .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
+        api.forgetCoverage()
+        let come = scene(closed)
+        XCTAssertEqual(come, .init(shown: "KJV"))
+        XCTAssertTrue(ReaderView.hasArrived(from: closed, to: come))
+        XCTAssertFalse(ReaderView.hasArrived(from: closed, to: .init(shown: "ASV")), "Another chosen in its place")
+        XCTAssertFalse(ReaderView.hasArrived(from: come, to: scene(come)), "Once")
+    }
+
+    /// A choice kept while it isn't here is the default still, and a
+    /// deletion of it here doesn't change that for the reader's other devices.
+    func testTheKJVStaysTheDefaultWhileItIsNotHere() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        for id in ["KJV", "KJVs"] {
+            XCTAssertFalse(TranslationList.isDefault("BSB", stored: id, in: api))
+        }
+        XCTAssertTrue(TranslationList.isDefault("ASV", stored: "ASVs", in: api))
+        XCTAssertEqual(ReadingsView.PreviewVerse.read([ref], preferred: "KJV", database: api)[ref]?.excerpt, "Beginning")
+
+        try await ModuleSyncManager(database: store)
+            .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
+        api.forgetCoverage()
+        XCTAssertTrue(TranslationList.isDefault("KJV", stored: "KJVs", in: api))
+        let deletion = ModuleDeletion(type: .translation, moduleID: "KJV", name: "KJV")
+        let user = UserDatabase(directory: store.documentsURL.appendingPathComponent("UserData"))
+        try user.updateSettings { $0.readerTranslationId = "KJV" }
+        XCTAssertTrue(deletion.wasDefault("KJV", in: api))
+        try await deletion.perform(in: store, settings: user, removed: { _ in })
+        api.forgetCoverage()
+        XCTAssertNil(try api.resolvedID("KJV"))
+        XCTAssertEqual(user.getSettings().readerTranslationId, "KJV")
+        XCTAssertEqual(api.reading("KJV"), "BSB")
+    }
+
+    /// Before the library is listed nothing is known to be missing.
+    func testAWindowKeepsWhatItShowsUntilTheLibraryIsListed() throws {
+        let store = try UserModulesFixture.empty(in: self, probe: { _ in true })
+        try claim(store)
+        let api = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self))
+        XCTAssertThrowsError(try api.resolvedID("KJV"))
+        XCTAssertTrue(api.mayHold(.kjv))
+        for restored in [ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV"), .init(shown: "KJV")] {
+            XCTAssertEqual(ReaderView.sceneTranslation(restored: restored, preferred: "BSB", database: api), restored)
+        }
     }
 
     func testUnclaimedSceneRewritesAliasOnlyAfterDeletion() async throws {

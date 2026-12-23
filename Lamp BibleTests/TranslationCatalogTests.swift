@@ -25,6 +25,15 @@ extension UserModulesFixture {
         }
     }
 
+    /// A bundle of just these translations, each with one verse.
+    static func bundle(_ ids: [String], in test: XCTestCase) throws -> BundledModuleDatabase {
+        let store = try empty(in: test)
+        try store.write { db in
+            for id in ids { try addTranslation(id, in: db) }
+        }
+        return BundledModuleDatabase(database: try DatabaseQueue(path: store.fileURL.path))
+    }
+
     static func sharedTranslation(_ id: String, from store: ModuleDatabase, headings: Bool = true) throws -> URL {
         let url = store.documentsURL.appendingPathComponent("\(id).sqlite")
         let queue = try DatabaseQueue(path: url.path)

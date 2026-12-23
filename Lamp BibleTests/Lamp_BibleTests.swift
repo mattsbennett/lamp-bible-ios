@@ -2525,6 +2525,10 @@ final class ReaderReadingLineTests: XCTestCase {
         super.tearDown()
     }
 
+    private var verseRead: Int? {
+        ReaderReadingLine(positions: positions).verse(in: scrollView, textTop: coordinator.readerTextTop)
+    }
+
     /// How far below the top of the scroll view a verse is drawn.
     private func onScreenY(of verseId: Int) -> CGFloat {
         textTop + positions[verseId]! - scrollView.contentOffset.y
@@ -2538,7 +2542,7 @@ final class ReaderReadingLineTests: XCTestCase {
     func testTheVerseBroughtToTheTopIsTheVerseReadBack() {
         for verseId in positions.keys.sorted() {
             coordinator.scrollReaderToVerseId(verseId)
-            XCTAssertEqual(coordinator.readerVerseAtReadingLine(in: scrollView), verseId)
+            XCTAssertEqual(verseRead, verseId)
         }
     }
 
@@ -2549,11 +2553,11 @@ final class ReaderReadingLineTests: XCTestCase {
         // Verse 3 coming up, but still short of the top.
         scrollView.contentOffset.y += 40 - inset - 4
         XCTAssertEqual(onScreenY(of: 1001003), headerHeight + inset + 4, accuracy: 0.5)
-        XCTAssertEqual(coordinator.readerVerseAtReadingLine(in: scrollView), 1001002)
+        XCTAssertEqual(verseRead, 1001002)
 
         // Now it has arrived.
         scrollView.contentOffset.y += 8
-        XCTAssertEqual(coordinator.readerVerseAtReadingLine(in: scrollView), 1001003)
+        XCTAssertEqual(verseRead, 1001003)
     }
 
     /// At the top of a chapter the reading line is among the titles above the
@@ -2562,7 +2566,84 @@ final class ReaderReadingLineTests: XCTestCase {
     func testTheTopOfAChapterReadsAsItsFirstVerse() {
         scrollView.contentOffset.y = -headerHeight
         XCTAssertGreaterThan(onScreenY(of: 1001001), headerHeight + ScrollSyncCoordinator.readingLineInset)
-        XCTAssertEqual(coordinator.readerVerseAtReadingLine(in: scrollView), 1001001)
+        XCTAssertEqual(verseRead, 1001001)
+    }
+}
+
+/// Each window's reader finds its verse by its own text, whichever of them
+/// the shared coordinator scrolls.
+@MainActor
+final class ReaderScrollSpyTests: XCTestCase {
+    private struct Reader {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let scrollView = UIScrollView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let text: UIView
+        let spy = ReaderScrollSpyView()
+
+        @MainActor init(textTop: CGFloat, positions: [Int: CGFloat]) {
+            text = UIView(frame: CGRect(x: 0, y: textTop, width: 400, height: 2_000))
+            scrollView.contentInsetAdjustmentBehavior = .never
+            scrollView.contentSize = CGSize(width: 400, height: 3_000)
+            scrollView.addSubview(text)
+            scrollView.addSubview(spy)
+            spy.textView = text
+            spy.versePositions = positions
+            window.addSubview(scrollView)
+        }
+
+        /// Scrolls by hand, bringing the text's `y` to the top, and rests there.
+        @MainActor func drag(to y: CGFloat) {
+            spy.scrollViewWillBeginDragging(scrollView)
+            scrollView.contentOffset.y = text.frame.minY + y
+            rest()
+        }
+
+        @MainActor func rest() { spy.scrollViewDidEndDragging(scrollView, willDecelerate: false) }
+    }
+
+    /// Verses 1 to 20 of a chapter, 40 points apart.
+    private func chapter(_ start: Int) -> [Int: CGFloat] {
+        Dictionary(uniqueKeysWithValues: (1...20).map { (start + $0, CGFloat($0 - 1) * 40) })
+    }
+
+    func testAScrollKeepsThePlaceInItsOwnWindowsPassage() async throws {
+        let coordinator = ScrollSyncCoordinator.shared
+        let john = chapter(43_003_000), genesis = chapter(1_001_000)
+        let first = Reader(textTop: 71, positions: john)
+        for _ in 0..<100 where coordinator.readerScrollView !== first.scrollView { try await Task.sleep(for: .milliseconds(10)) }
+        let second = Reader(textTop: 0, positions: genesis)
+        for _ in 0..<100 where coordinator.readerScrollView !== second.scrollView { try await Task.sleep(for: .milliseconds(10)) }
+        defer {
+            coordinator.scrollEnded(from: .reader)
+            coordinator.readerScrollView = nil
+            coordinator.updateReaderVersePositions([:])
+        }
+        XCTAssertTrue(coordinator.readerScrollView === second.scrollView, "The last opened")
+        XCTAssertTrue(coordinator.readerTextView === second.text)
+        // Verses are read once a reader has been open a second.
+        try await Task.sleep(for: .milliseconds(1_300))
+        var kept: [Int] = []
+        first.spy.onUserScrollEndedAtVerseId = { kept.append($0) }
+
+        second.spy.versePositions = genesis
+        first.drag(to: 200)
+        XCTAssertEqual(kept, [43_003_006], "By its own verses, and where its own text starts")
+
+        // The coordinator's stay those of the reader it scrolls.
+        first.spy.versePositions = john
+        XCTAssertTrue(coordinator.readerTextView === second.text)
+        XCTAssertTrue(coordinator.readerHolds(1_001_001))
+        XCTAssertFalse(coordinator.readerHolds(43_003_001))
+
+        // Another passage: the last one's verse isn't a place in it.
+        kept = []
+        first.spy.versePositions = [:]
+        first.rest()
+        first.spy.versePositions = chapter(43_004_000)
+        first.rest()
+        XCTAssertEqual(kept, [])
+        first.drag(to: 80)
+        XCTAssertEqual(kept, [43_004_003])
     }
 }
 

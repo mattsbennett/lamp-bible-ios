@@ -384,6 +384,8 @@ class VersePositionTracker: ObservableObject {
     // while still allowing synchronous access
     private var _positions: [Int: CGFloat] = [:]
     private let lock = NSLock()
+    /// The text the positions are measured in.
+    weak var textView: UIView?
 
     var positions: [Int: CGFloat] {
         get {
@@ -616,7 +618,7 @@ struct ChapterTextView: UIViewRepresentable {
         }
 
         context.coordinator.textView = textView
-        ScrollSyncCoordinator.shared.readerTextView = textView
+        positionTracker.textView = textView
         return textView
     }
 
@@ -2113,6 +2115,77 @@ struct ReaderView: View {
         return LampExactID.same(held, restored) ? nil : held
     }
 
+    /// The translation a window's reader shows, and the one it is waiting
+    /// for: its own choice, kept while that is an offered module nobody has
+    /// downloaded and the app's default is read in its place.
+    struct SceneTranslation: Equatable {
+        var shown: String
+        var waiting = ""
+    }
+
+    /// `opening`: the translation asked for as the reader opens, if any. One
+    /// other than the reader would show ends its wait.
+    nonisolated static func sceneTranslation(
+        restored: SceneTranslation, preferred: String, opening: String? = nil, database: TranslationDatabase
+    ) -> SceneTranslation {
+        let choice = [restored.waiting, restored.shown, preferred].first { !$0.isEmpty } ?? ""
+        var scene = SceneTranslation(shown: database.held(choice))
+        if LampOfferedModule.named(choice) != nil {
+            let isWaiting = !restored.waiting.isEmpty && !restored.shown.isEmpty
+            do {
+                if try database.resolvedID(choice) == nil {
+                    scene = .init(shown: isWaiting ? database.held(restored.shown) : database.reading(choice), waiting: choice)
+                }
+            } catch where isWaiting {
+                // The library isn't listed yet: carry on, and ask again once it is.
+                scene = restored
+            } catch {}
+        }
+        if let opening {
+            let shown = database.reading(opening)
+            if !LampExactID.same(shown, scene.shown) { scene = .init(shown: shown) }
+        }
+        return scene
+    }
+
+    /// Whether the translation `waiting` was for has come. The reader that
+    /// next opens in it goes to the verse it was left at.
+    nonisolated static func hasArrived(from waiting: SceneTranslation, to scene: SceneTranslation) -> Bool {
+        !waiting.waiting.isEmpty && scene.waiting.isEmpty && LampTranslationID.sameTranslation(waiting.waiting, scene.shown)
+    }
+
+    /// What an open reader shows once the translation it waits for has come,
+    /// or the one it shows has gone. No passage while it is still opening.
+    struct SceneReplacement {
+        let scene: SceneTranslation
+        let translation: TranslationModule
+        let passage: (fetch: VerseFetch, landing: Navigation)?
+    }
+
+    static func sceneReplacement(
+        of current: SceneTranslation, preferred: String, state: LoadState, verse: Int, onScreen: Int? = nil,
+        database: TranslationDatabase
+    ) -> SceneReplacement? {
+        let scene = sceneTranslation(restored: current, preferred: preferred, database: database)
+        guard !LampTranslationID.sameTranslation(scene.shown, current.shown),
+              let translation = try? database.getTranslation(id: scene.shown) else { return nil }
+        return SceneReplacement(scene: scene, translation: translation, passage: state.passage(
+            in: translation.id, verse: verse, onScreen: onScreen, database: database
+        ))
+    }
+
+    /// The window's translation, where this reader still holds another's text:
+    /// a reader over or under this one, or the window itself, changed it.
+    static func sceneMismatch(
+        shown: String, state: LoadState, verse: Int, onScreen: Int?, database: TranslationDatabase
+    ) -> SceneReplacement? {
+        guard let fetch = state.currentFetch, !LampExactID.same(fetch.place.translationId, shown),
+              let translation = try? database.getTranslation(id: shown) else { return nil }
+        return SceneReplacement(scene: .init(shown: shown), translation: translation, passage: state.passage(
+            in: translation.id, verse: verse, onScreen: onScreen, inPlace: true, database: database
+        ))
+    }
+
     /// Serif or sans for scripture, under the key the Mac reader uses.
     @AppStorage("reader.typeface") private var readerTypeface = LampProseTypeface.serif.rawValue
     @AppStorage(LampTextScale.readerLineSpacingKey) private var readerLineSpacing = LampTextScale.readerLineSpacing.defaultValue
@@ -2140,6 +2213,11 @@ struct ReaderView: View {
     private var verses: [TranslationVerse] { passage.verses }
     @State private var initialScrollItem: String? = nil
     @SceneStorage("readerTranslationId") private var translationId: String = ""  // GRDB translation ID (session)
+    /// What this window goes back to once it is downloaded (`SceneTranslation`).
+    @SceneStorage("readerWaitingTranslationId") private var waitingTranslationId: String = ""
+    /// That came with no passage on screen: the next one opens at the verse
+    /// the reader was left at. Cleared once it, or any other, has opened.
+    @SceneStorage("readerReturnsToVerse") private var returnsToVerse = false
     @State private var translationAbbreviation: String = ""  // For display
     @State private var translationName: String = ""  // For display
     /// A book the last load found the translation lacks — a link from a
@@ -2337,6 +2415,7 @@ struct ReaderView: View {
                         translationAbbreviation = other.abbreviation
                         translationName = other.name
                         translationId = other.id
+                        waitingTranslationId = ""
                         if uncoveredBookIsPlanReading && planReadingIndex >= 0 {
                             loadPlanReading(at: planReadingIndex)
                         } else {
@@ -2410,6 +2489,7 @@ struct ReaderView: View {
 
     private func switchTranslation(to translation: TranslationModule, counts: [Int: Int]? = nil) {
         translationId = translation.id
+        waitingTranslationId = ""
         translationAbbreviation = translation.abbreviation
         translationName = translation.name
         let fetch = VerseFetch.translationChange(to: translation.id, chapterCounts: counts,
@@ -2527,15 +2607,8 @@ struct ReaderView: View {
     }
 
     private func openReference(_ verseId: Int) {
-        switch ReaderNoteSheet.destination(
-            inPlanReading: isPlanReadingMode, withinReading: isWithinCurrentPlanReading(verseId)
-        ) {
-        case .leavePlan:
-            exitPlanMode(at: verseId)
-        case .scroll:
-            requestScrollAnimated = false
-            requestScrollToVerseId = verseId
-        }
+        requestScrollAnimated = false
+        requestScrollToVerseId = verseId
     }
 
     /// Leaves plan reading mode for the ordinary reader, at `verseId` if
@@ -2558,6 +2631,14 @@ struct ReaderView: View {
             case let .chapter(translationId, book, _): (translationId, book)
             case let .range(translationId, startRef, _), let .planReading(translationId, startRef, _):
                 (translationId, startRef / 1_000_000)
+            }
+        }
+
+        /// Whether `verse` is a place in what this reads.
+        func takesIn(_ verse: Int) -> Bool {
+            switch self {
+            case let .chapter(_, book, chapter): verse / 1_000 == book * 1_000 + chapter
+            case let .range(_, start, end), let .planReading(_, start, end): verse >= start && verse <= end
             }
         }
 
@@ -2658,8 +2739,20 @@ struct ReaderView: View {
             return .passage(loaded, missingBook: missing ? place.book : nil, translation: translation)
         }
 
+        /// The window keeps one place for all its readers. One that isn't in
+        /// this reader's passage is another's, and is left as it is.
+        private func navigationInPlace(pending: Navigation, currentVerseId: Int, onScreen: Int?) -> Navigation? {
+            if case .inPlace = pending { return pending }
+            return pending.isRefresh && !takesIn(currentVerseId) ? .inPlace(verse: onScreen) : nil
+        }
+
         /// Keep a pending scroll only when the new translation can land there.
-        func navigationAfterRemoval(to next: VerseFetch, pending: Navigation, currentVerseId: Int) -> Navigation {
+        func navigationAfterRemoval(
+            to next: VerseFetch, pending: Navigation, currentVerseId: Int, onScreen: Int? = nil
+        ) -> Navigation {
+            if let inPlace = navigationInPlace(pending: pending, currentVerseId: currentVerseId, onScreen: onScreen) {
+                return inPlace
+            }
             switch (self, next) {
             case let (.chapter(_, book, chapter), .chapter(_, newBook, newChapter)):
                 guard book == newBook, chapter == newChapter else { return .chapterOrRange(LOADING_TRANSLATION, nil) }
@@ -2669,6 +2762,18 @@ struct ReaderView: View {
             default:
                 return .chapterOrRange(LOADING_READING, nil)
             }
+        }
+
+        /// The one waited for has come, so the reader stays where they are,
+        /// in a plan reading too.
+        func navigationOnReturn(
+            to next: VerseFetch, pending: Navigation, currentVerseId: Int, onScreen: Int? = nil
+        ) -> Navigation {
+            if let inPlace = navigationInPlace(pending: pending, currentVerseId: currentVerseId, onScreen: onScreen) {
+                return inPlace
+            }
+            if case .planReading = self, pending.isRefresh { return .plan(scrollToEnd: false, verse: currentVerseId) }
+            return navigationAfterRemoval(to: next, pending: pending, currentVerseId: currentVerseId)
         }
 
         /// A rename changes only the ID, never the requested passage.
@@ -2779,11 +2884,19 @@ struct ReaderView: View {
 
     enum Navigation: Equatable {
         case chapterOrRange(String, Int?)
-        case plan(scrollToEnd: Bool)
+        case plan(scrollToEnd: Bool, verse: Int? = nil)
+        /// The same passage in another translation, at `verse`. The window's
+        /// place, which can be another reader's by now, is left as it is.
+        case inPlace(verse: Int?)
         case refresh
 
         var isRefresh: Bool {
             if case .refresh = self { return true }
+            return false
+        }
+
+        var isInPlace: Bool {
+            if case .inPlace = self { return true }
             return false
         }
     }
@@ -2796,12 +2909,50 @@ struct ReaderView: View {
         /// The text stays on screen during a refresh, but its taps expire immediately.
         private(set) var contentGeneration = 0
         var shownNote: ReaderNoteSheet.Item?
-        var scrollTargetY: CGFloat?
+        var scrollTargetY: CGFloat? { didSet { scrollVerseId = nil } }
+        /// The verse of the same passage that scroll was asked to go to.
+        private(set) var scrollVerseId: Int?
         var pendingScrollVerseId: Int?
 
         var isNavigating: Bool { pendingNavigation?.isRefresh == false }
+        /// Whether a scroll that came to rest at `verse` is a place in the
+        /// passage on screen, and one to keep.
+        func isPlace(_ verse: Int, translationId: String) -> Bool {
+            !isNavigating && passage(for: translationId).verses.contains { $0.ref == verse }
+        }
+
+        /// The same passage in translation `id`, and where to land in it: the
+        /// verse a scroll was on its way to, else the window's `verse` if it
+        /// is in this passage, else the one `onScreen`. `inPlace` leaves the
+        /// window's place alone, whoever's it is.
+        func passage(
+            in id: String, verse: Int, onScreen: Int?, inPlace: Bool = false, database: TranslationDatabase
+        ) -> (fetch: VerseFetch, landing: Navigation)? {
+            guard let currentFetch else { return nil }
+            let next = currentFetch.switching(to: id, chapterCounts: database.chapterCounts(translationId: id))
+            let target = pendingScrollVerseId ?? scrollVerseId
+            if inPlace, reloadNavigation.isRefresh {
+                return (next, .inPlace(verse: target ?? (currentFetch.takesIn(verse) ? verse : onScreen)))
+            }
+            return (next, currentFetch.navigationOnReturn(
+                to: next, pending: reloadNavigation,
+                currentVerseId: currentFetch.takesIn(verse) ? target ?? verse : verse, onScreen: target ?? onScreen
+            ))
+        }
+
         /// A replacement during a read repeats its navigation, including any pending scroll.
         var reloadNavigation: Navigation { pendingNavigation ?? .refresh }
+
+        mutating func scroll(to verse: Int, at y: CGFloat) {
+            scrollTargetY = y
+            scrollVerseId = verse
+        }
+
+        /// The verse the scroll that has ended went to, if it was to one.
+        mutating func finishScroll() -> Int? {
+            defer { scrollTargetY = nil }
+            return scrollVerseId
+        }
 
         func passage(for translationId: String) -> LoadedVerses {
             guard let currentFetch, currentFetch.place.translationId.utf8.elementsEqual(translationId.utf8) else { return .empty }
@@ -2875,7 +3026,7 @@ struct ReaderView: View {
         if case let .passage(loaded, _, _) = result {
             var chapters: [HighlightManager.Chapter] = []
             switch navigation {
-            case .plan:
+            case .plan, .inPlace:
                 for verse in loaded.verses {
                     let chapter = HighlightManager.Chapter(book: verse.book, chapter: verse.chapter)
                     if chapters.last != chapter { chapters.append(chapter) }
@@ -2887,8 +3038,14 @@ struct ReaderView: View {
             case .refresh:
                 break
             }
-            if !navigation.isRefresh {
-                let id = fetch.place.translationId
+            let id = fetch.place.translationId
+            // The marks kept are one reader's. They are this one's if the
+            // window's place is, or if nobody has read them in this
+            // translation yet: a reader over this one, whose place it is,
+            // reads its own whichever comes first.
+            let isInFront = !navigation.isInPlace || fetch.takesIn(currentVerseId)
+                || highlightManager.currentTranslationId.map { !LampExactID.same($0, id) } ?? true
+            if !navigation.isRefresh, isInFront {
                 await highlightManager.loadHighlights(forChapters: chapters, translation: id) {
                     state.wrappedValue.isCurrent(generation) && LampExactID.same(translationId(), id)
                 }
@@ -2907,7 +3064,7 @@ struct ReaderView: View {
         }
         if loadState.isNavigating { positionTracker.positions = [:] }
         verseSource.begin(translationID: fetch.place.translationId, refreshing: navigation.isRefresh)
-        highlightManager.beginTranslation(fetch.place.translationId)
+        if !navigation.isInPlace { highlightManager.beginTranslation(fetch.place.translationId) }
         Task {
             let result = await fetch.read(refreshTranslation: refreshTranslation)
             guard await Self.publish(result, generation: generation, navigation: navigation,
@@ -2919,17 +3076,9 @@ struct ReaderView: View {
                 uncoveredBook = nil
                 return
             case let .removed(fallback, next):
-                let landing = fetch.navigationAfterRemoval(to: next, pending: navigation, currentVerseId: currentVerseId)
-                if case .planReading = next {
-                    planSpeech.stop()
-                    scrollContainerId = UUID()
-                } else if navigation.isRefresh, case .chapterOrRange(LOADING_HISTORY, _) = landing {
-                    animateScroll = false
-                }
-                translationAbbreviation = fallback.abbreviation
-                translationName = fallback.name
-                translationId = fallback.id
-                load(next, navigation: landing)
+                replaceTranslation(with: fallback, next: next, landing: fetch.navigationAfterRemoval(
+                    to: next, pending: navigation, currentVerseId: currentVerseId, onScreen: verseOnScreen
+                ), refreshing: navigation.isRefresh)
                 return
             case let .passage(loaded, missing, translation):
                 verseSource.publish(loaded, translationID: translationId)
@@ -2943,13 +3092,52 @@ struct ReaderView: View {
             case .chapterOrRange(let loadingCase, let target):
                 uncoveredBookIsPlanReading = false
                 finishNavigation(loadingCase: loadingCase, targetVerseId: target)
-            case .plan(let scrollToEnd):
+            case .plan(let scrollToEnd, let verse):
                 uncoveredBookIsPlanReading = true
-                finishPlanReading(scrollToEnd: scrollToEnd)
+                finishPlanReading(scrollToEnd: scrollToEnd, verse: verse)
+            case .inPlace(let verse):
+                if case .planReading = fetch { uncoveredBookIsPlanReading = true } else { uncoveredBookIsPlanReading = false }
+                if fetch.takesIn(currentVerseId) { returnsToVerse = false }
+                loadState.pendingScrollVerseId = verse.flatMap { fetch.takesIn($0) ? $0 : nil }
+                isLoading = true
             case .refresh:
                 break
             }
         }
+    }
+
+    /// Reads the same place in another translation, when the one shown has
+    /// gone or the one waited for has arrived.
+    private func replaceTranslation(
+        with translation: TranslationModule, next: VerseFetch, landing: Navigation, refreshing: Bool
+    ) {
+        if case .planReading = next {
+            planSpeech.stop()
+            scrollContainerId = UUID()
+            switch landing {
+            case .plan(_, .some), .inPlace: animateScroll = false
+            default: break
+            }
+        } else if landing.isInPlace {
+            animateScroll = false
+        } else if refreshing, case .chapterOrRange(LOADING_HISTORY, _) = landing {
+            animateScroll = false
+        }
+        translationAbbreviation = translation.abbreviation
+        translationName = translation.name
+        translationId = translation.id
+        load(next, navigation: landing)
+    }
+
+    /// Reads this reader's passage again where the window's translation has
+    /// changed around it. True if it had.
+    @discardableResult private func showSceneTranslation() -> Bool {
+        guard let replacement = Self.sceneMismatch(
+            shown: translationId, state: loadState, verse: currentVerseId, onScreen: verseOnScreen, database: .shared
+        ), let passage = replacement.passage else { return false }
+        replaceTranslation(with: replacement.translation, next: passage.fetch, landing: passage.landing,
+                           refreshing: loadState.reloadNavigation.isRefresh)
+        return true
     }
 
     func loadVerses(loadingCase: String, targetVerseId: Int? = nil) {
@@ -3028,6 +3216,7 @@ struct ReaderView: View {
 
         isLoading = true
         isHistoryNavigation = false
+        returnsToVerse = false
     }
 
     /// The book before this one that the translation has, if any. Steps
@@ -3441,7 +3630,7 @@ struct ReaderView: View {
     private func followSpokenVerse(_ verseId: Int) {
         guard readAloudFollowsText, !isScrolling, !isProgrammaticScroll else { return }
         guard let y = positionTracker.positions[verseId] else { return }
-        guard let scrollView = ScrollSyncCoordinator.shared.readerScrollView else { return }
+        guard let scrollView = verseSource.scrollView else { return }
 
         // The top bar is in `adjustedContentInset` (116pt, measured), but the
         // bottom bar floats over the content and contributes nothing to it — a
@@ -3459,7 +3648,6 @@ struct ReaderView: View {
         // Testing the start alone leaves a verse that begins just above the bottom
         // edge sitting there with its body off-screen, which is the state this is
         // supposed to prevent. The next verse's start is where this one ends.
-        let textTop = ScrollSyncCoordinator.shared.readerTextTop
         let verseTop = y + textTop
         let verseBottom = positionTracker.positions.values.filter { $0 > y }.min().map { $0 + textTop }
 
@@ -3486,11 +3674,27 @@ struct ReaderView: View {
     /// current verse from, so the tool panel follows to the verse asked for
     /// rather than the one before it.
     private func scrollTarget(forVerseAt y: CGFloat) -> CGFloat {
+        Self.scrollTarget(forVerseAt: y, textTop: textTop)
+    }
+
+    static func scrollTarget(forVerseAt y: CGFloat, textTop: CGFloat) -> CGFloat {
         // The first verse's lead-in is the chapter's start: go to the very top,
         // previous-chapter button and all, rather than leave that button
         // tucked under the header, where its label showed through the glass.
         guard y > 0 else { return 0 }
-        return max(0, y + ScrollSyncCoordinator.shared.readerTextTop)
+        return max(0, y + textTop)
+    }
+
+    /// Where this reader's own text starts in what it scrolls in.
+    private var textTop: CGFloat {
+        verseSource.scrollView.map { ScrollSyncCoordinator.textTop(of: positionTracker.textView, in: $0) } ?? 0
+    }
+
+    /// The verse at this reader's own reading line.
+    private var verseOnScreen: Int? {
+        verseSource.scrollView.flatMap {
+            ReaderReadingLine(positions: positionTracker.positions).verse(in: $0, textTop: textTop)
+        }
     }
 
     static func noVoiceMessage(for languageCode: String?) -> String {
@@ -3581,6 +3785,7 @@ struct ReaderView: View {
                             ReaderScrollSpy(
                             verseSource: verseSource,
                             versePositions: positionTracker.positions,
+                            textView: positionTracker.textView,
                             onVerseIdChange: { (verseId: Int) -> Void in
                                 // Avoid expensive SwiftUI scroll geometry tracking; instead update
                                 // verse state on a trailing debounce.
@@ -3850,7 +4055,8 @@ struct ReaderView: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                             guard container == scrollContainerId else { return }
                             proxy.scrollTo("top", anchor: .top)
-                            if let scrollView = ScrollSyncCoordinator.shared.readerScrollView {
+                            // This reader's own: the one in use may be another window's.
+                            if let scrollView = verseSource.scrollView {
                                 let topOffset = -scrollView.adjustedContentInset.top
                                 scrollView.setContentOffset(CGPoint(x: 0, y: topOffset), animated: false)
                             }
@@ -3890,6 +4096,13 @@ struct ReaderView: View {
                 }
                 .onChange(of: requestScrollToVerseId) {
                     if let verseId = requestScrollToVerseId {
+                        if ReaderNoteSheet.destination(
+                            inPlanReading: isPlanReadingMode, withinReading: isWithinCurrentPlanReading(verseId)
+                        ) == .leavePlan {
+                            requestScrollToVerseId = nil
+                            exitPlanMode(at: verseId)
+                            return
+                        }
                         isProgrammaticScroll = true // Ensure we flag this early
                         let (_, targetChapter, targetBook) = splitVerseId(verseId)
                         let (_, currentCh, currentBk) = splitVerseId(currentVerseId)
@@ -3900,7 +4113,8 @@ struct ReaderView: View {
                         // a target inside it must scroll rather than reload —
                         // reloading swaps the reading for a single chapter and
                         // leaves the bottom toolbar pointing at the old reading.
-                        if !isWithinCurrentPlanReading(verseId),
+                        // One outside it has left plan mode above.
+                        if !isPlanReadingMode,
                            targetBook != currentBk || targetChapter != currentCh {
                             // Load the new chapter
                             loadVerses(loadingCase: LOADING_HISTORY, targetVerseId: verseId)
@@ -3910,21 +4124,11 @@ struct ReaderView: View {
                             verseSource.selected = nil
                             if let yPos = positionTracker.positions[verseId] {
                                 verseSource.selected = verseId
-                                loadState.scrollTargetY = scrollTarget(forVerseAt: yPos)
+                                loadState.scroll(to: verseId, at: scrollTarget(forVerseAt: yPos))
                                 didScroll = true
-                            } else {
-                                // Fallback: try to find nearest verse position
-                                let targetVerse = verseId % 1000
-                                let positions = positionTracker.positions
-                                if !positions.isEmpty {
-                                    // Find the closest verse that we have a position for
-                                    let sortedVerses = positions.keys.sorted()
-                                    if let closestId = sortedVerses.last(where: { ($0 % 1000) <= targetVerse }) ?? sortedVerses.first,
-                                       let yPos = positions[closestId] {
-                                        loadState.scrollTargetY = scrollTarget(forVerseAt: yPos)
-                                        didScroll = true
-                                    }
-                                }
+                            } else if let nearest = Self.nearestVerse(to: verseId, in: positionTracker.positions) {
+                                loadState.scroll(to: nearest.verse, at: scrollTarget(forVerseAt: nearest.y))
+                                didScroll = true
                             }
                             // If scroll failed, still reset scrollOrigin to prevent it from getting stuck
                             if !didScroll {
@@ -3957,16 +4161,14 @@ struct ReaderView: View {
                                 }
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                                     guard scrollCleanupId == jobId else { return }
-                                    loadState.scrollTargetY = nil
-                                    isProgrammaticScroll = false
+                                    finishScroll()
                                 }
                             } else {
                                 proxy.scrollTo("scrollTarget", anchor: .top)
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                                     guard scrollCleanupId == jobId else { return }
-                                    loadState.scrollTargetY = nil
                                     animateScroll = true
-                                    isProgrammaticScroll = false
+                                    finishScroll()
                                 }
                             }
                         }
@@ -4146,6 +4348,25 @@ struct ReaderView: View {
         .onChange(of: showStrongsHints, initial: true) { verseSource.showStrongsHints = showStrongsHints }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { notice in
             let previous = translationId
+            if let replacement = Self.sceneReplacement(
+                of: .init(shown: previous, waiting: waitingTranslationId), preferred: userSettings.readerTranslationId,
+                state: loadState, verse: currentVerseId, onScreen: verseOnScreen, database: .shared
+            ) {
+                let arrived = replacement.translation
+                waitingTranslationId = replacement.scene.waiting
+                if let passage = replacement.passage {
+                    replaceTranslation(with: arrived, next: passage.fetch, landing: passage.landing,
+                                       refreshing: loadState.reloadNavigation.isRefresh)
+                } else {
+                    // Still opening, with no place yet: it opens in this one.
+                    returnsToVerse = true
+                    translationAbbreviation = arrived.abbreviation
+                    translationName = arrived.name
+                    translationId = arrived.id
+                }
+                return
+            }
+            guard !showSceneTranslation() else { return }
             let update = Self.sceneTranslationUpdate(
                 restored: previous, preferred: userSettings.readerTranslationId, database: .shared
             )
@@ -4155,6 +4376,7 @@ struct ReaderView: View {
             load(update.map { fetch.renamed(to: $0) } ?? fetch,
                  navigation: loadState.reloadNavigation, refreshTranslation: true)
         }
+        .onChange(of: translationId) { showSceneTranslation() }
         // SplitReaderView embeds this reader too. Present the failure once.
         .alert("Highlights", isPresented: Binding(
             get: { highlightManager.writeFailure != nil },
@@ -4181,18 +4403,28 @@ struct ReaderView: View {
             }
             if action == .opening {
                 if currentVerseId < 1_001_001 { currentVerseId = 1_001_001 }
-                let restored = translationId
+                let restored = SceneTranslation(shown: translationId, waiting: waitingTranslationId)
                 let initial = initialTranslationId
-                let (id, translation, settings) = await Task.detached {
+                let (opening, held, settings) = await Task.detached {
                     let settings = UserDatabase.shared.getSettings()
-                    let id = initial ?? Self.sceneTranslationUpdate(
-                        restored: restored, preferred: settings.readerTranslationId, database: .shared
-                    ) ?? restored
-                    return (id, try? TranslationDatabase.shared.getTranslation(id: id), settings)
+                    let scene = Self.sceneTranslation(
+                        restored: restored, preferred: settings.readerTranslationId, opening: initial, database: .shared
+                    )
+                    return (scene, try? TranslationDatabase.shared.getTranslation(id: scene.shown), settings)
                 }.value
                 guard !Task.isCancelled else { return }
+                // What it waits for can have arrived while that was read.
+                let scene = Self.sceneTranslation(
+                    restored: opening, preferred: settings.readerTranslationId, database: .shared
+                )
+                let translation = scene == opening ? held : try? TranslationDatabase.shared.getTranslation(id: scene.shown)
+                let id = scene.shown
                 userSettings = settings
                 translationId = id
+                waitingTranslationId = scene.waiting
+                if Self.hasArrived(from: restored, to: scene) || Self.hasArrived(from: opening, to: scene) {
+                    returnsToVerse = true
+                }
                 translationAbbreviation = translation?.abbreviation ?? id
                 translationName = translation?.name ?? id
             } else {
@@ -4302,11 +4534,43 @@ struct ReaderView: View {
             } else if toolbarMode == .plan && !plansWithReadings.isEmpty {
                 // Start in plan mode with first reading
                 loadPlanReading(at: 0)
+            } else if let verse = Self.keptVerse(
+                returning: returnsToVerse || !waitingTranslationId.isEmpty, current: currentVerseId
+            ) {
+                animateScroll = false
+                loadVerses(loadingCase: LOADING_HISTORY, targetVerseId: verse)
             } else {
                 loadVerses(loadingCase: LOADING_CURRENT)
                 // Always scroll to top since headers are now part of ChapterTextView
                 initialScrollItem = "top"
             }
+    }
+
+    /// The verse a window reopens at while it waits for a translation, and
+    /// when that has come: where the reader left off. Any other window
+    /// reopens at the top of its chapter.
+    nonisolated static func keptVerse(returning: Bool, current: Int) -> Int? {
+        returning && current % 1_000 > 1 ? current : nil
+    }
+
+    /// Where to go for a verse the passage doesn't have: the last before it in
+    /// its own chapter, else the first there. Never another chapter, which a
+    /// plan reading can hold too.
+    nonisolated static func nearestVerse(to verse: Int, in positions: [Int: CGFloat]) -> (verse: Int, y: CGFloat)? {
+        let chapter = positions.filter { $0.key / 1_000 == verse / 1_000 }
+        let nearest = chapter.filter { $0.key <= verse }.max { $0.key < $1.key } ?? chapter.min { $0.key < $1.key }
+        return nearest.map { ($0.key, $0.value) }
+    }
+
+    /// A scroll the reader asked for has ended. The verse it went to is the
+    /// place now, as one scrolled to by hand is.
+    private func finishScroll() {
+        let verse = loadState.finishScroll()
+        isProgrammaticScroll = false
+        guard let verse, verse != currentVerseId else { return }
+        currentVerseId = verse
+        visibleVerseId = verse
+        NavigationHistory.shared.updateCurrentPosition(to: verse)
     }
 
     private func commitVisibleVerseIfNeeded(_ verseId: Int) {
@@ -4315,7 +4579,8 @@ struct ReaderView: View {
             guard !isProgrammaticScroll else { return }
             // The verse belongs to content that's about to be replaced; committing
             // it can kick off a spurious chapter load that cancels the real one.
-            guard !loadState.isNavigating else { return }
+            // One outside the passage would reopen the reader somewhere else.
+            guard loadState.isPlace(verseId, translationId: translationId) else { return }
             // Once the reader commits its position it supersedes any
             // reading line measured before a different reader took focus.
             verseSource.settled()
@@ -4346,19 +4611,25 @@ struct ReaderView: View {
             return
         }
 
-        // Update the coordinator with latest positions before trying to scroll
-        if !positions.isEmpty {
-            ScrollSyncCoordinator.shared.updateReaderVersePositions(positions)
-        }
+        // The coordinator scrolls the reader last opened. If that is another
+        // window's, this one scrolls itself, below.
+        let coordinator = ScrollSyncCoordinator.shared
+        if coordinator.readerScrollView == nil || coordinator.readerScrollView === verseSource.scrollView {
+            // Update the coordinator with latest positions before trying to scroll
+            coordinator.readerTextView = positionTracker.textView
+            if !positions.isEmpty {
+                coordinator.updateReaderVersePositions(positions)
+            }
 
-        // Try to scroll using the UIKit-based ScrollSyncCoordinator
-        if ScrollSyncCoordinator.shared.scrollReaderToVerseId(targetId) {
-            loadState.pendingScrollVerseId = nil
-            return
+            // Try to scroll using the UIKit-based ScrollSyncCoordinator
+            if coordinator.scrollReaderToVerseId(targetId) {
+                loadState.pendingScrollVerseId = nil
+                return
+            }
         }
 
         // If scroll view not ready yet, retry
-        if ScrollSyncCoordinator.shared.readerScrollView == nil && retryCount < 20 {
+        if verseSource.scrollView == nil && retryCount < 20 {
             try? await Task.sleep(nanoseconds: 50_000_000)  // 0.05s
             await checkPendingScroll(retryCount: retryCount + 1)
             return
@@ -4470,14 +4741,18 @@ struct ReaderView: View {
              navigation: .plan(scrollToEnd: scrollToEnd))
     }
 
-    private func finishPlanReading(scrollToEnd: Bool) {
-        if scrollToEnd, let lastVerse = verses.last {
-            currentVerseId = lastVerse.ref
-            visibleVerseId = lastVerse.ref
-            loadState.pendingScrollVerseId = lastVerse.ref
+    private func finishPlanReading(scrollToEnd: Bool, verse: Int?) {
+        // `verse` is the place kept from another translation, which can
+        // divide the text differently.
+        let landing = scrollToEnd ? verses.last : verse.flatMap { verse in verses.dropFirst().last { $0.ref <= verse } }
+        if let landing {
+            currentVerseId = landing.ref
+            visibleVerseId = landing.ref
+            loadState.pendingScrollVerseId = landing.ref
         }
 
         isLoading = true
+        returnsToVerse = false
         loadQuizForCurrentReading()
     }
 

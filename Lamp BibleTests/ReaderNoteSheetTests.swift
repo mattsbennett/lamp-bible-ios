@@ -325,6 +325,77 @@ final class ReaderLoadTests: XCTestCase {
                                                     currentVerseId: 43_003_016), .plan(scrollToEnd: false))
     }
 
+    func testTheTranslationWaitedForKeepsThePlaceInAPlanReading() {
+        let fetch = ReaderView.VerseFetch.planReading(translationId: "OLD", startRef: 43_003_014, endRef: 43_004_002)
+        let next = fetch.switching(to: "NEW")
+        XCTAssertEqual(fetch.navigationOnReturn(to: next, pending: .refresh, currentVerseId: 43_004_001),
+                       .plan(scrollToEnd: false, verse: 43_004_001))
+        let pending = ReaderView.Navigation.plan(scrollToEnd: true)
+        XCTAssertEqual(fetch.navigationOnReturn(to: next, pending: pending, currentVerseId: 43_003_014), pending)
+        let chapter = ReaderView.VerseFetch.chapter(translationId: "OLD", book: 43, chapter: 3)
+        XCTAssertEqual(chapter.navigationOnReturn(to: chapter.switching(to: "NEW", chapterCounts: [43: 21]),
+                                                  pending: .refresh, currentVerseId: 43_003_016),
+                       .chapterOrRange("history", 43_003_016))
+    }
+
+    func testOnlyAReturningWindowReopensAtItsVerse() {
+        XCTAssertEqual(ReaderView.keptVerse(returning: true, current: 43_003_016), 43_003_016)
+        XCTAssertNil(ReaderView.keptVerse(returning: true, current: 43_003_001), "The top of the chapter")
+        XCTAssertNil(ReaderView.keptVerse(returning: false, current: 43_003_016))
+    }
+
+    /// A jump to a verse of the same chapter leaves the reader there. A
+    /// scroll to anywhere else, or one overtaken, names no verse.
+    func testAFinishedVerseJumpIsThePlace() {
+        var state = ReaderView.LoadState()
+        state.scroll(to: 43_003_016, at: 300)
+        XCTAssertEqual(state.scrollTargetY, 300)
+        XCTAssertEqual(state.scrollVerseId, 43_003_016)
+        XCTAssertEqual(state.finishScroll(), 43_003_016)
+        XCTAssertNil(state.scrollTargetY)
+        XCTAssertNil(state.finishScroll(), "Once")
+
+        state.scroll(to: 43_003_016, at: 300)
+        state.scrollTargetY = 500
+        XCTAssertNil(state.finishScroll(), "Following the spoken verse since")
+        state.scroll(to: 43_003_016, at: 300)
+        _ = state.begin(.chapter(translationId: "BSB", book: 43, chapter: 4), navigation: .chapterOrRange("next_chapter", nil))
+        XCTAssertNil(state.finishScroll(), "Another chapter since")
+    }
+
+    /// A verse the translation leaves out is looked for in its own chapter,
+    /// though a plan reading, here John 3:14–4:2, holds two.
+    func testAMissingVerseIsLookedForInItsOwnChapter() {
+        let reading: [Int: CGFloat] = [43_003_014: 0, 43_003_015: 40, 43_003_017: 80, 43_004_001: 120, 43_004_002: 160]
+        XCTAssertEqual(ReaderView.nearestVerse(to: 43_003_016, in: reading)?.verse, 43_003_015)
+        XCTAssertEqual(ReaderView.nearestVerse(to: 43_003_016, in: reading)?.y, 40)
+        XCTAssertEqual(ReaderView.nearestVerse(to: 43_003_002, in: reading)?.verse, 43_003_014, "None before it")
+        XCTAssertEqual(ReaderView.nearestVerse(to: 43_004_009, in: reading)?.verse, 43_004_002)
+        XCTAssertNil(ReaderView.nearestVerse(to: 43_005_001, in: reading), "Not here at all")
+        XCTAssertNil(ReaderView.nearestVerse(to: 43_003_016, in: [:]))
+    }
+
+    /// Where a scroll by hand comes to rest is kept only while the passage on
+    /// screen has that verse.
+    func testOnlyAVerseOfThePassageShownIsKept() async throws {
+        var state = ReaderView.LoadState()
+        let row = TranslationVerse(translationId: "TEST", ref: 43_003_016, book: 43, chapter: 3, verse: 16, text: "For")
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "TEST", book: 43, chapter: 3)
+        let chapter = try await ReaderView.LoadedVerses([row], translationId: "TEST")
+        guard case let .read(_, generation) = state.begin(fetch, navigation: .chapterOrRange("current", nil))
+        else { return XCTFail("Expected a chapter read") }
+        XCTAssertFalse(state.isPlace(row.ref, translationId: "TEST"), "Not here yet")
+        XCTAssertTrue(state.finish(.passage(chapter, missingBook: nil, translation: nil),
+                                   generation: generation, translationId: "TEST"))
+        XCTAssertTrue(state.isPlace(row.ref, translationId: "TEST"))
+        XCTAssertFalse(state.isPlace(1_001_016, translationId: "TEST"), "Another window's")
+        XCTAssertFalse(state.isPlace(row.ref, translationId: "OTHER"))
+        _ = state.begin(fetch, navigation: .refresh)
+        XCTAssertTrue(state.isPlace(row.ref, translationId: "TEST"), "Read again in place")
+        _ = state.begin(.chapter(translationId: "TEST", book: 43, chapter: 4), navigation: .chapterOrRange("next_chapter", nil))
+        XCTAssertFalse(state.isPlace(row.ref, translationId: "TEST"), "On the way to another chapter")
+    }
+
     func testRemovalKeepsAPendingScrollToTheEndOfAPlanReading() {
         let fetch = ReaderView.VerseFetch.planReading(translationId: "OLD", startRef: 43_003_014, endRef: 43_003_018)
         let pending = ReaderView.Navigation.plan(scrollToEnd: true)
