@@ -115,14 +115,18 @@ final class OfferedModulesTests: XCTestCase {
     }
 
     func testEachFailureSaysOneThingAndInstallsNothing() async throws {
-        var said = Set<String>()
-        for outcome in [LampModuleDownload.Outcome.offline, .notOfferedHere, .regionUnknown, .damaged, .tryLater] {
+        for (outcome, message) in [
+            (LampModuleDownload.Outcome.offline, "You’re offline. Connect to the internet, then try again."),
+            (.notOfferedHere, "Lamp doesn’t offer the King James Version in your country."),
+            (.regionUnknown, "Lamp couldn’t tell which country you’re in, so it can’t offer this download."),
+            (.damaged, "The download didn’t arrive whole. Try again."),
+            (.tryLater, "The download isn’t available right now. Try again later."),
+        ] {
             let calls = Calls()
             let download = download(calls) { outcome }
-            guard case .failed(let message) = await download.start().value else { return XCTFail("\(outcome)") }
-            XCTAssertEqual(download.state, .failed(message))
-            XCTAssertFalse(message.isEmpty)
-            XCTAssertTrue(said.insert(message).inserted, message)
+            let end = await download.start().value
+            XCTAssertEqual(end, .failed(message))
+            XCTAssertEqual(download.state, end)
             XCTAssertEqual(calls.fetched, 1, "Asked once")
             XCTAssertEqual(calls.installed, 0)
         }
@@ -179,7 +183,8 @@ final class OfferedModulesTests: XCTestCase {
         let file = try UserModulesFixture.offeredKJV(in: store)
         let calls = Calls()
         let end = await download(calls, install: { _, _, _ in throw CocoaError(.fileWriteOutOfSpace) }) { .ready(file) }.start().value
-        XCTAssertEqual(end, .failed("The King James Version couldn’t be saved on this device."))
+        let device = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        XCTAssertEqual(end, .failed("Lamp couldn’t save the download. Check that this \(device) has free space, then try again."))
         XCTAssertEqual(calls.finished, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }

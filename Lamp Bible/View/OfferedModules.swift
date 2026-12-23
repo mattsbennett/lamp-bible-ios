@@ -154,7 +154,7 @@ final class OfferedModuleDownload {
             return .failed(Self.message(for: .tryLater, module: module))
         } catch {
             print("OfferedModuleDownload: \(module.id) not installed: \(type(of: error))")
-            return .failed("The \(module.name) couldn’t be saved on this device.")
+            return .failed(Self.notSaved(on: UIDevice.current.kindName))
         }
     }
 
@@ -163,14 +163,18 @@ final class OfferedModuleDownload {
         state = .downloading(fraction)
     }
 
+    static func notSaved(on device: String) -> String {
+        "Lamp couldn’t save the download. Check that this \(device) has free space, then try again."
+    }
+
     static func message(for outcome: LampModuleDownload.Outcome, module: LampOfferedModule) -> String {
         switch outcome {
         case .ready: ""
-        case .offline: "Connect to the internet to download it."
-        case .notOfferedHere: "Lamp doesn’t offer the \(module.name) in your country or region."
-        case .regionUnknown: "Lamp couldn’t tell which country or region you’re in, so nothing was downloaded."
-        case .damaged: "The download arrived damaged, so it wasn’t installed."
-        case .tryLater: "The download isn’t available right now, so try again later."
+        case .offline: "You’re offline. Connect to the internet, then try again."
+        case .notOfferedHere: "Lamp doesn’t offer the \(module.name) in your country."
+        case .regionUnknown: "Lamp couldn’t tell which country you’re in, so it can’t offer this download."
+        case .damaged: "The download didn’t arrive whole. Try again."
+        case .tryLater: "The download isn’t available right now. Try again later."
         }
     }
 
@@ -406,7 +410,7 @@ private struct OfferedModulePrompts: ViewModifier {
         case .download(let module):
             "It’s now a free \(module.sizeName) download instead of part of the app. Until you have it, Lamp opens the Berean Standard Bible. You can also download it later from Bibles."
         case .notOffered(let module):
-            "Lamp doesn’t offer the \(module.name) in your country or region. The American Standard Version, its 1901 revision, comes with Lamp: choose it in Bibles."
+            "Lamp doesn’t offer the \(module.name) in your country. The American Standard Version, its 1901 revision, comes with Lamp: choose it in Bibles."
         }
     }
 
