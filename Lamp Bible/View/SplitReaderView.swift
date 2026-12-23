@@ -66,7 +66,8 @@ struct SplitReaderView: View {
     @State private var toolbarsHidden: Bool = false
     /// Shared by both panes so a scroll in either collapses both headers.
     @State private var toolbarsCollapsed: Bool = false
-    @State private var pendingAddNoteVerse: Int? = nil  // Trigger add note sheet in tool panel
+    /// The verse, by its whole reference, the tool panel is to open a note on.
+    @State private var pendingAddNoteVerse: Int? = nil
     @State private var highlightError: String?
 
     // Available modules for tool selection in horizontal split
@@ -230,6 +231,11 @@ struct SplitReaderView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 hasUserScrolled = true
             }
+        }
+        // A note still waiting for its chapter's notes when the reader moves
+        // on isn't opened on them later.
+        .onChange(of: currentVerseId / 1000) { _, chapter in
+            if let asked = pendingAddNoteVerse, asked / 1000 != chapter { pendingAddNoteVerse = nil }
         }
         .onChange(of: pane.reveal) {
             toolbarsHidden = false
@@ -612,6 +618,13 @@ struct SplitReaderView: View {
         .animation(.easeOut(duration: 0.15), value: panelDragWouldClose)
     }
 
+    /// The panel has the notes of the chapter being read. A plan's reading
+    /// can show another below it: a verse asked for there becomes the place,
+    /// and the panel follows it.
+    static func place(addingNoteTo verse: Int, reading current: Int) -> Int {
+        verse / 1000 == current / 1000 ? current : verse
+    }
+
     private func handleVerseAction(verse: Int, action: VerseAction) {
         switch action {
         case .addNote:
@@ -620,6 +633,7 @@ struct SplitReaderView: View {
                 notesPanelVisible = true
             }
             pane.mode = .notes
+            currentVerseId = Self.place(addingNoteTo: verse, reading: currentVerseId)
             pendingAddNoteVerse = verse
         case .highlight:
             // Highlight the verse with the current/default color

@@ -554,7 +554,7 @@ final class NoteEditorHandle: ObservableObject {
 /// Lays the borrowed page out at the height of its text, keeps the caret
 /// above the keyboard, and hands back what the person typed.
 final class NoteEditorHostView: UIView {
-    fileprivate var page: TipTapPage?
+    fileprivate(set) var page: TipTapPage?
     private var key = ""
     fileprivate var lastReported = ""
     fileprivate var media: NotePictureMap = [:]

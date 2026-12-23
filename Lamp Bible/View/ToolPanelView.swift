@@ -2869,7 +2869,7 @@ struct ToolPanelView: View {
     /// spans this panel too: its content starts below it at rest and scrolls
     /// up under it.
     var sharedHeaderHeight: CGFloat = 0
-    @Binding var requestAddNoteForVerse: Int?  // External trigger to add note for a specific verse
+    @Binding var requestAddNoteForVerse: Int?  // External trigger to add note for a specific verse, by its whole reference
 
     // Resolve the saved translation against the installed editions off main.
     @State private var savedTranslation: String?
@@ -4961,8 +4961,8 @@ struct ToolPanelView: View {
     /// Opens the note Add Note asked for, once this chapter's notes are in:
     /// opened before, it would be cleared by the load.
     private func openRequestedNote() {
-        guard let verse = requestAddNoteForVerse, !isLoading,
-              loadedNotes == requestedNotes else { return }
+        guard let asked = requestAddNoteForVerse, !isLoading,
+              loadedNotes == requestedNotes, let verse = loadedNotes?.verse(asked) else { return }
         requestAddNoteForVerse = nil
         addNoteBlocked = notesPane.isReadOnly
         guard !addNoteBlocked else { return }

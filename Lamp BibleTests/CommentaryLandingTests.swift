@@ -1057,7 +1057,7 @@ final class VerseListFocusTests: XCTestCase {
     /// The panel at a chapter of Genesis, with a note asked for there.
     @Observable @MainActor fileprivate final class Notes {
         var chapter = 1
-        var asked: Int? = 3
+        var asked: Int? = 1_001_003
         @ObservationIgnored let pane = NotesPane()
         @ObservationIgnored let editor = NoteEditorHandle()
         @ObservationIgnored let maximizedEditor = NoteEditorHandle()
@@ -1232,7 +1232,7 @@ final class VerseListFocusTests: XCTestCase {
     /// Opens the note on verse 5, and closes it once its text keeps the focus.
     private func openAnother(_ shown: Hosted, _ notes: Notes) async throws {
         let first = seen(NoteEditorHostView.self, in: shown.window).first
-        notes.asked = 5
+        notes.asked = 1_001_005
         try await editing("the next note", in: shown, after: first)
         notes.editor.run("blur()")
     }
@@ -1267,7 +1267,7 @@ final class VerseListFocusTests: XCTestCase {
                 notes.editor.dismissKeyboard()
                 return seen(NoteEditorHostView.self, in: shown.window).isEmpty
             }
-            notes.asked = 3
+            notes.asked = 1_001_003
             try await editing("the note in the panel", in: shown)
             notes.editor.run("insertScriptureQuote('Genesis 1:5', 'Minimized')")
             try await holds(["Just typed", "Maximized", "Minimized"])
@@ -1296,7 +1296,7 @@ final class VerseListFocusTests: XCTestCase {
             try await other.eventually("the first window's words") {
                 others.pane.sections.contains { $0.content.contains("Just typed") && $0.content.contains("First window") }
             }
-            others.asked = 3
+            others.asked = 1_001_003
             try await editing("the note in the other window", in: other)
             others.editor.run("insertScriptureQuote('Genesis 1:5', 'Second window')")
             others.editor.dismissKeyboard()

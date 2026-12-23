@@ -1283,6 +1283,16 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(source.contains("notices ?? (isAppDatabase ? .default : nil)"))
     }
 
+    /// Add Note names the verse whole, and moves the place to its chapter
+    /// before the panel is asked for its note.
+    func testAddNoteCarriesTheWholeReference() throws {
+        XCTAssertTrue(try strippingTrivia(viewSource("ReaderView")).contains("onVerseAction?(verse.ref, .addNote)"))
+        let split = try strippingTrivia(viewSource("SplitReaderView"))
+        let action = try XCTUnwrap(capture(#"case \.addNote:.*?case \.highlight:"#, in: split, acrossLines: true).first?[0])
+        XCTAssertTrue(action.contains("currentVerseId = Self.place(addingNoteTo: verse, reading: currentVerseId)"))
+        XCTAssertTrue(action.contains("pendingAddNoteVerse = verse"))
+    }
+
     /// Publishing the passage before asking for its marks lets SwiftUI
     /// draw the words once without them. Both sorts of navigation wait.
     func testReaderWaitsForMarksBeforePublishingThePassage() throws {

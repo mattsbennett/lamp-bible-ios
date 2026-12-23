@@ -284,6 +284,11 @@ struct NotesScope: Equatable {
         book * 1_000_000 + chapter * 1000 + verse
     }
 
+    /// The verse a whole reference names in this chapter; nil for another's.
+    func verse(_ reference: Int) -> Int? {
+        reference / 1_000 == chapterKey ? reference % 1_000 : nil
+    }
+
     /// The chapter as a sync pass names an open one, whichever module it's in.
     var chapterKey: Int { verseId(0) / 1_000 }
 

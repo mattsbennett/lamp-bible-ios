@@ -396,6 +396,86 @@ final class ReaderLoadTests: XCTestCase {
         XCTAssertEqual(fetch.navigationAfterRemoval(to: fetch.switching(to: "NEW"), pending: pending,
                                                     currentVerseId: 43_003_016), pending)
     }
+
+    func testAReferenceNamesAVerseOnlyInItsOwnChapter() {
+        let genesis = NotesScope(moduleId: "notes", book: 1, chapter: 2)
+        XCTAssertEqual(genesis.verse(1_002_001), 1)
+        XCTAssertNil(genesis.verse(1_001_001), "Another chapter")
+        XCTAssertNil(genesis.verse(2_002_001), "Another book's second chapter")
+    }
+
+    func testAddNoteInAnotherChapterMovesThePlaceThere() {
+        func place(_ verse: Int) -> Int { SplitReaderView.place(addingNoteTo: verse, reading: 31_001_005) }
+        XCTAssertEqual(place(31_001_020), 31_001_005, "The same chapter: the reader stays")
+        XCTAssertEqual(place(31_002_001), 31_002_001)
+        XCTAssertEqual(place(32_001_005), 32_001_005, "Jonah 1 follows Obadiah 1")
+    }
+
+    @Observable @MainActor fileprivate final class Request {
+        var place = 0
+        var note: Int?
+    }
+
+    fileprivate struct Panel: View {
+        @Bindable var request: Request
+        let pane: PhoneStudyPane
+
+        var body: some View {
+            ToolPanelView(
+                verseSource: PhoneVerseSource(), highlightManager: HighlightManager(writes: .shared),
+                    book: request.place / 1_000_000, chapter: request.place / 1_000 % 1_000,
+                currentVerse: request.place % 1_000, readerTranslationId: "BSB",
+                toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
+                requestAddNoteForVerse: $request.note, pane: pane
+            )
+        }
+    }
+
+    /// The panel holds a request until it has the notes of that verse's
+    /// chapter, whether the chapter or only the book is another.
+    func testThePanelOpensARequestedNoteOnlyInItsOwnChapter() async throws {
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        for (first, asked, note) in [(1_001_001, 1_002_001, "|1|2|v1"), (31_001_001, 32_001_002, "|32|1|v2")] {
+            let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+            pane.mode = .notes
+            let request = Request()
+            request.place = first
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+            window.rootViewController = UIHostingController(rootView: Panel(request: request, pane: pane))
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            func key() -> String? {
+                func search(_ view: UIView) -> String? {
+                    (view as? NoteEditorHostView)?.page?.documentKey ?? view.subviews.lazy.compactMap(search).first
+                }
+                return search(window)
+            }
+            func wait(_ seconds: Double, for condition: () -> Bool) async throws {
+                let deadline = Date().addingTimeInterval(seconds)
+                while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+            }
+
+            // Its own chapter's notes are in once a note there opens.
+            request.note = first
+            try await wait(30) { key() != nil && request.note == nil }
+            XCTAssertNil(request.note)
+            XCTAssertTrue(try XCTUnwrap(key()).hasSuffix("|v1"))
+
+            request.note = asked
+            try await wait(2) { request.note == nil }
+            XCTAssertEqual(request.note, asked, "Opened on another chapter's notes")
+
+            request.place = asked
+            try await wait(30) { key()?.hasSuffix(note) == true }
+            XCTAssertNil(request.note)
+            XCTAssertTrue(try XCTUnwrap(key()).hasSuffix(note), "\(asked) opened \(key() ?? "none")")
+        }
+    }
 }
 
 /// A translation footnote's words as the note sheet sets them: core's

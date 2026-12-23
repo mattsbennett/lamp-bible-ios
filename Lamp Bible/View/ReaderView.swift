@@ -2346,6 +2346,8 @@ struct ReaderView: View {
     // Track when bottom button should stick at top (scrolled above visible area)
     @State private var bottomButtonAboveViewport: Bool = false
 
+    /// Called with the verse's whole reference: a plan's reading can span
+    /// chapters and books.
     var onVerseAction: ((Int, VerseAction) -> Void)?
 
     // Initial verse to scroll to on load (handled internally with proper timing)
@@ -3902,7 +3904,7 @@ struct ReaderView: View {
                                 highlightsByVerse: highlightManager.highlightsHidden ? [:] : highlightManager.highlightsByVerse,
                                 highlightManager: highlightManager,
                                 onAddNote: { (verse: TranslationVerse) -> Void in
-                                    onVerseAction?(verse.verse, .addNote)
+                                    onVerseAction?(verse.ref, .addNote)
                                 },
                                 onShowStrongs: { lookup in
                                     readerLexicon.open(lookup) { sheetWord = lookup }
