@@ -382,11 +382,7 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         }
 
         // Set up content changed callback - use binding's wrappedValue setter
-        coordinator.onContentChanged = { markdown in
-            DispatchQueue.main.async {
-                contentBinding.wrappedValue = markdown
-            }
-        }
+        coordinator.onContentChanged = { contentBinding.wrappedValue = $0 }
 
         // Load the editor HTML
         if let page = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "TipTapEditor") {
@@ -408,11 +404,7 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
 
         // Update the content changed callback with fresh binding reference
         let contentBinding = $markdownContent
-        coordinator.onContentChanged = { markdown in
-            DispatchQueue.main.async {
-                contentBinding.wrappedValue = markdown
-            }
-        }
+        coordinator.onContentChanged = { contentBinding.wrappedValue = $0 }
 
         // Update font size if changed
         coordinator.setFontSize(fontSize)

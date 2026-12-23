@@ -726,6 +726,7 @@ struct DevotionalView: View {
     /// is typing; nil until it's read, when none is taken for typing.
     @State private var editBaseline: String?
     /// What was saved as editing began: saved since, the page has been edited.
+    /// Nil once the page has reported an edit.
     @State private var persistedAtEditStart: String?
     /// Counts the times edits were kept as a copy, so what was waiting on a
     /// save knows the writing's own copy didn't take them.
@@ -1391,8 +1392,13 @@ struct DevotionalView: View {
         GeometryReader { geometry in
             TipTapEditorView(
                 markdownContent: Binding(get: { markdownContent }, set: { text in
+                    // An edit taken back before it was reported leaves the
+                    // page as editing began, in its own Markdown. The page can
+                    // report before the view has heard how it began.
+                    guard editBaseline == nil || isTyped(text) else { return }
+                    persistedAtEditStart = nil
                     let updated = saveLine.pageText(text)
-                    // The page's last report can come once editing has ended.
+                    // The last report can come once editing has ended.
                     if updated != markdownContent { hasUnsavedChanges = true }
                     markdownContent = updated
                     if updated != text {
@@ -1729,9 +1735,13 @@ struct DevotionalView: View {
         // and asking the assistant leaves editing first (askAssistant).
         // Not before the editor is there to take it: it would load the copy it
         // began with, and this one would be passed over as already shown.
-        guard let stored, !saveLine.access.isOver, regardless || (stored.meta.lastModified ?? 0) > (devotional.meta.lastModified ?? 0),
+        // The page's last edits are waited for, and nothing after that: one
+        // still on its way would be saved over this version as an edit of it.
+        // A page not yet told that editing is over is left to what follows
+        // editing, which takes the stored copy in itself.
+        guard let stored, let page = tiptapCoordinator, await page.hasReportedItsEdits(), !saveLine.access.isOver, regardless || (stored.meta.lastModified ?? 0) > (devotional.meta.lastModified ?? 0),
               mode != .edit, !hasUnsavedChanges, !isSaving, saveTask == nil, regardless || !preparingSavedPage,
-              tiptapCoordinator != nil else { return }
+              page === tiptapCoordinator else { return }
         replace(with: stored)
     }
 

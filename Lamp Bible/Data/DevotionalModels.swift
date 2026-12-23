@@ -817,11 +817,15 @@ extension Devotional {
         FootnoteDefinitions.inMarkdown(body).map { DevotionalFootnote(id: $0.label, content: .plain($0.content)) }
     }
 
-    /// The list without those the body defines in the same words. Any others stay.
+    /// The list without those the body defines in the same words. Any others
+    /// stay, and so does one with annotations or references on its words,
+    /// which say more than the words do.
     private static func footnotes(_ list: [DevotionalFootnote], beyond body: String) -> [DevotionalFootnote] {
         let defined = FootnoteDefinitions.inMarkdown(body)
         return list.filter { footnote in
-            let words = FootnoteDefinitions.words(MarkdownDevotionalConverter.fieldToMarkdown(footnote.content))
+            if case .annotated(let text) = footnote.content,
+               text.annotations?.isEmpty == false || text.footnoteRefs?.isEmpty == false { return true }
+            let words = FootnoteDefinitions.words(footnote.plainText)
             return !defined.contains { $0.label == footnote.id && LampExactID.same($0.words, words) }
         }
     }

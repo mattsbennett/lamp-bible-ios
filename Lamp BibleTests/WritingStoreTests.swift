@@ -132,6 +132,26 @@ final class Hosted {
         unsafeBitCast(handler as AnyObject, to: Handler.self)(action)
     }
 
+    /// What a writing's mode menu offers under `title`, chosen by performing it.
+    func modeChoice(_ title: String) async throws -> UIAction {
+        func buttons(_ view: UIView) -> [UIButton] { ((view as? UIButton).map { [$0] } ?? []) + view.subviews.flatMap(buttons) }
+        func actions(_ menu: UIMenu?) -> [UIAction] {
+            (menu?.children ?? []).flatMap { ($0 as? UIAction).map { [$0] } ?? actions($0 as? UIMenu) }
+        }
+        var found: UIAction?
+        try await eventually(title) {
+            for button in buttons(window) where button.menu != nil && button.contextMenuInteraction != nil {
+                button.performPrimaryAction()
+                for _ in 0..<50 where actions(button.menu).isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+                found = actions(button.menu).first { $0.title == title }
+                button.contextMenuInteraction?.dismissMenu()
+                if found != nil { return true }
+            }
+            return false
+        }
+        return try XCTUnwrap(found)
+    }
+
     // MARK: The Files sheet
 
     /// Its rows after the writing's own: the files, then Add File.
@@ -1372,6 +1392,9 @@ final class WritingStoreTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(500))
             XCTAssertEqual(shown.text, typed)
             XCTAssertEqual(shown.reports, [typed])
+            // Taken in the turn it comes, before any answer the page gives after it.
+            shown.coordinator?.onContentChanged?("Next.")
+            XCTAssertEqual(shown.text, "Next.")
             shown.reports = []
             shown.reading = false
             try await hosted.eventually("Markdown again") {
@@ -1379,6 +1402,153 @@ final class WritingStoreTests: XCTestCase {
                     "document.getElementById('markdown-editor').style.display") as? String == "block"
             }
         }
+    }
+
+    /// A made-up writing's own view, in a module only this test has, which
+    /// is deleted after. The view knows no store but the simulator's.
+    @MainActor private func hostedWriting(_ text: String) async throws -> (Hosted, id: String, module: String) {
+        let store = WritingStore.shared, id = UUID().uuidString, module = "hosted-\(UUID().uuidString)"
+        guard !store.usesLibrary else { throw XCTSkip("Needs an unclaimed store") }
+        try store.database.saveModule(Module(id: module, type: .devotional, name: "Hosted", filePath: "\(module).lamp", isEditable: true))
+        addTeardownBlock {
+            try? store.database.deleteAllEntriesForModule(moduleId: module)
+            try? store.database.deleteModule(id: module)
+        }
+        var row = DevotionalEntry(id: id, moduleId: module, title: "Hosted", content: "", lastModified: 42)
+        row.contentJson = text
+        try store.database.write { [row] in try row.insert($0) }
+        let writing = try XCTUnwrap(row.toDevotional())
+        let hosted = Hosted(NavigationStack {
+            DevotionalView(devotional: writing, moduleId: module, since: store.database.personalWrites.count)
+        })
+        try await hosted.eventually("the page") { await hosted.pageText()?.isEmpty == false }
+        return (hosted, id, module)
+    }
+
+    /// Edits a hosted writing's page: `insert` adds words at its end, or takes them out again.
+    @MainActor private func type(_ words: String, insert: Bool = true, in hosted: Hosted, markdown: Bool) async throws {
+        _ = try await XCTUnwrap(hosted.find(WKWebView.self)).callAsyncJavaScript("""
+            if (markdown) {
+              const area = document.getElementById('markdown-editor')
+              area.value = insert ? area.value + words : area.value.replace(words, '')
+              area.dispatchEvent(new Event('input'))
+              return
+            }
+            const { commands, state } = document.querySelector('.ProseMirror').editor
+            let at = null
+            state.doc.descendants((node, from) => {
+              if (node.isText && insert && at === null) at = from + node.nodeSize
+              if (node.isText && !insert && node.text.includes(words)) at = from + node.text.indexOf(words)
+            })
+            if (insert) commands.insertContentAt(at, words)
+            else commands.deleteRange({ from: at, to: at + words.length })
+            """, arguments: ["words": words, "insert": insert, "markdown": markdown], in: nil, contentWorld: .page)
+    }
+
+    @MainActor private func startEditing(_ hosted: Hosted, _ mode: String) async throws {
+        try await hosted.modeChoice(mode).performWithSender(nil, target: nil)
+        try await hosted.eventually(mode) {
+            try await hosted.find(WKWebView.self)?.evaluateJavaScript("""
+                document.getElementById('markdown-editor').style.display === 'block' ? 'Markdown Edit'
+                  : document.querySelector('.ProseMirror').isContentEditable ? 'Visual Edit' : ''
+                """) as? String == mode
+        }
+    }
+
+    /// The page is slow with its last report while another device's version
+    /// is ready to be shown: the edit is kept beside that version.
+    @MainActor func testAReportOnItsWayAsANewerWritingIsTakenInLosesNeither() async throws {
+        let store = WritingStore.shared
+        for mode in ["Visual Edit", "Markdown Edit"] {
+            let (hosted, id, module) = try await hostedWriting("Opening words.[^a]\n\n[^a]: Alpha body.")
+            defer { hosted.close() }
+            try await startEditing(hosted, mode)
+            let read = try await hosted.modeChoice("Read")
+            try await type(" Typed here.", in: hosted, markdown: mode == "Markdown Edit")
+            let newer = "Opening words.[^a]\n\nFrom elsewhere.[^b]\n\n[^a]: Alpha body.\n[^b]: Beta body."
+            try store.database.write {
+                try $0.execute(sql: "UPDATE devotional_entries SET content_json = ?, last_modified = 100 WHERE id = ?",
+                               arguments: [newer, id])
+            }
+            hosted.find(WKWebView.self)?.evaluateJavaScript(
+                "(() => { const end = Date.now() + 1500; while (Date.now() < end) {} })()", completionHandler: nil)
+            read.performWithSender(nil, target: nil)
+            NotificationCenter.default.post(name: .writingsDidChange, object: nil)
+
+            try await hosted.eventually("both") { try await store.all(moduleId: module).count == 2 }
+            try await hosted.eventually("the newer one") { await hosted.pageText() == newer }
+            try await Task.sleep(for: .milliseconds(500))
+            let rows = try await store.all(moduleId: module)
+            XCTAssertEqual(rows.first { $0.id == id }?.contentJson, newer, mode)
+            XCTAssertEqual(rows.first { $0.id == id }?.lastModified, 100, mode)
+            let copy = try XCTUnwrap(rows.first { $0.id != id })
+            XCTAssertTrue(copy.contentJson.contains("Typed here.") && copy.contentJson.contains("Alpha body."), copy.contentJson)
+            XCTAssertFalse(copy.contentJson.contains("elsewhere"), copy.contentJson)
+        }
+    }
+
+    /// The page writes a writing its own way, without its comment. That's
+    /// saved for an edit, and not for one taken back before it was reported.
+    @MainActor func testAnEditTakenBackBeforeItsReportedSavesNothing() async throws {
+        let store = WritingStore.shared, text = "Visible.\n\n<!-- keep this source -->"
+        for mode in ["Visual Edit", "Markdown Edit"] {
+            let markdown = mode == "Markdown Edit"
+            let (hosted, id, _) = try await hostedWriting(text)
+            defer { hosted.close() }
+            for pause in [Duration.zero, .milliseconds(600)] {
+                try await startEditing(hosted, mode)
+                let read = try await hosted.modeChoice("Read")
+                try await type("x", in: hosted, markdown: markdown)
+                try await type("x", insert: false, in: hosted, markdown: markdown)
+                try await Task.sleep(for: pause)
+                read.performWithSender(nil, target: nil)
+                try await hosted.eventually("reading") { await hosted.pageTakesTyping() == false }
+                try await Task.sleep(for: .seconds(1))
+                let row = try XCTUnwrap(store.database.getDevotionalEntry(id: id))
+                XCTAssertEqual(row.contentJson, text, "\(mode), \(pause)")
+                XCTAssertEqual(row.lastModified, 42, "\(mode), \(pause)")
+            }
+
+            func stored() throws -> String { try store.database.getDevotionalEntry(id: id)?.contentJson ?? "" }
+            // The comment put back and deleted, each reported: that's its writer's doing.
+            if markdown {
+                try await startEditing(hosted, mode)
+                for insert in [true, false] {
+                    try await type("\n\n<!-- keep this source -->", insert: insert, in: hosted, markdown: true)
+                    try await Task.sleep(for: .milliseconds(600))
+                }
+                try await hosted.modeChoice("Read").performWithSender(nil, target: nil)
+                try await hosted.eventually("the comment deleted") { try stored() == "Visible." }
+            }
+
+            // Saved, and only then taken back: that's an edit of what was saved.
+            try await startEditing(hosted, mode)
+            try await type(" Added.", in: hosted, markdown: markdown)
+            try await hosted.eventually("the save") { try stored().contains("Added.") }
+            try await type(" Added.", insert: false, in: hosted, markdown: markdown)
+            try await hosted.modeChoice("Read").performWithSender(nil, target: nil)
+            try await hosted.eventually("the second save") { try !stored().contains("Added.") }
+            XCTAssertTrue(try stored().contains("Visible."), mode)
+        }
+    }
+
+    /// A page can be given another document only once it's told that editing
+    /// is over, and what it was holding has been handed on.
+    @MainActor func testAPageHandsOnItsEditsBeforeItSaysItHas() async throws {
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        var reports: [String] = []
+        bridge.onContentChanged = { reports.append($0) }
+        bridge.setMode("edit")
+        bridge.load("Mercy came.")
+        _ = try await web.evaluateJavaScript("document.querySelector('.ProseMirror').editor.commands.insertContentAt(12, ' Typed.')")
+        let editing = await bridge.hasReportedItsEdits()
+        XCTAssertFalse(editing)
+        XCTAssertEqual(reports, [])
+        bridge.setMode("read")
+        let over = await bridge.hasReportedItsEdits()
+        XCTAssertTrue(over)
+        XCTAssertEqual(reports, ["Mercy came. Typed."])
     }
 
     /// The writing's page as its view has it.
@@ -1474,25 +1644,47 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(FootnoteDefinitions(field).leavingOut([]), field)
     }
 
-    /// The body says a listed note's words, but not where its link goes.
-    func testAListedNoteWithALinkTheBodyLacksStays() async throws {
-        func field(_ url: String) -> String {
-            #"[{"content":{"annotations":[{"data":{"url":"\#(url)"},"end":10,"start":4,"type":"link"}],"text":"See source."},"id":"a"}]"#
-        }
+    /// A listed note with something of its own on its words says more than
+    /// the body does with the same words. A plain one says no more.
+    func testAListedNoteSayingMoreThanItsWordsStays() async throws {
         let store = try fixture(), library = try await claimedStore()
         await store.manager.initialConflictLoad?.value
-        for (i, (note, stays)) in [("See source.", true), ("See [source](https://example.com/one).", false)].enumerated() {
-            var row = try insert("linked \(i)", in: store)
-            (row.contentJson, row.footnotesJson) = ("Read.[^a]\n\n[^a]: \(note)", field("https://example.com/one"))
+        let accented = "e\u{301} source"
+        let link = #"{"data":{"url":"https://example.com/one"},"end":9,"start":3,"type":"link"}"#
+        for (i, (words, content, now, field)) in [
+            (accented, #"{"annotations":[\#(link)],"text":"\#(accented)"}"#, "example.com", "e\u{301} [source](https://example.com/one)"),
+            ("Peace.", #"{"annotations":[{"data":{"source":"Letter 12"},"end":6,"start":0,"type":"quote"}],"text":"Peace."}"#, "Letter 12", nil),
+            ("See.", #"{"footnote_refs":[{"id":"b","offset":3}],"text":"See."}"#, "footnote_refs", "See[^b]."),
+            // An annotation that ends before it starts is nothing to write.
+            ("abc", #"{"annotations":[{"data":{"url":"https://example.com"},"end":1,"start":2,"type":"link"}],"text":"abc"}"#, "example.com", nil),
+            ("Alpha.", #""Alpha.""#, nil, nil),
+        ].enumerated() as EnumeratedSequence<[(String, String, String?, String?)]> {
+            var row = try insert("listed \(i)", in: store)
+            (row.contentJson, row.footnotesJson) = ("Read.[^a]\n\n[^a]: \(words)", #"[{"content":\#(content),"id":"a"}]"#)
             try store.database.write { [row] in try row.update($0) }
             try await library.saveNew(XCTUnwrap(row.toDevotional()), moduleId: "journal", publishing: false)
             try await edit(row.id, in: store, title: "Renamed")
             let saved = try XCTUnwrap(store.database.getDevotionalEntry(id: row.id))
-            XCTAssertEqual(saved.footnotesJson != nil, stays, note)
-            XCTAssertEqual(saved.footnotesJson?.contains("example.com") ?? false, stays, note)
+            XCTAssertEqual(saved.contentJson, row.contentJson, words)
+            XCTAssertEqual(saved.footnotesJson != nil, now != nil, words)
+            if let now { XCTAssertTrue(saved.footnotesJson?.contains(now) == true, "\(words): \(saved.footnotesJson ?? "")") }
+            // The library's field is Markdown, which says neither a quote's
+            // source nor a mark that names no words.
             let kept = try await held(row.id, in: library)
-            XCTAssertEqual(kept.footnotes, stays ? "[^a]: See [source](https://example.com/one)." : nil, note)
+            XCTAssertEqual(kept.footnotes, field.map { "[^a]: \($0)" }, words)
         }
+    }
+
+    /// Offsets count code points, and marks go in around the words they name.
+    func testMarksOnWordsAreWrittenByCodePoint() throws {
+        let field = #"""
+            {"annotations":[{"data":{"style":"bold"},"end":2,"start":0,"type":"emphasis"},
+              {"data":{"url":"https://example.com"},"end":9,"start":3,"type":"link"},
+              {"data":{"style":"bold"},"end":4,"start":7,"type":"emphasis"}],
+             "footnote_refs":[{"id":"a","offset":2},{"id":"b","offset":9},{"id":"c","offset":10}],"text":"e\u0301 source"}
+            """#
+        let read = try JSONDecoder().decode(DevotionalTextField.self, from: Data(field.utf8))
+        XCTAssertEqual(MarkdownDevotionalConverter.fieldToMarkdown(read), "**e\u{301}**[^a] [source](https://example.com)[^b]")
     }
 
     /// This app reads definitions itself, to put them back as they were
@@ -1549,6 +1741,7 @@ final class WritingStoreTests: XCTestCase {
         for file in ["----\n\n\(opening)\n\n---\n\nClosing words.", "---\n\n\(opening)\n\n---\n\nClosing words.",
                      "---\nNote: this too.\nOpening words.\n---\n[^a]: Keep this.", "---\n[^a]: Keep this.\n\nNo second rule.",
                      "---\nPrayer: Hear us.\n---\n[^a]: Keep this.", "---\nauthor: Me\n  [^a]: Keep this.\n---\nClosing words.",
+                     "---\nseries:\n  prayer: Hear us.\n---\nClosing words.[^a]\n\n[^a]: Keep this.",
                      "---\nPrayer: Hear us.\n  Always.\n- words\n---\n[^a]: Keep this."] {
             let read = MarkdownDevotionalConverter.parseMarkdown(file)
             XCTAssertEqual(read.markdownContent, file)
@@ -1569,9 +1762,6 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertFalse(code.contains("parseFootnotes"))
         XCTAssertFalse(code.contains("devotional.footnotes = "))
         XCTAssertEqual(code.components(separatedBy: ".take(").count, 4)
-        // A report that comes as Markdown editing ends is waited for, and is an edit.
-        XCTAssertTrue(code.contains("if updated != markdownContent { hasUnsavedChanges = true }\n                    markdownContent = updated"))
-        XCTAssertTrue(code.contains("defer { files.end() }\n                    if let coordinator = tiptapCoordinator {"))
         // What the page was opened with changes only with what's on the page.
         let made = code.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.hasPrefix("opened = ") }
         XCTAssertEqual(made, ["opened = .init(devotional)", "opened = .init(stored)", "opened = current.opened"])

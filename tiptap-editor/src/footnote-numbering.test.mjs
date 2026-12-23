@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import { Schema } from '@tiptap/pm/model'
-import { writtenDefinitions, CONTINUATION_INDENT } from './extensions/footnote.js'
+import { writtenDefinitions, notesInUse, CONTINUATION_INDENT } from './extensions/footnote.js'
 import {
   readFootnotes,
   shownLabel,
@@ -178,7 +178,8 @@ const schema = new Schema({
     doc: { content: 'block+' },
     text: { group: 'inline' },
     hardBreak: { inline: true, group: 'inline' },
-    footnoteRef: { inline: true, group: 'inline', atom: true, attrs: { id: {} } },
+    footnoteRef: { inline: true, group: 'inline', atom: true, attrs: { id: {}, number: { default: null } } },
+    paragraph: { group: 'block', content: 'inline*' },
     footnoteDefinition: { group: 'block', content: 'inline*', attrs: { labels: { default: '' }, sources: { default: '' } } },
   },
   marks: { bold: {} },
@@ -269,10 +270,40 @@ test('words above every number a block was given are a note of their own', () =>
   const read = readFootnotes('A[^2].\n[^2]: Second.')
   const ordered = orderedDefinitions(read)
   const node = block(['New words.', '', '[1] Second.'], encodeLabels(ordered), encodeSources(ordered))
-  const written = writtenDefinitions(node, lines => linesAsText(lines).trim(), () => new Set(['1', '2', '3']))
+  const written = writtenDefinitions(node, lines => linesAsText(lines).trim(), () => ({ labels: new Set(['1', '2', '3']), unanswered: [] }))
   assert.deepEqual(written, ['[^4]: New words.', '[^2]: Second.'])
   assert.deepEqual(writtenDefinitions(block(['Words alone.'], ''), linesAsText), ['[^1]: Words alone.'])
   assert.deepEqual(writtenDefinitions(block(['', CONTINUATION_INDENT], ''), linesAsText), [])
+})
+
+test('words above every number are the note a marker has none for', () => {
+  const written = (refs, ...blocks) => {
+    const body = schema.nodes.paragraph.create({}, refs.map(attrs => schema.nodes.footnoteRef.create(attrs)))
+    const doc = schema.nodes.doc.create({}, [body, ...blocks])
+    return blocks.map(node => writtenDefinitions(node, linesAsText, () => notesInUse(doc)))
+  }
+  // Added, and its number deleted, before the writing was loaded again.
+  assert.deepEqual(written([{ id: '1' }], block(['First source.'], '')), [['[^1]: First source.']])
+  // The marker's label is written, whatever it's shown as.
+  assert.deepEqual(written([{ id: 'b', number: '1' }, { id: '2' }], block(['Words.', '[2] Second.'], '')),
+    [['[^b]: Words.', '[^2]: Second.']])
+  // One with its note in another block has it.
+  assert.deepEqual(written([{ id: '1' }], block(['Words.'], ''), block(['[1] First.'], '')), [['[^2]: Words.'], ['[^1]: First.']])
+  // Of the numbers missing, one a marker still shows.
+  const ordered = orderedDefinitions(readFootnotes('A[^a] b[^b].\n[^a]: First.\n[^b]: Second.'))
+  assert.deepEqual(written([{ id: 'b', number: '2' }], block(['Changed.'], encodeLabels(ordered), encodeSources(ordered))),
+    [['[^b]: Changed.']])
+  // A marker for a label the writing never defined is not its marker.
+  assert.deepEqual(written([{ id: 'lewis' }], block(['Words.'], '')), [['[^1]: Words.']])
+})
+
+test('a note that begins with a word in brackets keeps it when its number is taken out', () => {
+  const ordered = orderedDefinitions(readFootnotes('A[^a] b[^b].\n[^a]: [sic] Keep this.\n[^b]: Second.'))
+  const labels = encodeLabels(ordered), sources = encodeSources(ordered)
+  assert.deepEqual(writtenDefinitions(block(['[sic] Keep this.', '[2] Second.'], labels, sources), linesAsText),
+    ['[^a]: [sic] Keep this.', '[^b]: Second.'])
+  assert.deepEqual(writtenDefinitions(block(['[1] [sic] Keep this.', '[smith] Typed.'], labels, sources), linesAsText),
+    ['[^a]: [sic] Keep this.', '[^smith]: Typed.'])
 })
 
 test('a line keeps what is marked in it, and a reference in it', () => {

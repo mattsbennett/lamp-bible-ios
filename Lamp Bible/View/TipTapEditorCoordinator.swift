@@ -34,7 +34,9 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     private var appliedTheme: Bool?
     private var appliedFontSize: Int?
 
-    /// Called when editor content changes (debounced from JS)
+    /// Called when editor content changes (debounced from JS), in the turn
+    /// the page's report arrives: an answer the page gives after it finds
+    /// the edit taken.
     var onContentChanged: ((String) -> Void)?
 
     /// Called when selection state changes (for toolbar button highlighting)
@@ -259,6 +261,18 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             if loaded != nil, let self, self.reviewMarks != nil { self.sendReviewMarks() }
             completion(loaded)
         }
+    }
+
+    /// Waits until every edit made on the page has been handed to
+    /// `onContentChanged`. False where the page hasn't been told that editing
+    /// is over: it can still hold an edit it hasn't reported, or take another.
+    /// Told, it reports what it holds, and its answers come in order.
+    func hasReportedItsEdits() async -> Bool {
+        guard appliedViewMode != DevotionalViewMode.edit.rawValue else { return false }
+        await withCheckedContinuation { continuation in
+            evaluateJS("true") { _ in continuation.resume() }
+        }
+        return true
     }
 
     // MARK: - Review marks

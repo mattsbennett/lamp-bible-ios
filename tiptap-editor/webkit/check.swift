@@ -692,14 +692,23 @@ func footnoteOfTwoLines() {
         var added = a.getContent();
         a.load(added);
         var again = a.getContent();
+        a.load('Two.');
+        a.focus();
+        a.insertFootnote('1', 'Its words.');
+        var editor = document.querySelector('.ProseMirror').editor;
+        editor.state.doc.descendants((node, at) => {
+          if (node.type.name === 'footnoteDefinition') editor.commands.deleteRange({ from: at + 1, to: at + 5 });
+        });
+        var unloaded = a.getContent();
         a.load(\(literal(kept)));
         a.focus();
         var start = document.querySelector('.footnote-definition').firstChild;
         document.getSelection().setBaseAndExtent(start, 0, start, 4);
-        [added, again]
+        [added, unloaded, again]
         """) { r in
         let parts = r as? [String] ?? []
         check(parts.first == added.replacingOccurrences(of: "[2]", with: "\\[2\\]"), "a footnote added over several lines keeps them (read: \(parts.first.debugDescription))")
+        check(parts.count == 3 && parts[1] == "[^1]Two.\n\n[^1]: Its words.", "a footnote just added is still its marker's with its number deleted (read: \(parts.dropFirst().first.debugDescription))")
         check(parts.first == parts.last, "and is written back so (read: \(parts.last.debugDescription))")
         after(100) {
             js("document.execCommand('delete'); 1") { _ in

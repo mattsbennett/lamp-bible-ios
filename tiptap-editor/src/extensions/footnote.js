@@ -108,7 +108,7 @@ export const FootnoteDefinition = Node.create({
         serialize(state, node) {
           const { editor } = this
           const defs = writtenDefinitions(
-            node, (lines, source) => definitionMarkdown(editor, lines, source), () => usedLabels(editor.state.doc),
+            node, (lines, source) => definitionMarkdown(editor, lines, source), () => notesInUse(editor.state.doc),
           )
           if (defs.length > 0) {
             // After the blank line that closes the block before, as the
@@ -147,10 +147,10 @@ export const FootnoteDefinition = Node.create({
  * (CONTINUATION_INDENT). Words above the first number are a note whose number
  * was taken out, or one never given a number (noteAbove). Each definition's
  * lines are turned into Markdown by `toMarkdown(lines, source)`, with what it
- * was read from, if it was: the first line from after its number. `used` gives
- * the labels a new note can't have.
+ * was read from, if it was: the first line from after its number. `inUse`
+ * answers for the whole document (notesInUse).
  */
-export function writtenDefinitions(node, toMarkdown, used = () => new Set()) {
+export function writtenDefinitions(node, toMarkdown, inUse = () => ({ labels: new Set(), unanswered: [] })) {
   const labels = decodeLabels(node.attrs.labels)
   const sources = decodeLabels(node.attrs.sources)
   const shownDefinition = shownDefinitionPattern()
@@ -161,7 +161,7 @@ export function writtenDefinitions(node, toMarkdown, used = () => new Set()) {
     // is a place in the line.
     const text = line.textBetween(0, line.size, '', '\uFFFC')
     const match = text.match(shownDefinition)
-    if (match) {
+    if (match && !startsWords(match[1])) {
       definitions.push({ shown: match[1], lines: [line.cut(match[0].length - match[2].length)] })
     } else if (definitions.length > 0) {
       definitions[definitions.length - 1].lines.push(line)
@@ -173,41 +173,58 @@ export function writtenDefinitions(node, toMarkdown, used = () => new Set()) {
   }
   if (above.length > 0) {
     const shown = new Set(definitions.map(definition => definition.shown))
-    definitions.unshift({ shown: noteAbove(above, shown), lines: above })
+    definitions.unshift({ ...noteAbove(above, shown), lines: above })
   }
-  return definitions.map(({ shown, lines }) => {
+  return definitions.map(({ shown, label, lines }) => {
     const markdown = toMarkdown(lines, sources.get(shown))
-    return `[^${writtenLabel(labels, shown)}]:${markdown ? ` ${markdown}` : ''}`
+    return `[^${label ?? writtenLabel(labels, shown)}]:${markdown ? ` ${markdown}` : ''}`
   })
 
-  // The number the words above are written under: one the block was given and
-  // no longer shows, that of the note they still read as if there are several,
-  // or else the first nothing uses.
+  // Whether `[word]` is how a note the block was given begins, its number
+  // taken out, and not a label.
+  function startsWords(word) {
+    return !sources.has(word) && [...sources.values()].some(source => source.replace(/\\/g, '').startsWith(`[${word}]`))
+  }
+
+  // The number the words above are written under. It's one no note shows: of
+  // those the block was given, that of the note they still read as; else one a
+  // marker shows; else any the block was given; else the first nothing uses.
   function noteAbove(lines, shown) {
+    const { labels: used, unanswered } = inUse()
     const missing = [...sources.keys()].filter(number => !shown.has(number))
-    if (missing.length > 0) {
-      return missing.find(number => toMarkdown(lines, sources.get(number)) === sources.get(number)) ?? missing[0]
-    }
-    const taken = new Set([...used(), ...shown, ...labels.keys(), ...labels.values()])
+    const unchanged = missing.find(number => toMarkdown(lines, sources.get(number)) === sources.get(number))
+    if (unchanged) return { shown: unchanged }
+    const marked = unanswered.find(marker => missing.includes(marker.shown)) ?? unanswered[0]
+    if (marked) return marked
+    if (missing.length > 0) return { shown: missing[0] }
+    const taken = new Set([...used, ...shown, ...labels.keys(), ...labels.values()])
     let number = 1
     while (taken.has(String(number))) number += 1
-    return String(number)
+    return { shown: String(number) }
   }
 }
 
-// Every label and number the document's markers and notes have.
-function usedLabels(doc) {
-  const used = new Set()
+/**
+ * What the document's markers and notes have between them: `labels`, every
+ * label and number, which a new note can't take; and `unanswered`, the
+ * numbers markers show that no note does, each with the marker's label.
+ */
+export function notesInUse(doc) {
+  const labels = new Set(), markers = new Map(), notes = new Set()
   doc.descendants(node => {
     if (node.type.name === 'footnoteRef') {
-      used.add(String(node.attrs.id)).add(String(node.attrs.number))
+      const label = String(node.attrs.id), shown = String(node.attrs.number ?? label)
+      labels.add(label).add(shown)
+      if (/^\d+$/.test(shown) && !markers.has(shown)) markers.set(shown, label)
     } else if (node.type.name === 'footnoteDefinition') {
-      for (const [shown, label] of decodeLabels(node.attrs.labels)) used.add(shown).add(label)
-      for (const shown of decodeLabels(node.attrs.sources).keys()) used.add(shown)
-      for (const { shown } of noteLines(node)) if (shown !== null) used.add(shown)
+      for (const [shown, label] of decodeLabels(node.attrs.labels)) labels.add(shown).add(label)
+      for (const shown of decodeLabels(node.attrs.sources).keys()) labels.add(shown)
+      for (const { shown } of noteLines(node)) if (shown !== null) notes.add(shown)
     }
   })
-  return used
+  for (const shown of notes) labels.add(shown)
+  const unanswered = [...markers].filter(([shown]) => !notes.has(shown)).map(([shown, label]) => ({ shown, label }))
+  return { labels, unanswered }
 }
 
 // The block's lines: what lies between its line breaks.
