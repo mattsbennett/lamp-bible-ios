@@ -443,7 +443,8 @@ struct DeckLibraryView: View {
             let synced = entries.filter { $0.origin == .synced }
             let stored = decks.revisions(in: decks.syncedStore).map(\.deck)
             // How many decks keep each file, counted once for the library.
-            let wantedBy = Dictionary(stored.map { ($0.id, decks.wantedSyncedAssets(of: [$0])) }, uniquingKeysWith: { first, _ in first })
+            // A copy of one made in Files keeps its own too.
+            let wantedBy = Dictionary(stored.map { ($0.id, decks.wantedSyncedAssets(of: [$0])) }, uniquingKeysWith: { $0.union($1) })
             let keepers = wantedBy.values.reduce(into: [String: Int]()) { counts, names in
                 for name in names { counts[name, default: 0] += 1 }
             }
