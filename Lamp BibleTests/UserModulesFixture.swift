@@ -28,11 +28,22 @@ enum UserModulesFixture {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         test.addTeardownBlock { assertSharedLibraryIsEmpty() }
-        test.addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        test.addTeardownBlock { try await remove(folder) }
         let root = folder.appendingPathComponent("Support/Library")
         let phone = probe.map { check in PhoneLibrary(rootURL: root, probe: { _, id in try check(id) }) }
             ?? PhoneLibrary(rootURL: root, fileManager: files)
         return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"), phone: phone)
+    }
+
+    /// A sync manager reads its conflicts in the background as it's made, and
+    /// a test can end first. macOS answers a file that appears during a
+    /// folder's removal with "not permitted", so try again until the read ends.
+    private static func remove(_ folder: URL) async throws {
+        for _ in 0..<40 {
+            do { return try FileManager.default.removeItem(at: folder) }
+            catch CocoaError.fileWriteNoPermission { try await Task.sleep(for: .milliseconds(50)) }
+        }
+        try FileManager.default.removeItem(at: folder)
     }
 
     /// Keep the other endpoint's agreement, but none of the invented
