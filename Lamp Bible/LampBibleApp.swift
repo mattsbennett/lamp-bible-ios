@@ -104,7 +104,9 @@ class DeepLinkManager: ObservableObject {
     /// quick import mustn't finish the batch between two launch deliveries,
     /// or let a file opened since the splash overtake one already received.
     func reserveLaunchFile(_ url: URL) -> Int? {
-        Self.isModuleFile(url) ? moduleImports.reserve(url) : nil
+        guard Self.isModuleFile(url) else { return nil }
+        let since = ModuleDatabase.shared.personalWrites.count
+        return moduleImports.reserve(url, since: since)
     }
 
     /// `readerTranslationID`: the translation a reader opened from here
@@ -124,7 +126,8 @@ class DeepLinkManager: ObservableObject {
             if let reservedFile {
                 moduleImports.deliver(reservedFile)
             } else {
-                moduleImports.enqueue(url)
+                let since = ModuleDatabase.shared.personalWrites.count
+                moduleImports.enqueue(url, since: since)
             }
             moduleFileDelivery += 1
             return

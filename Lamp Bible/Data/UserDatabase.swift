@@ -1059,10 +1059,8 @@ class UserDatabase {
             /// Nothing is erased: put back what was set aside, and the provider.
             case asked
             /// The erase may have committed: erase again, whatever is here.
+            /// Nothing can be saved until it has finished and this is gone.
             case erasing
-            /// The rows are gone, and any here now were saved since. Only the
-            /// folders set aside are left to remove.
-            case erased
         }
 
         let previous: SyncSettings
@@ -1088,7 +1086,11 @@ class UserDatabase {
         }
     }
 
-    /// Nothing is erased without a record to recover it by.
+    /// Nothing is set aside or erased without a record to recover it by.
+    func requireBackendTransition(_ phase: BackendTransition.Phase) throws {
+        guard try backendTransition()?.phase == phase else { throw DatabaseError(message: "Missing provider switch") }
+    }
+
     func moveBackendTransition(to phase: BackendTransition.Phase) throws {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
         try dbQueue.write { db in

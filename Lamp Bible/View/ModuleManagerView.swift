@@ -1053,6 +1053,7 @@ struct ModuleManagerView: View {
                 return
             }
 
+            let since = ModuleDatabase.shared.personalWrites.count
             Task {
                 do {
                     guard url.startAccessingSecurityScopedResource() else {
@@ -1061,7 +1062,7 @@ struct ModuleManagerView: View {
                     }
 
                     // Read once, named by what it holds.
-                    let document = try await ModuleSyncManager.readDocument(at: url)
+                    let document = try await ModuleSyncManager.readDocument(at: url, since: since)
 
                     // Check for duplicate. One question at a time: a pick
                     // that finishes while another waits on it is let go.

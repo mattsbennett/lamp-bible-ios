@@ -128,11 +128,12 @@ struct QuizLibraryView: View {
         .disabled(importing)
         .overlay { if importing { ProgressView("Importing Quiz…") } }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.lampFile]) { result in
+            let since = ModuleDatabase.shared.personalWrites.count
             Task {
                 importing = true
                 defer { importing = false }
                 do {
-                    let document = try await ModuleSyncManager.readDocument(at: result.get())
+                    let document = try await ModuleSyncManager.readDocument(at: result.get(), since: since)
                     guard document.type == .quiz else {
                         importError = "Choose a .lamp quiz file."
                         return

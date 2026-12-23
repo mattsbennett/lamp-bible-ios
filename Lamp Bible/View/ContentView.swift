@@ -261,8 +261,8 @@ struct ContentView: View {
     private func drainImports() async {
         while scenePhase == .active, !anotherPresentation, let action = deepLinkManager.moduleImports.next() {
             switch action {
-            case .read(let url):
-                let result = await readImport(url)
+            case .read(let url, let since):
+                let result = await readImport(url, since: since)
                 deepLinkManager.moduleImports.record(result)
             case .replace(let held, let name):
                 do {
@@ -285,7 +285,7 @@ struct ContentView: View {
         }
     }
 
-    private func readImport(_ url: URL) async -> ModuleImportQueue<HeldModuleImport>.Outcome {
+    private func readImport(_ url: URL, since: Int) async -> ModuleImportQueue<HeldModuleImport>.Outcome {
         if LampModuleBundle.isBundle(url) {
             do {
                 let bundle = try await ModuleBundleImport.unpack(url)
@@ -300,7 +300,7 @@ struct ContentView: View {
         defer { if shouldReleaseAccess { url.stopAccessingSecurityScopedResource() } }
 
         do {
-            let document = try await ModuleSyncManager.readDocument(at: url)
+            let document = try await ModuleSyncManager.readDocument(at: url, since: since)
             if let name = await ModuleSyncManager.shared.existingModuleName(of: document) {
                 shouldReleaseAccess = false
                 return .duplicate(name, HeldModuleImport(document, accessing: accessing))
@@ -309,7 +309,6 @@ struct ContentView: View {
             return .imported(await ModuleSyncManager.shared.existingModuleName(of: document), type: document.type.displayName, media: media)
         } catch ModuleDocumentError.notAModule {
             do {
-                let since = ModuleDatabase.shared.personalWrites.count
                 let preview = try DevotionalSharingManager.shared.previewFile(url)
                 guard preview.devotionalCount > 0 else { return .failed("Could not read .lamp file.") }
                 // Stage while access is held. Only this copy outlives the read.
@@ -513,9 +512,13 @@ final class HeldModuleImport {
 
 /// The view owns the I/O. The queue only passes a held file back to it
 /// after a decision, so two deliveries of the same URL are still distinct.
+///
+/// Each file keeps what this device had ended when it was received
+/// (`PersonalWriteDoor.count`), and a bundle's members keep the bundle's: a
+/// file from before a wipe can still be waiting here after it.
 struct ModuleImportQueue<Held> {
     enum Action {
-        case read(URL)
+        case read(URL, since: Int)
         case replace(Held, name: String)
         case ask(ModuleReplacementQuestion)
         case finished(ModuleImportSummary)
@@ -532,11 +535,13 @@ struct ModuleImportQueue<Held> {
 
     enum Answer { case replace, chooseEach, keep }
 
-    private var files: [(url: URL, ready: Bool)] = []
+    private var files: [(url: URL, since: Int, ready: Bool)] = []
     private var cursor = 0
     // Drain the current bundle without shifting any reserved file index.
     private var members: ArraySlice<URL> = []
     private var keepers: [AnyObject] = []
+    // Of the last file read, and so of the members it held.
+    private var since = 0
     private var inFlight: URL?
     private var writing: URL?
     private var duplicates: [(url: URL, name: String, file: Held)] = []
@@ -550,12 +555,12 @@ struct ModuleImportQueue<Held> {
     /// Nothing received and not yet settled.
     var isIdle: Bool { files.isEmpty }
 
-    mutating func enqueue(_ url: URL) {
-        files.append((url, true))
+    mutating func enqueue(_ url: URL, since: Int) {
+        files.append((url, since, true))
     }
 
-    mutating func reserve(_ url: URL) -> Int {
-        files.append((url, false))
+    mutating func reserve(_ url: URL, since: Int) -> Int {
+        files.append((url, since, false))
         return files.count - 1
     }
 
@@ -575,14 +580,15 @@ struct ModuleImportQueue<Held> {
         }
         if let member = members.popFirst() {
             inFlight = member
-            return .read(member)
+            return .read(member, since: since)
         }
         if cursor < files.count {
             let file = files[cursor]
             guard file.ready else { return nil }
             cursor += 1
             inFlight = file.url
-            return .read(file.url)
+            since = file.since
+            return .read(file.url, since: since)
         }
         if !duplicates.isEmpty {
             asking = individualQuestionsRemaining > 0 ? 1 : duplicates.count

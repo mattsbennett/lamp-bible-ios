@@ -130,7 +130,7 @@ struct SettingsView: View {
     @State private var showingWebDAVConfig: Bool = false
     @State private var loadedProvider: Provider?
     @State private var showingWipeConfirmation: Bool = false
-    @State private var wipeKeepsPersonal = false
+    @State private var wipeKeeps = WipeLeftovers.Kept()
     /// What the WebDAV setup sheet chose, acted on once the sheet is gone:
     /// true to keep this device's library, false to wipe it.
     @State private var webDAVSetupMigrates: Bool? = nil
@@ -354,7 +354,7 @@ struct SettingsView: View {
                     pendingBackendChange = nil
                 }
             } message: {
-                Text(WipeLeftovers.warning(leaving: syncBackend, keepsPersonal: wipeKeepsPersonal))
+                Text(WipeLeftovers.warning(leaving: syncBackend, keeping: wipeKeeps))
             }
             // Migration progress sheet
             .sheet(isPresented: $isMigrating) {
@@ -388,7 +388,7 @@ struct SettingsView: View {
             }) {
                 WebDAVSetupSheet(
                     sourceBackend: syncBackend,
-                    wipeKeepsPersonal: wipeKeepsPersonal,
+                    wipeKeeps: wipeKeeps,
                     webdavURL: $webdavURL,
                     webdavUsername: $webdavUsername,
                     webdavPassword: $webdavPassword,
@@ -1071,7 +1071,7 @@ struct SettingsView: View {
         pendingBackendChange = backend
         Task {
             // Known before the wipe can be confirmed, which says so.
-            wipeKeepsPersonal = await syncCoordinator.wipeKeepsPersonal()
+            wipeKeeps = await syncCoordinator.wipeKeeps()
             if backend == .webdav {
                 showingWebDAVSetup = true
             } else {
@@ -1471,7 +1471,7 @@ struct WebDAVConfigSheet: View {
 
 struct WebDAVSetupSheet: View {
     let sourceBackend: SyncBackend
-    var wipeKeepsPersonal = false
+    var wipeKeeps = WipeLeftovers.Kept()
     @Binding var webdavURL: String
     @Binding var webdavUsername: String
     @Binding var webdavPassword: String
@@ -1635,7 +1635,7 @@ struct WebDAVSetupSheet: View {
                 }
                 Button("Cancel", role: .cancel) { }
             } message: {
-                Text(WipeLeftovers.warning(leaving: sourceBackend, keepsPersonal: wipeKeepsPersonal))
+                Text(WipeLeftovers.warning(leaving: sourceBackend, keeping: wipeKeeps))
             }
         }
     }

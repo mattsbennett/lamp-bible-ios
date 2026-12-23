@@ -311,37 +311,36 @@ class SyncCoordinator: ObservableObject {
     /// pass looks only in the live folders, so none goes up to the new
     /// endpoint meanwhile.
     private struct WritingFolder {
-        let live: URL
-        let setAside: URL
+        let place: PhoneRoots.Discarded
         /// Puts what's set aside back beside files written since.
         let merge: @MainActor (URL) throws -> Void
 
-        init(_ live: URL, discard: String, merge: @escaping @MainActor (URL) throws -> Void) {
-            self.live = live
-            setAside = live.deletingLastPathComponent().appendingPathComponent(discard, isDirectory: true)
-            self.merge = merge
-        }
+        var live: URL { place.live }
+        var setAside: URL { place.setAside }
     }
 
-    // A pending provider transition blocks the claim until recovery
-    // finishes, so the roots needn't be pinned, which would block it after.
+    // A pending provider transition, or one of these still set aside, blocks
+    // the claim until recovery finishes, so the roots needn't be pinned,
+    // which would block it after.
     private static func writingFolders(in database: ModuleDatabase) -> [WritingFolder] {
-        let documents = database.readRoots.documentStore.rootURL
-        let reviews = database.readRoots.reviewStore
+        let roots = database.readRoots
+        let documents = roots.documentStore.rootURL
+        let reviews = roots.reviewStore
         return [
-            WritingFolder(documents, discard: "WritingWorkspaces-discarding") { try mergeDocuments($0, into: documents) },
-            WritingFolder(reviews.directoryURL, discard: "WritingReview-discarding") { try mergeReviews($0, into: reviews) }
+            WritingFolder(place: roots.discardedDocuments) { try mergeDocuments($0, into: documents) },
+            WritingFolder(place: roots.discardedReviews) { try mergeReviews($0, into: reviews) }
         ]
     }
 
     /// Settles folders a switch set aside: back in place when the switch is
     /// being undone, gone when it committed. Throws where any is left set
-    /// aside, so the switch's record, which says where they go, is kept until
-    /// none is. One that can't be settled doesn't hold up the others.
+    /// aside. An undo then keeps the switch's record, which says to put them
+    /// back; found without one, they are to go. One that can't be settled
+    /// doesn't hold up the others.
     private static func settle(_ folders: [WritingFolder], restoring: Bool) throws {
         let files = FileManager.default
         var failure: Error?
-        for folder in folders where files.fileExists(atPath: folder.setAside.path) {
+        for folder in folders where folder.place.isThere {
             do {
                 if restoring, !files.fileExists(atPath: folder.live.path) {
                     try files.moveItem(at: folder.setAside, to: folder.live)
@@ -352,6 +351,14 @@ class SyncCoordinator: ObservableObject {
             } catch { failure = failure ?? error }
         }
         if let failure { throw failure }
+    }
+
+    /// The wipe has committed, so one that won't go keeps sync off and holds
+    /// up nothing else.
+    private static func removeSetAsides(in database: ModuleDatabase) throws {
+        do { try settle(writingFolders(in: database), restoring: false) } catch {
+            throw WipeUnfinished(underlying: error, erased: true)
+        }
     }
 
     private static func mergeReviews(_ setAside: URL, into reviews: LampWritingReviewStore) throws {
@@ -421,17 +428,12 @@ class SyncCoordinator: ObservableObject {
             }
             checkedLegacyJournal = true
             guard let pending else {
-                // An earlier build cleared its journal before removing these.
-                do { try Self.settle(Self.writingFolders(in: database), restoring: false) } catch {
-                    throw WipeUnfinished(underlying: error, erased: true)
-                }
                 Self.setDoor(from: nil, of: database, manager: manager)
+                try Self.removeSetAsides(in: database)
                 return nil
             }
             guard pending.phase == .asked else {
-                try await Self.finishWipe(
-                    in: database, manager: manager, from: pending.phase, removingCopies: removeCopies
-                )
+                try await Self.finishWipe(in: database, manager: manager, removingCopies: removeCopies)
                 return try await savedSettings() ?? .default
             }
             try await undoSwitch()
@@ -447,7 +449,8 @@ class SyncCoordinator: ObservableObject {
         } catch {
             if pending == nil, !(error is WipeUnfinished) {
                 Logger().error("""
-                    Provider switch journal not read, so saves go on (\(PhoneLibrary.errorCase(error), privacy: .public))
+                    Provider switch journal not read, saves held=\(self.database.personalWrites.isShut) \
+                    (\(PhoneLibrary.errorCase(error), privacy: .public))
                     """)
             }
             // A persisted target is never usable until recovery succeeds
@@ -458,18 +461,19 @@ class SyncCoordinator: ObservableObject {
 
     private var leftovers: WipeLeftovers { WipeLeftovers(database: database, defaults: checkDefaults) }
 
-    /// Whether some of what a wipe would leave can hold the person's writing.
-    func wipeKeepsPersonal() async -> Bool { await leftovers.find().keepsPersonal }
+    /// What a wipe would leave that the person is told of before one.
+    func wipeKeeps() async -> WipeLeftovers.Kept { await leftovers.kept() }
 
     /// Whether the last wipe left older copies it meant to remove. They stay.
     private(set) var wipeLeftCopies = false
 
     private func removeCopies() async { wipeLeftCopies = await !leftovers.remove() }
 
-    /// The door follows the switch's record, from wherever that is read or
-    /// moves on: shut while an erase may still take what's saved, and open
-    /// once it has ended or been taken back. Making a manager opens the
-    /// library, which a launch with nothing to recover must not do.
+    /// The door follows the switch's record, wherever that is read: shut
+    /// while an erase may still take what's saved, and open once it has ended
+    /// or been taken back. A record that can't be read moves nothing. Making
+    /// a manager opens the library, which a launch with nothing to recover
+    /// must not do.
     private static func setDoor(
         from phase: UserDatabase.BackendTransition.Phase?, of database: ModuleDatabase,
         manager: @autoclosure () -> ModuleSyncManager
@@ -477,10 +481,11 @@ class SyncCoordinator: ObservableObject {
         let door = database.personalWrites
         switch phase {
         case .erasing: door.leaveUnfinished()
-        // With the door open, what's here was saved since.
-        case .erased: if door.isShut { commitWipe(of: database, manager: manager()) }
         // A wipe under way opens its own.
-        case .asked, nil: if door.isUnfinished { door.reopen() }
+        case .asked: if door.isUnfinished { door.reopen() }
+        // Only the wipe's end clears the record of an erase. With the door
+        // open that has been seen to, or there was none.
+        case nil: if door.isShut { commitWipe(of: database, manager: manager()) }
         }
     }
 
@@ -488,11 +493,12 @@ class SyncCoordinator: ObservableObject {
     /// before its record goes; where they can't, it stays, and recovery tries
     /// again.
     private func undoSwitch() async throws {
+        // While the record still says nothing was erased.
+        Self.setDoor(from: .asked, of: database, manager: manager)
         try Self.settle(Self.writingFolders(in: database), restoring: true)
         try await Task.detached { [userDatabase] in
             try userDatabase.clearPendingBackendTransition(restoring: true)
         }.value
-        Self.setDoor(from: nil, of: database, manager: manager)
     }
 
     /// The provider saved here, nil with none. One that can't be read is
@@ -510,23 +516,23 @@ class SyncCoordinator: ObservableObject {
         var reported = error
         storage = nil
         if let pending {
-            // Finishing a wipe can move the journal on, or clear it, before
-            // something fails.
-            var phase = pending.phase
+            // Finishing a wipe can clear the journal before something fails.
+            var phase: UserDatabase.BackendTransition.Phase? = pending.phase
             do {
-                let now = try await Task.detached { [userDatabase] in try userDatabase.backendTransition()?.phase }.value
-                phase = now ?? (phase == .asked ? .asked : .erased)
+                phase = try await Task.detached { [userDatabase] in try userDatabase.backendTransition()?.phase }.value
                 Self.setDoor(from: phase, of: database, manager: manager)
             } catch {}
-            switch phase {
-            case .asked: settings = pending.previous
-            case .erasing: reported = WipeUnfinished(underlying: error, erased: false)
-            case .erased: reported = WipeUnfinished(underlying: error, erased: true)
+            if pending.phase == .asked, phase != .erasing {
+                settings = pending.previous
+            } else if !(error is WipeUnfinished) {
+                reported = WipeUnfinished(underlying: error, erased: !database.personalWrites.isShut)
             }
-            if reported is WipeUnfinished {
-                // At launch nothing is shown yet, and the provider being left
-                // is what was.
-                do { settings = try await savedSettings() ?? .default } catch { if !showsProvider { settings = pending.previous } }
+        }
+        if reported is WipeUnfinished {
+            // At launch nothing is shown yet, and the provider being left
+            // is what was.
+            do { settings = try await savedSettings() ?? .default } catch {
+                if let pending, !showsProvider { settings = pending.previous }
             }
         }
         backendRecoveryError = reported
@@ -629,6 +635,7 @@ class SyncCoordinator: ObservableObject {
     ) async throws {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, ticket: ticket, schedule: schedule) {
             try gateTaken()
+            try await Task.detached { try database.userDatabase.requireBackendTransition(.asked) }.value
             // The gate holds off passes and the move for the whole wipe,
             // undone or not, and the door everything else that writes here.
             let door = database.personalWrites
@@ -642,26 +649,38 @@ class SyncCoordinator: ObservableObject {
                     try FileManager.default.moveItem(at: folder.live, to: folder.setAside)
                     moved.append(folder)
                 }
-                try await database.wipeAllSyncableData(hook: hook) {
-                    setDoor(from: .erased, of: database, manager: manager)
-                    await removingCopies()
-                    try Self.settle(folders, restoring: false)
+                try await database.wipeAllSyncableData(hook: hook, removingCopies: removingCopies) {
+                    commitWipe(of: database, manager: manager)
                 }
             } catch {
                 // Report what stopped the wipe. The journal still says what
                 // to put back if this can't.
-                let phase = try? await phaseReached(in: database)
-                if phase == .asked {
+                let phase: UserDatabase.BackendTransition.Phase?
+                do { phase = try await phaseReached(in: database) } catch let unread {
+                    Logger().error("Provider switch journal not read (\(PhoneLibrary.errorCase(unread), privacy: .public))")
+                    // It may have erased.
+                    door.leaveUnfinished()
+                    throw error
+                }
+                switch phase {
+                case .asked:
                     do { try Self.settle(moved, restoring: true) } catch {
                         Logger().error("Writing files stay set aside (\(PhoneLibrary.errorCase(error), privacy: .public))")
                     }
                     door.reopen()
-                } else {
-                    // Unread, it may have erased.
-                    setDoor(from: phase ?? .erasing, of: database, manager: manager)
+                case .erasing:
+                    door.leaveUnfinished()
+                case nil:
+                    // The journal went, though clearing it failed.
+                    commitWipe(of: database, manager: manager)
+                    throw WipeUnfinished(underlying: error, erased: true)
                 }
                 throw error
             }
+            // Outside all that: it has committed, and what's here now was
+            // saved since, so nothing that fails may shut the door again.
+            try removeSetAsides(in: database)
+            try await hook(.removedSetAsides)
         }
     }
 
@@ -675,36 +694,31 @@ class SyncCoordinator: ObservableObject {
     /// Takes a wipe that stopped past its commit to its end. Nothing it set
     /// aside comes back, and the new provider stays.
     static func finishWipe(
-        in database: ModuleDatabase, manager: ModuleSyncManager, from phase: UserDatabase.BackendTransition.Phase,
-        removingCopies: () async -> Void = {},
+        in database: ModuleDatabase, manager: ModuleSyncManager, removingCopies: () async -> Void = {},
         hook: (ModuleDatabase.WipeStep) async throws -> Void = { _ in }
     ) async throws {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: {
             Task { await manager.scheduleLibraryPass() }
         }) {
-            let folders = Self.writingFolders(in: database)
-            if phase == .erasing {
-                // Shut already, but for a write that was inside as it shut.
-                setDoor(from: phase, of: database, manager: manager)
-                try await database.personalWrites.close()
-                // Files an earlier build saved since the wipe stopped, whose
-                // rows go now.
-                for folder in folders where FileManager.default.fileExists(atPath: folder.live.path) {
-                    try FileManager.default.removeItem(at: folder.live)
-                }
+            // Shut already, but for a write that was inside as it shut.
+            setDoor(from: .erasing, of: database, manager: manager)
+            try await database.personalWrites.close()
+            // Files saved since the wipe stopped, whose rows go now.
+            for folder in Self.writingFolders(in: database) where FileManager.default.fileExists(atPath: folder.live.path) {
+                try FileManager.default.removeItem(at: folder.live)
             }
-            try await database.wipeAllSyncableData(from: phase, hook: hook) {
-                setDoor(from: .erased, of: database, manager: manager)
-                await removingCopies()
-                try Self.settle(folders, restoring: false)
+            try await database.wipeAllSyncableData(from: .erasing, hook: hook, removingCopies: removingCopies) {
+                commitWipe(of: database, manager: manager)
             }
+            try removeSetAsides(in: database)
+            try await hook(.removedSetAsides)
         }
         await reloadConflicts(manager)
     }
 
-    /// The erase is done and the journal says so. One turn on the main actor,
-    /// which waits for nothing: no tap falls between the new count and a
-    /// screen still showing what went.
+    /// The erase is done and its journal is gone, which happens once. One
+    /// turn on the main actor, which waits for nothing: no tap falls between
+    /// the new count and a screen still showing what went.
     private static func commitWipe(of database: ModuleDatabase, manager: ModuleSyncManager) {
         database.personalWrites.commit()
         manager.forgetConflicts()
@@ -757,21 +771,23 @@ class SyncCoordinator: ObservableObject {
                 try await run()
             }
         } catch {
-            // With a record left, recovery has yet to undo or finish the
-            // wipe, and neither provider may sync until it does.
+            // With a record left, or a folder set aside, recovery has yet to
+            // undo or finish the wipe, and neither provider may sync until it
+            // does.
             let pending: UserDatabase.BackendTransition?
             do {
                 pending = try await Task.detached { [userDatabase] in try userDatabase.backendTransition() }.value
-            } catch {
-                throw await stopSync(nil, error: error)
+            } catch let unread {
+                throw await stopSync(nil, error: error is WipeUnfinished ? error : unread)
             }
-            if let pending { throw await stopSync(pending, error: error) }
+            if pending != nil || error is WipeUnfinished { throw await stopSync(pending, error: error) }
             if let saved = try? await savedSettings() { settings = saved }
             throw error
         }
         if !migrateData { await Self.reloadConflicts(manager) }
 
         func run() async throws {
+            let door = database.personalWrites, since = door.count
             // Nothing is copied between providers: this device holds its
             // library, and the first pass at the new endpoint publishes it
             // there, claiming an empty library or merging into the one there.
@@ -812,8 +828,10 @@ class SyncCoordinator: ObservableObject {
                     })
                 },
                 rollbackBackend: { [userDatabase] _ in
-                    // The erase is the commit: past it there is nothing to go
-                    // back to, and recovery finishes the wipe.
+                    // Past the erase there is nothing to go back to, and
+                    // recovery finishes the wipe. Once it has committed there
+                    // is no journal to ask.
+                    guard door.count == since else { return }
                     let phase = try await Task.detached { try userDatabase.backendTransition()?.phase }.value
                     if phase == .asked { try await self.undoSwitch() }
                 },
@@ -1193,6 +1211,35 @@ class SyncCoordinator: ObservableObject {
         guard let activeStorage else { return nil }
         return SyncSession(storage: activeStorage, backend: settings.backend)
     }
+}
+
+extension PhoneRoots {
+    /// A folder of the writings' files, and where a switch that discards them
+    /// sets it aside until it has committed or been undone.
+    struct Discarded {
+        let live: URL
+        let setAside: URL
+
+        fileprivate init(_ live: URL, as name: String) {
+            self.live = live
+            setAside = live.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true)
+        }
+
+        /// Whether anything is set aside. A place that can't be checked
+        /// counts: what is there may hold the only copy, or be one a wipe
+        /// said was gone.
+        var isThere: Bool {
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: setAside.path)
+                return true
+            } catch CocoaError.fileReadNoSuchFile { return false } catch { return true }
+        }
+    }
+
+    var discardedDocuments: Discarded { Discarded(documentStore.rootURL, as: "WritingWorkspaces-discarding") }
+    var discardedReviews: Discarded { Discarded(reviewStore.directoryURL, as: "WritingReview-discarding") }
+    /// Whether a switch has yet to settle either here.
+    var holdsDiscarded: Bool { discardedDocuments.isThere || discardedReviews.isThere }
 }
 
 /// A wipe past its commit that couldn't finish. Sync stays off until it has.

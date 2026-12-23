@@ -32,7 +32,7 @@ final class ModuleDocument: @unchecked Sendable {
     let id: String
     let type: ModuleType
     let body: Body
-    /// What this device had ended before the file was read. One read before
+    /// What this device had ended when the file was received. One from before
     /// a wipe isn't taken in after it.
     let since: Int
     /// The temporary folder holding the unpacked database.
@@ -393,10 +393,10 @@ class ModuleSyncManager: ObservableObject {
     ///
     /// Throws `ModuleDocumentError.notAModule` for a `.lamp` that isn't a
     /// module's (a shared writing, which is JSON or a ZIP).
-    @concurrent nonisolated static func readDocument(
-        at url: URL, for database: ModuleDatabase = .shared
-    ) async throws -> ModuleDocument {
-        let since = database.personalWrites.count
+    ///
+    /// `since` is the door's count from when the file was received, however
+    /// long it has waited to be read.
+    @concurrent nonisolated static func readDocument(at url: URL, since: Int) async throws -> ModuleDocument {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
 
@@ -2628,7 +2628,8 @@ class ModuleSyncManager: ObservableObject {
     /// `moduleType`, read once (`readDocument`). If cloud storage is
     /// available, also writes it to the library for sync.
     func importModuleFromFile(url: URL, moduleType: ModuleType) async throws {
-        let document = try await Self.readDocument(at: url)
+        let since = database.personalWrites.count
+        let document = try await Self.readDocument(at: url, since: since)
         guard document.type == moduleType else {
             throw ModuleSyncError.importFailed(
                 "\(url.lastPathComponent) holds a \(document.type.displayName) module, not a \(moduleType.displayName) module."

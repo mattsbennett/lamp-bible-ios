@@ -235,11 +235,12 @@ struct BookLibraryView: View {
 
     private func prepareBookImport(from url: URL) {
         isImporting = true
+        let since = ModuleDatabase.shared.personalWrites.count
         Task {
             let accessing = url.startAccessingSecurityScopedResource()
             do {
                 // Read once, named by what it holds.
-                let document = try await ModuleSyncManager.readDocument(at: url)
+                let document = try await ModuleSyncManager.readDocument(at: url, since: since)
                 guard document.type == .book else {
                     throw BookJSONImportError.notABook
                 }

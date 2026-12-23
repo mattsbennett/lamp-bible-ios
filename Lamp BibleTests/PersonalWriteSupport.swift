@@ -446,3 +446,17 @@ extension LinkedWriting {
         self.init(devotional: devotional, moduleId: moduleId, since: 0)
     }
 }
+
+extension ModuleSyncManager {
+    /// A file picked just now.
+    @concurrent nonisolated static func readDocument(
+        at url: URL, for database: ModuleDatabase = .shared
+    ) async throws -> ModuleDocument {
+        try await readDocument(at: url, since: database.personalWrites.count)
+    }
+}
+
+extension ModuleImportQueue {
+    mutating func enqueue(_ url: URL) { enqueue(url, since: 0) }
+    mutating func reserve(_ url: URL) -> Int { reserve(url, since: 0) }
+}

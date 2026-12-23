@@ -334,6 +334,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("saveChapterNotes")
                 try allow("deleteAllEntriesForModule")
                 try allow("wipeAllSyncableData")
+                try allow("wipeKeepsInstalledEntries", requiring: "if !claims.contains(.notes),")
                 try allow("applyPersonalDeletionLedger", requiring: "where !claims.contains(Self.owner(of: kind))")
                 // Legacy accessors. Calls to them are checked separately above.
                 for name in ["getNoteEntry", "getNotesForChapter", "getNotesForVerse", "getAllNotesForBook", "getBookNumbersWithNotes"] {
@@ -422,7 +423,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "ModuleDatabase": ["migrator": 5, "requireUnclaimedModule": 1, "resetPersonalModule": 2,
                                "saveHeldDevotionalEntry": 1, "deleteDevotionalEntry": 1,
                                "saveDevotionalEntry": 1, "writingSecondStatement": 1, "getDevotionalEntry": 1,
-                               "deleteDevotionalsForSubscription": 1, "deleteAllEntriesForModule": 1, "wipeAllSyncableData": 1],
+                               "deleteDevotionalsForSubscription": 1, "deleteAllEntriesForModule": 1, "wipeAllSyncableData": 1,
+                               "wipeKeepsInstalledEntries": 1],
             "ModuleSyncManager": ["importDevotionalModuleFromSQLite": 2, "saveDevotionalChoice": 2,
                                   "exportDevotionalModuleToSQLite": 1, "devotionalMediaItems": 1],
             "WritingImporter": ["saveImportedWriting": 2, "importableWritings": 1,

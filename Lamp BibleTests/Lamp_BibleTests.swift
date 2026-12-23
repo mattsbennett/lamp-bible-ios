@@ -5983,7 +5983,7 @@ final class BackendJournalTests: XCTestCase {
         let user = UserDatabase(directory: folder)
         XCTAssertThrowsError(try user.moveBackendTransition(to: .erasing))
         try user.prepareBackendTransition(previousSettings: .default)
-        for phase in [UserDatabase.BackendTransition.Phase.erasing, .erased, .asked] {
+        for phase in [UserDatabase.BackendTransition.Phase.erasing, .asked] {
             try user.moveBackendTransition(to: phase)
             XCTAssertEqual(try user.backendTransition()?.phase, phase)
         }
@@ -8241,7 +8241,7 @@ final class PersonalLibraryTests: XCTestCase {
 
     func testKilledWipeRestoresExactReviewBytesOnlyBeforeTheErase() async throws {
         for claimed in [false, true] {
-            for stop in ModuleDatabase.WipeStep.allCases {
+            for stop in ModuleDatabase.WipeStep.allCases where stop != .removedSetAsides {
                 let store = try await markedWriting(claimed: claimed)
                 let reviews = store.readRoots.reviewStore
                 var expected: [URL: Data] = [:]
@@ -8741,7 +8741,6 @@ final class PersonalLibraryTests: XCTestCase {
         try await ask(store, from: Self.fixtureProvider, to: .default)
         try await Task.detached {
             try store.userDatabase.moveBackendTransition(to: .erasing)
-            try store.userDatabase.moveBackendTransition(to: .erased)
         }.value
         let (_, checks) = try await SyncCoordinator.$readingSettings.withValue({ throw CocoaError(.fileReadUnknown) }) {
             try await relaunch(store.fileURL, defaults: pass.defaults)
@@ -8943,6 +8942,39 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(taken, ["Study note"])
     }
 
+    /// Received before a wipe and read after it. What a wipe leaves alone
+    /// still comes in.
+    func testABundleReceivedBeforeAWipeBringsInNothingPersonal() async throws {
+        let store = try await emptyClaimedNotes()
+        let personal = try await studyFile(in: store)
+        let installed = store.documentsURL.appendingPathComponent("review.lamp")
+        try await Task.detached {
+            _ = try LampModuleCompiler().compile(data: Data(UserModulesFixture.quiz.utf8), sourceFilename: "review.json",
+                                                 destinationURL: installed)
+        }.value
+        let manager = ModuleSyncManager.forPass(in: store), door = store.personalWrites
+        let bundle = URL(fileURLWithPath: "/Modules.lampbundle")
+        var queue = ModuleImportQueue<Int>()
+        queue.enqueue(bundle, since: door.count)
+        guard case .read(bundle, _) = queue.next() else { return XCTFail("Expected the bundle") }
+        queue.record(.unpacked([personal, installed], keeping: NSObject(), note: nil))
+        door.commit()
+        for file in [personal, installed] {
+            guard case .read(file, let since) = queue.next() else { return XCTFail("Expected \(file.lastPathComponent)") }
+            let document = try await ModuleSyncManager.readDocument(at: file, since: since)
+            if file == personal {
+                await refused(.wiped) { try await manager.importDocument(document) }
+                queue.record(.failed(""))
+            } else {
+                try await manager.importDocument(document)
+                let name = await manager.existingModuleName(of: document)
+                XCTAssertNotNil(name)
+            }
+        }
+        let missing = try await store.phone.library.editableModule(id: "study")
+        XCTAssertNil(missing)
+    }
+
     func testWipeWithNoMarksLeavesTheSameStoreFreeToClaim() async throws {
         let store = try await Task.detached { [self] in
             let store = try UserModulesFixture.empty(in: self)
@@ -8965,7 +8997,7 @@ final class PersonalLibraryTests: XCTestCase {
         do {
             try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {})
             XCTFail("Removed a folder that can't be")
-        } catch is CocoaError {}
+        } catch let error as WipeUnfinished { XCTAssertTrue(error.erased) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: reviewDiscard(store).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: discard(store).path))
         try free()
@@ -9057,33 +9089,126 @@ final class PersonalLibraryTests: XCTestCase {
         }
     }
 
-    /// The door hears of a commit however soon after it the wipe stops.
-    func testAWipeStoppedAsItCommitsLeavesTheDoorOpen() async throws {
-        let (store, _, _) = try await settledNotes()
-        let door = store.personalWrites, manager = ModuleSyncManager.forPass(in: store)
-        try await prepareSwitch(in: store)
-        let count = door.count
-        do {
-            try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {}) {
-                if $0 == .markedErased { throw Interrupted() }
-            }
-            XCTFail("Finished")
-        } catch is Interrupted {}
-        XCTAssertFalse(door.isShut)
-        XCTAssertEqual(door.count, count + 1)
+    private final class Notices {
+        private let seen = OSAllocatedUnfairLock(initialState: 0)
+        private let token: NSObjectProtocol
+        var count: Int { seen.withLock { $0 } }
 
-        // The same from recovery, which finds the door left shut.
-        try await Task.detached { try store.userDatabase.moveBackendTransition(to: .erasing) }.value
+        init(of store: ModuleDatabase) {
+            token = NotificationCenter.default.addObserver(forName: .personalDataWiped, object: store, queue: nil) { [seen] _ in
+                seen.withLock { $0 += 1 }
+            }
+        }
+
+        deinit { NotificationCenter.default.removeObserver(token) }
+    }
+
+    /// The journal went, and whoever cleared it was told it hadn't.
+    func testAWipeWhoseRecordWentCommitsOnceAndRefusesWhatCameBefore() async throws {
+        for recovering in [false, true] {
+            let (store, _, pass) = try await settledNotes()
+            let door = store.personalWrites, manager = ModuleSyncManager.forPass(in: store)
+            let writings = await writings(store), notices = Notices(of: store), since = door.count
+            try await ask(store, from: Self.fixtureProvider, to: .default)
+            let stop: (ModuleDatabase.WipeStep) throws -> Void = { step in
+                guard step == .clearedJournal else { return }
+                XCTAssertTrue(door.isShut)
+                throw Interrupted()
+            }
+            if recovering {
+                try await Task.detached { try store.userDatabase.moveBackendTransition(to: .erasing) }.value
+                do {
+                    try await SyncCoordinator.finishWipe(in: store, manager: manager, hook: { try stop($0) })
+                    XCTFail("Finished")
+                } catch is Interrupted {}
+                XCTAssertTrue(door.isShut)
+            } else {
+                do {
+                    try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {}) { try stop($0) }
+                    XCTFail("Finished")
+                } catch let error as WipeUnfinished { XCTAssertTrue(error.erased) }
+                XCTAssertFalse(door.isShut)
+            }
+            let user = await Task.detached { store.userDatabase }.value
+            let checks = SyncCoordinator(database: store, userDatabase: user, defaults: pass.defaults)
+            await checks.launchTask?.value
+            await checks.prepareForSettings()
+            XCTAssertNil(checks.wipeNotice)
+            XCTAssertFalse(door.isShut)
+            XCTAssertEqual(door.count, since + 1, "recovering \(recovering)")
+            XCTAssertEqual(notices.count, 1, "recovering \(recovering)")
+            await refused(.wiped) { try await saveDraft(in: writings, since: since) }
+            try await saveDraft(in: writings, since: door.count)
+        }
+    }
+
+    /// Whatever fails after the commit, and whether or not the journal can be
+    /// read then, what has been saved since is no longer the wipe's.
+    func testAFailureAfterTheCommitLeavesTheDoorOpen() async throws {
+        let (store, _, _) = try await settledNotes()
+        let door = store.personalWrites, since = door.count
+        let writings = await writings(store), notices = Notices(of: store)
+        try await prepareSwitch(in: store)
         do {
-            try await SyncCoordinator.finishWipe(in: store, manager: manager, from: .erasing) {
-                if $0 == .markedErased { throw Interrupted() }
+            try await SyncCoordinator.$losingPhase.withValue(true) {
+                try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { step in
+                    guard step == .removedSetAsides else { return }
+                    let draft = Devotional(meta: DevotionalMeta(id: "since", title: "New"), markdownContent: "Words")
+                    try await writings.saveNew(draft, moduleId: WritingCollection.id, publishing: false, since: door.count)
+                    throw Interrupted()
+                }
             }
             XCTFail("Finished")
         } catch is Interrupted {}
-        XCTAssertTrue(door.isShut)
-        try await SyncCoordinator.finishWipe(in: store, manager: manager, from: .erased)
         XCTAssertFalse(door.isShut)
-        XCTAssertEqual(door.count, count + 2)
+        XCTAssertEqual(door.count, since + 1)
+        XCTAssertEqual(notices.count, 1)
+        let kept = try await store.phone.library.heldWriting(id: "since")
+        XCTAssertNotNil(kept)
+    }
+
+    func testAJournalThatCannotBeReadLeavesTheDoorAsItIs() async throws {
+        for erasing in [true, false] {
+            let (store, _, pass) = try await settledNotes()
+            let checks = try await provider(store, defaults: pass.defaults), door = store.personalWrites
+            try await ask(store, from: Self.fixtureProvider, to: .default)
+            func rename(_ from: String, _ to: String) async throws {
+                let file = store.userDatabase.databaseURL.path
+                try await Task.detached {
+                    try DatabaseQueue(path: file).write {
+                        try $0.execute(sql: "ALTER TABLE sync_backend_transition RENAME COLUMN \(from) TO \(to)")
+                    }
+                }.value
+            }
+            if erasing {
+                try await Task.detached { try store.userDatabase.moveBackendTransition(to: .erasing) }.value
+                door.leaveUnfinished()
+            }
+            try await rename("phase", "hidden")
+            do {
+                try await checks.withSyncOperation {}
+                XCTFail("Read the journal")
+            } catch {}
+            XCTAssertEqual(door.isShut, erasing)
+            XCTAssertEqual(door.count, 0)
+            try await rename("hidden", "phase")
+            await checks.prepareForSettings()
+            XCTAssertFalse(door.isShut)
+            XCTAssertEqual(door.count, erasing ? 1 : 0)
+        }
+    }
+
+    func testNothingIsSetAsideWithoutARecordOfTheWipe() async throws {
+        let store = try await markedWriting(claimed: true)
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { step in
+                XCTFail("Reached \(step)")
+            }
+            XCTFail("Wiped")
+        } catch {}
+        XCTAssertEqual(try store.readRoots.reviewStore.paths().count, 2)
+        XCTAssertFalse(store.personalWrites.isShut)
+        XCTAssertEqual(store.personalWrites.count, 0)
     }
 
     // MARK: Leaving a server
@@ -9502,6 +9627,71 @@ final class PersonalLibraryTests: XCTestCase {
         }
     }
 
+    /// Denies core the queue, `times` over.
+    private final class DenyingFiles: FileManager, @unchecked Sendable {
+        private let left: OSAllocatedUnfairLock<Int>
+        init(times: Int) { left = OSAllocatedUnfairLock(initialState: times) }
+
+        override func fileExists(atPath path: String) -> Bool {
+            guard path.hasSuffix(LampSyncRemovedModules.filename) else { return super.fileExists(atPath: path) }
+            let denied = left.withLock { count in
+                defer { count = max(0, count - 1) }
+                return count > 0
+            }
+            return !denied && super.fileExists(atPath: path)
+        }
+    }
+
+    /// Read as empty, the queue would stay for the next server to be told.
+    func testAQueueTheWipeCannotReadHoldsItOpen() async throws {
+        enum Trouble: CaseIterable { case deniedOnce, deniedTwice, unreadable }
+        for trouble in Trouble.allCases {
+            let label = "\(trouble)"
+            let (store, other, queued) = try await deletedSinceTheLastPass()
+            let paths = ["document", "notes module", "writing module"].flatMap { queued[$0] ?? [] }
+            let url = LampSyncRemovedModules.url(inLibraryAt: store.phone.library.rootURL)
+            if trouble == .unreadable {
+                try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+            }
+            let files = trouble == .unreadable ? nil : DenyingFiles(times: trouble == .deniedOnce ? 1 : 2)
+            try await prepareSwitch(in: store)
+            do {
+                try await ModuleDatabase.$removalFiles.withValue(files) {
+                    try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {})
+                }
+                XCTAssertEqual(trouble, .deniedOnce, label)
+            } catch {
+                XCTAssertNotEqual(trouble, .deniedOnce, "\(error)")
+                let phase = try await phase(store)
+                XCTAssertEqual(phase, .erasing, label)
+                XCTAssertTrue(store.personalWrites.isUnfinished, label)
+                try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+                let recovered = try await recoverWipe(store)
+                XCTAssertTrue(recovered, label)
+            }
+            let gone = try await deleted(at: other, by: store)
+            XCTAssertEqual(gone.filter { paths.contains($0) }.sorted(), [], label)
+        }
+    }
+
+    /// It will never read any better, and no pass can take a deletion from it.
+    func testADamagedQueueDoesNotHoldTheWipeOpen() async throws {
+        for linked in [false, true] {
+            let (store, other, _) = try await deletedSinceTheLastPass()
+            let url = LampSyncRemovedModules.url(inLibraryAt: store.phone.library.rootURL)
+            let elsewhere = store.documentsURL.appendingPathComponent("queue.json")
+            try FileManager.default.moveItem(at: url, to: elsewhere)
+            let bytes = linked ? try Data(contentsOf: elsewhere) : Data("{\"removedAt\":".utf8)
+            if linked { try FileManager.default.createSymbolicLink(at: url, withDestinationURL: elsewhere) }
+            else { try bytes.write(to: url) }
+            try await wipe(store)
+            XCTAssertFalse(store.personalWrites.isShut)
+            XCTAssertEqual(try Data(contentsOf: url), bytes, "Left as it was")
+            let gone = try await deleted(at: other, by: store).filter { !$0.hasPrefix("Highlights/") }
+            XCTAssertEqual(gone, [], "linked \(linked)")
+        }
+    }
+
     /// Core forgets a removal of a notes or writing module that the server
     /// was never told of holding.
     func testAKeptSwitchDeletesNoNotesOrWritingModuleAtTheNextLibrary() async throws {
@@ -9575,7 +9765,12 @@ final class PersonalLibraryTests: XCTestCase {
         var listed = LibraryExceptions()
         listed.items = [
             .init(name: "Notes", kind: .notes, folder: "Notes 1"), .init(name: "Class", kind: .notes, folder: "Class 1"),
-            .init(name: "Quiz", kind: .quiz, folder: "Quiz 1")
+            .init(name: "Quiz", kind: .quiz, folder: "Quiz 1"),
+            .init(name: "One Note", kind: .notes, folder: "One Note 1"),
+            .init(name: "Journal", kind: .devotional, folder: "Journal 1"),
+            .init(name: "Marks", kind: .highlights, folder: "Marks 1"),
+            .init(name: "Writing", kind: .devotional, folder: "Writing 1"),
+            .init(name: "Orphan", kind: .devotional, folder: "Orphan 1")
         ]
         listed.changed = [.notes]
         listed.withheld = [.init(source: UserModulesFixture.source, path: "Notes/class.lamp", revision: "r")]
@@ -9663,7 +9858,9 @@ final class PersonalLibraryTests: XCTestCase {
         // Settings goes on listing what's still there, and nothing held back
         // at a server is let go.
         let listed = try LibraryExceptions.load(pass.defaults)
-        XCTAssertEqual(listed.items.map(\.name), ending == .committed ? ["Class", "Quiz"] : ["Notes", "Class", "Quiz"], label)
+        let stay = ["Class", "Quiz", "Writing", "Orphan"]
+        XCTAssertEqual(Set(listed.items.map(\.name)),
+                       Set(ending == .committed ? stay : stay + ["Notes", "One Note", "Journal", "Marks"]), label)
         XCTAssertEqual(listed.changed, ending == .committed ? [] : [.notes], label)
         XCTAssertEqual(listed.withheld.count, 1)
         XCTAssertEqual(listed.excludedRemovals(UserModulesFixture.source).count, 2)
@@ -9703,6 +9900,173 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(try? Data(contentsOf: place.appendingPathComponent("notes.lamp")), newer)
     }
 
+    /// With the journal gone, what is at an older copy's place can be newer
+    /// notes, whatever else a launch has still to finish.
+    func testRecoveryWithNoRecordLeavesWhatIsAtAnOlderCopysPlace() async throws {
+        let (store, _, pass) = try await settledNotes()
+        _ = try await olderCopies(in: store, defaults: pass.defaults)
+        let free = try stickDocument(in: store)
+        let checks = try await provider(store, defaults: pass.defaults)
+        do {
+            try await WipeLeftovers.$removing.withValue({ url in
+                if url.lastPathComponent.hasPrefix("Before moving notes") { throw CocoaError(.fileWriteNoPermission) }
+            }) {
+                try await checks.switchBackend(to: .none, migrateData: false)
+            }
+            XCTFail("Reported a finished wipe")
+        } catch let error as WipeUnfinished { XCTAssertTrue(error.erased) }
+        XCTAssertTrue(checks.wipeLeftCopies)
+        let phase = try await phase(store)
+        XCTAssertNil(phase)
+        XCTAssertFalse(store.personalWrites.isShut)
+
+        let place = store.documentsURL.appendingPathComponent("Set Aside/Before moving notes 2026-12-01T09-30-00.125Z")
+        try FileManager.default.removeItem(at: place)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+        let newer = Data("Written since".utf8), file = place.appendingPathComponent("notes.lamp")
+        try newer.write(to: file)
+        let (_, relaunched) = try await relaunch(store.fileURL, defaults: pass.defaults)
+        XCTAssertNotNil(relaunched.wipeNotice)
+        XCTAssertEqual(try? Data(contentsOf: file), newer)
+        try free()
+        await relaunched.prepareForSettings()
+        XCTAssertNil(relaunched.wipeNotice)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discard(store).path))
+        XCTAssertEqual(try? Data(contentsOf: file), newer)
+    }
+
+    /// Nothing can be saved until the record of the erase has gone, and a
+    /// launch looks for older copies only while it stands.
+    func testAWipeStaysShutAndLooksForCopiesUntilItsRecordGoes() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let (going, _) = try await olderCopies(in: store, defaults: pass.defaults)
+        try await ask(store, from: Self.fixtureProvider, to: .default)
+        let door = store.personalWrites, since = door.count, folder = store.documentsURL
+        let leftovers = WipeLeftovers(database: store, defaults: pass.defaults)
+        var stops: [(step: ModuleDatabase.WipeStep, phase: UserDatabase.BackendTransition.Phase?, file: URL)] = []
+        try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), removingCopies: {
+            let removed = await leftovers.remove()
+            XCTAssertTrue(removed)
+        }, schedule: {}) { step in
+            let phase = try await self.phase(store)
+            let committed = step == .removedSetAsides
+            XCTAssertEqual(door.isShut, !committed, "\(step)")
+            XCTAssertEqual(door.count, committed ? since + 1 : since, "\(step)")
+            let there = going.contains { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
+            XCTAssertEqual(there, [.forgotRecords, .startedErasing, .erasedLibrary, .clearedLocalRows].contains(step), "\(step)")
+            let copy = folder.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.copyItem(at: folder, to: copy)
+            stops.append((step, phase, copy.appendingPathComponent(store.fileURL.lastPathComponent)))
+        }
+        addTeardownBlock { [stops] in
+            for stop in stops { try FileManager.default.removeItem(at: stop.file.deletingLastPathComponent()) }
+        }
+        XCTAssertEqual(stops.map(\.step), ModuleDatabase.WipeStep.allCases)
+        XCTAssertEqual(stops.map(\.phase), [.asked, .erasing, .erasing, .erasing, .erasing, nil, nil])
+        for (step, phase, file) in stops {
+            // A copy there at the launch.
+            let place = file.deletingLastPathComponent()
+                .appendingPathComponent("Set Aside/Before moving notes 2026-12-20T09-30-00.125Z")
+            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+            // An unreadable queue stops the erase that is tried again, so the
+            // door shows as the launch left it.
+            let library = try await Task.detached { try ModuleDatabase(at: file).phone.library.rootURL }.value
+            let queue = LampSyncRemovedModules.url(inLibraryAt: library)
+            try LampSyncRemovedModules().save(toLibraryAt: library)
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: queue.path)
+            let (reopened, checks) = try await relaunch(file, defaults: pass.defaults)
+            XCTAssertEqual(reopened.personalWrites.isUnfinished, phase == .erasing, "\(step)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: place.path), "\(step)")
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: queue.path)
+            await checks.prepareForSettings()
+            XCTAssertNil(checks.wipeNotice, "\(step)")
+            XCTAssertFalse(reopened.personalWrites.isShut, "\(step)")
+            XCTAssertEqual(FileManager.default.fileExists(atPath: place.path), phase != .erasing, "\(step)")
+        }
+    }
+
+    func testAFolderThatCannotBeListedIsSaidToStay() async throws {
+        let (store, _, pass) = try await settledNotes()
+        _ = try await olderCopies(in: store, defaults: pass.defaults)
+        let hidden = store.documentsURL.appendingPathComponent("Set Aside/Not moved/notes")
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: hidden.path)
+        addTeardownBlock { try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hidden.path) }
+        let found = await WipeLeftovers(database: store, defaults: pass.defaults).find()
+        XCTAssertEqual(found.unlisted, 1)
+        XCTAssertTrue(found.keepsPersonal)
+        let checks = try await provider(store, defaults: pass.defaults)
+        try await checks.switchBackend(to: .none, migrateData: false)
+        XCTAssertNil(checks.wipeNotice)
+        XCTAssertTrue(checks.wipeLeftCopies)
+    }
+
+    /// A copy made in Files, a folder renamed, and one Lamp has no record of.
+    func testOnlyTheNotMovedFoldersLampRecordedGo() async throws {
+        for readable in [true, false] {
+            let (store, _, pass) = try await settledNotes()
+            let parent = store.documentsURL.appendingPathComponent("Set Aside/Not moved")
+            let mine = LampSyncLocalDeletion.notesCollectionID
+            try await notMoved("Notes 1", kind: .notes, owner: mine, editable: true, in: store)
+            try await notMoved("Notes 1 copy", kind: .notes, owner: mine, editable: true, in: store)
+            let added = parent.appendingPathComponent("notes/Notes 1 copy/Sermon.txt")
+            try Data("Words".utf8).write(to: added)
+            try await notMoved("Marks 1", kind: .highlights, owner: "marks", editable: nil, in: store)
+            try FileManager.default.removeItem(at: parent.appendingPathComponent("highlights/Marks 1/item.lamp"))
+            if readable {
+                var listed = LibraryExceptions()
+                // The name alone isn't enough: a kind has its own folder.
+                listed.items = [.init(name: "Notes", kind: .notes, folder: "Notes 1"),
+                                .init(name: "Marks", kind: .notes, folder: "Marks 1")]
+                try listed.save(pass.defaults)
+            } else { pass.defaults.set("not a list", forKey: LibraryExceptions.key) }
+            let leftovers = WipeLeftovers(database: store, defaults: pass.defaults)
+            let kept = await leftovers.kept()
+            XCTAssertTrue(kept.copies)
+            let checks = try await provider(store, defaults: pass.defaults)
+            try await checks.switchBackend(to: .none, migrateData: false)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: parent.appendingPathComponent("notes/Notes 1").path), !readable)
+            XCTAssertEqual(try? Data(contentsOf: added), Data("Words".utf8))
+            for name in ["notes/Notes 1 copy/Rows.sqlite", "highlights/Marks 1/Rows.sqlite"] {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: parent.appendingPathComponent(name).path), name)
+            }
+            let after = await leftovers.kept()
+            XCTAssertTrue(after.copies)
+        }
+    }
+
+    /// A claimed kind's installed modules are files, with nothing added to them.
+    func testTheWipeWarningCountsNotesAddedToInstalledModules() async throws {
+        for kind in [ModuleType.notes, .devotional] {
+            let store = try await Task.detached {
+                let store = try UserModulesFixture.empty(in: self)
+                try store.saveModule(Module(id: "class", type: kind, name: "Class", filePath: "class.lamp", isEditable: false))
+                try store.saveModule(Module(id: "mine", type: kind, name: "Mine", filePath: "mine.lamp", isEditable: true))
+                return store
+            }.value
+            func add(to id: String) async throws {
+                try await Task.detached {
+                    if kind == .notes {
+                        try store.saveImportedNoteEntry(NoteEntry(moduleId: id, verseId: 43_001_001, content: "A note"))
+                    } else {
+                        try store.saveDevotionalEntry(DevotionalEntry(from: Devotional(
+                            meta: DevotionalMeta(id: "in-\(id)", title: id), markdownContent: "Words"
+                        ), moduleId: id))
+                    }
+                }.value
+            }
+            let leftovers = WipeLeftovers(database: store, defaults: TemporaryDefaults().defaults)
+            try await add(to: "mine")
+            let empty = await leftovers.kept()
+            XCTAssertEqual(empty, .init(copies: false, installed: false), kind.rawValue)
+            try await add(to: "class")
+            let filled = await leftovers.kept()
+            XCTAssertEqual(filled, .init(copies: false, installed: true), kind.rawValue)
+            try await Task.detached { try store.write { try store.recordClaim(kind, in: $0) } }.value
+            let claimed = await leftovers.kept()
+            XCTAssertEqual(claimed, .init(copies: false, installed: false), kind.rawValue)
+        }
+    }
+
     /// Before a kind is converted, an installed module's entries are in the
     /// same table as the person's own.
     func testAWipeLeavesTheEntriesOfInstalledModules() async throws {
@@ -9734,7 +10098,7 @@ final class PersonalLibraryTests: XCTestCase {
 
     /// Killed once it can't be undone, before anything here was removed.
     func testRecoveryRemovesTheOlderCopiesOfAWipeItFinishes() async throws {
-        for stop in [ModuleDatabase.WipeStep.startedErasing, .markedErased, .removedSetAsides] {
+        for stop in [ModuleDatabase.WipeStep.startedErasing, .clearedLocalRows] {
             let (store, _, pass) = try await settledNotes()
             let (going, _) = try await olderCopies(in: store, defaults: pass.defaults)
             try await ask(store, from: Self.fixtureProvider, to: SyncSettings(backend: .none, backendSelectionWasExplicit: true))
@@ -9755,16 +10119,22 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     func testTheWipeWarningSaysWhatStays() {
-        let plain = WipeLeftovers.warning(leaving: .webdav, keepsPersonal: false)
+        let plain = WipeLeftovers.warning(leaving: .webdav, keeping: .init())
         XCTAssertTrue(plain.contains("What’s already on \(SyncBackend.webdav.displayName) and anything you’ve exported stay."))
         XCTAssertFalse(plain.contains("Set Aside"))
-        XCTAssertFalse(WipeLeftovers.warning(leaving: .none, keepsPersonal: false).contains("already on"))
-        XCTAssertTrue(WipeLeftovers.warning(leaving: .none, keepsPersonal: true).contains("Lamp › Set Aside"))
+        XCTAssertFalse(plain.contains("Modules you installed"))
+        XCTAssertFalse(WipeLeftovers.warning(leaving: .none, keeping: .init()).contains("already on"))
+        let copies = WipeLeftovers.warning(leaving: .none, keeping: .init(copies: true))
+        XCTAssertTrue(copies.contains("Lamp › Set Aside"))
+        XCTAssertFalse(copies.contains("Modules you installed"))
+        let installed = WipeLeftovers.warning(leaving: .none, keeping: .init(installed: true))
+        XCTAssertTrue(installed.contains("Modules you installed stay, with any notes you added to them."))
+        XCTAssertFalse(installed.contains("Set Aside"))
     }
 
     func testKilledProviderWipeRestoresProviderBeforeTheEraseAndFinishesAfterIt() async throws {
         struct Interrupted: Error {}
-        for stop in ModuleDatabase.WipeStep.allCases {
+        for stop in ModuleDatabase.WipeStep.allCases where stop != .removedSetAsides {
             let (store, server, original) = try await settledNotes()
             let previous = SyncSettings(backend: .webdav, webdavURL: "https://fixture.invalid/Lamp",
                                         webdavUsername: "reader", backendSelectionWasExplicit: true)
@@ -9787,7 +10157,7 @@ final class PersonalLibraryTests: XCTestCase {
             let (reopened, user) = try await Task.detached {
                 let reopened = try ModuleDatabase(at: store.fileURL)
                 let user = reopened.userDatabase
-                XCTAssertEqual(try user.pendingBackendTransition()?.backend, .webdav)
+                XCTAssertEqual(try user.pendingBackendTransition()?.backend, stop == .clearedJournal ? nil : .webdav)
                 return (reopened, user)
             }.value
             XCTAssertTrue(reopened.isSyncClaimed)
@@ -10159,7 +10529,55 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertTrue(stuck.isSyncClaimed)
     }
 
-    func testRecoveryFromErasedKeepsEverythingSavedSince() async throws {
+    /// The same for the marks, whose folder is beside it.
+    func testReviewsThatCannotBeRemovedHoldTheSyncClaim() async throws {
+        let store = try await markedWriting(claimed: false)
+        let aside = reviewDiscard(store), live = store.readRoots.reviewStore.directoryURL
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: live.path)
+        let free = {
+            for url in [live, aside] where FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            }
+        }
+        addTeardownBlock { try free() }
+        let checks = try await provider(store, defaults: wipeDefaults.defaults)
+        do {
+            try await checks.switchBackend(to: .none, migrateData: false)
+            XCTFail("Reported a finished wipe")
+        } catch let error as WipeUnfinished { XCTAssertTrue(error.erased) }
+        let phase = try await phase(store)
+        XCTAssertNil(phase)
+        let (stuck, again) = try await relaunch(store.fileURL, defaults: wipeDefaults.defaults)
+        XCTAssertNotNil(again.wipeNotice)
+        var lines: [String] = []
+        try await attemptRecordsMove(stuck, source: UserModulesFixture.source, suite: wipeDefaults, log: { lines.append($0) })
+        XCTAssertEqual(lines, ["LIBRARY MOVE sync deferred=switchPending"])
+        XCTAssertFalse(stuck.isSyncClaimed)
+        try free()
+        await again.prepareForSettings()
+        XCTAssertNil(again.wipeNotice)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: aside.path))
+        try await attemptRecordsMove(stuck, source: UserModulesFixture.source, suite: wipeDefaults)
+        XCTAssertTrue(stuck.isSyncClaimed)
+    }
+
+    /// Not knowing holds the move and each kind's claim, as a folder does.
+    func testAPlaceThatCannotBeCheckedCountsAsSetAside() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let documents = parent.appendingPathComponent("Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+            try FileManager.default.removeItem(at: parent)
+        }
+        let roots = PhoneRoots(documents: documents, library: nil)
+        XCTAssertFalse(roots.holdsDiscarded)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: parent.path)
+        XCTAssertTrue(roots.discardedDocuments.isThere)
+        XCTAssertTrue(roots.discardedReviews.isThere)
+    }
+
+    func testWhatWasSavedSinceAWipeStaysWhileAFolderIsStuck() async throws {
         let kinds: [ModuleType] = [.notes, .devotional, .highlights]
         for claims in [[], [.devotional], [.notes, .highlights]] as [[ModuleType]] {
             let store = try await Task.detached { [self] in
@@ -10233,7 +10651,8 @@ final class PersonalLibraryTests: XCTestCase {
                 await checks.prepareForSettings()
                 try await check()
                 let phase = try await phase(store)
-                XCTAssertEqual(phase, .erased)
+                XCTAssertNil(phase)
+                XCTAssertNotNil(checks.wipeNotice)
                 XCTAssertNil(checks.activeSession)
             }
             try free()
@@ -20591,7 +21010,7 @@ final class ModuleImportQueueTests: XCTestCase {
     private var queue = Queue()
 
     private func read(_ url: URL, file: StaticString = #filePath, line: UInt = #line) {
-        guard case .read(let next) = queue.next() else {
+        guard case .read(let next, _) = queue.next() else {
             return XCTFail("Expected a read", file: file, line: line)
         }
         XCTAssertEqual(next, url, file: file, line: line)
@@ -20950,6 +21369,25 @@ final class ModuleImportQueueTests: XCTestCase {
         let failed = try finish()
         XCTAssertNil(failed.confirmation)
         XCTAssertEqual(failed.issuesMessage, "Couldn't import “C.lamp”: Unreadable")
+    }
+
+    func testEachFileKeepsTheCountItWasReceivedAt() throws {
+        func next() -> Int? {
+            guard case .read(_, let since) = queue.next() else { return nil }
+            return since
+        }
+        let reserved = queue.reserve(a, since: 1)
+        queue.enqueue(bundle, since: 2)
+        queue.enqueue(b, since: 3)
+        queue.deliver(reserved)
+        XCTAssertEqual(next(), 1)
+        queue.record(.duplicate("A", 1))
+        XCTAssertEqual(next(), 2)
+        queue.record(.unpacked([c, a], keeping: NSObject(), note: nil))
+        for expected in [2, 2, 3] {
+            XCTAssertEqual(next(), expected)
+            queue.record(.imported(nil, type: "Book", media: .init()))
+        }
     }
 
     func testKeepReleasesHeldCopiesBeforeLaterReads() {
@@ -26089,6 +26527,7 @@ extension FinalConversionTests {
         let bytes = try await Task.detached { [store = f.store] in
             try store.saveModule(Module(id: "class", type: .notes, name: "Class",
                                         filePath: "class.lamp", isEditable: false))
+            try store.saveImportedNoteEntry(NoteEntry(moduleId: "class", verseId: UserModulesFixture.verse, content: "Kept on this phone."))
             return try UserModulesFixture.readOnlyNotes()
         }.value
         let revision = await f.server.seed(path, bytes)
@@ -26107,7 +26546,12 @@ extension FinalConversionTests {
         XCTAssertNil(item.path)
         let copy = try f.store.setAsideParent().appendingPathComponent("Not moved/notes")
             .appendingPathComponent(item.folder).appendingPathComponent("class.lamp")
-        XCTAssertTrue(try LampZlib.decompress(Data(contentsOf: copy)).starts(with: Data("SQLite format 3".utf8)))
+        let exported = f.store.documentsURL.appendingPathComponent("exported.sqlite")
+        try LampZlib.decompress(Data(contentsOf: copy)).write(to: exported)
+        let words = try await Task.detached {
+            try DatabaseQueue(path: exported.path).read { try String.fetchAll($0, sql: "SELECT content FROM note_entries") }
+        }.value
+        XCTAssertEqual(words, ["Kept on this phone."])
         let records = try await Task.detached { [store = f.store, source] in
             try store.libraryRecords(source: source)
         }.value

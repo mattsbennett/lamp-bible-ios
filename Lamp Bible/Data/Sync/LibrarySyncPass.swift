@@ -494,10 +494,36 @@ extension ModuleDatabase {
     ///
     /// Only once the erase has committed, and with the door shut.
     func dropPersonalRemovals() throws {
-        try LampSyncRemovedModules.update(inLibraryAt: phone.library.rootURL) { queue in
+        let root = phone.library.rootURL
+        var files = FileManager.default
+        #if DEBUG
+        if let refusing = Self.removalFiles { files = refusing }
+        #endif
+        try LampSyncRemovedModules.update(inLibraryAt: root, fileManager: files) { queue in
+            if queue.removedAt.isEmpty { try Self.requireNoRemovals(inLibraryAt: root) }
             queue.forget(queue.removedAt.keys.filter(LibrarySyncPass.isPersonal))
         }
     }
+
+    /// Core reads a queue it couldn't open as an empty one. Left there, the
+    /// next pass could read it and tell the next server. One that doesn't
+    /// decode never will, and a link is never read, so neither can.
+    private static func requireNoRemovals(inLibraryAt root: URL) throws {
+        let url = LampSyncRemovedModules.url(inLibraryAt: root)
+        guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true else { return }
+        let data: Data
+        do { data = try Data(contentsOf: url) } catch CocoaError.fileReadNoSuchFile { return }
+        guard let queue = try? JSONDecoder().decode(LampSyncRemovedModules.self, from: data) else {
+            libraryPassLogger.error("Removal queue doesn’t decode, so a wipe leaves it")
+            return
+        }
+        guard queue.removedAt.isEmpty else { throw CocoaError(.fileReadUnknown) }
+    }
+
+    #if DEBUG
+    /// For a test to have core denied the queue.
+    @TaskLocal static var removalFiles: FileManager?
+    #endif
 }
 
 extension ModuleSyncManager {
