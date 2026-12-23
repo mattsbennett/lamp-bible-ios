@@ -2468,26 +2468,23 @@ func reviewMarks() {
                                 rv.load('Read deux here.');
                                 rv.setReviewMarks('Read \\uE000deux\\uE001 here.');
                                 const reading = document.querySelectorAll('.review-mark').length;
-                                document.querySelector('.review-clear').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
-                                const cleared = document.querySelectorAll('.review-mark, .review-clear').length;
-                                // The host's marks again, as if it had not cleared
-                                // yet, so there is a button to press.
-                                rv.setReviewMarks('Read \\uE000deux\\uE001 here.');
-                                document.querySelector('.review-clear').click();
-                                rv.setReviewMarks('Read \\uE000deux\\uE001 here.');
+                                const button = document.querySelector('.review-clear');
+                                const hidden = getComputedStyle(button).display;
+                                button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+                                button.click();
+                                const left = document.querySelectorAll('.review-mark').length;
                                 rv.setMode('present');
                                 const shown = getComputedStyle(document.querySelector('.review-clear')).display;
                                 rv.setMode('edit');
-                                return [reading, shown, cleared]
+                                return [reading, shown, hidden, left]
                             })()
                             """) { r in
                                 let parts = r as? [Any] ?? []
                                 check(parts.first as? Int == 1, "marks are drawn in read mode (read: \(String(describing: r)))")
-                                check(parts.count == 3 && parts[2] as? Int == 0, "and a clear there takes them off at once")
-                                check(parts.count == 3 && parts[1] as? String == "none", "and not while presenting")
+                                check(parts.count == 4 && parts[1] as? String == "none", "and not while presenting")
+                                check(parts.count == 4 && parts[2] as? String == "none" && parts[3] as? Int == 1, "a clear is offered only while editing, and does nothing in read mode")
                                 after(200) {
-                                    check(probe.reviewClears.last == "\u{E000}Read deux here.\u{E001}", "a clear works in read mode (read: \(probe.reviewClears))")
-                                    check(probe.reviewClears.suffix(2).count == 2 && probe.reviewClears.suffix(2).allSatisfy { $0 == "\u{E000}Read deux here.\u{E001}" }, "and pressed with no pointer, as VoiceOver presses it")
+                                    check(!probe.reviewClears.contains { $0.contains("Read deux here.") }, "nor is one sent (read: \(probe.reviewClears))")
                                     keyboardClear()
                                 }
                             }
