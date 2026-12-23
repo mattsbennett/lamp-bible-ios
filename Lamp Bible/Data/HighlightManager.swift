@@ -424,6 +424,19 @@ class HighlightManager: ObservableObject {
         return set
     }
 
+    /// A set chosen to be deleted, which keeps the count of the list it was
+    /// chosen from. The list is read again behind the question.
+    struct SetDeletion {
+        let set: HighlightSet
+        let since: Int
+    }
+
+    func deletion(of set: HighlightSet) -> SetDeletion { SetDeletion(set: set, since: since) }
+
+    func delete(_ chosen: SetDeletion) async throws {
+        try await deleteHighlightSet(id: chosen.set.id, since: chosen.since)
+    }
+
     /// Delete a highlight set
     func deleteHighlightSet(id: String, since count: Int) async throws {
         await writeTail?.value
@@ -439,13 +452,7 @@ class HighlightManager: ObservableObject {
         passage.themes[LampExactID(id)] = nil
         if LampExactID.same(activeSetId, id) { selectSet(availableSets.first?.id) }
 
-        // Even an unsynced set can have folded files to remove.
-        if isAppDatabase {
-            let sync = ModuleSyncManager.shared
-            for id in deletion.moduleIDs {
-                await sync.removeFromLibrary(type: .highlights, moduleId: id, storage: storage)
-            }
-        }
+        if isAppDatabase, !deletion.moduleIDs.isEmpty { await ModuleSyncManager.shared.scheduleRemoval(at: storage) }
 
         await reloadShownChapters()
     }

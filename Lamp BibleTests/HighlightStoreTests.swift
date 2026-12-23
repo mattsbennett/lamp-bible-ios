@@ -829,10 +829,9 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(renamed?.name, "Renamed")
         // Conversion preserved a module name, but this phone never synced its file.
         XCTAssertTrue(try database.syncSources(recording: "Highlights/empty.lamp").isEmpty)
-        var queued = false
-        try await ModuleDeletion(type: .highlights, moduleID: "empty", name: module.name)
-            .perform(in: database) { queued = true }
-        XCTAssertFalse(queued)
+        try await ModuleDeletion(type: .highlights, moduleID: "empty", name: module.name).perform(in: database)
+        XCTAssertTrue(LampSyncRemovedModules.load(fromLibraryAt: database.phone.library.rootURL).removedAt.isEmpty)
+        XCTAssertTrue(try database.pendingManifestChanges(source: UserModulesFixture.source).isEmpty)
         let after = try await store.listing()
         XCTAssertFalse(after.contains { $0.set.id == "blank" })
         XCTAssertEqual(try database.getHighlightSet(id: "blank")?.name, "Empty")
@@ -941,7 +940,7 @@ final class HighlightStoreTests: XCTestCase {
         let targets = ModuleDeletion.distinct(rows.flatMap { row in
             ModuleListRow.highlight(.init(id: row.set.id, set: row.set, module: row.module,
                                           translationName: "DEMO", highlightCount: row.count,
-                                          librarySetID: row.librarySetID)).deletions
+                                          librarySetID: row.librarySetID)).deletions(since: 0)
         })
         XCTAssertEqual(targets.count, 2)
         for (index, row) in rows.enumerated() {

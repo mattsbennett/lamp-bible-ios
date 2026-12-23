@@ -13,7 +13,7 @@ struct HighlightSetPickerView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var highlightManager = HighlightManager.shared
     @State private var showingNewSetSheet = false
-    @State private var setToDelete: HighlightSet?
+    @State private var setToDelete: HighlightManager.SetDeletion?
     @State private var showingDeleteConfirmation = false
     @State private var setForThemes: HighlightSet?
     /// Bumped when the themes sheet closes, so the rows count again.
@@ -42,7 +42,7 @@ struct HighlightSetPickerView: View {
                         )
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                setToDelete = set
+                                setToDelete = highlightManager.deletion(of: set)
                                 showingDeleteConfirmation = true
                             } label: {
                                 Label("Delete", systemImage: "trash")
@@ -77,21 +77,20 @@ struct HighlightSetPickerView: View {
                 "Delete Highlight Set",
                 isPresented: $showingDeleteConfirmation,
                 presenting: setToDelete
-            ) { set in
-                Button("Delete \"\(set.name)\"", role: .destructive) {
-                    deleteSet(set)
+            ) { chosen in
+                Button("Delete \"\(chosen.set.name)\"", role: .destructive) {
+                    delete(chosen)
                 }
-            } message: { set in
-                Text("This will permanently delete all highlights in \"\(set.name)\". This action cannot be undone.")
+            } message: { chosen in
+                Text("This will permanently delete all highlights in \"\(chosen.set.name)\". This action cannot be undone.")
             }
         }
     }
 
-    private func deleteSet(_ set: HighlightSet) {
-        let since = highlightManager.since
+    private func delete(_ chosen: HighlightManager.SetDeletion) {
         Task {
             do {
-                try await highlightManager.deleteHighlightSet(id: set.id, since: since)
+                try await highlightManager.delete(chosen)
             } catch {
                 print("[HighlightSetPicker] Error deleting set: \(error)")
                 highlightManager.report(error)

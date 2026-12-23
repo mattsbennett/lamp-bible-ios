@@ -299,7 +299,7 @@ struct LibrarySyncPass {
     nonisolated static func deleteDocument(
         writingID: String, name: String, seen: Data, source: String?, device: String,
         documents: LampWritingDocumentStore? = nil, reviews: LampWritingReviewStore? = nil,
-        database: ModuleDatabase = .shared
+        database: ModuleDatabase = .shared, in write: PersonalWriteDoor.Entry
     ) throws -> String? {
         let path = try LampWritingWorkspaceLayout.documentPath(writingID: writingID, name: name)
         // One at a time with a pass taking a download in, so a download
@@ -319,7 +319,7 @@ struct LibrarySyncPass {
                 $0.record(path, at: LampSyncSavedAt.milliseconds(date))
             }
             try documentMarks(writingID: writingID, document: name, keptAs: copy, source: source,
-                              reviews: reviews, database: database)
+                              reviews: reviews, database: database, in: write)
             return copy
         }
         let kept = try documents.remove(
@@ -333,7 +333,7 @@ struct LibrarySyncPass {
         // whose body they were made of.
         try documentMarks(
             writingID: writingID, document: name, keptAs: kept, source: source,
-            reviews: reviews, database: database
+            reviews: reviews, database: database, in: write
         )
         return kept
     }
@@ -355,7 +355,8 @@ struct LibrarySyncPass {
     /// reached this device. Nothing where it has no marks here.
     nonisolated static func documentMarks(
         writingID: String, document: String, keptAs copy: String?, source: String?,
-        reviews: LampWritingReviewStore = reviewStore, database: ModuleDatabase = .shared
+        reviews: LampWritingReviewStore = reviewStore, database: ModuleDatabase = .shared,
+        in write: PersonalWriteDoor.Entry
     ) throws {
         // A writing whose id makes no review file's name has no marks to
         // move or sweep.
@@ -438,6 +439,16 @@ struct LibrarySyncPass {
         }
     }
 
+    /// Whether a wipe erases what this path holds. A notes or writing module
+    /// counts by its folder: an installed one can't be told apart here.
+    nonisolated static func isPersonal(_ path: String) -> Bool {
+        switch LampSyncFolderLayout.kind(of: path) {
+        case .module: moduleType(of: path).map(PersonalConversionPreflight.kinds.contains) ?? false
+        case .writingDocument, .writingReview, .devotionalMedia, .noteMedia: true
+        case .bookMedia, .commentaryMedia, .dictionaryMedia, .deck, .deckAsset, .workspaceFile, nil: false
+        }
+    }
+
     nonisolated static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -445,8 +456,55 @@ struct LibrarySyncPass {
 
 // MARK: - Removing a module
 
+extension ModuleDatabase {
+    /// Records a personal module's removal for the server, in the write that
+    /// removed it. Recorded any later, it could outlive a wipe that erased
+    /// what it was about, and the next server's copy would be deleted.
+    ///
+    /// `stamp` is the library's own for an editable module, whose removal it
+    /// has queued already where sync is claimed. `source` is the server this
+    /// device syncs with, nil for none.
+    @concurrent nonisolated func recordRemoval(
+        of moduleID: String, type: ModuleType, source: String?, stamp: Int64? = nil, in write: PersonalWriteDoor.Entry
+    ) async {
+        guard let path = try? LampSyncFolderLayout.modulePath(kind: .init(type), moduleID: moduleID),
+              LampSyncLocalDeletion.target(of: path).isAllowed else { return }
+        do {
+            #if DEBUG
+            LibrarySyncPass.readingRecords?()
+            await LibrarySyncPass.beforeRecordingRemoval?()
+            #endif
+            if isSyncClaimed {
+                guard stamp == nil else { return }
+                try LampSyncRemovedModules.update(inLibraryAt: phone.library.rootURL) {
+                    $0.record(path, at: Self.nowMilliseconds())
+                }
+            } else if [.notes, .devotional].contains(type), isClaimed(type) {
+                try forgetPersonalModuleRecords(path, queuingAt: source, stamp: stamp)
+            } else if let source {
+                ModuleSyncManager.recordModuleRemoval(type: type, moduleId: moduleID, source: source, database: self)
+            }
+        } catch {
+            libraryPassLogger.error("Could not record module removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
+    }
+
+    /// Drops what waits to be told of removals a wipe makes meaningless. The
+    /// queue names no server, so the next one would be told of them.
+    ///
+    /// Only once the erase has committed, and with the door shut.
+    func dropPersonalRemovals() throws {
+        try LampSyncRemovedModules.update(inLibraryAt: phone.library.rootURL) { queue in
+            queue.forget(queue.removedAt.keys.filter(LibrarySyncPass.isPersonal))
+        }
+    }
+}
+
 extension ModuleSyncManager {
-    /// A module the user removed here, already gone from the database.
+    /// An installed module the user removed here, already gone from the
+    /// database. A wipe leaves these alone, so this needs no place inside its
+    /// door; `ModuleDatabase.recordRemoval` is for what a wipe erases, whose
+    /// removal must not outlive one.
     ///
     /// Each file this device synced for it is recorded as deleted, and the
     /// next pass tombstones it and reaps the copy. Deleting the files
@@ -454,34 +512,30 @@ extension ModuleSyncManager {
     /// anything, so another device would put its copy back. A library not
     /// moved yet is not this device's to change.
     func removeFromLibrary(
-        type: ModuleType, moduleId: String, storage: ModuleStorage?, removalStamp: Int64? = nil,
-        inUse: @MainActor (any LibraryEndpoint) -> Bool = { LibrarySyncPass.isInUse(at: $0) },
-        schedule: @MainActor (any LibraryEndpoint) -> Void = { LibrarySyncPass.schedule(on: $0) }
+        type: ModuleType, moduleId: String, storage: ModuleStorage?
     ) async {
+        guard !PersonalConversionPreflight.kinds.contains(type) else {
+            libraryPassLogger.error("Refused to record a personal removal outside its write")
+            return
+        }
         if database.isSyncClaimed {
-            // Editable modules already queued their removal with the
-            // library's own stamp. Installed modules and sets come here.
-            if removalStamp == nil,
-               let path = try? LampSyncFolderLayout.modulePath(kind: .init(type), moduleID: moduleId),
+            if let path = try? LampSyncFolderLayout.modulePath(kind: .init(type), moduleID: moduleId),
                LampSyncLocalDeletion.target(of: path).isAllowed {
                 await recordClaimedRemoval(path)
             }
-            if let endpoint = libraryEndpoint(for: storage), await inUse(endpoint) { await schedule(endpoint) }
-            return
-        }
-        if [.notes, .devotional].contains(type), database.isClaimed(type) {
-            let endpoint = libraryEndpoint(for: storage)
-            var active: (any LibraryEndpoint)?
-            if let endpoint, await inUse(endpoint) { active = endpoint }
-            await recordPersonalRemoval(type: type, moduleId: moduleId, source: active?.librarySource, stamp: removalStamp)
-            if let active { await schedule(active) }
-            return
-        }
-        guard let storage else { return }
-        if let endpoint = libraryEndpoint(for: storage), await LibrarySyncPass.isInUse(at: endpoint) {
+        } else if let endpoint = libraryEndpoint(for: storage), await LibrarySyncPass.isInUse(at: endpoint) {
             Self.recordModuleRemoval(type: type, moduleId: moduleId, source: endpoint.librarySource, database: .shared)
-            await LibrarySyncPass.schedule(on: endpoint)
         }
+        await scheduleRemoval(at: storage)
+    }
+
+    /// Has a recorded removal sent soon, where this device syncs.
+    func scheduleRemoval(
+        at storage: ModuleStorage?,
+        inUse: @MainActor (any LibraryEndpoint) -> Bool = { LibrarySyncPass.isInUse(at: $0) },
+        schedule: @MainActor (any LibraryEndpoint) -> Void = { LibrarySyncPass.schedule(on: $0) }
+    ) async {
+        if let endpoint = libraryEndpoint(for: storage), await inUse(endpoint) { await schedule(endpoint) }
     }
 
     @concurrent private func recordClaimedRemoval(_ path: String) async {
@@ -493,18 +547,6 @@ extension ModuleSyncManager {
                 $0.record(path, at: ModuleDatabase.nowMilliseconds())
             }
         } catch {
-            libraryPassLogger.error("Could not record module removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
-        }
-    }
-
-    @concurrent func recordNotesRemoval(moduleId: String, source: String?, stamp: Int64?) async {
-        await recordPersonalRemoval(type: .notes, moduleId: moduleId, source: source, stamp: stamp)
-    }
-
-    @concurrent func recordPersonalRemoval(type: ModuleType, moduleId: String, source: String?, stamp: Int64?) async {
-        guard let path = try? LampSyncFolderLayout.modulePath(kind: .init(type), moduleID: moduleId) else { return }
-        do { try database.forgetPersonalModuleRecords(path, queuingAt: source, stamp: stamp) }
-        catch {
             libraryPassLogger.error("Could not record module removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
         }
     }

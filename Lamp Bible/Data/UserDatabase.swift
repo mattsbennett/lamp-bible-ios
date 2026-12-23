@@ -1130,19 +1130,25 @@ class UserDatabase {
 
     // MARK: - Sync Settings
 
-    /// Get sync settings from the database
-    func getSyncSettings() -> SyncSettings? {
-        guard let dbQueue = dbQueue else {
+    /// The saved sync settings, or nil where there are none, or none this
+    /// build understands: only a new choice can mend that. A database that
+    /// can't be read says neither.
+    func savedSyncSettings() throws -> SyncSettings? {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        let json = try dbQueue.read {
+            try String.fetchOne($0, sql: "SELECT sync_settings_json FROM user_settings WHERE id = 1")
+        }
+        guard let json else { return nil }
+        do { return try JSONDecoder().decode(SyncSettings.self, from: Data(json.utf8)) } catch {
+            print("[UserDB] Failed to decode sync settings: \(error)")
             return nil
         }
+    }
 
-        do {
-            return try dbQueue.read { db in
-                guard let json = try String.fetchOne(db, sql: "SELECT sync_settings_json FROM user_settings WHERE id = 1")
-                else { return nil }
-                return try JSONDecoder().decode(SyncSettings.self, from: Data(json.utf8))
-            }
-        } catch {
+    /// Get sync settings from the database
+    func getSyncSettings() -> SyncSettings? {
+        guard dbQueue != nil else { return nil }
+        do { return try savedSyncSettings() } catch {
             print("[UserDB] Failed to load sync settings: \(error)")
             return nil
         }

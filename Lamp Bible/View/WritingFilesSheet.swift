@@ -204,7 +204,8 @@ enum WritingDocuments {
         let device = LibrarySyncPass.deviceName
         let kept = try await Task.detached(priority: .userInitiated) {
             try LibrarySyncPass.deleteDocument(
-                writingID: writingID, name: name, seen: seen, source: source, device: device, database: store.database
+                writingID: writingID, name: name, seen: seen, source: source, device: device, database: store.database,
+                in: write
             )
         }.value
         await store.manager.scheduleLibraryPass()

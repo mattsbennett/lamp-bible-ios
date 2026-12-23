@@ -208,8 +208,7 @@ extension HighlightStore {
         try await rename(module, librarySetID: librarySetID, since: now)
     }
 
-    @discardableResult
-    @concurrent func deleteModule(id: String, source: String?) async throws -> [String] {
+    @concurrent func deleteModule(id: String, source: String?) async throws {
         try await deleteModule(id: id, source: source, since: now)
     }
 
@@ -325,13 +324,37 @@ extension NotesPane {
     }
 }
 
+extension ModuleShareSelection {
+    init() { self.init(since: 0) }
+}
+
 extension ModuleDeletion {
-    func perform(in database: ModuleDatabase, source: String? = nil, removedID: (String, Int64?) async -> Void) async throws {
-        try await perform(in: database, source: source, since: database.personalWrites.count, removedID: removedID)
+    init(type: ModuleType, moduleID: String, name: String, librarySetID: String? = nil) {
+        self.init(type: type, moduleID: moduleID, name: name, librarySetID: librarySetID, since: 0)
+    }
+
+    func perform(in database: ModuleDatabase, source: String? = nil) async throws {
+        try await perform(in: database, source: source, removed: { _ in })
     }
 
     func perform(in database: ModuleDatabase, removed: () async -> Void) async throws {
-        try await perform(in: database, removedID: { _, _ in await removed() })
+        try await perform(in: database, removed: { _ in await removed() })
+    }
+}
+
+extension LibrarySyncPass {
+    @discardableResult
+    nonisolated static func deleteDocument(
+        writingID: String, name: String, seen: Data, source: String?, device: String,
+        documents: LampWritingDocumentStore? = nil, reviews: LampWritingReviewStore? = nil,
+        database: ModuleDatabase = .shared
+    ) throws -> String? {
+        try database.personalWrites.now {
+            try deleteDocument(
+                writingID: writingID, name: name, seen: seen, source: source, device: device, documents: documents,
+                reviews: reviews, database: database, in: $0
+            )
+        }
     }
 }
 

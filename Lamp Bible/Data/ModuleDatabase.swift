@@ -793,6 +793,14 @@ class ModuleDatabase {
     }
 
     func setAsideParent() throws -> URL {
+        let parent = setAsidePlace
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        return parent
+    }
+
+    /// Where `setAsideParent` puts things: the first of these names that is
+    /// free or a folder. A folder of another name is the person's.
+    var setAsidePlace: URL {
         let manager = FileManager.default
         let documents = fileURL.deletingLastPathComponent()
         var parent = documents.appendingPathComponent("Set Aside")
@@ -802,7 +810,6 @@ class ModuleDatabase {
             parent = documents.appendingPathComponent("Set Aside \(number)")
             number += 1
         }
-        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
         return parent
     }
 
@@ -4509,6 +4516,17 @@ class ModuleDatabase {
         }
     }
 
+    /// The installed modules of a kind, as a JSON list, whose entries a wipe
+    /// leaves in the table they share with the person's own.
+    private static func installedIDs(of kind: ModuleType, in db: Database) throws -> String {
+        let rows = try Row.fetchAll(db, sql: "SELECT id, is_editable FROM modules WHERE type = ?", arguments: [kind.rawValue])
+        let installed = rows.compactMap { row -> String? in
+            let id: String = row["id"], editable = (row["is_editable"] as Int? ?? 0) != 0
+            return PersonalConversionPreflight.role(of: kind, id: id, editable: editable) == .readOnly ? id : nil
+        }
+        return try String(decoding: JSONEncoder().encode(installed), as: UTF8.self)
+    }
+
     private static func retryingOnce(_ step: String, _ work: () throws -> Void) throws {
         do { try work() } catch {
             Logger().error("Wipe retrying \(step, privacy: .public) (\(PhoneLibrary.errorCase(error), privacy: .public))")
@@ -4565,6 +4583,7 @@ class ModuleDatabase {
                     throw error
                 }
             }
+            try Self.retryingOnce("droppedRemovals") { try dropPersonalRemovals() }
             try await hook(.erasedLibrary)
             // Failing here leaves recovery to erase again, along with anything
             // saved meanwhile, so each of these gets a second try.
@@ -4583,8 +4602,14 @@ class ModuleDatabase {
                         try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE type NOT IN (\(placeholders))",
                                        arguments: StatementArguments(frozen))
                     }
-                    if !claims.contains(.notes) { try db.execute(sql: "DELETE FROM note_entries") }
-                    if !claims.contains(.devotional) { try db.execute(sql: "DELETE FROM devotional_entries") }
+                    if !claims.contains(.notes) {
+                        try db.execute(sql: "DELETE FROM note_entries WHERE module_id NOT IN (SELECT value FROM json_each(?))",
+                                       arguments: [Self.installedIDs(of: .notes, in: db)])
+                    }
+                    if !claims.contains(.devotional) {
+                        try db.execute(sql: "DELETE FROM devotional_entries WHERE module_id NOT IN (SELECT value FROM json_each(?))",
+                                       arguments: [Self.installedIDs(of: .devotional, in: db)])
+                    }
                     if !claims.contains(.highlights) {
                         try db.execute(sql: "DELETE FROM highlights")
                         try db.execute(sql: "DELETE FROM highlight_themes")

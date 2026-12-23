@@ -53,9 +53,9 @@ struct CommentarySeriesGroup: Identifiable {
         bookNamesByNumber[book.bookNumber] ?? "Unknown"
     }
 
-    func deletion(for book: CommentaryBook) -> ModuleDeletion {
+    func deletion(for book: CommentaryBook, since count: Int) -> ModuleDeletion {
         ModuleDeletion(type: .commentary, moduleID: book.moduleId,
-                       name: book.title ?? bookNamesByNumber[book.bookNumber] ?? displayName)
+                       name: book.title ?? bookNamesByNumber[book.bookNumber] ?? displayName, since: count)
     }
 
     var bookNames: String {
@@ -259,10 +259,10 @@ struct DisplayModule: Identifiable {
             || (type == .devotional && LampExactID.same(id, WritingCollection.id))
     }
 
-    var deletion: ModuleDeletion? {
+    func deletion(since count: Int) -> ModuleDeletion? {
         // Plans and quizzes are deleted through their own rows, never as a module.
         guard !isBundled, !isDefaultCollection, userModule != nil, type != .quiz, type != .plan else { return nil }
-        return ModuleDeletion(type: type, moduleID: ModuleInfo.moduleID(of: self), name: name)
+        return ModuleDeletion(type: type, moduleID: ModuleInfo.moduleID(of: self), name: name, since: count)
     }
 }
 
@@ -309,24 +309,25 @@ enum ModuleListRow: Identifiable {
         }
     }
 
-    var isSelectable: Bool { !shareRequests.isEmpty || !deletions.isEmpty }
+    var isSelectable: Bool { !shareRequests.isEmpty || !deletions(since: 0).isEmpty }
 
-    var deletions: [ModuleDeletion] {
+    /// `count` is the one of the list the row is in.
+    func deletions(since count: Int) -> [ModuleDeletion] {
         switch self {
         case .module(let module):
-            return module.deletion.map { [$0] } ?? []
+            return module.deletion(since: count).map { [$0] } ?? []
         case .highlight(let set):
             return [.init(type: .highlights, moduleID: set.module.id, name: set.set.name,
-                          librarySetID: set.librarySetID)]
+                          librarySetID: set.librarySetID, since: count)]
         case .dictionaries(let group):
-            return group.modules.compactMap(\.deletion)
+            return group.modules.compactMap { $0.deletion(since: count) }
         case .commentaries(let group):
-            return group.isBundled ? [] : group.books.map { group.deletion(for: $0) }
+            return group.isBundled ? [] : group.books.map { group.deletion(for: $0, since: count) }
         case .plan(let plan, let bundled):
-            return bundled ? [] : [.init(type: .plan, moduleID: plan.id, name: plan.name)]
+            return bundled ? [] : [.init(type: .plan, moduleID: plan.id, name: plan.name, since: count)]
         case .quiz(let quiz, let bundled):
             guard !bundled, ModuleDatabase.shared.isClaimed(.quiz) else { return [] }
-            return [.init(type: .quiz, moduleID: quiz.id, name: quiz.name)]
+            return [.init(type: .quiz, moduleID: quiz.id, name: quiz.name, since: count)]
         }
     }
 
@@ -369,8 +370,9 @@ struct ModuleLibrarySnapshot {
     var bundledQuizzes: [QuizModule] = []
     var userQuizzes: [QuizModule] = []
     var missing: [String: MissingModule] = [:]
-    /// What this device had ended before it was read. What's asked of a row
-    /// gives it.
+    /// What this device had ended before it was read. What is chosen from it
+    /// keeps this from then on, since the list is read again behind a sheet
+    /// or a question.
     var since = 0
 
     /// The list and the outgoing batch walk the same sections in the same order.
@@ -435,7 +437,11 @@ struct ModuleLibrarySnapshot {
 
 struct ModuleShareSelection {
     let id = UUID()
+    /// Of the list it began on. A wipe ends the selection.
+    let since: Int
     private var checked: Set<ModuleListRow.ID> = []
+
+    init(since count: Int) { since = count }
 
     func contains(_ row: ModuleListRow) -> Bool {
         checked.contains(row.id) && row.isSelectable
@@ -462,9 +468,9 @@ struct ModuleShareSelection {
         let deleteMessage: String
         let name: String
 
-        init(rows: [ModuleListRow]) {
+        init(rows: [ModuleListRow], since count: Int) {
             let shares = rows.map(\.shareRequests)
-            let targets = rows.map(\.deletions)
+            let targets = rows.map { $0.deletions(since: count) }
             canShare = !rows.isEmpty && shares.allSatisfy { !$0.isEmpty }
             canDelete = !rows.isEmpty && targets.allSatisfy { !$0.isEmpty }
             requests = ModuleSharing.Request.distinct(shares.flatMap { $0 })
@@ -479,7 +485,62 @@ struct ModuleShareSelection {
     }
 
     func batch(in sections: [ModuleListSection]) -> Batch {
-        Batch(rows: sections.flatMap(\.rows).filter { contains($0) })
+        Batch(rows: sections.flatMap(\.rows).filter { contains($0) }, since: since)
+    }
+}
+
+/// Every entry of a default collection goes, each as its own deletion. The
+/// module stays.
+struct ModuleReset {
+    let module: Module
+    /// Of the list it was chosen from.
+    let since: Int
+
+    func perform(in database: ModuleDatabase, manager: ModuleSyncManager) async throws {
+        if module.type == .devotional {
+            let store = WritingStore(database: database, manager: manager)
+            try await database.personalWrites.write(since: since) {
+                try await store.reset(moduleId: module.id, since: since)
+                try await store.publish(moduleId: module.id)
+            }
+        } else if module.type == .notes {
+            let store = NotesStore(database: database, manager: manager)
+            try await database.personalWrites.write(since: since) {
+                try await store.reset(moduleId: module.id, since: since)
+                try await store.publish(moduleId: module.id)
+            }
+        }
+    }
+}
+
+struct ModuleMetadataEdit: Identifiable {
+    let module: Module
+    var librarySetID: String? = nil
+    /// Of the list it was chosen from.
+    let since: Int
+
+    var id: LampExactID { LampExactID(librarySetID ?? module.id) }
+
+    func save(_ module: Module, in database: ModuleDatabase, manager: ModuleSyncManager) async throws {
+        if module.type == .highlights {
+            let store = HighlightStore(database: database)
+            try await store.rename(module, librarySetID: librarySetID, since: since)
+            try await store.sync(moduleID: module.id, using: manager)
+        } else if module.type == .devotional {
+            let store = WritingStore(database: database, manager: manager)
+            try await database.personalWrites.write(since: since) {
+                try await store.updateModule(module, since: since)
+                try await store.publish(moduleId: module.id)
+            }
+        } else if module.type == .notes, database.isClaimed(.notes) {
+            try await database.updateNotesModule(module, since: since)
+            await manager.scheduleLibraryPass()
+        } else {
+            try await database.personalWrites.write(since: since) {
+                try await Task.detached { try database.saveModule(module) }.value
+                try await manager.exportModule(id: module.id)
+            }
+        }
     }
 }
 
@@ -490,6 +551,8 @@ struct ModuleDeletion: Sendable {
     let name: String
 
     var librarySetID: String? = nil
+    /// Of the list it was chosen from.
+    let since: Int
 
     #if DEBUG
     @TaskLocal static var beforeNotesDeletion: (@Sendable () async throws -> Void)?
@@ -520,13 +583,15 @@ struct ModuleDeletion: Sendable {
 
     /// Shared by the row menus and the selection. The caller reloads once
     /// after the last target. Only the storage lookup needs the main actor.
-    fileprivate func perform(since count: Int) async throws {
+    fileprivate func perform() async throws {
         let sync = ModuleSyncManager.shared
         let storage = await sync.getStorage()
-        let source = type == .highlights ? await LibrarySyncPass.activeSource(for: storage) : nil
-        try await perform(in: .shared, source: source, since: count, removedID: { moduleID, stamp in
-            await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: storage, removalStamp: stamp)
+        let isPersonal = PersonalConversionPreflight.kinds.contains(type)
+        let source = isPersonal ? await LibrarySyncPass.activeSource(for: storage) : nil
+        try await perform(in: .shared, source: source, removed: { moduleID in
+            await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: storage)
         })
+        if isPersonal { await sync.scheduleRemoval(at: storage) }
     }
 
     func wasDefault(_ stored: String, in translations: TranslationDatabase) -> Bool {
@@ -535,14 +600,14 @@ struct ModuleDeletion: Sendable {
         LampExactID.same(translations.held(stored), moduleID)
     }
 
+    /// `removed` hears of an installed module, for the caller to record. What
+    /// a wipe would erase is recorded here, in the write that removes it.
     func perform(
-        in database: ModuleDatabase, source: String? = nil, since count: Int,
-        removedID: (String, Int64?) async -> Void
+        in database: ModuleDatabase, source: String? = nil, removed: (String) async -> Void
     ) async throws {
-        // A set goes through the door in its store. What a deletion asks of
-        // the server comes after, outside it.
+        // A set goes through the door in its store.
         let write = [.notes, .devotional].contains(type)
-            ? try await database.personalWrites.entry(since: count) : nil
+            ? try await database.personalWrites.entry(since: since) : nil
         defer { write?.end() }
         try database.conversionGate.beginEdit(type)
         defer { database.conversionGate.endEdit(type) }
@@ -569,17 +634,14 @@ struct ModuleDeletion: Sendable {
             }
         case .highlights:
             let store = HighlightStore(database: database)
-            let paths: [String]
             if let librarySetID {
                 // Use the current names even if the list predates a fold.
-                guard let deleted = try await store.deleteSet(id: librarySetID, source: source, since: count) else {
+                guard try await store.deleteSet(id: librarySetID, source: source, since: since) != nil else {
                     throw ModuleSyncError.moduleNotFound(librarySetID)
                 }
-                paths = deleted.moduleIDs
             } else {
-                paths = try await store.deleteModule(id: moduleID, source: source, since: count)
+                try await store.deleteModule(id: moduleID, source: source, since: since)
             }
-            for id in paths { await removedID(id, nil) }
             return
         case .notes where database.isClaimed(.notes), .devotional where database.isClaimed(.devotional):
             let phone = database.phone
@@ -601,8 +663,10 @@ struct ModuleDeletion: Sendable {
                 throw error
             }
             database.finishModuleDeletion(moduleID, succeeded: true)
-            write?.end()
-            await removedID(moduleID, stamp)
+            if let write {
+                await database.recordRemoval(of: moduleID, type: type, source: source, stamp: stamp, in: write)
+                write.end()
+            }
             if type == .notes { await database.refreshNotesList() }
             else { await database.refreshWritingList() }
             return
@@ -624,8 +688,11 @@ struct ModuleDeletion: Sendable {
             }
             removed = true
         }
-        write?.end()
-        await removedID(moduleID, nil)
+        if let write {
+            await database.recordRemoval(of: moduleID, type: type, source: source, in: write)
+        } else {
+            await removed(moduleID)
+        }
     }
 }
 
@@ -677,6 +744,8 @@ struct ModuleManagerView: View {
     @State private var duplicateModuleName: String = ""
     @State private var selectedCommentarySeries: CommentarySeriesGroup? = nil
     @State private var selectedDictionarySeries: DictionarySeriesGroup? = nil
+    /// Of the list an open series was chosen from.
+    @State private var seriesSince = 0
     @State private var selectedDictionary: DisplayModule?
     private struct ListedQuiz: Identifiable {
         let quiz: QuizModule
@@ -697,13 +766,7 @@ struct ModuleManagerView: View {
     @State private var showingCreateModule: Bool = false
 
     // Edit module metadata
-    private struct MetadataEdit: Identifiable {
-        let module: Module
-        var librarySetID: String? = nil
-        var id: LampExactID { LampExactID(librarySetID ?? module.id) }
-    }
-
-    @State private var moduleToEdit: MetadataEdit?
+    @State private var moduleToEdit: ModuleMetadataEdit?
 
     /// Says an import finished, which otherwise showed only as a new row.
     @State private var toast: LampToast? = nil
@@ -720,7 +783,7 @@ struct ModuleManagerView: View {
 
     private func beginSelection() {
         pendingDeletion = nil
-        let next = ModuleShareSelection()
+        let next = ModuleShareSelection(since: library.since)
         if inSettings { navigator?.beginSettingsModuleSelection(next.id) }
         localSelection = next
     }
@@ -785,6 +848,7 @@ struct ModuleManagerView: View {
             }
             // What these were filled in from is gone; the list is read again.
             .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+                endSelection(localSelection?.id)
                 moduleToEdit = nil
                 showingCreateModule = false
                 showingImportSheet = false
@@ -853,9 +917,8 @@ struct ModuleManagerView: View {
                         pendingBibleImport = true
                         showingImportSheet = false
                     },
-                    onImportMarkdown: { moduleId, moduleType, content in
+                    onImportMarkdown: { moduleId, moduleType, content, since in
                         pendingMarkdownContent = content
-                        let since = library.since
                         Task {
                             await importMarkdownToModule(moduleId: moduleId, type: moduleType, since: since)
                         }
@@ -920,8 +983,7 @@ struct ModuleManagerView: View {
             // Create new module
             .sheet(isPresented: $showingCreateModule) {
                 CreateModuleView(
-                    onCreate: { newModule in
-                        let since = library.since
+                    onCreate: { newModule, since in
                         Task {
                             await createModule(newModule, since: since)
                         }
@@ -1277,12 +1339,12 @@ struct ModuleManagerView: View {
         .refreshableBySync { await loadModules() }
         .sheet(item: $selectedCommentarySeries) { series in
             CommentarySeriesDetailView(series: series, onDelete: series.isBundled ? nil : { book in
-                delete([series.deletion(for: book)])
+                delete([series.deletion(for: book, since: seriesSince)])
             })
         }
         .sheet(item: $selectedDictionarySeries) { series in
             DictionarySeriesDetailView(series: series, onDelete: { module in
-                if let target = module.deletion { delete([target]) }
+                if let target = module.deletion(since: seriesSince) { delete([target]) }
             })
         }
         .sheet(item: $selectedQuiz) { item in
@@ -1291,8 +1353,7 @@ struct ModuleManagerView: View {
         .dictionaryBrowseSheet($selectedDictionary)
         .sheet(item: $moduleToEdit) { edit in
             ModuleEditSheet(module: edit.module) { updatedModule in
-                let since = library.since
-                Task { await saveModuleMetadata(updatedModule, librarySetID: edit.librarySetID, since: since) }
+                Task { await saveModuleMetadata(updatedModule, edit) }
             }
         }
     }
@@ -1309,15 +1370,15 @@ struct ModuleManagerView: View {
 
     @ViewBuilder
     private func listRow(_ row: ModuleListRow) -> some View {
-        let check = rowSelection(for: row)
+        let check = rowSelection(for: row), since = library.since
         switch row {
         case .module(let module):
-            moduleRow(for: module, selection: check)
+            moduleRow(for: module, since: since, selection: check)
         case .highlight(let set):
             HighlightSetModuleRow(
                 highlightSet: set,
-                onEdit: { moduleToEdit = MetadataEdit(module: set.module, librarySetID: set.librarySetID) },
-                onDelete: { delete(row.deletions) },
+                onEdit: { moduleToEdit = ModuleMetadataEdit(module: set.module, librarySetID: set.librarySetID, since: since) },
+                onDelete: { delete(row.deletions(since: since)) },
                 missing: missing(.highlights, set.module.id),
                 selection: check
             )
@@ -1328,7 +1389,7 @@ struct ModuleManagerView: View {
                 missing: member.flatMap { missing(.dictionary, $0.id) },
                 missingName: member?.name,
                 onShare: ModuleSharePresenter.seriesAction(name: series.displayName, requests: series.shareRequests),
-                onOpen: { selectedDictionarySeries = series },
+                onOpen: { seriesSince = since; selectedDictionarySeries = series },
                 selection: check
             )
         case .commentaries(let series):
@@ -1337,14 +1398,14 @@ struct ModuleManagerView: View {
                 series: series,
                 missing: requests.lazy.compactMap { missing(.commentary, $0.moduleID) }.first,
                 onShare: ModuleSharePresenter.seriesAction(name: series.displayName, requests: requests),
-                onOpen: { selectedCommentarySeries = series },
+                onOpen: { seriesSince = since; selectedCommentarySeries = series },
                 selection: check
             )
         case .plan(let plan, let bundled):
             PlanRow(
                 plan: plan, isBundled: bundled,
                 onShare: ModuleSharePresenter.action(moduleID: plan.id, type: .plan, name: plan.name, isBundled: bundled),
-                onDelete: bundled ? nil : { delete(row.deletions) },
+                onDelete: bundled ? nil : { delete(row.deletions(since: since)) },
                 missing: bundled ? nil : missing(.plan, plan.id),
                 selection: check
             )
@@ -1360,14 +1421,14 @@ struct ModuleManagerView: View {
     }
 
     @ViewBuilder
-    private func moduleRow(for displayModule: DisplayModule, selection: ModuleRowSelection?) -> some View {
+    private func moduleRow(for displayModule: DisplayModule, since: Int, selection: ModuleRowSelection?) -> some View {
         ModuleRow(
             module: displayModule,
             missing: displayModule.isBundled ? nil : missing(displayModule.type, ModuleInfo.moduleID(of: displayModule)),
             onEdit: (displayModule.isEditable && !displayModule.isBundled
                 && !(displayModule.isDefaultCollection && database.isClaimed(displayModule.type))) ? {
                 if let userModule = displayModule.userModule {
-                    moduleToEdit = MetadataEdit(module: userModule)
+                    moduleToEdit = ModuleMetadataEdit(module: userModule, since: since)
                 }
             } : nil,
             onMarkdownExport: displayModule.isBundled ? nil : {
@@ -1380,10 +1441,10 @@ struct ModuleManagerView: View {
                 moduleID: ModuleInfo.moduleID(of: displayModule), type: displayModule.type,
                 name: displayModule.name, isBundled: displayModule.isBundled
             ),
-            onDelete: displayModule.deletion.map { target in { delete([target]) } },
+            onDelete: displayModule.deletion(since: since).map { target in { delete([target]) } },
             onReset: displayModule.isDefaultCollection ? {
                 if let userModule = displayModule.userModule {
-                    Task { await resetModule(userModule) }
+                    Task { await resetModule(ModuleReset(module: userModule, since: since)) }
                 }
             } : nil,
             // The library syncs as a whole: a module's own sync is the library's.
@@ -1723,10 +1784,9 @@ struct ModuleManagerView: View {
         libraryRead?.cancel()
         loadGeneration &+= 1  // Discard any read started before the deletion.
         let selectionID = selection?.id
-        let since = library.since
         Task {
             let failures = await Task.detached(priority: .userInitiated) {
-                await ModuleDeletion.run(targets) { try await $0.perform(since: since) }
+                await ModuleDeletion.run(targets) { try await $0.perform() }
             }.value
 
             // After a failure the rows that stay stay checked, to try again.
@@ -1745,24 +1805,9 @@ struct ModuleManagerView: View {
         }
     }
 
-    private func resetModule(_ module: Module) async {
-        let since = library.since
+    private func resetModule(_ target: ModuleReset) async {
         do {
-            // Every entry goes, each as its own deletion; the module stays.
-            if module.type == .devotional {
-                let store = WritingStore(database: database, manager: syncManager)
-                try await database.personalWrites.write(since: since) {
-                    try await store.reset(moduleId: module.id, since: since)
-                    try await store.publish(moduleId: module.id)
-                }
-            } else if module.type == .notes {
-                let store = NotesStore(database: database, manager: syncManager)
-                try await database.personalWrites.write(since: since) {
-                    try await store.reset(moduleId: module.id, since: since)
-                    try await store.publish(moduleId: module.id)
-                }
-            }
-
+            try await target.perform(in: database, manager: syncManager)
             await loadModules()
             alertMessage = "Module reset successfully"
             showingAlert = true
@@ -1773,31 +1818,10 @@ struct ModuleManagerView: View {
         }
     }
 
-    private func saveModuleMetadata(_ module: Module, librarySetID: String?, since: Int) async {
+    private func saveModuleMetadata(_ module: Module, _ edit: ModuleMetadataEdit) async {
         do {
             print("[ModuleManager] Saving module metadata: id=\(module.id), name=\(module.name), description=\(module.description ?? "nil")")
-
-            if module.type == .highlights {
-                let store = HighlightStore(database: database)
-                try await store.rename(module, librarySetID: librarySetID, since: since)
-                try await store.sync(moduleID: module.id, using: syncManager)
-            } else if module.type == .devotional {
-                let store = WritingStore(database: database, manager: syncManager)
-                try await database.personalWrites.write(since: since) {
-                    try await store.updateModule(module, since: since)
-                    try await store.publish(moduleId: module.id)
-                }
-            } else if module.type == .notes, database.isClaimed(.notes) {
-                try await database.updateNotesModule(module, since: since)
-                await syncManager.scheduleLibraryPass()
-            } else {
-                let database = self.database
-                try await database.personalWrites.write(since: since) {
-                    try await Task.detached { try database.saveModule(module) }.value
-                    try await syncManager.exportModule(id: module.id)
-                }
-            }
-
+            try await edit.save(module, in: database, manager: syncManager)
             await loadModules()
             print("[ModuleManager] Module metadata saved successfully")
         } catch PersonalWriteEnded.wiped {
@@ -2033,6 +2057,9 @@ struct ModuleRow: View {
 
     @State private var showingDeleteConfirmation: Bool = false
     @State private var showingResetConfirmation: Bool = false
+    /// What the open question asks about. The row can be given a newer
+    /// list's while it waits.
+    @State private var confirming: (() -> Void)?
     @State private var showingInfo = false
 
     private var supportsMarkdownExport: Bool {
@@ -2132,6 +2159,7 @@ struct ModuleRow: View {
                         Divider()
 
                         Button(role: .destructive) {
+                            confirming = onReset
                             showingResetConfirmation = true
                         } label: {
                             Label("Reset", systemImage: "arrow.counterclockwise")
@@ -2141,6 +2169,7 @@ struct ModuleRow: View {
                     Divider()
 
                     Button(role: .destructive) {
+                        confirming = onDelete
                         showingDeleteConfirmation = true
                     } label: {
                         Label("Delete", systemImage: "trash")
@@ -2165,7 +2194,7 @@ struct ModuleRow: View {
             titleVisibility: .visible
         ) {
             Button("Delete", role: .destructive) {
-                onDelete?()
+                confirming?()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -2177,7 +2206,7 @@ struct ModuleRow: View {
             titleVisibility: .visible
         ) {
             Button("Reset", role: .destructive) {
-                onReset?()
+                confirming?()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -2364,6 +2393,8 @@ struct HighlightSetModuleRow: View {
     var selection: ModuleRowSelection? = nil
 
     @State private var showingDeleteConfirmation: Bool = false
+    /// As in `ModuleRow`.
+    @State private var confirming: (() -> Void)?
 
     @ViewBuilder
     private var label: some View {
@@ -2405,6 +2436,7 @@ struct HighlightSetModuleRow: View {
 
                     if onDelete != nil {
                         Button(role: .destructive) {
+                            confirming = onDelete
                             showingDeleteConfirmation = true
                         } label: {
                             Label("Delete", systemImage: "trash")
@@ -2427,7 +2459,7 @@ struct HighlightSetModuleRow: View {
             titleVisibility: .visible
         ) {
             Button("Delete", role: .destructive) {
-                onDelete?()
+                confirming?()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -3269,7 +3301,7 @@ struct DictionaryModuleRow: View {
 // MARK: - Create Module View
 
 struct CreateModuleView: View {
-    var onCreate: ((Module) -> Void)?
+    var onCreate: ((Module, _ since: Int) -> Void)?
     var onCreateHighlightSet: ((HighlightSet) -> Void)?
     /// What this device had ended as the sheet opened.
     @State private var since = ModuleDatabase.shared.personalWrites.count
@@ -3447,7 +3479,7 @@ struct CreateModuleView: View {
                 onCreateHighlightSet?(set)
             } else {
                 let module = try await request.checkedModule(database: .shared) { draft }
-                onCreate?(module)
+                onCreate?(module, since)
             }
             dismiss()
         } catch PersonalWriteEnded.wiped {
@@ -3466,8 +3498,10 @@ struct ImportModuleSheet: View {
     let claimedNotes: Bool
     var onRequestLampImport: (() -> Void)?
     var onRequestBibleImport: (() -> Void)?
-    var onImportMarkdown: ((String, ModuleType, String) -> Void)?
+    var onImportMarkdown: ((String, ModuleType, String, _ since: Int) -> Void)?
     var onImportComplete: (() -> Void)?
+    /// What this device had ended as the sheet opened.
+    @State private var since = ModuleDatabase.shared.personalWrites.count
 
     @Environment(\.dismiss) private var dismiss
     @State private var showingMarkdownImporter: Bool = false
@@ -3613,7 +3647,7 @@ struct ImportModuleSheet: View {
                     markdownContent: pendingMarkdownContent,
                     modules: importType == .notes ? notesModules : devotionalModules,
                     onImport: { moduleId, moduleType in
-                        onImportMarkdown?(moduleId, moduleType, pendingMarkdownContent)
+                        onImportMarkdown?(moduleId, moduleType, pendingMarkdownContent, since)
                         dismiss()
                     }
                 )

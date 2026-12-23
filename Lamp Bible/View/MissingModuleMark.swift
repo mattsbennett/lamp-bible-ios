@@ -64,6 +64,8 @@ struct MissingModuleMark: View {
     @ObservedObject private var sync = SyncCoordinator.shared
     @State private var showing = false
     @State private var confirmingDelete = false
+    /// The deletion the open question asks about, as in `ModuleRow`.
+    @State private var confirming: (() -> Void)?
 
     /// The last sync didn't get as far as the library's files: not
     /// connected, signed out, the server down. What the mark says about the
@@ -120,6 +122,7 @@ struct MissingModuleMark: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if isGone, onDelete != nil {
                     Button(role: .destructive) {
+                        confirming = onDelete
                         confirmingDelete = true
                     } label: {
                         Label("Delete \(name)", systemImage: "trash")
@@ -128,7 +131,7 @@ struct MissingModuleMark: View {
                     .confirmationDialog("Delete Module", isPresented: $confirmingDelete, titleVisibility: .visible) {
                         Button("Delete", role: .destructive) {
                             showing = false
-                            onDelete?()
+                            confirming?()
                         }
                         Button("Cancel", role: .cancel) {}
                     } message: {

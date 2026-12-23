@@ -1099,6 +1099,8 @@ extension LibrarySyncPass {
     #if DEBUG
     @TaskLocal nonisolated static var readingQueue: (@Sendable () -> Void)?
     @TaskLocal nonisolated static var readingRecords: (@Sendable () -> Void)?
+    /// Holds a removal between its deletion and its record.
+    @TaskLocal nonisolated static var beforeRecordingRemoval: (@Sendable () async -> Void)?
     #endif
 
     // Core can start fresh on an unreadable file. The phone must stop

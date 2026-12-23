@@ -197,6 +197,17 @@ final class PersonalWriteDoor: Sendable {
         return entry
     }
 
+    /// For taking back a file this write put there itself, which no wipe
+    /// refuses: refused, the file would stay with nothing left to name it.
+    /// Nil where a wipe is unfinished, which there's no waiting for.
+    func takingBack() async -> Entry? {
+        while true {
+            do { return try await entry(since: count) }
+            catch PersonalWriteEnded.unfinished { return nil }
+            catch {}  // A wipe committed as this waited.
+        }
+    }
+
     /// Asks, for a write that holds the pass gate, which keeps a wipe off.
     func check(since count: Int) throws {
         let ended: PersonalWriteEnded? = state.withLockUnchecked { state in

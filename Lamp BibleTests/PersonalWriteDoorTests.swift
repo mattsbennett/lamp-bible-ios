@@ -214,7 +214,7 @@ final class PersonalWriteDoorTests: XCTestCase {
         "View/DevotionalView": ["keepAsCopy", "performSave"],
         "View/WritingFilesSheet": ["save", "saveRestored", "writeRestored", "saveAsCopy", "delete"],
         "View/WritingReviewSession": ["reserveCarry", "owe", "settle", "follow"],
-        "View/ModuleManagerView": ["perform", "saveModuleMetadata", "createModule", "importMarkdownToModule"],
+        "View/ModuleManagerView": ["createModule", "importMarkdownToModule"],
         "View/ToolPanelView": ["noteEditorWrote"],
     ]
 
@@ -231,16 +231,24 @@ final class PersonalWriteDoorTests: XCTestCase {
     /// Functions that write through core without saying when they began, and why.
     private static let insideAlready: [String: [String]] = [
         // Private, called from one that says.
-        "WritingStore": ["saveLibraryEdit", "deleteFromLibrary"],
+        "WritingStore": ["saveLibraryEdit", "deleteFromLibrary", "libraryConflicts"],
         // `legacyName` is inside `makeSet`.
-        "HighlightStore": ["deleteLibrarySet", "legacyName", "importFile"],
+        "HighlightStore": ["legacyName", "importFile"],
         // Each goes in itself, or is handed the write it is part of.
         "WritingFilesSheet": ["recordRestore", "change"],
         "WritingReviewSession": ["record"],
         // Under the pass gate, which a wipe waits for.
-        "NotesStore": ["adoptInstalledModules"],
+        // The others are private, called from one that says.
+        "NotesStore": ["adoptInstalledModules", "applyVerseNoteOperations", "libraryConflicts"],
+        "LibraryConversion": ["install", "attempt", "fetch", "fetchReadOnlyModule", "discardArchive", "discard"],
+        // The wipe itself, and the debug reset.
+        "ModuleDatabase": ["wipeAllSyncableData", "debugReset"],
+        // An installed module's file, and a notice read.
+        "ModuleSyncManager": ["importModule", "dismissRescueNotice"],
+        // Goes in on the count its target carries.
+        "ModuleManagerView": ["perform"],
         // On a copy of its own.
-        "PersonalConversionDryRun": ["stage"],
+        "PersonalConversionDryRun": ["stage", "join"],
         // Screenshots, in a debug build.
         "DevotionalView": ["seed", "seedReviewMarksDemo"],
     ]
@@ -256,6 +264,100 @@ final class PersonalWriteDoorTests: XCTestCase {
             if !names.isEmpty { found[url.deletingPathExtension().lastPathComponent] = Set(names) }
         }
         XCTAssertEqual(found, Self.insideAlready.mapValues(Set.init))
+    }
+
+    /// What core's library does, as the app calls it. A call named in neither
+    /// is one that nobody has said is a write or not.
+    func testEveryCallToTheLibraryIsKnownToWriteOrNot() throws {
+        let reads: Set<String> = [
+            "devotional", "devotionals", "editableModule", "editableModuleArchive", "editableModules", "exportModule",
+            "heldWriting", "heldWritingModificationDates", "heldWritingSavedAt", "heldWritingTitles", "highlightColorsInUse",
+            "highlightPassage", "highlightSets", "highlightThemes", "installedDatabaseURL", "installedModuleFiles",
+            "installedModules", "itemsHeldElsewhere", "moduleVerseNotes", "notesAndHighlights", "pendingErasure",
+            "pendingRescueNotices", "pendingSyncConflictPairs", "pendingSyncConflicts", "personalArchive",
+            "personalChangeStamp", "personalHighlightsDocument", "searchDatabases", "syncConflictCopies", "verseHighlights",
+            "verseNotes", "writingImportStore",
+            // Of the app's own that share the name: the quizzes, a
+            // translation's file, the module list.
+            "reload", "install", "destination", "nameSharing", "path", "sections",
+            // Installed modules only, which a wipe leaves.
+            "remove",
+        ]
+        let regex = try NSRegularExpression(pattern: #"\blibrary\s*\.\s*(\w+)\("#)
+        var called = Set<String>()
+        for url in try Self.sources() {
+            let code = try String(contentsOf: url, encoding: .utf8)
+            for match in regex.matches(in: code, range: NSRange(code.startIndex..., in: code)) {
+                called.insert(String(code[Range(match.range(at: 1), in: code)!]))
+            }
+        }
+        let writes = Set(Self.coreWriters)
+        XCTAssertEqual(called.subtracting(reads).subtracting(writes).sorted(), [])
+        XCTAssertEqual(reads.intersection(writes), [])
+    }
+
+    /// A list's count is renewed as the list is read again, so only what is
+    /// built from the list reads it, and keeps it.
+    func testAListsCountIsReadOnlyAsSomethingIsChosenFromIt() throws {
+        let held = try NSRegularExpression(pattern: #"\b(?:library|[hH]ighlightManager(?:\s*\.\s*shared)?)\s*\.\s*since\b"#)
+        let own = try NSRegularExpression(pattern: #"(?:since:|=)\s*since\b"#)
+        let declared = try NSRegularExpression(pattern: #"(?m)^    (?:[\w@]+(?:\(set\))? )*(?:func|var) (\w+)"#)
+        var found: [String: Set<String>] = [:]
+        for url in try Self.sources() {
+            let file = url.deletingPathExtension().lastPathComponent
+            let code = try String(contentsOf: url, encoding: .utf8), all = NSRange(code.startIndex..., in: code)
+            let names = declared.matches(in: code, range: all)
+            var reads = held.matches(in: code, range: all)
+            if file == "HighlightManager" { reads += own.matches(in: code, range: all) }
+            for read in reads {
+                let name = names.last { $0.range.location < read.range.location }.flatMap { Range($0.range(at: 1), in: code) }
+                found[file, default: []].insert(name.map { String(code[$0]) } ?? "none")
+            }
+        }
+        XCTAssertEqual(found, [
+            "ModuleManagerView": ["beginSelection", "listRow"],
+            // Each sheet's, as it opens.
+            "HighlightThemeViews": ["since"], "HighlightSetPickerView": ["since"],
+            "HighlightManager": [
+                "deletion", "target",
+                // What is on the page now, in the turn it was asked for.
+                "removeSearchHit", "removeHighlightsForVerse", "edit",
+            ],
+        ])
+    }
+
+    /// The queue of removals names no server. What a wipe drops from it must
+    /// be there by then, so a personal one is recorded inside its own write.
+    func testARemovalIsQueuedOnlyInItsWrite() throws {
+        let queue = try NSRegularExpression(pattern: #"\bLampSyncRemovedModules\s*\.\s*(?:update|forget)\("#)
+        let functions = try NSRegularExpression(pattern: #"\bfunc (\w+)(?:<[^>]*>)?\("#)
+        var found: [String: Set<String>] = [:]
+        for url in try Self.sources() {
+            let code = try String(contentsOf: url, encoding: .utf8), all = NSRange(code.startIndex..., in: code)
+            let declared = functions.matches(in: code, range: all)
+            for call in queue.matches(in: code, range: all) {
+                let around = try XCTUnwrap(declared.last { $0.range.location < call.range.location })
+                let name = try String(code[XCTUnwrap(Range(around.range(at: 1), in: code))])
+                let start = try XCTUnwrap(Range(around.range, in: code)).lowerBound
+                let said = try Self.parameters(ofFunctions: name, in: String(code[start...])).first ?? ""
+                if said.range(of: #"\bin write: PersonalWriteDoor\.Entry\s*(?:,|$)"#, options: .regularExpression) == nil {
+                    found[url.deletingPathExtension().lastPathComponent, default: []].insert(name)
+                }
+            }
+        }
+        XCTAssertEqual(found, [
+            // Installed modules only; and the wipe's own drop.
+            "LibrarySyncPass": ["recordClaimedRemoval", "dropPersonalRemovals"],
+            // Under the pass gate.
+            "LibraryRecordsMove": ["handOver"],
+        ])
+    }
+
+    private static func sources() throws -> [URL] {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Lamp Bible")
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: app, includingPropertiesForKeys: nil))
+        return files.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
     }
 
     func testNoWriteTakesTheCountAsItWrites() throws {
@@ -298,16 +400,23 @@ final class PersonalWriteDoorTests: XCTestCase {
         XCTAssertEqual(try Self.coreWritersNotSaying(in: "func mark() { try reviewStore.update(writingID: id) { $0 } }"), ["mark"])
     }
 
+    /// What core's library writes with.
+    private static let coreWriters = [
+        "savePersonalDevotional", "deletePersonalDevotional", "deleteEditableModuleWriting", "importPersonalDevotional",
+        "resolveWritingConflictKeepingBoth", "createEditableModule", "updateEditableModule", "deleteEditableModule",
+        "makeInstalledModulesEditable", "saveVerseNote", "setPersonalVerseNote", "deleteVerseNote", "saveHighlightSet",
+        "deleteHighlightSet", "ensureDefaultHighlightSet", "recordHighlightSetModuleID", "saveHighlightTheme",
+        "deleteHighlightTheme", "saveVerseHighlight", "deleteVerseHighlight", "deleteVerseHighlights", "moveVerseHighlight",
+        "importPersonalStudyData", "applyVerseNoteOperations", "recoverWriting", "recoverNote", "resolveWritingConflict",
+        "resolveNoteConflict", "resolveNoteConflictByDeleting", "discardSyncConflict", "sweepStaleSyncConflicts",
+        "setAsideSyncConflicts", "mergePersonalDeletionLedger", "importHighlightSetForSync", "importNotesForSync",
+        "importWritingsForSync", "importEditableModule", "erasePersonalData", "clearPendingErasure", "discardInstalledCopy",
+        "installReporting", "acknowledgeRescueNotice",
+    ]
+
     /// The functions around each call to what core writes personal data with.
     private static func coreWritersNotSaying(in code: String) throws -> [String] {
-        let library = [
-            "savePersonalDevotional", "deletePersonalDevotional", "deleteEditableModuleWriting", "importPersonalDevotional",
-            "resolveWritingConflictKeepingBoth", "createEditableModule", "updateEditableModule", "deleteEditableModule",
-            "makeInstalledModulesEditable", "saveVerseNote", "setPersonalVerseNote", "deleteVerseNote", "saveHighlightSet",
-            "deleteHighlightSet", "ensureDefaultHighlightSet", "recordHighlightSetModuleID", "saveHighlightTheme",
-            "deleteHighlightTheme", "saveVerseHighlight", "deleteVerseHighlights?", "moveVerseHighlight",
-            "importPersonalStudyData",
-        ].joined(separator: "|")
+        let library = coreWriters.joined(separator: "|")
         let stores = "reviews?|marks|store|reviewStore|documents|documentStore"
         let calls = try NSRegularExpression(
             pattern: #"\blibrary\s*\.\s*(?:\#(library))\("#

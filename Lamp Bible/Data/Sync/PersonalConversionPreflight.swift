@@ -12,6 +12,16 @@ enum PersonalConversionPreflight {
     static let kinds: [ModuleType] = [.highlights, .notes, .devotional]
     typealias Launch = LibraryConversionPreflight
 
+    /// What a registry row is: the person's own or an installed module. An
+    /// installed one can have the ID of the writings.
+    static func role(of kind: ModuleType, id: String, editable: Bool) -> Role {
+        if kind == .notes, id == LampSyncLocalDeletion.notesCollectionID { return .collection }
+        guard editable else { return .readOnly }
+        let isWritings = kind == .devotional
+            && [WritingCollection.id, LampSyncFolderLayout.FormatThree.writingCollectionID].contains(id)
+        return kind == .highlights || isWritings ? .collection : .editable
+    }
+
     static func ledgerKinds(_ kind: ModuleType) -> [LampPersonalItemKind] {
         kind == .highlights ? [.highlightSet, .highlight, .highlightTheme] : [kind == .notes ? .note : .devotional]
     }
@@ -189,10 +199,7 @@ enum PersonalConversionPreflight {
                     let editable = (row["editable"] as Int? ?? 0) != 0
                     let old = kind == .devotional && editable
                         && id == LampSyncFolderLayout.FormatThree.writingCollectionID
-                    let collection = (kind == .highlights && editable) || old
-                        || (kind == .notes && id == LampSyncLocalDeletion.notesCollectionID)
-                        || (kind == .devotional && editable && id == WritingCollection.id)
-                    var module = Module(id: id, role: collection ? .collection : editable ? .editable : .readOnly)
+                    var module = Module(id: id, role: role(of: kind, id: id, editable: editable))
                     if old { module.add(.oldCollection) }
                     let cannotCreate = inputs.forConversion && module.role == .editable && (
                         !LampLibrary.fitsModuleCreationLength(id) || LampLibrary.isReservedForModuleCreation(id)

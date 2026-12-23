@@ -261,7 +261,7 @@ enum UserModulesFixture {
         }
     }
 
-    private static let translation = #"""
+    static let translation = #"""
         {"meta":{"schemaVersion":"1.0","type":"translation","id":"HEB1","name":"בראשית","abbreviation":"HEB1",
           "language":"he","languageName":"Hebrew","textDirection":"rtl","description":"Genesis in Hebrew",
           "translationPhilosophy":"literal","year":2024,"publisher":"Study Press","copyright":"Study Press",

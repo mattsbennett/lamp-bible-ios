@@ -211,7 +211,9 @@ struct HighlightStore {
                 guard let set = try database.getHighlightSet(id: id) else { return nil }
                 try database.deleteModule(id: set.moduleId)
                 database.personalMarksDidChange()
-                return Deletion(set: set, foldedModuleIDs: [])
+                let deletion = Deletion(set: set, foldedModuleIDs: [])
+                await record(deletion, source: source, in: write)
+                return deletion
             } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         }
         guard let set = try await librarySet(id) else { return nil }
@@ -220,10 +222,19 @@ struct HighlightStore {
             guard let current = try await owner(of: moduleID), LampExactID.same(current.id, id)
             else { throw ModuleSyncError.moduleNotEditable(moduleID) }
         }
-        return try await deleteLibrarySet(set, source: source)
+        return try await deleteLibrarySet(set, source: source, in: write)
     }
 
-    @concurrent private func deleteLibrarySet(_ set: LampHighlightSet, source: String?) async throws -> Deletion {
+    /// Even an unsynced set can have folded files to remove.
+    private func record(_ deletion: Deletion, source: String?, in write: PersonalWriteDoor.Entry) async {
+        for id in deletion.moduleIDs {
+            await database.recordRemoval(of: id, type: .highlights, source: source, in: write)
+        }
+    }
+
+    @concurrent private func deleteLibrarySet(
+        _ set: LampHighlightSet, source: String?, in write: PersonalWriteDoor.Entry
+    ) async throws -> Deletion {
         // Gather can name a set before it ever syncs. Another device may
         // already have a default with the same ID and marks we never saw.
         let keepingSetElsewhere: Bool
@@ -256,7 +267,10 @@ struct HighlightStore {
                     .warning("Could not verify folded highlight path: \(PhoneLibrary.errorCase(error), privacy: .public)")
             }
         }
-        return Deletion(set: HighlightSet(set), foldedModuleIDs: recordedAndUnowned, keepingSetElsewhere: keepingSetElsewhere)
+        let deletion = Deletion(set: HighlightSet(set), foldedModuleIDs: recordedAndUnowned,
+                                keepingSetElsewhere: keepingSetElsewhere)
+        await record(deletion, source: source, in: write)
+        return deletion
     }
 
     @concurrent nonisolated func makeSet(
@@ -381,18 +395,19 @@ struct HighlightStore {
                                                 translationID: set.translationID))
     }
 
-    @concurrent func deleteModule(id: String, source: String?, since count: Int) async throws -> [String] {
+    @concurrent func deleteModule(id: String, source: String?, since count: Int) async throws {
         let write = try await door.entry(since: count)
         defer { write.end() }
         if !claimed {
             do {
                 try database.deleteModule(id: id)
                 database.personalMarksDidChange()
-                return [id]
+                await database.recordRemoval(of: id, type: .highlights, source: source, in: write)
+                return
             } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         }
         guard let set = try await owner(of: id) else { throw ModuleSyncError.moduleNotFound(id) }
-        return try await deleteLibrarySet(set, source: source).moduleIDs
+        _ = try await deleteLibrarySet(set, source: source, in: write)
     }
 
     /// Inside the import's own write.

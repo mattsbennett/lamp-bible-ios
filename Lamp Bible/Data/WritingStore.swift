@@ -759,8 +759,8 @@ struct WritingStore {
         }
 
         @concurrent nonisolated func removeImportedMedia(writingID: String, filename: String) async throws {
-            let write = try await store.database.personalWrites.entry(since: since)
-            defer { write.end() }
+            let write = await store.database.personalWrites.takingBack()
+            defer { write?.end() }
             if try legacy?.removePendingMedia(writingID: writingID, filename: filename) == true { return }
             try await active.removeImportedMedia(writingID: writingID, filename: filename)
         }

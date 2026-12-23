@@ -363,6 +363,7 @@ struct SettingsView: View {
                     result: migrationResult,
                     destination: switchTarget,
                     wipedLocal: switchWipesLocal,
+                    copiesLeft: switchWipesLocal && syncCoordinator.wipeLeftCopies,
                     switched: syncBackend == switchTarget,
                     wipeUnfinished: syncCoordinator.wipeNotice != nil,
                     waiting: syncCoordinator.isWaitingForPass,
@@ -1123,6 +1124,8 @@ struct MigrationProgressView: View {
     let destination: SyncBackend
     /// Whether this device's library was wiped for the one there.
     var wipedLocal: Bool = false
+    /// Whether the wipe left older copies it meant to remove.
+    var copiesLeft: Bool = false
     /// Whether the switch took effect, even if its first sync then failed.
     var switched: Bool = false
     /// Whether sync is off until the wipe has finished, as the error says.
@@ -1143,8 +1146,10 @@ struct MigrationProgressView: View {
                         ProgressView()
                         Text(Self.waitingText).foregroundStyle(.secondary)
                     }, button: Button("Cancel", action: onStopWaiting).buttonStyle(.bordered))
+                } else if let result {
+                    message(outcomeOf(result), button: doneButton)
                 } else {
-                    progressOrResult
+                    progressShown
                 }
             }
             .navigationTitle("Switching Sync")
@@ -1152,66 +1157,77 @@ struct MigrationProgressView: View {
         }
     }
 
-    private var progressOrResult: some View {
+    var outcome: String {
+        switch (destination.usesRemoteStorage, wipedLocal) {
+        case (true, true): "This device now has the library from \(destination.displayName)."
+        case (true, false): "This device's library is synced there, merged with any library already there."
+        case (false, true): "This device starts fresh and no longer syncs."
+        case (false, false): "Your library stays on this device and no longer syncs."
+        }
+    }
+
+    @ViewBuilder private var copiesNote: some View {
+        if copiesLeft {
+            Text("Some older copies couldn’t be removed. They’re in Files, under Lamp, until you delete them.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func outcomeOf(_ result: MigrationResult) -> some View {
         VStack(spacing: 20) {
-            if let result = result {
-                // Show result
-                if result.isFullySuccessful {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 60))
-                        .foregroundStyle(.green)
+            if result.isFullySuccessful {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 60))
+                    .foregroundStyle(.green)
+                Text("Switched to \(destination.displayName)")
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                Text(outcome)
+                    .foregroundStyle(.secondary)
+                copiesNote
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 60))
+                    .foregroundStyle(.orange)
+                if switched {
                     Text("Switched to \(destination.displayName)")
                         .font(.title2)
                         .fontWeight(.semibold)
-                    Text(!destination.usesRemoteStorage
-                         ? "Your library stays on this device and no longer syncs."
-                         : wipedLocal
-                         ? "This device now has the library from \(destination.displayName)."
-                         : "This device's library is synced there, merged with any library already there.")
+                    Text("The first sync there didn't finish. It runs again with the next sync, or tap Sync Now in Settings.")
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                    copiesNote
                 } else {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 60))
-                        .foregroundStyle(.orange)
-                    if switched {
-                        Text("Switched to \(destination.displayName)")
-                            .font(.title2)
-                            .fontWeight(.semibold)
-                        Text("The first sync there didn't finish. It runs again with the next sync, or tap Sync Now in Settings.")
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    } else {
-                        Text("Switch Didn't Finish")
-                            .font(.title2)
-                            .fontWeight(.semibold)
-                        Text("Sync still uses the provider it did before.")
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
+                    Text("Switch Didn't Finish")
+                        .font(.title2)
+                        .fontWeight(.semibold)
+                    Text("Sync still uses the provider it did before.")
+                        .foregroundStyle(.secondary)
+                }
 
-                    if !result.failedFiles.isEmpty {
-                        List {
-                            Section(result.failedFiles.count == 1 ? "Error" : "Failed Files") {
-                                ForEach(result.failedFiles, id: \.fileName) { failure in
-                                    VStack(alignment: .leading) {
-                                        Text("\(failure.type.rawValue)/\(failure.fileName)")
-                                            .font(.footnote)
-                                        Text(failure.error)
-                                            .font(.caption)
-                                            .foregroundStyle(.red)
-                                    }
+                if !result.failedFiles.isEmpty {
+                    List {
+                        Section(result.failedFiles.count == 1 ? "Error" : "Failed Files") {
+                            ForEach(result.failedFiles, id: \.fileName) { failure in
+                                VStack(alignment: .leading) {
+                                    Text("\(failure.type.rawValue)/\(failure.fileName)")
+                                        .font(.footnote)
+                                    Text(failure.error)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
                                 }
                             }
                         }
-                        .frame(maxHeight: 200)
                     }
+                    .multilineTextAlignment(.leading)
+                    .frame(height: 200)
                 }
+            }
+        }
+    }
 
-                doneButton
-                    .padding(.top)
-
-            } else if let progress = progress {
+    private var progressShown: some View {
+        VStack(spacing: 20) {
+            if let progress = progress {
                 // Show progress
                 ProgressView(value: progress.progress) {
                     Text("Migrating...")
