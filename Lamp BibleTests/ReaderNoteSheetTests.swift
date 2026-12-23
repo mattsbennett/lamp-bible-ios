@@ -508,6 +508,14 @@ final class ReaderLoadTests: XCTestCase {
         }
     }
 
+    fileprivate struct Requests: View {
+        @Bindable var request: Request
+
+        var body: some View {
+            Color.clear.modifier(AddNoteRequest(verse: $request.note, place: request.place))
+        }
+    }
+
     private func show(_ view: some View) -> UIWindow {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
@@ -517,6 +525,30 @@ final class ReaderLoadTests: XCTestCase {
     }
 
     private func settle() async throws { try await Task.sleep(for: .milliseconds(300)) }
+
+    /// A request the panel hasn't opened is let go once the reader is in
+    /// another chapter, and not by a move to its own.
+    func testARequestedNoteIsLetGoWhenTheReaderMovesOn() async throws {
+        let request = Request()
+        request.place = 1_001_031
+        let window = show(Requests(request: request))
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        try await settle()
+        // Asked for in the next chapter, which moves the place there.
+        request.place = 1_002_001
+        request.note = 1_002_001
+        try await settle()
+        XCTAssertEqual(request.note, 1_002_001)
+        request.place = 1_002_009
+        try await settle()
+        XCTAssertEqual(request.note, 1_002_001, "The same chapter")
+        request.place = 2_002_001
+        try await settle()
+        XCTAssertNil(request.note, "Another book")
+    }
 
     private func editorKeys(in view: UIView) -> [String] {
         [(view as? NoteEditorHostView)?.page?.documentKey].compactMap(\.self) + view.subviews.flatMap(editorKeys)
