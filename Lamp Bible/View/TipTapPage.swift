@@ -556,6 +556,8 @@ final class NoteEditorHostView: UIView {
     private var media: NotePictureMap = [:]
     private var caret: CGRect?
     private var editorHasFocus = false
+    /// SwiftUI has taken this down for good.
+    fileprivate var isDropped = false
     private static var keyboardFrame: CGRect = .null
 
     var onContent: ((String) -> Void)?
@@ -670,8 +672,11 @@ final class NoteEditorHostView: UIView {
             if let text, text != reported { onContent?(text) }
             files?.end()
         }
-        // Not left focused for the next note, whose focus must be its own.
-        page.run("window.editorAPI.blur()")
+        // Not left focused for the next note, whose focus must be its own. Let
+        // go of now: the editor's own blur waits for the page to be drawn,
+        // which out of sight it isn't, and would come once the next note was
+        // on it, closing that note or keeping the keyboard from coming up.
+        page.run("document.activeElement?.blur()")
         page.webView.removeFromSuperview()
         TipTapPagePool.shared.giveBack(page)
         self.page = nil
@@ -848,15 +853,18 @@ struct PooledNoteEditor: UIViewRepresentable {
         let view = NoteEditorHostView()
         wire(view)
         view.files = notes.map { OpenFiles.Hold(notes: $0) }
-        let point = handle.focusOnOpen
-        handle.focusOnOpen = nil
         handle.host = view
         handle.onFootnote = onFootnote
         handle.onPicture = onPicture
         // A section opens as another closes, and SwiftUI makes the new editor
         // before it takes down the old: one turn later the old has given the
         // warm page back, so the new one takes it rather than starting cold.
+        // It can also make one and drop it for another: that one takes neither
+        // the page nor the caret's place, which are the other's.
         DispatchQueue.main.async { [key, markdown, fontSize, media, handle] in
+            guard !view.isDropped else { return }
+            let point = handle.focusOnOpen
+            handle.focusOnOpen = nil
             view.attach(key: key, markdown: markdown, fontSize: fontSize, media: media, focusAt: point, handle: handle)
         }
         return view
@@ -880,6 +888,7 @@ struct PooledNoteEditor: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: NoteEditorHostView, coordinator: Coordinator) {
+        view.isDropped = true
         view.detach()
     }
 

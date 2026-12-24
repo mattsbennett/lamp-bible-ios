@@ -12504,6 +12504,38 @@ final class NoteEditorPageTests: XCTestCase {
         await eventually("the handed-back text") { contents.last?.contains("[^2]") == true }
     }
 
+    /// A note closed lets go of the focus there and then. Left for the page's
+    /// next frame, which out of sight comes only with the next note, it was
+    /// that one's focus that went.
+    func testAClosedNotesPageHasLetGoOfTheFocus() async throws {
+        let first = host()
+        var handedBack: [String] = []
+        first.onContent = { handedBack.append($0) }
+        first.attach(key: "a", markdown: "First", fontSize: 16, focusAt: .zero)
+        await eventually("the first note's focus") { NoteEditorFocus.shared.isEditing }
+        let page = try XCTUnwrap(first.subviews.compactMap { $0 as? WKWebView }.first)
+        func hasFocus() async throws -> Bool? {
+            try await page.evaluateJavaScript("document.activeElement !== document.body") as? Bool
+        }
+        let before = try await hasFocus()
+        XCTAssertEqual(before, true)
+        run("insertScriptureQuote('Genesis 1:3', 'Just typed')", on: first)
+        first.detach()
+        let after = try await hasFocus()
+        XCTAssertEqual(after, false)
+
+        let next = host()
+        defer { next.detach() }
+        var changed: [String] = []
+        next.onContent = { changed.append($0) }
+        next.attach(key: "b", markdown: "Second", fontSize: 16, focusAt: .zero)
+        await eventually("the next note's focus") { next.isShowingDocument && NoteEditorFocus.shared.isEditing }
+        XCTAssertTrue(page.superview === next)
+        XCTAssertEqual(handedBack.count, 1)
+        XCTAssertTrue(handedBack.first?.contains("First") == true && handedBack.first?.contains("Just typed") == true)
+        XCTAssertEqual(changed, [])
+    }
+
     func testAMessageAboutTheLastSectionNeverReachesTheNext() async {
         let first = host()
         var firstContents: [String] = []

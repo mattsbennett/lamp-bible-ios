@@ -828,20 +828,25 @@ final class VerseListFocusTests: XCTestCase {
     /// Ends the tests when the main thread stops: the app going round in one
     /// update would otherwise hold them for ever.
     private final class Watchdog: @unchecked Sendable {
-        private let beat = OSAllocatedUnfairLock(initialState: (at: Date(), doing: ""))
+        /// Ticks in a row the main thread hasn't answered. Not the time gone
+        /// by: the whole app can be given none for a while.
+        private let state = OSAllocatedUnfairLock(initialState: (unanswered: 0, doing: ""))
         private let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
 
         init() {
             timer.schedule(deadline: .now() + 1, repeating: 1)
-            timer.setEventHandler { [beat] in
-                let last = beat.withLock { $0 }
-                DispatchQueue.main.async { beat.withLock { $0.at = Date() } }
-                if Date().timeIntervalSince(last.at) > 20 { fatalError("The app froze: \(last.doing)") }
+            timer.setEventHandler { [state] in
+                let now = state.withLock { state in
+                    state.unanswered += 1
+                    return state
+                }
+                if now.unanswered > 20 { fatalError("The app froze: \(now.doing)") }
+                DispatchQueue.main.async { state.withLock { $0.unanswered = 0 } }
             }
             timer.resume()
         }
 
-        func now(_ doing: String) { beat.withLock { $0 = (Date(), doing) } }
+        func now(_ doing: String) { state.withLock { $0 = (0, doing) } }
         deinit { timer.cancel() }
     }
 
@@ -849,11 +854,13 @@ final class VerseListFocusTests: XCTestCase {
 
     /// What has the focus in a row, and how it was asked to let it go.
     private final class Field: UITextView {
+        /// Told whether that was in SwiftUI's update, or as the list took its
+        /// rows in, when it isn't wholly the old one or the new.
         var resigned: ((_ insideUpdate: Bool) -> Void)?
         /// How many times it won't, as WebKit can't be made to at once.
         var refusals = 0
         override func resignFirstResponder() -> Bool {
-            resigned?(Thread.callStackSymbols.contains { $0.contains("updateUIViewController") })
+            resigned?(Thread.callStackSymbols.contains { $0.contains("updateUIViewController") || $0.contains("updateItems") })
             refusals -= 1
             return refusals < 0 && super.resignFirstResponder()
         }
@@ -912,7 +919,8 @@ final class VerseListFocusTests: XCTestCase {
     }
 
     /// A row that goes gives the focus up after the update that takes it
-    /// away. One that stays keeps it, wherever it moves to.
+    /// away, and before the list changes. One that stays keeps it, wherever
+    /// it moves to.
     func testARowThatGoesGivesTheFocusUpAfterTheUpdate() async throws {
         let ways: [(name: String, keeps: Bool, change: (Rows) -> Void)] = [
             ("removed", false, { $0.rows.remove(at: 1) }),
@@ -988,12 +996,16 @@ final class VerseListFocusTests: XCTestCase {
         XCTAssertFalse(drawn.isEmpty)
         XCTAssertTrue(drawn.allSatisfy { $0.hasSuffix("3") }, "\(drawn)")
 
-        // A scroll asked for in between is to the rows on their way.
+        // A scroll asked for in between is to the rows on their way. The first
+        // of them: a row further down is reached by the heights guessed for
+        // those above it, which is only near it.
         let last = try XCTUnwrap(fields(in: shown.window).first { $0.text == "n93" })
         XCTAssertTrue(last.becomeFirstResponder())
         controller.update(rows((1...20).map { "m\($0)" }, "4"), scrollingTo: 43_001_008, landing: nil)
-        controller.scrollToVerse(43_001_003)
-        try await shown.eventually("the scroll") { controller.indexAtReadingLine() == 2 }
+        controller.scrollToVerse(43_001_001)
+        try await shown.eventually("the scroll") {
+            fields(in: shown.window).contains { $0.text == "m14" } && controller.indexAtReadingLine() == 0
+        }
         XCTAssertEqual(landed, 1)
     }
 
@@ -1107,11 +1119,16 @@ final class VerseListFocusTests: XCTestCase {
             let notes = Notes(store)
             let shown = Hosted(Panel(notes: notes, tools: tools))
             defer { close(shown) }
+            var steady = 0
             try await shown.eventually("the editor, \(name)") {
-                guard shown.find(NoteEditorHostView.self)?.isShowingDocument == true else { return false }
+                let editor = seen(NoteEditorHostView.self, in: shown.window).first
                 // The keyboard is allowed up for a second, which a busy machine can miss.
-                if shown.find(UICollectionView.self)?.focusedView == nil { shown.find(WKWebView.self)?.becomeFirstResponder() }
-                return shown.find(UICollectionView.self)?.focusedView != nil && NoteEditorFocus.shared.isEditing
+                if let editor, editor.isShowingDocument, editor.focusedView == nil {
+                    seen(WKWebView.self, in: editor).first?.becomeFirstResponder()
+                }
+                let isTyping = editor?.isShowingDocument == true && editor?.focusedView != nil && NoteEditorFocus.shared.isEditing
+                steady = isTyping ? steady + 1 : 0
+                return steady == 10
             }
             notes.editor.run("insertScriptureQuote('Genesis 1:3', 'Just typed')")
             if isReported {
@@ -1131,6 +1148,8 @@ final class VerseListFocusTests: XCTestCase {
                 let count = try await stored()
                 XCTAssertEqual(count, 0, name)
             }
+            let all = try await store.all(moduleId: "notes")
+            XCTAssertFalse(all.contains { $0.content.contains("Five") && $0.content.contains("Just typed") }, name)
         }
     }
 
@@ -1150,6 +1169,16 @@ final class VerseListFocusTests: XCTestCase {
         try await typing("deleted", keepsWords: false) { _, notes in
             notes.pane.deleteSection(at: try index(of: "v3", in: notes))
             notes.pane.scheduleSave(store: notes.store)
+        }
+    }
+
+    /// The list can make the next note's editor twice over as the row goes.
+    /// The one that stays has the caret.
+    func testOpeningAnotherNoteAsTheOpenOneIsDeleted() async throws {
+        try await typing("deleted, another opened", keepsWords: false) { shown, notes in
+            notes.pane.deleteSection(at: try index(of: "v3", in: notes))
+            notes.pane.scheduleSave(store: notes.store)
+            try await openAnother(shown, notes)
         }
     }
 
@@ -1180,6 +1209,23 @@ final class VerseListFocusTests: XCTestCase {
             let copy = try await notes.store.readChapter(chapter, creatingMyNotes: false)
             XCTAssertTrue(notes.pane.takeInSyncedNotes(copy, for: chapter) {})
         }
+    }
+
+    /// The words go to the note they were typed in, not the one opened as it
+    /// closes, which takes the same page.
+    func testOpeningAnotherNoteWhileTyping() async throws {
+        try await typing("another opened") { shown, notes in try await openAnother(shown, notes) }
+    }
+
+    /// Opens the note on verse 5, and closes it once its text has the focus.
+    private func openAnother(_ shown: Hosted, _ notes: Notes) async throws {
+        let first = seen(NoteEditorHostView.self, in: shown.window).first
+        notes.asked = 5
+        try await shown.eventually("the next note") {
+            let editor = seen(NoteEditorHostView.self, in: shown.window).first
+            return editor !== first && editor?.isShowingDocument == true && NoteEditorFocus.shared.isEditing
+        }
+        notes.editor.run("blur()")
     }
 
     /// The row stays, drawn again without the editor.
