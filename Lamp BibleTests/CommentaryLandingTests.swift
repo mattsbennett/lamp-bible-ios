@@ -1061,6 +1061,7 @@ final class VerseListFocusTests: XCTestCase {
         @ObservationIgnored let pane = NotesPane()
         @ObservationIgnored let editor = NoteEditorHandle()
         @ObservationIgnored let maximizedEditor = NoteEditorHandle()
+        @ObservationIgnored var focus = NoteEditorFocus.shared
         @ObservationIgnored let store: NotesStore
         @ObservationIgnored let highlights: HighlightManager
         init(_ store: NotesStore) { (self.store, highlights) = (store, HighlightManager(database: store.database)) }
@@ -1079,7 +1080,7 @@ final class VerseListFocusTests: XCTestCase {
                 toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
                 requestAddNoteForVerse: $notes.asked, pane: tools,
                 notesPane: notes.pane, panelNoteEditor: notes.editor, maximizedNoteEditor: notes.maximizedEditor,
-                notesStore: notes.store
+                noteEditorFocus: notes.focus, notesStore: notes.store
             )
             .environment(\.openingNotesModule, .constant("notes"))
         }
@@ -1146,7 +1147,9 @@ final class VerseListFocusTests: XCTestCase {
     }
 
     /// Waits for an editor to have the focus and keep it.
-    private func editing(_ what: String, in shown: Hosted, after last: NoteEditorHostView? = nil) async throws {
+    private func editing(
+        _ what: String, in shown: Hosted, after last: NoteEditorHostView? = nil, focus: NoteEditorFocus = .shared
+    ) async throws {
         var steady = 0, state = ""
         defer { if steady < 10 { XCTFail("\(what): \(state)") } }
         try await shown.eventually(what) {
@@ -1154,12 +1157,12 @@ final class VerseListFocusTests: XCTestCase {
             let editor = editors.first { $0 !== last }
             state = "\(editors.count) editors, the last one's \(last.map(editors.contains) == true ? "still there" : "gone"), "
                 + "shows its note \(editor?.isShowingDocument == true), has the keyboard \(editor?.focusedView != nil), "
-                + "counted as typed in \(NoteEditorFocus.shared.isEditing)"
+                + "counted as typed in \(focus.isEditing)"
             // The keyboard is allowed up for a second, which a busy machine can miss.
             if let editor, editor.isShowingDocument, editor.focusedView == nil {
                 seen(WKWebView.self, in: editor).first?.becomeFirstResponder()
             }
-            let isTyping = editor?.isShowingDocument == true && editor?.focusedView != nil && NoteEditorFocus.shared.isEditing
+            let isTyping = editor?.isShowingDocument == true && editor?.focusedView != nil && focus.isEditing
             steady = isTyping ? steady + 1 : 0
             return steady == 10
         }
@@ -1347,7 +1350,7 @@ final class VerseListFocusTests: XCTestCase {
     func testGoingFromAnOpenNoteToOneAnotherWindowHasChanged() async throws {
         try await typingInTwoWindows { shown, notes, other, others in
             others.asked = 1_001_005
-            try await editing("another note in the other window", in: other)
+            try await editing("another note in the other window", in: other, focus: others.focus)
             let first = seen(NoteEditorHostView.self, in: other.window).first
             notes.editor.run("insertScriptureQuote('Genesis 1:4', 'First window')")
             notes.editor.dismissKeyboard()
@@ -1357,7 +1360,7 @@ final class VerseListFocusTests: XCTestCase {
             try await shown.eventually("the first window's words in the store") { try await stored(["Just typed", "First window"]) }
 
             others.asked = 1_001_003
-            try await editing("the note in the other window", in: other, after: first)
+            try await editing("the note in the other window", in: other, after: first, focus: others.focus)
             others.editor.run("insertScriptureQuote('Genesis 1:5', 'Second window')")
             others.editor.dismissKeyboard()
             try await other.eventually("the words of both windows") {
@@ -1374,12 +1377,28 @@ final class VerseListFocusTests: XCTestCase {
             tools.mode = .notes
             let others = Notes(notes.store)
             others.asked = nil
+            others.focus = NoteEditorFocus()
             let other = Hosted(Panel(notes: others, tools: tools))
             defer { close(other) }
             try await other.eventually("the other window's notes") {
                 others.pane.sections.contains { $0.content.contains("Three") }
             }
             try await change(shown, notes, other, others)
+        }
+    }
+
+    /// One note open in both windows, and closed in the first.
+    func testClosingANoteLeavesItOpenInAnotherWindow() async throws {
+        try await typingInTwoWindows { shown, notes, other, others in
+            others.asked = 1_001_003
+            try await editing("the note in the other window", in: other, focus: others.focus)
+            notes.editor.resumeTyping()
+            try await editing("the note in the first window", in: shown)
+            notes.editor.dismissKeyboard()
+            try await shown.eventually("the note to close") { seen(NoteEditorHostView.self, in: shown.window).isEmpty }
+            XCTAssertEqual(others.pane.openNoteID, "v3")
+            XCTAssertEqual(seen(NoteEditorHostView.self, in: other.window).count, 1)
+            others.editor.dismissKeyboard()
         }
     }
 
@@ -1393,7 +1412,7 @@ final class VerseListFocusTests: XCTestCase {
                 others.pane.sections.contains { $0.content.contains("Just typed") && $0.content.contains("First window") }
             }
             others.asked = 1_001_003
-            try await editing("the note in the other window", in: other)
+            try await editing("the note in the other window", in: other, focus: others.focus)
             others.editor.run("insertScriptureQuote('Genesis 1:5', 'Second window')")
             others.editor.dismissKeyboard()
             try await shown.eventually("the words of both windows") {

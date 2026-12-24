@@ -474,7 +474,8 @@ final class TipTapPagePool {
 
 // MARK: - The note editor
 
-/// Whether a note is being typed in, for the layout around the panes.
+/// Whether a note is being typed in, for the layout around the panes. Each
+/// window has its own.
 @MainActor
 final class NoteEditorFocus: ObservableObject {
     static let shared = NoteEditorFocus()
@@ -508,6 +509,8 @@ final class NoteEditorHandle: ObservableObject {
     /// The controls of the panel's other list, where an open note has another
     /// editor.
     weak var other: NoteEditorHandle?
+    /// The window's.
+    var focus = NoteEditorFocus.shared
 
     /// Where the section was tapped to open it, in its drawing, which lays
     /// its text out where the editor will: the caret goes there.
@@ -752,8 +755,9 @@ final class NoteEditorHostView: UIView {
             handle?.other?.focused = self
         }
         guard handle?.focused == nil || handle?.focused === self else { return }
-        if !hasFocus { NoteEditorFocus.shared.lastBlurredKey = key }
-        NoteEditorFocus.shared.isEditing = hasFocus
+        let focus = handle?.focus ?? .shared
+        if !hasFocus { focus.lastBlurredKey = key }
+        focus.isEditing = hasFocus
     }
 
     private func report(_ markdown: String) {

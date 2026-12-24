@@ -118,7 +118,7 @@ struct SplitReaderView: View {
     @State private var panelDragWouldClose = false
     /// While a note is being typed with the keyboard up, the space above the
     /// keyboard is too little for both panes, and the notes take it.
-    @ObservedObject private var noteEditorFocus = NoteEditorFocus.shared
+    @StateObject private var noteEditorFocus = NoteEditorFocus()
     @State private var keyboardHeight: CGFloat = 0
     /// A request in the chat waits on the reader (`AgentRequestWaitingKey`):
     /// the bottom panel is raised for its card while it does.
@@ -607,7 +607,8 @@ struct SplitReaderView: View {
             toolbarsCollapsed: $toolbarsCollapsed,
             hideHeader: isHorizontalSplit,
             sharedHeaderHeight: isHorizontalSplit ? readerHeaderHeight : 0,
-            requestAddNoteForVerse: $pendingAddNoteVerse
+            requestAddNoteForVerse: $pendingAddNoteVerse,
+            noteEditorFocus: noteEditorFocus
         )
         // Fades while letting go of the divider would close it.
         .opacity(panelDragWouldClose ? 0.4 : 1)

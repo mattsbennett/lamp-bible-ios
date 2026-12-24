@@ -3258,7 +3258,7 @@ struct ToolPanelView: View {
     }
 
     // Edit state
-    @ObservedObject private var noteEditorFocus = NoteEditorFocus.shared
+    @ObservedObject var noteEditorFocus = NoteEditorFocus.shared
     /// A note's passage, open in a sheet.
     @State private var passagePreview: PreviewSheetState? = nil
     @AppStorage("notesPassageContext") private var notesPassageContext: SearchContextAmount = .threeVerses
@@ -3768,6 +3768,8 @@ struct ToolPanelView: View {
         .onAppear {
             panelNoteEditor.other = maximizedNoteEditor
             maximizedNoteEditor.other = panelNoteEditor
+            panelNoteEditor.focus = noteEditorFocus
+            maximizedNoteEditor.focus = noteEditorFocus
         }
         .modifier(FollowsNotesSync(status: pane.notesSync, module: notesModuleId))
         .task { await loadNote() }
