@@ -372,6 +372,15 @@ extension ConversionInventory {
             })
         }
 
+        /// Whether it has a row with a save on record. Installs and updates
+        /// write rows without one. A deletion alone leaves no row to keep.
+        func hasSavedRow(in db: Database) throws -> Bool {
+            guard let (table, predicate) = tables.first(where: { $0.0 == "personal_sync_ledger" }) else { return false }
+            return try Int.fetchOne(db, sql: """
+                SELECT 1 FROM \(table) WHERE (\(predicate)) AND present_since IS NOT NULL LIMIT 1
+                """, arguments: arguments) != nil
+        }
+
         func name(in db: Database) throws -> String {
             let (table, predicate) = tables[0]
             let column = conflict != nil ? nil : item != nil ? "title" : "name"

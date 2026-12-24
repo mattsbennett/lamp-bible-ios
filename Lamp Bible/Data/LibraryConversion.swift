@@ -1679,9 +1679,9 @@ private extension LibraryConversion {
 
         let paths = try scan.modules.map { try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: $0.id) }
         var readOnly = scan.modules.indices.filter { kind != .highlights && scan.modules[$0].role == .readOnly }
-        func omit(_ index: Int, exportCopy: Bool) throws {
+        func omit(_ index: Int) throws {
             let id = scan.modules[index].id
-            if exportCopy { try setAside(Selection(kind: kind, id: id), path: paths[index]) }
+            try setAside(Selection(kind: kind, id: id), path: paths[index])
             omitted.insert(LampExactID(id))
         }
         func unconfirmed(_ index: Int) throws {
@@ -1689,6 +1689,13 @@ private extension LibraryConversion {
             let id = scan.modules[index].id
             try setAside(Selection(kind: kind, id: id))
             omitted.insert(LampExactID(id))
+        }
+        func leaveToNextPass(_ index: Int) throws {
+            // The pass brings the server's copy, which lacks what the person
+            // saved in this one. That must not hold the server's copy out.
+            let selection = Selection(kind: kind, id: scan.modules[index].id)
+            if try database.read({ try selection.hasSavedRow(in: $0) }) { try unconfirmed(index) }
+            else { omitted.insert(LampExactID(selection.id)) }
         }
         if server == nil {
             for index in readOnly { try unconfirmed(index) }
@@ -1733,16 +1740,16 @@ private extension LibraryConversion {
                         // Still a member, so its file can come back: keep the
                         // rows without holding that file's revision out.
                         if member?.isMember == true { try unconfirmed(index) }
-                        else { try omit(index, exportCopy: true) }
+                        else { try omit(index) }
                         continue
                     }
                     let recorded = recordedRevision(inputs.records?.record(path, in: server.source))
                     if let listed = remote.revision ?? member?.revision,
                        !LampSyncConditionalWrite.namesSameRevision(listed, recorded) {
-                        try omit(index, exportCopy: false)
+                        try leaveToNextPass(index)
                         continue
                     }
-                    if recorded == nil { try omit(index, exportCopy: false) }
+                    if recorded == nil { try leaveToNextPass(index) }
                 }
                 readOnly.removeAll { omitted.contains(LampExactID(scan.modules[$0].id)) }
             }
@@ -1785,18 +1792,18 @@ private extension LibraryConversion {
                         try save(note)
                     }
                     guard let copy else {
-                        try omit(index, exportCopy: true)
+                        try omit(index)
                         continue
                     }
                     fetched = copy
                 } catch Failure.waitingForRevision, Failure.expired {
-                    try omit(index, exportCopy: false)
+                    try leaveToNextPass(index)
                     continue
                 } catch Failure.missingOnRead {
                     if server.manifest.entry(at: path)?.isMember == true {
                         try unconfirmed(index)
                     } else {
-                        try omit(index, exportCopy: true)
+                        try omit(index)
                     }
                     continue
                 } catch where Self.permanentShape(error) {
@@ -1804,7 +1811,7 @@ private extension LibraryConversion {
                     if Self.installFailure(error) == .suspectedDamage {
                         try unconfirmed(index)
                     } else {
-                        try omit(index, exportCopy: true)
+                        try omit(index)
                     }
                     continue
                 }

@@ -28150,6 +28150,213 @@ extension FinalConversionTests {
         }
     }
 
+    /// Why the pass, not the claim, brings an installed module's file.
+    private enum LeftOut: CaseIterable { case newer, unrecorded, undelivered }
+
+    /// Named as the notes panel names it.
+    nonisolated private static func note(_ content: String, in module: String = "class") -> NoteEntry {
+        NoteEntry(id: NoteEntry.panelID(moduleId: module, verseId: 43_003_016), moduleId: module,
+                  verseId: 43_003_016, content: content)
+    }
+
+    private func changing(_ archive: Data, _ sql: String) async throws -> Data {
+        try await LampSyncScratchFile.with { file in
+            try LampZlib.decompress(archive, to: file)
+            let queue = try DatabaseQueue(path: file.path)
+            try await queue.write { try $0.execute(sql: sql) }
+            try queue.close()
+            return try LampZlib.compress(Data(contentsOf: file))
+        }
+    }
+
+    /// Installs the module as a pass before the claim did, lets `person` use
+    /// it, then claims the kind and gives the module's path and what the
+    /// server holds there.
+    private func claimLeavingOut(
+        _ why: LeftOut, _ kind: ModuleType = .notes, prepare: (inout LibraryConversion) -> Void = { _ in },
+        person: @escaping @Sendable (ModuleDatabase) throws -> Void
+    ) async throws -> (Fixture, path: String, bytes: Data, manifest: LampSyncLibraryManifest, claim: () async -> LibraryConversion.Pause?) {
+        let f = try await fixture()
+        let (path, installed) = try await Task.detached { [self] in
+            kind == .notes ? ("Notes/class.lamp", try UserModulesFixture.readOnlyNotes())
+                : try XCTUnwrap(UserModulesFixture.personal(in: self).1.last)
+        }.value
+        let id = kind == .notes ? "class" : "daily", table = kind == .notes ? "note_entries" : "devotional_entries"
+        try await f.manager.takeIn(installed, id: id, type: kind)
+        // An update is merged into the rows here.
+        let update = try await changing(installed, "UPDATE \(table) SET title = 'Second', last_modified = last_modified + 1")
+        try await f.manager.takeIn(update, id: id, type: kind)
+        try await Task.detached { [store = f.store] in try person(store) }.value
+        let bytes = try await changing(installed, "UPDATE \(table) SET title = 'Third', last_modified = last_modified + 2")
+        let held = await f.server.seed(path, why == .undelivered ? update : bytes)
+        let server = f.server
+        switch why {
+        case .newer: try await f.agree(path, revision: "earlier")
+        case .unrecorded: await server.omitRevision(path)
+        case .undelivered:
+            try await f.agree(path, revision: held)
+            // Another device saves it once it is asked for.
+            await server.whileFetching(path) { _ = await server.seed(path, bytes) }
+        }
+        let named = try LampSyncLibraryManifest().recordingWrite(path, revision: held, replacing: nil, at: when)
+        let endpoint = LibraryConversion.Server(source: source, storage: LibraryServerStorage(server: server),
+                                                manifest: why == .unrecorded ? .init() : named)
+        var job = f.job
+        job.kinds = [kind]
+        prepare(&job)
+        return (f, path, bytes, named, { await job.run(endpoint) })
+    }
+
+    private func notMoved(_ f: Fixture, _ kind: ModuleType = .notes) throws -> [URL] {
+        let folder = try f.store.setAsideParent().appendingPathComponent("Not moved/\(kind.rawValue)")
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+    }
+
+    /// The server's file still arrives, whatever was kept.
+    private func expectArrival(
+        _ f: Fixture, _ path: String, _ bytes: Data, _ manifest: LampSyncLibraryManifest, _ label: String
+    ) async throws {
+        let file = await f.server.file(path)
+        let revision = try XCTUnwrap(file?.revision)
+        let known = manifest.entry(at: path)?.revision
+        try await f.seed(known == revision ? manifest
+            : manifest.recordingWrite(path, revision: revision, replacing: known, at: when + 1))
+        let report = try await f.sync()
+        XCTAssertTrue(report.broughtDown.contains(path), label)
+        let files = try await f.library.installedModuleFiles()
+        let id = try XCTUnwrap(LampSyncFolderLayout.remoteModuleID(of: path))
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(files.first { $0.module.id == id }).fileURL), bytes, label)
+    }
+
+    func testAnInstalledModuleLeftOutKeepsWhatThePersonSavedInIt() async throws {
+        for kind in [ModuleType.notes, .devotional] {
+            for why in LeftOut.allCases {
+                let label = "\(kind) \(why)", mine = "\(kind.rawValue) of mine"
+                let key = kind == .notes ? Self.note(mine).id : "mine"
+                let (f, path, bytes, manifest, claim) = try await claimLeavingOut(why, kind) { store in
+                    if kind == .notes {
+                        try store.saveNoteEntry(Self.note(mine))
+                    } else {
+                        _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: key, moduleId: "daily", title: "Mine", content: mine))
+                    }
+                }
+                let pause = await claim()
+                XCTAssertNil(pause, label)
+                XCTAssertTrue(f.store.isClaimed(kind), label)
+                let state = try LibraryExceptions.load(f.suite.defaults)
+                XCTAssertEqual(state.items.count, 1, label)
+                XCTAssertTrue(state.withheld.isEmpty, label)
+                let folders = try notMoved(f, kind)
+                XCTAssertEqual(folders.map(\.lastPathComponent), state.items.map(\.folder), label)
+                let rows = try XCTUnwrap(folders.first).appendingPathComponent("Rows.sqlite").path
+                let table = kind == .notes ? "note_entries" : "devotional_entries"
+                let column = kind == .notes ? "content" : "content_json"
+                let words = try await Task.detached {
+                    try DatabaseQueue(path: rows).read { try String.fetchAll($0, sql: "SELECT \(column) FROM \(table)") }
+                }.value
+                XCTAssertEqual(words.count, 2, label)
+                XCTAssertTrue(words.contains { $0.contains(mine) }, label)
+                let item: LampPersonalItemKind = kind == .notes ? .note : .devotional
+                let old = try await Task.detached { [store = f.store] in try store.personalDeletionLedger() }.value
+                XCTAssertNotNil(old.entries[item]?[key]?.presentSince, label)
+                let ledger = try await f.library.personalDeletionLedger()
+                XCTAssertNil(ledger.entries[item]?[key], label)
+
+                try await expectArrival(f, path, bytes, manifest, label)
+                XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.folder), state.items.map(\.folder), label)
+                XCTAssertEqual(try notMoved(f, kind).count, 1, label)
+            }
+        }
+    }
+
+    /// The server's copy is all there is of it.
+    func testAnInstalledModuleNobodySavedInIsLeftOutWithoutACopy() async throws {
+        for kind in [ModuleType.notes, .devotional] {
+            for why in LeftOut.allCases {
+                let label = "\(kind) \(why)"
+                let (f, path, bytes, manifest, claim) = try await claimLeavingOut(why, kind) { store in
+                    // A save beside it isn't one in it.
+                    try store.saveModule(Module(id: "own", type: kind, name: "Own", filePath: "own.lamp", isEditable: true))
+                    if kind == .notes {
+                        try store.saveNoteEntry(Self.note("Elsewhere", in: "own"))
+                    } else {
+                        _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "own", moduleId: "own", title: "Own", content: "Elsewhere"))
+                    }
+                }
+                let pause = await claim()
+                XCTAssertNil(pause, label)
+                XCTAssertTrue(f.store.isClaimed(kind), label)
+                XCTAssertTrue(try LibraryExceptions.load(f.suite.defaults).items.isEmpty, label)
+                XCTAssertEqual(try notMoved(f, kind), [], label)
+                try await expectArrival(f, path, bytes, manifest, label)
+            }
+        }
+    }
+
+    func testADeletionInAnInstalledModuleMakesNoCopy() async throws {
+        let id = NoteEntry.panelID(moduleId: "class", verseId: UserModulesFixture.verse)
+        let (f, path, bytes, manifest, claim) = try await claimLeavingOut(.newer) { store in
+            let row = try XCTUnwrap(store.getNoteEntry(id: id))
+            try store.deleteNoteEntry(id: id)
+            // An update later than the deletion brings the note back.
+            try store.write { try row.insert($0) }
+        }
+        let pause = await claim()
+        XCTAssertNil(pause)
+        XCTAssertTrue(f.store.isClaimed(.notes))
+        XCTAssertTrue(try LibraryExceptions.load(f.suite.defaults).items.isEmpty)
+        XCTAssertEqual(try notMoved(f), [])
+        try await expectArrival(f, path, bytes, manifest, "deleted")
+    }
+
+    func testARepeatedClaimKeepsOneCopyAndListsItOnce() async throws {
+        struct Stopped: Error {}
+        let steps = [LibraryConversion.Step.preflight, .checked, .beforeFlip, .beforeCommit]
+        let left = OSAllocatedUnfairLock(initialState: steps)
+        let (f, path, bytes, manifest, claim) = try await claimLeavingOut(.newer, prepare: { job in
+            job.hook = { step in
+                if left.withLock({ $0.first == step ? $0.removeFirst() : nil }) != nil { throw Stopped() }
+            }
+        }) { store in
+            try store.saveNoteEntry(Self.note("Mine"))
+        }
+        for step in steps {
+            let pause = await claim()
+            XCTAssertNotNil(pause, "\(step)")
+            XCTAssertFalse(f.store.isClaimed(.notes), "\(step)")
+            XCTAssertTrue(try LibraryExceptions.load(f.suite.defaults).items.isEmpty, "\(step)")
+            XCTAssertEqual(try notMoved(f).count, 1, "\(step)")
+            f.store.conversionGate.clearRests()
+        }
+        let pause = await claim()
+        XCTAssertNil(pause)
+        XCTAssertTrue(f.store.isClaimed(.notes))
+        XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.folder), try notMoved(f).map(\.lastPathComponent))
+        XCTAssertEqual(try notMoved(f).count, 1)
+        try await expectArrival(f, path, bytes, manifest, "repeated")
+    }
+
+    func testTheClaimWaitsWhereACopyCannotBeKept() async throws {
+        let (f, _, _, _, claim) = try await claimLeavingOut(.newer) { store in
+            try store.saveNoteEntry(Self.note("Mine"))
+        }
+        let files = FileManager.default
+        let parent = try f.store.setAsideParent().appendingPathComponent("Not moved/notes")
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
+        let pause = await claim()
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+        XCTAssertNotNil(pause)
+        XCTAssertFalse(f.store.isClaimed(.notes))
+        XCTAssertTrue(try LibraryExceptions.load(f.suite.defaults).items.isEmpty)
+        f.store.conversionGate.clearRests()
+        let next = await claim()
+        XCTAssertNil(next)
+        XCTAssertTrue(f.store.isClaimed(.notes))
+        XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.count, 1)
+    }
+
     func testEditableBookStaysOutOnBothPasses() async throws {
         let f = try await fixture()
         let path = "Books/guide.lamp"
