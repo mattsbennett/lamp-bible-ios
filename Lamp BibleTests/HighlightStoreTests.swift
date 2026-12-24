@@ -244,9 +244,39 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertNil(hosting.presentedViewController)
     }
 
+    /// A link opens its passage in a reader of its own, in the place of the one
+    /// that was there. The panel goes with the words it was opened on, and a
+    /// mark just made in it is saved though its reader has gone.
+    func testThePanelGoesWithTheReaderItOpenedOver() async throws {
+        for claimed in [false, true] {
+            let store = try await oneSet([], claimed: claimed), writes = HighlightWrites(database: store)
+            weak var gone: HighlightManager?
+            let hosting: UIHostingController<AnyView>
+            do {
+                let reader = HighlightManager(writes: writes)
+                gone = reader
+                await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+                let (host, highlight) = try await menuItem(over: reader)
+                hosting = host
+                highlight.performWithSender(nil, target: nil)
+                let panel = try XCTUnwrap(hosting.presentedViewController as? UIHostingController<HighlightPanel>)
+                try await settled { !panel.isBeingPresented }
+                panel.rootView.model.apply(color: .pink, style: .highlight)
+            }
+            defer { hosting.view.window?.isHidden = true }
+            hosting.rootView = AnyView(Text("Another reader"))
+            try await settled { hosting.presentedViewController == nil }
+            try await settled { gone == nil }
+            await writes.writeTail?.value
+            let kept = try await extents(in: store)
+            XCTAssertEqual(kept, [[3, 16]], "claimed=\(claimed)")
+            XCTAssertNil(writes.writeFailure)
+        }
+    }
+
     /// The reader's own text view over "In the beginning God created", and the
     /// Highlight item of the menu for "the beginning".
-    private func menuItem(over reader: HighlightManager) async throws -> (UIViewController, UIAction) {
+    private func menuItem(over reader: HighlightManager) async throws -> (UIHostingController<AnyView>, UIAction) {
         let verse = TranslationVerse(
             translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning God created"
         )
@@ -261,7 +291,7 @@ final class HighlightStoreTests: XCTestCase {
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
         shownWindow = window
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
-        let hosting = UIHostingController(rootView: view.frame(width: 390, height: 600))
+        let hosting = UIHostingController(rootView: AnyView(view.frame(width: 390, height: 600)))
         window.rootViewController = hosting
         window.makeKeyAndVisible()
         hosting.view.layoutIfNeeded()

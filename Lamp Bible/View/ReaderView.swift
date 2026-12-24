@@ -624,6 +624,13 @@ struct ChapterTextView: UIViewRepresentable {
         return textView
     }
 
+    /// The highlight panel is presented by the window, not by this view, so
+    /// a link that puts another reader here would leave it open over that
+    /// one's words, with a Remove that did nothing.
+    static func dismantleUIView(_ textView: UITextView, coordinator: Coordinator) {
+        coordinator.panel?.dismiss(nil)
+    }
+
     func updateUIView(_ textView: UITextView, context: Context) {
         // Update parent reference (struct may have been recreated)
         context.coordinator.parent = self
@@ -1243,6 +1250,8 @@ struct ChapterTextView: UIViewRepresentable {
     class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate, UIPopoverPresentationControllerDelegate {
         var parent: ChapterTextView
         weak var textView: UITextView?
+        /// The highlight panel opened on these words, while it's up.
+        fileprivate weak var panel: HighlightPanelModel?
         var verseRanges: [Int: NSRange] = [:]
         var verseNumberRanges: [Int: NSRange] = [:]
         var verseTextRanges: [Int: NSRange] = [:]  // Verse text content ranges (excluding verse number)
@@ -1977,6 +1986,7 @@ struct ChapterTextView: UIViewRepresentable {
                 guard let presenter = host?.presentingViewController else { then?(); return }
                 presenter.dismiss(animated: true) { then?() }
             }
+            self.panel = model
             presenter.present(host, animated: true)
         }
 
