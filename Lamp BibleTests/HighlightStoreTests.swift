@@ -274,9 +274,87 @@ final class HighlightStoreTests: XCTestCase {
         }
     }
 
+    /// A chapter change closes the panel as its words go, and again as their
+    /// text view does. In a book's reader the second must not take the book,
+    /// whether or not the panel has its colour picker up.
+    func testAPanelClosedTwiceLeavesWhatPresentedIt() async throws {
+        for picking in [false, true] {
+            let label = "picking=\(picking)"
+            let store = try await oneSet([], claimed: false), reader = HighlightManager(database: store)
+            await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+            let (book, highlight) = try await menuItem(over: reader, presented: true)
+            defer { book.view.window?.isHidden = true }
+            highlight.performWithSender(nil, target: nil)
+            let panel = try XCTUnwrap(book.presentedViewController as? UIHostingController<HighlightPanel>, label)
+            try await settled { !panel.isBeingPresented }
+            if picking {
+                // In the picker's place, which can take the system seconds to load.
+                let picker = UIViewController()
+                panel.present(picker, animated: false)
+                try await settled { picker.viewIfLoaded?.window != nil && !picker.isBeingPresented }
+            }
+
+            var ran: [Int] = []
+            let model = panel.rootView.model
+            model.dismiss { ran.append(0) }
+            model.dismiss { ran.append(1) }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertNotNil(panel.presentingViewController, "\(label): it is still closing")
+            model.dismiss { ran.append(2) }
+            try await settled { ran.count == 3 && book.presentedViewController == nil }
+            // Time for anything else to go.
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertNotNil(book.presentingViewController, label)
+            XCTAssertNotNil(book.viewIfLoaded?.window, label)
+            model.dismiss { ran.append(3) }
+            XCTAssertEqual(ran.sorted(), [0, 1, 2, 3], label)
+        }
+    }
+
+    /// Closed while it is still coming in, or as its colour picker goes, the
+    /// panel closes once that is done, and nothing under it does.
+    func testAPanelClosedAsItOpensStillCloses() async throws {
+        for (pickerLeaving, readerGoes) in [(false, false), (true, false), (false, true), (true, true)] {
+            let label = "pickerLeaving=\(pickerLeaving) readerGoes=\(readerGoes)"
+            let store = try await oneSet([], claimed: false), reader = HighlightManager(database: store)
+            await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+            let (book, highlight) = try await menuItem(over: reader, presented: true)
+            defer { book.view.window?.isHidden = true }
+            highlight.performWithSender(nil, target: nil)
+            let panel = try XCTUnwrap(book.presentedViewController as? UIHostingController<HighlightPanel>, label)
+            if pickerLeaving {
+                try await settled { !panel.isBeingPresented }
+                let picker = UIViewController()
+                panel.present(picker, animated: false)
+                try await settled { picker.viewIfLoaded?.window != nil && !picker.isBeingPresented }
+                picker.dismiss(animated: true)
+                XCTAssertTrue(picker.isBeingDismissed, label)
+            } else {
+                XCTAssertTrue(panel.isBeingPresented, label)
+            }
+
+            var ran: [Int] = []
+            if readerGoes {
+                book.rootView = AnyView(Text("Another reader"))
+                try await settled { book.presentedViewController == nil }
+            } else {
+                panel.rootView.model.dismiss { ran.append(0) }
+                panel.rootView.model.dismiss { ran.append(1) }
+                try await settled { ran.count == 2 && book.presentedViewController == nil }
+            }
+            // Time for anything else to go.
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertEqual(ran.sorted(), readerGoes ? [] : [0, 1], label)
+            XCTAssertNotNil(book.presentingViewController, label)
+            XCTAssertNotNil(book.viewIfLoaded?.window, label)
+        }
+    }
+
     /// The reader's own text view over "In the beginning God created", and the
     /// Highlight item of the menu for "the beginning".
-    private func menuItem(over reader: HighlightManager) async throws -> (UIHostingController<AnyView>, UIAction) {
+    private func menuItem(
+        over reader: HighlightManager, presented: Bool = false
+    ) async throws -> (UIHostingController<AnyView>, UIAction) {
         let verse = TranslationVerse(
             translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning God created"
         )
@@ -292,8 +370,10 @@ final class HighlightStoreTests: XCTestCase {
         shownWindow = window
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
         let hosting = UIHostingController(rootView: AnyView(view.frame(width: 390, height: 600)))
-        window.rootViewController = hosting
+        hosting.modalPresentationStyle = .fullScreen
+        window.rootViewController = presented ? UIViewController() : hosting
         window.makeKeyAndVisible()
+        if presented { window.rootViewController?.present(hosting, animated: false) }
         hosting.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(300))
         let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
@@ -304,10 +384,10 @@ final class HighlightStoreTests: XCTestCase {
         return (hosting, try XCTUnwrap(menu?.children.first { $0.title == "Highlight" } as? UIAction))
     }
 
-    private func settled(_ done: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(5)
+    private func settled(_ done: () -> Bool, line: UInt = #line) async throws {
+        let deadline = Date().addingTimeInterval(15)
         while !done(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertTrue(done())
+        XCTAssertTrue(done(), line: line)
     }
 
     /// One set, "a", with the marks given over 1001001, in either store.

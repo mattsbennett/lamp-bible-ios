@@ -1983,7 +1983,14 @@ struct ChapterTextView: UIViewRepresentable {
                 if let textView { self?.endSelection(in: textView) }
                 // Through what presented it: the panel's own color picker,
                 // if open, goes too, not instead.
-                guard let presenter = host?.presentingViewController else { then?(); return }
+                guard let host, let presenter = host.presentingViewController else { then?(); return }
+                // Asked again while the panel closes, it would close itself
+                // too: the book the reader is in.
+                guard !host.isBeingDismissed else {
+                    guard let closing = host.transitionCoordinator else { then?(); return }
+                    closing.animate(alongsideTransition: nil) { _ in then?() }
+                    return
+                }
                 presenter.dismiss(animated: true) { then?() }
             }
             self.panel = model
