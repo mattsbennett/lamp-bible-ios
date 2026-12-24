@@ -556,6 +556,8 @@ final class NoteEditorHostView: UIView {
     private var media: NotePictureMap = [:]
     private var caret: CGRect?
     private var editorHasFocus = false
+    /// The editor the focus came to last.
+    private static weak var focused: NoteEditorHostView?
     /// SwiftUI has taken this down for good.
     fileprivate var isDropped = false
     private static var keyboardFrame: CGRect = .null
@@ -661,11 +663,7 @@ final class NoteEditorHostView: UIView {
             files?.end()
             return
         }
-        if editorHasFocus {
-            editorHasFocus = false
-            NoteEditorFocus.shared.lastBlurredKey = key
-            NoteEditorFocus.shared.isEditing = false
-        }
+        if editorHasFocus { focusChanged(to: false) }
         let onContent = onContent
         let reported = lastReported
         page.content { text in
@@ -730,6 +728,17 @@ final class NoteEditorHostView: UIView {
             """)
     }
 
+    /// An editor losing the focus after the next has it doesn't take it from
+    /// that one.
+    @MainActor
+    private func focusChanged(to hasFocus: Bool) {
+        editorHasFocus = hasFocus
+        if hasFocus { Self.focused = self }
+        guard Self.focused == nil || Self.focused === self else { return }
+        if !hasFocus { NoteEditorFocus.shared.lastBlurredKey = key }
+        NoteEditorFocus.shared.isEditing = hasFocus
+    }
+
     private func report(_ markdown: String) {
         lastReported = markdown
         onContent?(markdown)
@@ -749,9 +758,7 @@ final class NoteEditorHostView: UIView {
                 keepCaretInSight()
             }
         case "focusChanged":
-            editorHasFocus = body["focused"] as? Bool ?? false
-            if !editorHasFocus { NoteEditorFocus.shared.lastBlurredKey = key }
-            NoteEditorFocus.shared.isEditing = editorHasFocus
+            focusChanged(to: body["focused"] as? Bool ?? false)
             if editorHasFocus { keepCaretInSight() }
         case "selectionChanged":
             onFormatting?(NoteFormatting(
@@ -853,9 +860,6 @@ struct PooledNoteEditor: UIViewRepresentable {
         let view = NoteEditorHostView()
         wire(view)
         view.files = notes.map { OpenFiles.Hold(notes: $0) }
-        handle.host = view
-        handle.onFootnote = onFootnote
-        handle.onPicture = onPicture
         // A section opens as another closes, and SwiftUI makes the new editor
         // before it takes down the old: one turn later the old has given the
         // warm page back, so the new one takes it rather than starting cold.
@@ -863,6 +867,7 @@ struct PooledNoteEditor: UIViewRepresentable {
         // the page nor the caret's place, which are the other's.
         DispatchQueue.main.async { [key, markdown, fontSize, media, handle] in
             guard !view.isDropped else { return }
+            takeHandle(view)
             let point = handle.focusOnOpen
             handle.focusOnOpen = nil
             view.attach(key: key, markdown: markdown, fontSize: fontSize, media: media, focusAt: point, handle: handle)
@@ -872,9 +877,7 @@ struct PooledNoteEditor: UIViewRepresentable {
 
     func updateUIView(_ view: NoteEditorHostView, context: Context) {
         wire(view)
-        handle.host = view
-        handle.onFootnote = onFootnote
-        handle.onPicture = onPicture
+        if handle.host == nil || handle.host === view { takeHandle(view) }
         view.use(media: media)
         // Only a change from outside the editor: its own edits come back the
         // same as what it last reported.
@@ -899,6 +902,14 @@ struct PooledNoteEditor: UIViewRepresentable {
         /// The panel's typeface and spacing last applied.
         var toolText: LampToolText
         init(fontSize: CGFloat, toolText: LampToolText) { (self.fontSize, self.toolText) = (fontSize, toolText) }
+    }
+
+    /// The controls are for the editor opened last. A deleted note's can
+    /// stay a while in its hidden row, still updated, after the next has opened.
+    private func takeHandle(_ view: NoteEditorHostView) {
+        handle.host = view
+        handle.onFootnote = onFootnote
+        handle.onPicture = onPicture
     }
 
     private func wire(_ view: NoteEditorHostView) {

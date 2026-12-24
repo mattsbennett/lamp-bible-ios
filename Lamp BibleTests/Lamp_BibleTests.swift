@@ -12543,6 +12543,73 @@ final class NoteEditorPageTests: XCTestCase {
         XCTAssertEqual(changed, [])
     }
 
+    @Observable @MainActor fileprivate final class Opened {
+        var isNextOpen = false
+        var size: CGFloat = 16
+        @ObservationIgnored let handle = NoteEditorHandle()
+        @ObservationIgnored var typed: [String: String] = [:]
+        @ObservationIgnored var footnotes: [String] = []
+    }
+
+    /// One note's editor. Only the first reads the size, so a change of it
+    /// updates that one alone.
+    private struct Opening: View {
+        let opened: Opened
+        let key: String
+        var body: some View {
+            PooledNoteEditor(
+                key: key, markdown: key, fontSize: key == "first" ? opened.size : 16, handle: opened.handle,
+                onContent: { opened.typed[key] = $0 }, onHeight: { _ in }, onFootnote: { opened.footnotes.append(key) }
+            )
+            .frame(height: 100)
+        }
+    }
+
+    private struct Openings: View {
+        let opened: Opened
+        var body: some View {
+            VStack {
+                Opening(opened: opened, key: "first")
+                if opened.isNextOpen { Opening(opened: opened, key: "next") }
+            }
+        }
+    }
+
+    /// A deleted note's editor can stay a while in its hidden row. The
+    /// controls and the focus are the next one's by then.
+    func testAnEditorStillClosingLeavesTheControlsToTheNext() async throws {
+        let opened = Opened()
+        opened.handle.focusOnOpen = .zero
+        let shown = Hosted(Openings(opened: opened))
+        defer {
+            shown.window.endEditing(true)
+            shown.close()
+        }
+        func editors(in view: UIView) -> [NoteEditorHostView] {
+            (view as? NoteEditorHostView).map { [$0] } ?? view.subviews.flatMap(editors)
+        }
+        await eventually("the first note's focus") { editors(in: shown.window).first.map(isEditing) == true }
+        let first = try XCTUnwrap(editors(in: shown.window).first)
+        opened.handle.focusOnOpen = .zero
+        opened.isNextOpen = true
+        await eventually("the next note's focus") { editors(in: shown.window).first { $0 !== first }.map(isEditing) == true }
+
+        opened.size = 18
+        let page = try XCTUnwrap(first.subviews.compactMap { $0 as? WKWebView }.first)
+        try await Task.sleep(for: .milliseconds(200))
+        opened.handle.run("insertScriptureQuote('Genesis 1:3', 'Just typed')")
+        await eventually("the words") { opened.typed.values.contains { $0.contains("Just typed") } }
+        XCTAssertEqual(opened.typed.filter { $0.value.contains("Just typed") }.map(\.key), ["next"])
+        opened.handle.onFootnote?()
+        XCTAssertEqual(opened.footnotes, ["next"])
+
+        _ = try await page.evaluateJavaScript("document.dispatchEvent(new Event('focusout')); true")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(NoteEditorFocus.shared.isEditing)
+        opened.handle.dismissKeyboard()
+        await eventually("the next note to let go") { !NoteEditorFocus.shared.isEditing }
+    }
+
     func testAMessageAboutTheLastSectionNeverReachesTheNext() async {
         let first = host()
         var firstContents: [String] = []
