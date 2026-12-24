@@ -12543,6 +12543,50 @@ final class NoteEditorPageTests: XCTestCase {
         XCTAssertEqual(changed, [])
     }
 
+    /// A note open in the panel and the maximized notes, typed in again after
+    /// the maximized ones are put away. Only opening it once more, and
+    /// closing it, must leave it as it is in the store.
+    func testANoteOpenTwiceKeepsItsLatestWordsWhenOpenedAgain() async throws {
+        let (pane, store) = try await pane([.verse(3, content: "Three")])
+        let panel = try await openEditor(on: "v3", of: pane, store)
+        let sheet = try await openEditor(on: "v3", of: pane, store)
+        sheet.detach()
+        await settle()
+        run("insertFootnoteRef('3')", on: panel)
+        await eventually("the later words") { pane.sections[0].content.contains("[^3]") }
+        panel.detach()
+        await settle()
+        let latest = pane.sections[0].content
+        var rows = try await saved(pane, store)
+        XCTAssertEqual(rows, [latest])
+
+        let again = try await openEditor(on: "v3", of: pane, store)
+        await settle()
+        again.detach()
+        await settle()
+        XCTAssertEqual(pane.sections.map(\.content), [latest])
+        rows = try await saved(pane, store)
+        XCTAssertEqual(rows, [latest])
+    }
+
+    func testANoteChangedWhileClosedOpensAsItIsNow() async {
+        let view = host()
+        view.onContent = { _ in }
+        view.attach(key: "test|changed", markdown: "Before", fontSize: 16)
+        await eventually("the page") { view.isShowingDocument }
+        view.detach()
+
+        let again = host()
+        var reported: [String] = []
+        again.onContent = { reported.append($0) }
+        again.attach(key: "test|changed", markdown: "After", fontSize: 16)
+        await eventually("the page again") { again.isShowingDocument }
+        run("insertFootnoteRef('4')", on: again)
+        await eventually("the edit") { reported.last?.contains("[^4]") == true }
+        XCTAssertTrue(reported.allSatisfy { $0.contains("After") }, "\(reported)")
+        again.detach()
+    }
+
     @Observable @MainActor fileprivate final class Opened {
         var isNextOpen = false
         var size: CGFloat = 16

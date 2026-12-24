@@ -38,6 +38,8 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     /// What the host called the document loaded last, so a host given the
     /// page back for the same document can carry on without reloading it.
     private(set) var documentKey: String?
+    /// The document's text as the last editor on this page handed it back.
+    fileprivate var textHandedBack: String?
     private var loaded = LoadedText(markdown: "", key: nil)
 
     /// A document as it was handed to the editor, and as the editor writes it
@@ -627,9 +629,11 @@ final class NoteEditorHostView: UIView {
         page.webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(page.webView)
         applyAppearance(fontSize: fontSize)
-        if page.documentKey == key {
+        if page.documentKey == key, page.textHandedBack == markdown {
             // Given back the page for this same section, as when the list is
-            // rebuilt around it: carry on where it was, undo and all.
+            // rebuilt around it: carry on where it was, undo and all. Not if
+            // the section has other text by now: it was typed in on another
+            // page, in the maximized notes or another window, or changed.
             page.content { [weak self] text in
                 if let text, text != markdown { self?.report(text) }
             }
@@ -666,8 +670,12 @@ final class NoteEditorHostView: UIView {
         if editorHasFocus { focusChanged(to: false) }
         let onContent = onContent
         let reported = lastReported
+        page.textHandedBack = reported
         page.content { text in
-            if let text, text != reported { onContent?(text) }
+            if let text {
+                page.textHandedBack = text
+                if text != reported { onContent?(text) }
+            }
             files?.end()
         }
         // Not left focused for the next note, whose focus must be its own. Let
