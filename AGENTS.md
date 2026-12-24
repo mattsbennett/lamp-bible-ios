@@ -59,6 +59,20 @@ the glossary, and decision records. This file adds what is specific to the phone
   before the push, never once per round; each commit runs focused tests
   (`lampcheck`). Batch mutation checks, and stop a run that stalls for about
   20 minutes. Core's `lamp-change-workflow` skill has the details.
+- Run the full suites with `Scripts/phonesuite`, not a bare `xcodebuild test`:
+
+  ```
+  ~/.claude/bin/anybuild --name <session> --root <worktree set> --repo lamp-bible-ios -- \
+    Scripts/phonesuite
+  ```
+
+  `--unit` or `--ui` runs one of the two. It builds once, splits the tests
+  over simulators of its own, and fails if any test in the bundle didn't run
+  exactly once. Read its exit status and its summary, which names each failure
+  by file and line; 75 means wait and retry. `Scripts/phonesuite-times.txt`
+  only balances the shards: a new or deleted test needs no change there.
+  After changing the script, run `Scripts/phonesuite-check`, which needs no
+  build. The rest of this section is about focused runs.
 
 - Checks are Debug builds for one architecture on an iOS 27 simulator. Build
   Release only for a device install or a performance measurement. Keep one

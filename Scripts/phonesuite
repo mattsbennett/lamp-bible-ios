@@ -1,0 +1,817 @@
+#!/usr/bin/env python3
+"""Run the iPhone app's full test suites split over several simulators.
+
+    Scripts/phonesuite [--unit] [--ui] [--shards N] [--only NAME …] [--plan]
+
+Run it in lamp-bible-ios, inside the build lock, as one command:
+
+    ~/.claude/bin/anybuild --name <session> --root <dir> --repo lamp-bible-ios -- \\
+        Scripts/phonesuite --unit
+
+With neither --unit nor --ui it runs both, the unit tests first. It builds
+once, then runs each shard as its own `xcodebuild test-without-building`, on
+a simulator of its own, all at once.
+
+What is split. A unit test class is never split: its tests share windows and
+alerts, which can carry over from one to the next. The UI tests are all in one
+class, and each launches the app afresh, so they are split test by test.
+`Scripts/phonesuite-times.txt` has how long each took, only to balance the
+shards: one with no time is given a guess, and a time for one that is gone is
+ignored. The last shard names no tests, but skips what the others name.
+
+What ran is compared with the tests compiled into the bundle. The run fails if
+one is missing or ran twice.
+
+Simulators. Each kind of test has its own pool of up to four, made here as
+needed and used by nothing else: UI tests leave a library behind that unit
+tests fail on. A run locks the ones it uses, removes the app from them first,
+and leaves them booted for the next. One whose shard didn't finish is erased
+before it is used again. Those idle for two hours are shut down by a later
+run, and those idle for a week deleted.
+
+What shards share is the Mac: its cores, its memory, and `/tmp`, which every
+simulator sees as its own. Tests that write there use names of their own, or
+write pictures no test reads.
+
+Nothing it starts outlives it. The build and the shards are stopped by core's
+`lampsuite` code, which says how, and a test left running inside a simulator
+is stopped by shutting that simulator down. `Scripts/phonesuite-check` shows
+this against stand-ins.
+
+The exit status is nonzero for any failure, and 75 if every simulator of a
+pool is in use: wait and retry.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TIMES = os.path.join(ROOT, "Scripts", "phonesuite-times.txt")
+WORK = os.path.join(ROOT, "build", "phonesuite")
+POOL = os.environ.get("PHONESUITE_POOL") or os.path.expanduser("~/Library/Application Support/phonesuite")
+POOL_SIZE = 4
+DEVICE_TYPE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17"
+SYSTEM = 27  # pinned archive digests pass only on iOS 27
+SHUT_DOWN_AFTER = 2 * 3600
+DELETE_AFTER = 7 * 86400
+SIGNING = ["CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-", "CODE_SIGN_STYLE=Manual",
+           "DEVELOPMENT_TEAM=", "PROVISIONING_PROFILE_SPECIFIER="]
+
+
+@dataclass(frozen=True)
+class Kind:
+    name: str
+    target: str
+    by_test: bool     # split test by test, or class by class
+    limit: int        # seconds one test may take
+    stall: float      # minutes a shard's log may stand still
+    guess: float      # seconds to allow for a test with no time
+
+
+KINDS = {
+    "unit": Kind("unit", "Lamp BibleTests", False, 300, 10, 0.4),
+    "ui": Kind("ui", "Lamp BibleUITests", True, 900, 20, 35),
+}
+
+
+def core_tools():
+    """Core's `lampsuite`, for the code that starts and stops processes."""
+    path = os.path.join(os.path.dirname(ROOT), "lamp-bible-core", "Scripts", "lampsuite")
+    if not os.path.exists(path):
+        raise SystemExit(f"phonesuite: core isn't beside this repo ({path})")
+    sys.dont_write_bytecode = True  # leave no compiled copy in core
+    spec = importlib.util.spec_from_loader("lampsuite", importlib.machinery.SourceFileLoader("lampsuite", path))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["lampsuite"] = module  # its dataclasses look themselves up there
+    spec.loader.exec_module(module)
+    return module
+
+
+def say(text: str, stream=None) -> None:
+    try:
+        print(text, file=stream or sys.stdout, flush=True)
+    except OSError:  # a closed output never stops the clearing up
+        pass
+
+
+# --- The plan
+
+@dataclass
+class Shard:
+    name: str
+    items: list[str] = field(default_factory=list)  # classes, or class/test
+    tests: set[str] = field(default_factory=set)    # every class/test it should run
+    seconds: float = 0                              # what the times say
+    is_rest: bool = False
+
+
+def read_times(path: str = TIMES) -> dict[str, dict[str, float]]:
+    times: dict[str, dict[str, float]] = {kind: {} for kind in KINDS}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) == 3 and fields[0] in times:
+                    times[fields[0]][fields[1]] = float(fields[2])
+    return times
+
+
+def item(kind: Kind, test: str) -> str:
+    return test if kind.by_test else test.split("/")[0]
+
+
+def make_plan(kind: Kind, tests: set[str], times: dict[str, float], count: int) -> list[Shard]:
+    """`tests` over `count` shards, longest first, each to the lightest shard
+    so far. What has no time is given a guess, so it too goes to the lightest."""
+    groups: dict[str, set[str]] = {}
+    for test in tests:
+        groups.setdefault(item(kind, test), set()).add(test)
+    weights = {name: times.get(name, kind.guess * len(group)) for name, group in groups.items()}
+    shards = [Shard(f"{kind.name}-{n}") for n in range(1, count)] + [Shard(f"{kind.name}-rest", is_rest=True)]
+    for name in sorted(groups, key=lambda n: (-weights[n], n)):
+        shard = min(shards, key=lambda s: s.seconds)
+        shard.items.append(name)
+        shard.tests |= groups[name]
+        shard.seconds += weights[name]
+    return [s for s in shards if s.items]
+
+
+def selection(shard: Shard, kind: Kind, plan: list[Shard], whole: bool) -> list[str]:
+    """The xcodebuild arguments that choose what `shard` runs."""
+    if shard.is_rest and whole:
+        others = [k.target for k in KINDS.values() if k is not kind]
+        named = [f"{kind.target}/{name}" for s in plan if s is not shard for name in s.items]
+        return [f"-skip-testing:{name}" for name in others + sorted(named)]
+    # Of a class chosen in part, only the tests chosen.
+    return [f"-only-testing:{kind.target}/{name}" for name in sorted(shard.items if whole else shard.tests)]
+
+
+def free_memory() -> float:
+    """Gigabytes free, or held for nothing in particular."""
+    text = subprocess.run(["vm_stat"], stdout=subprocess.PIPE, universal_newlines=True).stdout
+    page = int((re.search(r"page size of (\d+)", text) or [0, 16384])[1])
+    pages = sum(int(n) for name, n in re.findall(r"Pages (\w+):\s+(\d+)", text)
+                if name in ("free", "inactive", "speculative", "purgeable"))
+    return pages * page / 1e9
+
+
+def default_shards(load: float, memory: float, cores: int) -> int:
+    """One shard for every four cores and every 3 GB free, at most three.
+    Tests that wait on real editor pages fail on a machine that is far
+    behind, so a loaded one gets fewer."""
+    most = min(3, cores // 4, int(memory // 3))
+    if load > 4 * cores:
+        most = 1
+    elif load > 2 * cores:
+        most = min(most, 2)
+    return max(1, most)
+
+
+# --- The tests in the build
+
+def targets(xctestrun: str) -> dict[str, dict]:
+    with open(xctestrun, "rb") as handle:
+        run = plistlib.load(handle)
+    return {t["BlueprintName"]: t for c in run["TestConfigurations"] for t in c["TestTargets"]}
+
+
+def placed(path: str, xctestrun: str, target: dict) -> str:
+    host = target["TestHostPath"]
+    return path.replace("__TESTHOST__", host).replace("__TESTROOT__", os.path.dirname(xctestrun))
+
+
+def compiled_tests(xctestrun: str, kind: Kind) -> set[str]:
+    """Every `Class/test` in the kind's bundle, read from the binary: no
+    simulator is needed. What ran is checked against it both ways, so a test
+    this misses (an inherited one, say) fails the run rather than go unseen."""
+    target = targets(xctestrun)[kind.target]
+    # A test is a method of no arguments, which Swift's `throws` and `async`
+    # give one of these endings. A class is named by its module's and its own
+    # name, each after its length.
+    method = re.compile(r"-\[(\S+) (test\w*?)(?:AndReturnError:|WithCompletionHandler:)?\]\s*$")
+    bundle = placed(target["TestBundlePath"], xctestrun, target)
+    binary = os.path.join(bundle, kind.target)
+    listing = subprocess.run(["xcrun", "dyld_info", "-objc", binary], stdout=subprocess.PIPE,
+                             universal_newlines=True, check=True).stdout
+    module = target["ProductModuleName"]
+    prefix = f"_TtC{len(module)}{module}"
+    found = set()
+    for line in listing.splitlines():
+        match = method.search(line)
+        if match and match[1].startswith(prefix):
+            name = re.match(r"\d+", match[1][len(prefix):])
+            if name:
+                found.add(f"{match[1][len(prefix) + len(name[0]):]}/{match[2]}")
+    return found
+
+
+# --- What a shard ran
+
+EVENT = re.compile(r"Test Case '-\[(?:\w+\.)?(\w+) (\w+)\]' (started|passed|failed|skipped)(?: \(([\d.]+) seconds\))?")
+FAILURE = re.compile(r"^(.*?):(\d+): error: -\[(?:\w+\.)?(\w+) (\w+)\] : (.*)$", re.M)
+TROUBLE = re.compile(r"Restarting after|encountered an error|Fatal error|exceeded execution time|Terminating app"
+                     r"|xcodebuild: error|failed to launch|Testing failed:")
+
+
+@dataclass
+class Ran:
+    started: Counter
+    ended: dict[str, str]        # each finished test's outcome
+    seconds: dict[str, float]
+    failures: list[tuple[str, str]]  # test, "file:line: message"
+    named: set[str]              # what xcodebuild lists as failed at the end
+    trouble: list[str]
+    last: str | None             # the test running when the log ended
+
+    @property
+    def unfinished(self) -> list[str]:
+        return sorted(t for t in self.started if t not in self.ended)
+
+    def count(self, outcome: str) -> int:
+        return sum(1 for o in self.ended.values() if o == outcome)
+
+
+def read_log(path: str) -> Ran:
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        text = handle.read()
+    ran = Ran(Counter(), {}, {}, [], set(), [], None)
+    for match in EVENT.finditer(text):
+        test = f"{match[1]}/{match[2]}"
+        if match[3] == "started":
+            ran.started[test] += 1
+            ran.last = test
+        else:
+            # A test that failed in one launch isn't mended by another.
+            if ran.ended.get(test) != "failed":
+                ran.ended[test] = match[3]
+            ran.seconds[test] = float(match[4] or 0)
+            ran.last = None
+    for match in FAILURE.finditer(text):
+        file = match[1]
+        if file.startswith(ROOT + os.sep):
+            file = os.path.relpath(file, ROOT)
+        ran.failures.append((f"{match[3]}/{match[4]}", f"{file}:{match[2]}: {match[5][:400]}"))
+    for block in re.findall(r"^Failing tests:\n((?:\s+\S+\n)+)", text, re.M):
+        ran.named |= {name.replace(".", "/").rstrip("()") for name in block.split()}
+    ran.trouble = [line.strip()[:400] for line in text.splitlines() if TROUBLE.search(line)]
+    return ran
+
+
+def compare(expected: set[str], runs: list[Ran]) -> list[str]:
+    """What is wrong with which tests ran: nothing, if each ran once."""
+    started: Counter = Counter()
+    for ran in runs:
+        started.update(ran.started)
+    return ([f"never ran: {t}" for t in sorted(expected - set(started))]
+            + [f"ran {n} times: {t}" for t, n in sorted(started.items()) if n > 1]
+            + [f"ran, but isn't in the bundle's listing: {t}" for t in sorted(set(started) - expected)])
+
+
+def times_of(kind: Kind, runs: list[Ran]) -> list[str]:
+    total: Counter = Counter()
+    for ran in runs:
+        for test, seconds in ran.seconds.items():
+            total[item(kind, test)] += seconds
+    return [f"{kind.name} {name} {total[name]:.1f}" for name in sorted(total)]
+
+
+def refresh_times(paths: list[str]) -> int:
+    """Replaces the times of each kind found in `paths`: a full run's logs, a
+    folder of them, or the output of a run given --print-times."""
+    files = [f for p in paths for f in (sorted(glob.glob(os.path.join(p, "*.log"))) if os.path.isdir(p) else [p])]
+    new: dict[str, dict[str, float]] = {}
+    for path in files:
+        for name, times in read_times(path).items():
+            new.setdefault(name, {}).update(times)
+        ran = read_log(path)
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            modules = set(re.findall(r"Test Case '-\[(\w+)\.\w+ \w+\]' started", handle.read()))
+        for kind in KINDS.values():
+            if kind.target.replace(" ", "_") in modules:
+                for line in times_of(kind, [ran]):
+                    _, name, seconds = line.split()
+                    new.setdefault(kind.name, {})[name] = float(seconds)
+    times = read_times()
+    changed = [name for name in KINDS if new.get(name)]
+    if not changed:
+        raise SystemExit("phonesuite: no test times in " + ", ".join(paths))
+    for name in changed:
+        times[name] = new[name]
+    with open(TIMES, "w", encoding="utf-8") as handle:
+        for name in KINDS:
+            for test in sorted(times[name]):
+                handle.write(f"{name} {test} {times[name][test]:.1f}\n")
+    say("phonesuite: new times for " + ", ".join(f"{len(times[n])} {n}" for n in changed))
+    return 0
+
+
+# --- Simulators
+
+def simctl(*args: str, check: bool = True, timeout: float = 300) -> str:
+    done = subprocess.run(["xcrun", "simctl", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
+    if check and done.returncode != 0:
+        raise SystemExit(f"phonesuite: simctl {' '.join(args)} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def devices() -> dict[str, dict]:
+    listed = json.loads(simctl("list", "devices", "-j"))["devices"]
+    return {d["udid"]: {**d, "runtime": runtime} for runtime, group in listed.items() for d in group}
+
+
+def newest_runtime() -> str:
+    found = [r for r in json.loads(simctl("list", "runtimes", "-j"))["runtimes"]
+             if r["isAvailable"] and r["version"].split(".")[0] == str(SYSTEM)
+             and any(d["identifier"] == DEVICE_TYPE for d in r.get("supportedDeviceTypes", []))]
+    if not found:
+        raise SystemExit(f"phonesuite: no iOS {SYSTEM} simulator runtime here for an iPhone 17")
+    return max(found, key=lambda r: [int(n) for n in r["version"].split(".")])["identifier"]
+
+
+class Simulator:
+    """One place in a pool: a file, locked while a run has it, that holds the
+    id of the simulator made for it, and `dirty` from a shard's start until
+    it ends by itself."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.name = os.path.basename(path)
+        self.file = open(path, "a+")
+        self.udid = ""
+        self.dirty = False
+
+    def lock(self) -> bool:
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.file.close()
+            return False
+        self.file.seek(0)
+        fields = self.file.read().split()
+        self.udid = fields[0] if fields else ""
+        self.dirty = "dirty" in fields[1:]
+        return True
+
+    def save(self, dirty: bool) -> None:
+        self.dirty = dirty
+        self.file.seek(0)
+        self.file.truncate()
+        self.file.write(f"{self.udid}{' dirty' if dirty else ''}\n")
+        self.file.flush()
+
+    def prepare(self, known: dict[str, dict], runtime: str) -> None:
+        """Makes the simulator if there is none, or if it runs an older
+        system, and erases one left by a shard that didn't finish."""
+        device = known.get(self.udid)
+        if device and device["runtime"] != runtime:
+            simctl("shutdown", self.udid, check=False)
+            simctl("delete", self.udid)
+            device = None
+        if not device:
+            self.udid = simctl("create", f"phonesuite {self.name}", DEVICE_TYPE, runtime).strip()
+            say(f"phonesuite: made a simulator for {self.name}: {self.udid}")
+        elif self.dirty:
+            say(f"phonesuite: erasing {self.name}'s simulator, whose last shard didn't finish")
+            simctl("shutdown", self.udid, check=False)
+            simctl("erase", self.udid)
+        self.save(dirty=False)
+
+
+def take(kind: Kind, count: int) -> list[Simulator]:
+    """Up to `count` of the pool's places that no other run has."""
+    taken = []
+    for number in range(1, POOL_SIZE + 1):
+        if len(taken) < count:
+            simulator = Simulator(os.path.join(POOL, f"{kind.name}-{number}"))
+            if simulator.lock():
+                taken.append(simulator)
+    return taken
+
+
+def tidy(known: dict[str, dict], mine: list[Simulator]) -> None:
+    """Shuts down the pools' idle simulators, and deletes the long idle."""
+    for path in glob.glob(os.path.join(POOL, "*-[0-9]")):
+        idle = time.time() - os.stat(path).st_mtime
+        if idle < SHUT_DOWN_AFTER or path in [s.path for s in mine]:
+            continue
+        simulator = Simulator(path)
+        if not simulator.lock():
+            continue
+        device = known.get(simulator.udid)
+        if device and device["state"] == "Booted":
+            simctl("shutdown", simulator.udid, check=False)
+        if device and idle > DELETE_AFTER:
+            simctl("delete", simulator.udid, check=False)
+        simulator.file.close()
+
+
+def watch() -> int:
+    """Told `+id` as a shard starts on a simulator and `-id` once it has ended
+    by itself. When the run is over, however it ended, shuts down those left:
+    killing xcodebuild leaves the test itself running in there. It holds the
+    simulators' locks, so no other run takes one meanwhile."""
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.SIG_IGN)
+    left: set[str] = set()
+    for line in sys.stdin:
+        (left.add if line[0] == "+" else left.discard)(line[1:].strip())
+    stops = [subprocess.Popen(["xcrun", "simctl", "shutdown", udid], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for udid in left]
+    for stop in stops:
+        stop.wait()
+    return 0
+
+
+# --- The run
+
+class Run:
+    def __init__(self, args: argparse.Namespace, suite, processes) -> None:
+        self.args = args
+        self.suite = suite              # core's lampsuite
+        self.processes = processes
+        self.logs = os.path.abspath(args.logs or os.path.join(WORK, "logs"))
+        self.data = os.path.abspath(args.derived_data or os.path.join(WORK, "dd"))
+        self.simulators: dict[str, list[Simulator]] = {}
+        self.booting: dict[str, subprocess.Popen] = {}
+        self.watcher: subprocess.Popen | None = None
+        self.loads: list[float] = []
+
+    def start_watcher(self) -> None:
+        held = [s.file.fileno() for group in self.simulators.values() for s in group]
+        self.watcher = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "--watch"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True, pass_fds=held)
+
+    def tell(self, line: str) -> None:
+        try:
+            self.watcher.stdin.write(line.encode() + b"\n")
+            self.watcher.stdin.flush()
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self.watcher:
+            try:
+                self.watcher.stdin.close()
+                self.watcher.wait(timeout=120)
+            except (OSError, subprocess.TimeoutExpired):
+                say("phonesuite: a simulator is still shutting down", sys.stderr)
+
+    def follow(self, jobs: dict[str, tuple[subprocess.Popen, str]], stall: float, ended, progress) -> None:
+        """Waits for every job, each a process and its log. Calls
+        `ended(name, code, seconds, stalled)` as each ends, its processes
+        stopped, and `progress(names)` each minute."""
+        began = said = time.monotonic()
+        waiting = dict(jobs)
+        grown = {name: (0, began) for name in jobs}
+        unlisted = began
+        while waiting:
+            time.sleep(1)
+            now = time.monotonic()
+            seen = self.suite.ended({process.pid for process, _ in waiting.values()})
+            if seen is not None:
+                unlisted = now
+            elif now - unlisted > 60:
+                raise SystemExit("phonesuite: ps could not list the processes for a minute")
+            for name, (process, log) in list(waiting.items()):
+                size = os.path.getsize(log)
+                if size != grown[name][0]:
+                    grown[name] = (size, now)
+                stalled = now - grown[name][1] > stall * 60
+                if process.pid not in (seen or ()) and not stalled:
+                    continue
+                self.processes.stop(process)
+                code = process.returncode if process.returncode is not None else -1
+                del waiting[name]
+                ended(name, code, now - began, stalled)
+            if now - said >= 60 and waiting:
+                said = now
+                self.loads.append(os.getloadavg()[0])
+                progress(list(waiting), now - began)
+
+    def boot(self, kind: Kind) -> None:
+        for simulator in self.simulators[kind.name]:
+            self.booting[simulator.udid] = self.processes.start(
+                ["xcrun", "simctl", "bootstatus", simulator.udid, "-b"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def booted(self, kind: Kind, apps: list[str]) -> None:
+        """Waits for the kind's simulators, then takes the app off each, with
+        whatever another branch's run left in its container."""
+        for simulator in self.simulators[kind.name]:
+            process = self.booting.pop(simulator.udid)
+            deadline = time.monotonic() + 600
+            while not self.suite.ended({process.pid}):
+                if time.monotonic() > deadline:
+                    raise SystemExit(f"phonesuite: {simulator.name}'s simulator didn't boot in ten minutes")
+                time.sleep(0.5)
+            self.processes.stop(process)
+            if process.returncode != 0:
+                raise SystemExit(f"phonesuite: {simulator.name}'s simulator didn't boot ({process.returncode})")
+            for app in apps:
+                simctl("uninstall", simulator.udid, app, check=False)
+
+    def build(self, simulator: Simulator, jobs: str | None) -> int:
+        for old in glob.glob(os.path.join(self.data, "Build", "Products", "*.xctestrun")):
+            os.remove(old)
+        log = os.path.join(self.logs, "build.log")
+        command = ["xcodebuild", "build-for-testing", "-project", "Lamp Bible.xcodeproj", "-scheme", "Lamp Bible",
+                   "-configuration", "Debug", "-destination", f"id={simulator.udid}", "-derivedDataPath", self.data,
+                   "-skipPackagePluginValidation", "-skipMacroValidation",
+                   *(["-jobs", jobs] if jobs else []), *SIGNING]
+        say(f"phonesuite: building{f', {jobs} jobs at a time' if jobs else ''}; log in {log}")
+        result: list = []
+        with open(log, "w") as handle:
+            process = self.processes.start(command, cwd=ROOT, stdout=handle, stderr=subprocess.STDOUT)
+            self.follow({"build": (process, log)}, 20, lambda *ended: result.extend(ended),
+                        lambda _, seconds: say(f"phonesuite: {seconds:.0f}s, building (load {self.loads[-1]:.0f})"))
+        _, code, seconds, stalled = result
+        if code != 0 or stalled:
+            say(f"phonesuite: the build {'stalled' if stalled else f'failed ({code})'}", sys.stderr)
+            with open(log, encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+            errors = list(dict.fromkeys(line for line in lines if re.search(r"\berror:", line)))
+            for line in errors[:40] or lines[-40:]:
+                say(f"   | {line[:400]}")
+            return code or 1
+        say(f"phonesuite: built in {seconds:.0f}s")
+        return 0
+
+    def shard_command(self, shard: Shard, kind: Kind, plan: list[Shard], whole: bool, simulator: Simulator,
+                      xctestrun: str) -> list[str]:
+        return ["xcodebuild", "test-without-building", "-xctestrun", xctestrun,
+                "-destination", f"id={simulator.udid}", "-derivedDataPath", self.data,
+                "-resultBundlePath", os.path.join(self.logs, f"{shard.name}.xcresult"),
+                "-parallel-testing-enabled", "NO", "-collect-test-diagnostics", "never",
+                "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", str(kind.limit),
+                "-maximum-test-execution-time-allowance", str(kind.limit),
+                *selection(shard, kind, plan, whole)]
+
+    def test(self, kind: Kind, plan: list[Shard], expected: set[str], whole: bool, xctestrun: str) -> bool:
+        """Runs one kind's shards. Whether every test ran once and passed."""
+        jobs = {}
+        on = dict(zip([s.name for s in plan], self.simulators[kind.name]))
+        logs = {s.name: os.path.join(self.logs, f"{s.name}.log") for s in plan}
+        stall = self.args.stall or kind.stall
+        self.loads.append(os.getloadavg()[0])
+        first = len(self.loads) - 1
+        say(f"phonesuite: {len(expected)} {kind.name} tests in {self.suite.plural(len(plan), 'shard')} "
+            f"(load {self.loads[-1]:.0f}); logs in {self.logs}")
+        for shard in plan:
+            simulator = on[shard.name]
+            simulator.save(dirty=True)
+            self.tell(f"+{simulator.udid}")
+            with open(logs[shard.name], "w") as handle:
+                jobs[shard.name] = (self.processes.start(
+                    self.shard_command(shard, kind, plan, whole, simulator, xctestrun),
+                    cwd=ROOT, stdout=handle, stderr=subprocess.STDOUT), logs[shard.name])
+        results: dict[str, tuple[int, float, bool]] = {}
+
+        def ended(name: str, code: int, seconds: float, stalled: bool) -> None:
+            results[name] = (code, seconds, stalled)
+            simulator = on[name]
+            if stalled:
+                simctl("shutdown", simulator.udid, check=False)  # its test runs on in there
+            else:
+                simulator.save(dirty=False)
+            self.tell(f"-{simulator.udid}")
+            say(f"phonesuite: {name} {'stalled' if stalled else 'passed' if code == 0 else f'FAILED ({code})'} "
+                f"in {seconds:.0f}s")
+
+        def progress(names: list[str], seconds: float) -> None:
+            shards = {s.name: s for s in plan}
+            done = ", ".join(f"{n} {len(read_log(logs[n]).ended)}/{len(shards[n].tests)}" for n in names)
+            say(f"phonesuite: {seconds:.0f}s, load {self.loads[-1]:.0f}: {done}")
+
+        began = time.monotonic()
+        self.follow(jobs, stall, ended, progress)
+        took = time.monotonic() - began
+        self.loads.append(os.getloadavg()[0])
+
+        runs = {name: read_log(log) for name, log in logs.items()}
+        failed = False
+        say(f"\nphonesuite: {kind.name}: {took:.0f}s in {self.suite.plural(len(plan), 'shard')}, load "
+            f"{self.loads[first]:.0f} before, {max(self.loads[first:]):.0f} at most")
+        for shard in plan:
+            code, seconds, stalled = results[shard.name]
+            ran = runs[shard.name]
+            bad = code != 0 or stalled or ran.unfinished or ran.count("failed") or not ran.ended
+            say(f"== {shard.name}: {'FAILED' if bad else 'passed'} in {seconds:.0f}s: {ran.count('passed')} passed, "
+                f"{ran.count('skipped')} skipped, {ran.count('failed')} failed "
+                f"({sum(ran.seconds.values()):.0f}s of tests, {shard.seconds:.0f}s planned)")
+            result = os.path.join(self.logs, f"{shard.name}.xcresult")
+            if not bad:
+                shutil.rmtree(result, ignore_errors=True)
+                continue
+            failed = True
+            if stalled:
+                say(f"   stalled: its log stood still for {stall:g} minutes")
+            elif code != 0:
+                say(f"   xcodebuild exited {code}")
+            for test in ran.unfinished:
+                say(f"   {test}: {'was running when the shard was stopped' if test == ran.last else 'crashed or ran out of time'}")
+            for test, failure in ran.failures[:60]:
+                say(f"   {test}: {failure}")
+            unexplained = ({t for t, o in ran.ended.items() if o == "failed"} | ran.named) - {
+                t for t, _ in ran.failures} - set(ran.unfinished)
+            for test in sorted(unexplained):
+                say(f"   {test}: failed")
+            for line in ran.trouble[:20]:
+                say(f"   | {line}")
+            if not (ran.failures or ran.trouble or ran.unfinished):
+                with open(logs[shard.name], encoding="utf-8", errors="replace") as handle:
+                    for line in handle.read().splitlines()[-30:]:
+                        say(f"   | {line[:400]}")
+            say(f"   log: {logs[shard.name]}\n   result: {result}")
+        wrong = compare(expected, list(runs.values()))
+        for line in wrong[:60]:
+            say(f"   {line}")
+        if len(wrong) > 60:
+            say(f"   … and {len(wrong) - 60} more")
+        if not wrong:
+            say(f"phonesuite: each of the bundle's {len(expected)} {'' if whole else 'chosen '}{kind.name} tests ran once")
+        if self.args.print_times:
+            for line in times_of(kind, list(runs.values())):
+                say(line)
+        return not failed and not wrong
+
+    def main(self) -> int:
+        args = self.args
+        kinds = [k for k in KINDS.values() if getattr(args, k.name) or not (args.unit or args.ui)]
+        times = read_times()
+        if args.plan:
+            return self.show_plan(kinds, times)
+        load, memory, cores = os.getloadavg()[0], free_memory(), os.cpu_count() or 1
+        count = args.shards or default_shards(load, memory, cores)
+        say(f"phonesuite: load {load:.0f} on {cores} cores, {memory:.0f} GB free: {self.suite.plural(count, 'shard')}"
+            f"{' (asked)' if args.shards else ''}")
+        os.makedirs(POOL, exist_ok=True)
+        os.makedirs(self.logs, exist_ok=True)
+        for kind in kinds:
+            self.simulators[kind.name] = take(kind, count)
+            if not self.simulators[kind.name]:
+                say(f"phonesuite: other runs have all {POOL_SIZE} {kind.name} simulators; wait and retry", sys.stderr)
+                return 75
+        mine = [s for group in self.simulators.values() for s in group]
+        self.start_watcher()
+        known, runtime = devices(), newest_runtime()
+        tidy(known, mine)
+        for simulator in mine:
+            simulator.prepare(known, runtime)
+        for old in glob.glob(os.path.join(self.logs, "*")):  # what an earlier run left
+            if old.endswith(".log"):
+                os.remove(old)
+            elif old.endswith(".xcresult"):
+                shutil.rmtree(old, ignore_errors=True)
+
+        self.boot(kinds[0])
+        if not args.skip_build:
+            jobs = args.jobs or ("4" if load > 2 * cores else None)
+            if (code := self.build(mine[0], jobs)) != 0:
+                return code
+        xctestrun = self.xctestrun()
+        if not xctestrun:
+            say("phonesuite: the build left no xctestrun file", sys.stderr)
+            return 1
+        plans = []
+        for kind in kinds:
+            tests = compiled_tests(xctestrun, kind)
+            chosen = self.chosen(kind, tests, times[kind.name])
+            if chosen is None:
+                return 1
+            plan = make_plan(kind, chosen, times[kind.name], len(self.simulators[kind.name]))
+            plans.append((kind, plan, chosen, chosen == tests))
+        if args.only and not any(chosen for _, _, chosen, _ in plans):
+            say("phonesuite: --only names no test in the bundle", sys.stderr)
+            return 1
+        passed = True
+        for kind, plan, chosen, whole in plans:
+            if not chosen:
+                continue
+            if kind is not kinds[0]:
+                self.boot(kind)
+            target = targets(xctestrun)[kind.target]
+            self.booted(kind, app_ids(xctestrun, target))
+            passed = self.test(kind, plan, chosen, whole, xctestrun) and passed
+        say(f"\nphonesuite: {'every test passed' if passed else 'FAILED'}")
+        return 0 if passed else 1
+
+    def xctestrun(self) -> str | None:
+        found = glob.glob(os.path.join(self.data, "Build", "Products", "*.xctestrun"))
+        return max(found, key=os.path.getmtime) if found else None
+
+    def chosen(self, kind: Kind, tests: set[str], times: dict[str, float]) -> set[str] | None:
+        """The tests to run, or None if it was asked for one that isn't there."""
+        if not tests:
+            say(f"phonesuite: found no tests in the {kind.target} bundle", sys.stderr)
+            return None
+        gone = sorted(set(times) - {item(kind, t) for t in tests})
+        if gone:
+            say(f"phonesuite: the {kind.name} bundle doesn't hold {', '.join(gone)}, which have times; ignoring them")
+        if not self.args.only:
+            return tests
+        chosen: set[str] = set()
+        for name in self.args.only:
+            name = name.split("/", 1)[1] if name.startswith(kind.target + "/") else name
+            found = {t for t in tests if t == name or t.split("/")[0] == name}
+            if not found and (self.args.unit != self.args.ui):
+                say(f"phonesuite: the {kind.name} bundle holds no {name}", sys.stderr)
+                return None
+            chosen |= found
+        return chosen
+
+    def show_plan(self, kinds: list[Kind], times: dict[str, dict[str, float]]) -> int:
+        """The plan for the last build here, or for the times file's names."""
+        count = self.args.shards or default_shards(os.getloadavg()[0], free_memory(), os.cpu_count() or 1)
+        xctestrun = self.xctestrun()
+        for kind in kinds:
+            tests = compiled_tests(xctestrun, kind) if xctestrun else set(times[kind.name])
+            chosen = self.chosen(kind, tests, times[kind.name]) if xctestrun else tests
+            if chosen is None:
+                return 1
+            for shard in make_plan(kind, chosen, times[kind.name], count):
+                say(f"{shard.name}: {shard.seconds:.0f}s, {len(shard.tests)} "
+                    f"{'tests' if xctestrun or kind.by_test else 'classes'}: {' '.join(sorted(shard.items))}")
+        return 0
+
+
+def app_ids(xctestrun: str, target: dict) -> list[str]:
+    """The bundle ids of the app and of the UI tests' runner."""
+    found = []
+    for key in ("TestHostPath", "UITargetAppPath"):
+        if key in target:
+            with open(os.path.join(placed(target[key], xctestrun, target), "Info.plist"), "rb") as handle:
+                found.append(plistlib.load(handle)["CFBundleIdentifier"])
+    return found
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--watch"]:
+        return watch()
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--unit", action="store_true", help="the unit tests only")
+    parser.add_argument("--ui", action="store_true", help="the UI tests only")
+    parser.add_argument("--shards", type=int, choices=range(1, POOL_SIZE + 1), metavar="N",
+                        help=f"how many, up to {POOL_SIZE} (by default what the machine has room for)")
+    parser.add_argument("--only", nargs="+", metavar="NAME", help="just these, each a Class or a Class/test")
+    parser.add_argument("--plan", action="store_true", help="print what each shard would run, and run nothing")
+    parser.add_argument("--stall", type=float, help="minutes a shard's log may stand still (unit 10, UI 20)")
+    parser.add_argument("--logs", help="where the logs go (build/phonesuite/logs)")
+    parser.add_argument("--derived-data", help="where the build goes (build/phonesuite/dd)")
+    parser.add_argument("--jobs", "-j", help="compile this many files at a time")
+    parser.add_argument("--skip-build", action="store_true", help="test what the last run here built")
+    parser.add_argument("--print-times", action="store_true", help="end with each test's time, for --times")
+    parser.add_argument("--times", nargs="+", metavar="PATH",
+                        help="renew the times file from a full run's logs or --print-times output, and run nothing")
+    args = parser.parse_args()
+    if args.times:
+        return refresh_times(args.times)
+    suite = core_tools()
+    if args.plan:
+        return Run(args, suite, None).main()
+
+    # As in lampsuite: a cancel becomes an exit, so that every way out passes
+    # through the stopping below, and a second one can't cut that short.
+    processes = suite.Processes()
+    stopping: list[int] = []
+
+    def cancelled(number, _frame) -> None:
+        if not stopping:
+            stopping.append(number)
+            sys.exit(128 + number)
+
+    for caught in suite.CANCELS:
+        signal.signal(caught, cancelled)
+    run = Run(args, suite, processes)
+    try:
+        code = run.main()
+    finally:
+        stopping.append(0)
+        with suite.cancels_held():
+            found, left = processes.close()
+            run.close()
+        if found:
+            say(f"phonesuite: stopped {suite.plural(found, 'process')} still running as the run ended")
+        if left != []:
+            say(f"phonesuite: could not stop, or not check, every process: {left}", sys.stderr)
+    return code if left == [] else (code or 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

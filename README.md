@@ -85,6 +85,8 @@ xcodebuild test -workspace "Lamp Bible.xcworkspace" -scheme "Lamp Bible" \
   -only-testing:"Lamp BibleTests/SearchQueryGrammarTests"
 ```
 
+`Scripts/phonesuite` runs the full suites split over several iPhone 17 simulators, which it makes for itself. It needs an iOS 27 runtime and `lamp-bible-core` beside this repository.
+
 Tests that read bundled translations need the bundled module database described above.
 
 ## Data storage
