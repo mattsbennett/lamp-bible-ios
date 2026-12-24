@@ -28296,18 +28296,83 @@ extension FinalConversionTests {
 
     func testADeletionInAnInstalledModuleMakesNoCopy() async throws {
         let id = NoteEntry.panelID(moduleId: "class", verseId: UserModulesFixture.verse)
-        let (f, path, bytes, manifest, claim) = try await claimLeavingOut(.newer) { store in
-            let row = try XCTUnwrap(store.getNoteEntry(id: id))
-            try store.deleteNoteEntry(id: id)
+        for saved in [false, true] {
+            let label = saved ? "saved, then deleted" : "deleted"
+            let (f, path, bytes, manifest, claim) = try await claimLeavingOut(.newer) { store in
+                if saved {
+                    var note = try XCTUnwrap(store.getNoteEntry(id: id))
+                    note.content = "Mine"
+                    try store.saveNoteEntry(note)
+                }
+                try store.deleteNoteEntry(id: id)
+            }
             // An update later than the deletion brings the note back.
-            try store.write { try row.insert($0) }
+            let update = try await changing(bytes, "UPDATE note_entries SET last_modified = 4000000000")
+            try await f.manager.takeIn(update, id: "class", type: .notes)
+            let (row, entry) = try await Task.detached { [store = f.store] in
+                (try store.getNoteEntry(id: id), try store.personalDeletionLedger().entries[.note]?[id])
+            }.value
+            XCTAssertEqual(row?.content, "Opening words.", label)
+            XCTAssertEqual(entry?.presentSince != nil, saved, label)
+            XCTAssertNotNil(entry?.deletedAt, label)
+            let pause = await claim()
+            XCTAssertNil(pause, label)
+            XCTAssertTrue(f.store.isClaimed(.notes), label)
+            XCTAssertTrue(try LibraryExceptions.load(f.suite.defaults).items.isEmpty, label)
+            XCTAssertEqual(try notMoved(f), [], label)
+            try await expectArrival(f, path, bytes, manifest, label)
         }
+    }
+
+    /// The ledger names a writing by its ID alone, so an installed module can
+    /// have a row with the ID of one deleted from My Writing.
+    func testACopyHoldsBackNoDeletionOfAWritingWithTheSameID() async throws {
+        let (f, path, bytes, named, claim) = try await claimLeavingOut(.newer, .devotional) { store in
+            _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "mine", moduleId: "daily", title: "Mine", content: "My words"))
+            try store.saveModule(Module(id: WritingCollection.id, type: .devotional, name: "My Writing",
+                                        filePath: "\(WritingCollection.id).lamp", isEditable: true))
+            _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "gone", moduleId: WritingCollection.id, title: "Gone", content: "Deleted"))
+            _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "kept", moduleId: WritingCollection.id, title: "Kept", content: "Stays"))
+        }
+        // Another device changed the collection since, so the pass merges it.
+        // Its file still has the writing deleted here.
+        let writings = "Writing/\(WritingCollection.id).lamp"
+        let sent = try await Task.detached { [store = f.store, manager = f.manager] in
+            try manager.exportDevotionalModuleToSQLite(XCTUnwrap(store.registry.getModule(id: WritingCollection.id)))
+        }.value
+        let theirs = try await changing(sent, "UPDATE devotional_entries SET title = 'Theirs', last_modified = last_modified + 1 WHERE id = 'kept'")
+        let revision = await f.server.seed(writings, theirs)
+        try await f.agree(writings, revision: "earlier", digest: LibrarySyncPass.digest(sent))
+        let manifest = try named.recordingWrite(writings, revision: revision, replacing: nil, at: when)
+        try await Task.detached { [store = f.store] in try store.deleteDevotionalEntry(id: "gone") }.value
+        let update = try await changing(bytes, "UPDATE devotional_entries SET id = 'gone', last_modified = 4000000000")
+        try await f.manager.takeIn(update, id: "daily", type: .devotional)
+        let owner = try await Task.detached { [store = f.store] in try store.getDevotionalEntry(id: "gone")?.moduleId }.value
+        XCTAssertEqual(owner, "daily")
+
         let pause = await claim()
         XCTAssertNil(pause)
-        XCTAssertTrue(f.store.isClaimed(.notes))
-        XCTAssertTrue(try LibraryExceptions.load(f.suite.defaults).items.isEmpty)
-        XCTAssertEqual(try notMoved(f), [])
-        try await expectArrival(f, path, bytes, manifest, "deleted")
+        XCTAssertTrue(f.store.isClaimed(.devotional))
+        XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.count, 1)
+        let ledger = try await f.library.personalDeletionLedger()
+        XCTAssertNotNil(ledger.entries[.devotional]?["gone"]?.deletedAt)
+        XCTAssertNil(ledger.entries[.devotional]?["mine"])
+        try await expectArrival(f, path, bytes, manifest, "same ID")
+        let left = try await f.library.personalDevotionals()
+        XCTAssertEqual(left.map(\.id), ["kept"])
+        XCTAssertEqual(left.map(\.title), ["Theirs"])
+        let now = await f.server.file(writings)
+        let words = try await rows(in: XCTUnwrap(now).data, "SELECT id FROM devotional_entries")
+        XCTAssertEqual(words, ["kept"])
+    }
+
+    private func rows(in archive: Data, _ sql: String) async throws -> [String] {
+        try await LampSyncScratchFile.with { file in
+            try LampZlib.decompress(archive, to: file)
+            let queue = try DatabaseQueue(path: file.path)
+            defer { try? queue.close() }
+            return try await queue.read { try String.fetchAll($0, sql: sql) }
+        }
     }
 
     func testARepeatedClaimKeepsOneCopyAndListsItOnce() async throws {

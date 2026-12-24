@@ -361,24 +361,18 @@ extension ConversionInventory {
             try queue.close()
         }
 
-        func ledgerKeys(in db: Database) throws -> Set<PersonalConversion.Key> {
+        /// Its rows' keys on record, or only those of rows the person `saved`
+        /// and hasn't deleted since. Installs and updates record neither.
+        func ledgerKeys(in db: Database, saved: Bool = false) throws -> Set<PersonalConversion.Key> {
             guard let (_, predicate) = tables.first(where: { $0.0 == "personal_sync_ledger" }) else { return [] }
+            let live = "present_since IS NOT NULL AND (deleted_at IS NULL OR present_since > deleted_at)"
             let rows = try Row.fetchAll(db, sql: """
-                SELECT kind, CAST(item_key AS BLOB) AS item_key FROM personal_sync_ledger WHERE \(predicate)
+                SELECT kind, CAST(item_key AS BLOB) AS item_key FROM personal_sync_ledger WHERE (\(predicate)) AND \(saved ? live : "1")
                 """, arguments: arguments)
             return Set(try rows.map { row in
                 guard let kind = LampPersonalItemKind(rawValue: row["kind"]) else { throw PersonalConversion.Failure.invalidLedger }
                 return PersonalConversion.Key(kind, row["item_key"])
             })
-        }
-
-        /// Whether it has a row with a save on record. Installs and updates
-        /// write rows without one. A deletion alone leaves no row to keep.
-        func hasSavedRow(in db: Database) throws -> Bool {
-            guard let (table, predicate) = tables.first(where: { $0.0 == "personal_sync_ledger" }) else { return false }
-            return try Int.fetchOne(db, sql: """
-                SELECT 1 FROM \(table) WHERE (\(predicate)) AND present_since IS NOT NULL LIMIT 1
-                """, arguments: arguments) != nil
         }
 
         func name(in db: Database) throws -> String {

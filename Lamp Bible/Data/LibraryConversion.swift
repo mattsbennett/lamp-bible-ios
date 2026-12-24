@@ -1646,10 +1646,10 @@ private extension LibraryConversion {
         var withheldLedger = Set<PersonalConversion.Key>()
         var omitted = Set<LampExactID>()
         var changed = false
-        func setAside(_ selection: Selection, path: String? = nil) throws {
+        func setAside(_ selection: Selection, path: String? = nil, withholding keys: Set<PersonalConversion.Key>? = nil) throws {
             exports.append(try export(selection, path: path, server: server, records: inputs.records,
                                       note: &note))
-            withheldLedger.formUnion(try database.read { try selection.ledgerKeys(in: $0) })
+            withheldLedger.formUnion(try keys ?? database.read { try selection.ledgerKeys(in: $0) })
         }
         for module in scan.modules {
             try Task.checkCancellation()
@@ -1693,9 +1693,12 @@ private extension LibraryConversion {
         func leaveToNextPass(_ index: Int) throws {
             // The pass brings the server's copy, which lacks what the person
             // saved in this one. That must not hold the server's copy out.
+            // Nor may a row here hold back a deletion: a writing deleted from
+            // another module can have the same ID.
             let selection = Selection(kind: kind, id: scan.modules[index].id)
-            if try database.read({ try selection.hasSavedRow(in: $0) }) { try unconfirmed(index) }
-            else { omitted.insert(LampExactID(selection.id)) }
+            let saved = try database.read { try selection.ledgerKeys(in: $0, saved: true) }
+            if !saved.isEmpty { try setAside(selection, withholding: saved) }
+            omitted.insert(LampExactID(selection.id))
         }
         if server == nil {
             for index in readOnly { try unconfirmed(index) }
