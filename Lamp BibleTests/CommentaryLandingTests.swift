@@ -1060,6 +1060,7 @@ final class VerseListFocusTests: XCTestCase {
         var asked: Int? = 3
         @ObservationIgnored let pane = NotesPane()
         @ObservationIgnored let editor = NoteEditorHandle()
+        @ObservationIgnored let maximizedEditor = NoteEditorHandle()
         @ObservationIgnored let store: NotesStore
         @ObservationIgnored let highlights: HighlightManager
         init(_ store: NotesStore) { (self.store, highlights) = (store, HighlightManager(database: store.database)) }
@@ -1077,7 +1078,8 @@ final class VerseListFocusTests: XCTestCase {
                 book: 1, chapter: notes.chapter, currentVerse: 1, readerTranslationId: "fixture-focus",
                 toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
                 requestAddNoteForVerse: $notes.asked, pane: tools,
-                notesPane: notes.pane, noteEditor: notes.editor, notesStore: notes.store
+                notesPane: notes.pane, panelNoteEditor: notes.editor, maximizedNoteEditor: notes.maximizedEditor,
+                notesStore: notes.store
             )
             .environment(\.openingNotesModule, .constant("notes"))
         }
@@ -1145,9 +1147,14 @@ final class VerseListFocusTests: XCTestCase {
 
     /// Waits for an editor to have the focus and keep it.
     private func editing(_ what: String, in shown: Hosted, after last: NoteEditorHostView? = nil) async throws {
-        var steady = 0
+        var steady = 0, state = ""
+        defer { if steady < 10 { XCTFail("\(what): \(state)") } }
         try await shown.eventually(what) {
-            let editor = seen(NoteEditorHostView.self, in: shown.window).first { $0 !== last }
+            let editors = seen(NoteEditorHostView.self, in: shown.window)
+            let editor = editors.first { $0 !== last }
+            state = "\(editors.count) editors, the last one's \(last.map(editors.contains) == true ? "still there" : "gone"), "
+                + "shows its note \(editor?.isShowingDocument == true), has the keyboard \(editor?.focusedView != nil), "
+                + "counted as typed in \(NoteEditorFocus.shared.isEditing)"
             // The keyboard is allowed up for a second, which a busy machine can miss.
             if let editor, editor.isShowingDocument, editor.focusedView == nil {
                 seen(WKWebView.self, in: editor).first?.becomeFirstResponder()
@@ -1228,6 +1235,44 @@ final class VerseListFocusTests: XCTestCase {
         notes.asked = 5
         try await editing("the next note", in: shown, after: first)
         notes.editor.run("blur()")
+    }
+
+    /// The note stays open in both lists, and each list's controls work its
+    /// own editor.
+    func testTheControlsWorkTheNoteInSightAsTheNotesAreMaximized() async throws {
+        try await typing("maximized") { shown, notes in
+            @MainActor func sheet() -> UIViewController? { shown.window.rootViewController?.presentedViewController }
+            @MainActor func editor() -> NoteEditorHostView? { sheet().flatMap { seen(NoteEditorHostView.self, in: $0.view).first } }
+            @MainActor func holds(_ words: [String]) async throws {
+                try await shown.eventually("\(words) in the note") {
+                    notes.pane.sections.contains { note in words.allSatisfy(note.content.contains) }
+                }
+            }
+            notes.pane.isMaximized = true
+            try await shown.eventually("the note in the sheet") {
+                sheet()?.isBeingPresented == false && editor()?.isShowingDocument == true
+            }
+            try await holds(["Just typed"])
+            notes.maximizedEditor.run("insertScriptureQuote('Genesis 1:4', 'Maximized')")
+            let page = editor().flatMap { seen(WKWebView.self, in: $0).first }
+            let text = try await page?.evaluateJavaScript("window.editorAPI.getContent()") as? String
+            XCTAssertEqual(text?.contains("Maximized"), true)
+            try await holds(["Just typed", "Maximized"])
+
+            notes.pane.isMaximized = false
+            try await shown.eventually("the sheet to go") { sheet() == nil }
+            // The note may have closed with the sheet, whose editor had the
+            // focus: opened again, it has the words of both.
+            try await shown.eventually("the note to close") {
+                notes.editor.dismissKeyboard()
+                return seen(NoteEditorHostView.self, in: shown.window).isEmpty
+            }
+            notes.asked = 3
+            try await editing("the note in the panel", in: shown)
+            notes.editor.run("insertScriptureQuote('Genesis 1:5', 'Minimized')")
+            try await holds(["Just typed", "Maximized", "Minimized"])
+            notes.editor.dismissKeyboard()
+        }
     }
 
     /// Two windows on one chapter: a note typed in and closed in the first

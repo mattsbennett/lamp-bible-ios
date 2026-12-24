@@ -1829,6 +1829,8 @@ final class NotesPane {
     /// The rest an edit waits for before it is saved.
     @ObservationIgnored var debounce: () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }
     private(set) var hasUnsavedNotes = false
+    /// The notes are up in a sheet of their own, over the reader.
+    var isMaximized = false
     /// Counts saves that left the store with a note this pane hasn't shown,
     /// its own or another window's, for the view to read the chapter again.
     private(set) var unseenNotes = 0
@@ -2802,7 +2804,11 @@ struct ToolPanelView: View {
     @State private var pictureInserted = false
 
     // The note editor: the section open in it, and whose notes are in memory
-    @StateObject var noteEditor = NoteEditorHandle()
+    @StateObject var panelNoteEditor = NoteEditorHandle()
+    @StateObject var maximizedNoteEditor = NoteEditorHandle()
+    /// The controls of the list in front: with the notes maximized, an open
+    /// note has an editor there and another in the panel underneath.
+    private var noteEditor: NoteEditorHandle { isMaximized ? maximizedNoteEditor : panelNoteEditor }
     @State private var editingNoteSectionId: String? = nil
     private var loadedNotes: NotesScope? { notesPane.load.scope }
     private var requestedNotes: NotesScope {
@@ -2831,7 +2837,10 @@ struct ToolPanelView: View {
     @State private var keyboardHeight: CGFloat = 0
 
     // UI state
-    @State private var isMaximized: Bool = false
+    private var isMaximized: Bool {
+        get { notesPane.isMaximized }
+        nonmutating set { notesPane.isMaximized = newValue }
+    }
     /// The header bar's height, for the UIKit lists that run on beneath it.
     @State private var headerBarHeight: CGFloat = 0
     @State private var showingOptionsMenu: Bool = false
@@ -3259,7 +3268,7 @@ struct ToolPanelView: View {
             settingsRevision &+= 1
         }
         .sheet(item: $sheetWord, content: wordSheet)
-        .sheet(isPresented: $isMaximized) {
+        .sheet(isPresented: Binding(get: { isMaximized }, set: { isMaximized = $0 })) {
             maximizedNotesSheet
                 .sheet(item: $maximizedWord, content: wordSheet)
                 .dictionaryArticleSheet($maximizedArticle, translationID: panelTranslation,
@@ -4647,7 +4656,7 @@ struct ToolPanelView: View {
             translationId: panelTranslation,
             editorKey: editorKey(for: sectionId),
             isEditorOpen: !readOnly && editingNoteSectionId == sectionId,
-            noteEditor: noteEditor,
+            noteEditor: maximized ? maximizedNoteEditor : panelNoteEditor,
             passageReference: passageReference(for: data.section),
             onOpenEditor: readOnly ? nil : { point in
                 noteEditor.focusOnOpen = point

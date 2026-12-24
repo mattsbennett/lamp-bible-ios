@@ -503,6 +503,8 @@ struct NoteFormatting: Equatable {
 final class NoteEditorHandle: ObservableObject {
     @Published fileprivate(set) var formatting = NoteFormatting()
     fileprivate weak var host: NoteEditorHostView?
+    /// The editor the focus came to last.
+    fileprivate weak var focused: NoteEditorHostView?
 
     /// Where the section was tapped to open it, in its drawing, which lays
     /// its text out where the editor will: the caret goes there.
@@ -558,8 +560,8 @@ final class NoteEditorHostView: UIView {
     fileprivate var media: NotePictureMap = [:]
     private var caret: CGRect?
     private var editorHasFocus = false
-    /// The editor the focus came to last.
-    private static weak var focused: NoteEditorHostView?
+    /// The controls it was opened with.
+    private weak var handle: NoteEditorHandle?
     /// SwiftUI has taken this down for good.
     fileprivate var isDropped = false
     private static var keyboardFrame: CGRect = .null
@@ -619,6 +621,7 @@ final class NoteEditorHostView: UIView {
         self.media = media
         page.useVerseCatalog(translationId: TipTapPagePool.shared.readerTranslation())
         if let handle {
+            self.handle = handle
             page.showKeyboardBar(for: handle)
             handle.barIsOnKeyboard = page.hasKeyboardBar
         }
@@ -741,8 +744,8 @@ final class NoteEditorHostView: UIView {
     @MainActor
     private func focusChanged(to hasFocus: Bool) {
         editorHasFocus = hasFocus
-        if hasFocus { Self.focused = self }
-        guard Self.focused == nil || Self.focused === self else { return }
+        if hasFocus { handle?.focused = self }
+        guard handle?.focused == nil || handle?.focused === self else { return }
         if !hasFocus { NoteEditorFocus.shared.lastBlurredKey = key }
         NoteEditorFocus.shared.isEditing = hasFocus
     }
