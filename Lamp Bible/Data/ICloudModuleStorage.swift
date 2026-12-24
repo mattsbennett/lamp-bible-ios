@@ -5,6 +5,7 @@
 //  Created by Claude on 2024-12-30.
 //
 
+import CryptoKit
 import Foundation
 import LampModuleKit
 
@@ -89,6 +90,32 @@ class ICloudModuleStorage: ModuleStorage {
         if let documentsURLOverride { return documentsURLOverride }
         guard let container = containerURL else { return nil }
         return container.appendingPathComponent("Documents")
+    }
+
+    static let identityNotesKey = "ICloudIdentity.notes.v1"
+
+    /// Notes on this device whether iCloud's token stays the same across
+    /// launches and updates, as only then can it name an account. Each
+    /// install has a folder of its own, where a build number can repeat.
+    /// Nothing reads the notes here. They keep part of a digest, never the
+    /// token.
+    static func noteIdentity(
+        _ token: Any? = FileManager.default.ubiquityIdentityToken,
+        install: String = Bundle.main.bundleURL.deletingLastPathComponent().lastPathComponent,
+        in defaults: UserDefaults = .standard
+    ) {
+        let bytes = token.flatMap { token in
+            token as? Data ?? (try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: false))
+        }
+        let digest = bytes.map { SHA256.hash(data: $0).prefix(8).map { String(format: "%02x", $0) }.joined() }
+        let name = digest ?? (token == nil ? "none" : "unreadable")
+        var notes = defaults.array(forKey: identityNotesKey) as? [[String: String]] ?? []
+        if let last = notes.last, last["token"] == name, last["install"] == install {
+            notes[notes.count - 1]["launches"] = String((Int(last["launches"] ?? "") ?? 0) + 1)
+        } else {
+            notes.append(["token": name, "install": install, "launches": "1", "since": Date().formatted(.iso8601)])
+        }
+        defaults.set(Array(notes.suffix(20)), forKey: identityNotesKey)
     }
 
     /// Inspect existing iCloud content without creating directories or files.

@@ -577,6 +577,7 @@ private struct ContentBootstrapView: View {
                 .notice("LAUNCH personal ms=\(personalNS / 1_000_000, privacy: .public) bundled ms=\(bundledNS / 1_000_000, privacy: .public) waitedOnBundle ms=\(waitMS, privacy: .public) ready ms=\(readyMS, privacy: .public)")
             _ = PhoneLibrary.launchTask
             _ = LibraryConversionPreflight.launchTask
+            Task.detached(priority: .utility) { ICloudModuleStorage.noteIdentity() }
             if !LibraryConversion.enabledKinds.isEmpty { _ = LibraryConversion.launchTask }
 
             // The note editor's page, loaded once the app is up rather than

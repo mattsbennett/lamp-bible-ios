@@ -5168,6 +5168,29 @@ final class LibrarySyncPathTests: XCTestCase {
         XCTAssertNil(DisplayModule.translationID(from: "x", type: .translation))
     }
 
+    /// One note for as long as nothing changes, and a new one when the
+    /// account or the install does, never with the token itself.
+    func testICloudsTokenIsNotedAsItChanges() throws {
+        let name = "icloud-identity-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let account = Data("one account".utf8), other = Data("another".utf8)
+        for (token, install) in [(account, "7"), (account, "7"), (account, "8"), (other, "8"), (nil, "8")] as [(Data?, String)] {
+            ICloudModuleStorage.noteIdentity(token, install: install, in: defaults)
+        }
+        let notes = try XCTUnwrap(defaults.array(forKey: ICloudModuleStorage.identityNotesKey) as? [[String: String]])
+        XCTAssertEqual(notes.map { $0["launches"] }, ["2", "1", "1", "1"])
+        XCTAssertEqual(notes.map { $0["install"] }, ["7", "8", "8", "8"])
+        XCTAssertEqual(notes[0]["token"], notes[1]["token"])
+        XCTAssertNotEqual(notes[1]["token"], notes[2]["token"])
+        XCTAssertEqual(notes[3]["token"], "none")
+        XCTAssertEqual(notes[0]["token"]?.count, 16)
+        for _ in 0..<30 {
+            ICloudModuleStorage.noteIdentity(account, install: UUID().uuidString, in: defaults)
+        }
+        XCTAssertEqual(defaults.array(forKey: ICloudModuleStorage.identityNotesKey)?.count, 20)
+    }
+
     func testModuleInfoShowsTheIDAndPathOfATranslationStartingWithAMark() throws {
         let folder = try temporaryDirectory()
         let database = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
