@@ -5,11 +5,11 @@
 
 It copies the runner into a scratch repo, whose stand-in build holds a few
 tests, and runs it through passes, failures, a crash, a stall, a test that
-never runs or runs twice, times out of date, two runs at once and every way of being
-killed. After each it checks what the run said, its exit status, that none of
-its processes is left, and what became of the simulators. It needs no build,
-no simulator and no lock, and takes about a minute. `--runner` checks another
-copy, such as one broken on purpose.
+never runs or runs twice, times out of date, two runs at once and every way of
+being killed. After each it checks what the run said, its exit status, that
+none of its processes is left, and what became of the simulators. It needs no
+build, no simulator and no lock, and takes about five minutes. `--runner`
+checks another copy, such as one broken on purpose.
 """
 from __future__ import annotations
 
@@ -25,7 +25,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
+# Seconds to wait for a run to start or end. It takes a few, but far longer on
+# a loaded machine.
+PATIENCE = 400
 HERE = os.path.dirname(os.path.abspath(__file__))
 UNIT = {f"{c}/{t}" for c, tests in {
     "AlphaTests": ["testOne", "testTwo"], "BetaTests": ["testOne", "testWaits"], "GammaTests": ["testLoads"],
@@ -37,6 +41,24 @@ unit GammaTests 12.0
 ui ScreenTests/testBar 50.0
 ui ScreenTests/testReader 40.0
 ui ScreenTests/testSearch 30.0
+"""
+
+# The end of a real failed shard's log, its paths shortened.
+REAL_END = """\
+Test Suite 'Selected tests' failed at 2026-12-24 10:39:43.873.
+\t Executed 1419 tests, with 1 test skipped and 2 failures (0 unexpected) in 559.476 (560.133) seconds
+2026-12-24 10:39:44.322 xcodebuild[6859:45419000] [MT] IDETestOperationsObserverDebug: 582.448 sec, +582.448 sec -- end
+
+Test session results, code coverage, and logs:
+\t/work/logs/unit-rest.xcresult
+
+Failing tests:
+\tNoteEditorPageTests.testAPageWhoseProcessEndsAnswersEveryRequestOnce()
+\tNoteEditorPageTests.testAPageWhoseProcessEndsAnswersEveryRequestOnce()
+
+** TEST EXECUTE FAILED **
+
+Testing started
 """
 
 XCODEBUILD = r'''#!PYTHON
@@ -58,10 +80,14 @@ def note(name, text):
         handle.write(text + "\n")
 
 
-def hold():
+def leave():
     child = subprocess.Popen([os.path.join(os.path.dirname(os.path.abspath(__file__)), "nap"), "600"],
                              preexec_fn=os.setpgrp)  # a group of its own, as Process does
     note("pids", "%d\n%d" % (os.getpid(), child.pid))
+
+
+def hold():
+    leave()
     time.sleep(600)
 
 
@@ -71,6 +97,10 @@ if argv[0] == "build-for-testing":
         sys.exit(65)
     if mode == "build-holds":
         hold()
+    if mode == "build-75":
+        sys.exit(75)
+    if mode == "build-killed":
+        os.kill(os.getpid(), 9)
     products = os.path.join(after("-derivedDataPath"), "Build", "Products")
     targets = []
     for target, host in (("Lamp BibleTests", "Lamp Bible.app"), ("Lamp BibleUITests", "Runner.app")):
@@ -112,7 +142,14 @@ for module, test in chosen:
     # Glued to the app's own output, as a real log's lines can be.
     print("the app says something " + said + " started.", flush=True)
     note("ran", device + " " + test)
+    if name == "testReader" and mode == "hold-ui":
+        hold()
     if name == "testWaits":
+        if mode == "dies":
+            leave()
+            os.kill(os.getpid(), 9)
+        if mode == "ends-early":
+            sys.exit(0)
         if mode in ("hold", "stall"):
             hold()
         if mode == "crash":
@@ -129,6 +166,10 @@ for module, test in chosen:
             print(said + " failed (1.500 seconds).")
             code = 65
             continue
+    if mode == "dies-between" and name == "testWaits":
+        print(said + " passed (0.500 seconds).", flush=True)
+        leave()
+        os.kill(os.getpid(), 9)
     if mode == "hold":
         time.sleep(0.2)
     print(said + (" skipped" if name == "testLoads" else " passed") + " (0.500 seconds).", flush=True)
@@ -136,7 +177,7 @@ if mode == "twice" and any(t == "BetaTests/testOne" for _, t in chosen) is False
     print("Test Case '-[Lamp_BibleTests.BetaTests testOne]' started.")
     print("Test Case '-[Lamp_BibleTests.BetaTests testOne]' passed (0.500 seconds).")
 if mode == "quiet-failure" and chosen[0][1].startswith("Beta"):
-    print("Failing tests:\n\tBetaTests.testWaits()\n\n** TEST EXECUTE FAILED **")
+    print("Failing tests:\n\tBetaTests.testWaits()\n\tBetaTests.testWaits()\n\n** TEST EXECUTE FAILED **")
     code = 65
 sys.exit(code)
 '''
@@ -151,7 +192,29 @@ if argv[0] == "dyld_info":
     print(open(argv[2]).read())
     sys.exit(0)
 action, rest = argv[1], argv[2:]
+def write():
+    """All at once: a run is killed with these going, and others read it."""
+    with open(path + ".new", "w") as handle:
+        json.dump(devices, handle)
+    os.replace(path + ".new", path)
+
+
+def asked(name):
+    return os.path.exists(os.path.join(state, name))
+
+
+def hang():
+    with open(os.path.join(state, "pids"), "a") as handle:
+        handle.write("%d\n" % os.getpid())
+    time.sleep(600)
+
+
 if action == "shutdown":
+    if asked("hang-shutdown"):
+        hang()
+    if asked("fail-shutdown"):
+        os.remove(os.path.join(state, "fail-shutdown"))
+        sys.exit("couldn't shut down")
     time.sleep(1)  # long enough to see who holds its lock meanwhile
 lock = open(os.path.join(state, "lock"), "w")
 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -173,19 +236,21 @@ elif action == "create":
     assert rest[2] == runtime, rest
     made = str(uuid.uuid4()).upper()
     devices[made] = {"name": rest[0], "state": "Shutdown"}
+    if asked("slow-create"):  # made, but its id not yet said
+        write()
+        hang()
     print(made)
 else:
     device = devices[rest[0]]
-    if action == "erase" and device["state"] != "Shutdown":
-        sys.exit("can't erase a booted simulator")
+    if action in ("erase", "delete") and device["state"] != "Shutdown":
+        sys.exit("can't %s a booted simulator" % action)
     if action == "bootstatus":
         device["state"] = "Booted"
     if action == "shutdown":
         device["state"] = "Shutdown"
     if action == "delete":
         del devices[rest[0]]
-with open(path, "w") as handle:
-    json.dump(devices, handle)
+write()
 '''
 
 
@@ -260,7 +325,7 @@ class Check:
 
     def end(self, run: subprocess.Popen, printed: str) -> tuple[int, str]:
         try:
-            run.wait(timeout=120)
+            run.wait(timeout=PATIENCE)
         except subprocess.TimeoutExpired:
             run.kill()
             run.wait()
@@ -274,7 +339,7 @@ class Check:
 
     def report(self, name: str, problems: list[str], output: str = "") -> None:
         left = self.alive()
-        for _ in range(50):  # a watcher, after SIGKILL, takes a moment
+        for _ in range(300):  # a watcher, after SIGKILL, takes a moment
             if not left:
                 break
             time.sleep(0.2)
@@ -331,7 +396,15 @@ class Check:
         self.expect("their simulators are used again as they are", none_made_or_erased=not made)
         self.case("a chosen class and test", "pass", [*two, "--only", "AlphaTests", "BetaTests/testOne"], 0,
                   "3 chosen unit tests ran once")
-        self.case("a chosen test that isn't there", "pass", [*two, "--only", "AlphaTests/testGone"], 1, "holds no AlphaTests/testGone")
+        self.case("a chosen test that isn't there", "pass", [*two, "--only", "AlphaTests/testGone"], 1, "doesn't hold: AlphaTests/testGone")
+        self.case("a chosen test that isn't there, beside one that is, of either kind", "pass",
+                  ["--only", "AlphaTests", "BetaTests/testTypo"], 1, "doesn't hold: BetaTests/testTypo")
+        self.expect("no test ran", none=not self.lines("ran"))
+        self.case("the same in a plan", "pass", ["--plan", "--only", "AlphaTests", "ScreenTests/testTypo"], 1, "ScreenTests/testTypo")
+        self.case("a chosen UI test, the kind not said", "pass", ["--only", "ScreenTests/testBar"], 0, "1 chosen ui tests ran once")
+        self.expect("no unit simulator is used for it", none=not any(
+            l.startswith("uninstall " + self.simulator("unit-1")[0]) for l in self.lines("simctl")))
+        self.odd_times()
         output = self.case("times to renew the file with", "pass", [*two, "--print-times"], 0, "unit AlphaTests 1.0")
         with open(os.path.join(self.root, "times"), "w") as handle:
             handle.write(output)
@@ -342,7 +415,14 @@ class Check:
                     renewed="unit DeltaTests 0.5\n" in text and "unit AlphaTests 1.0\n" in text, kept="ui ScreenTests/testBar 50.0\n" in text)
         self.times(TIMES)
 
-        self.defaults()
+        for name, look in (
+            ("two shards by default for the unit tests on minitail, and one for all else", self.defaults),
+            ("xcodebuild's own list of failed tests, from a real log, is read", self.failing_list),
+            ("a job that ended after a long silence hasn't stalled", self.quiet_end),
+            ("a run killed as it writes a simulator's place leaves the id", self.killed_as_it_saves),
+            ("a simulator used as another run tidies is left alone", self.used_as_it_tidies),
+        ):
+            self.inside(name, look)
         output = self.case("a run not told how many shards", "pass", [], 0, "1 shard of ui tests", "every test passed")
         self.expect("a passing run gives no command to run a test alone", none="To run one alone" not in output)
         alone = "lamp-bible-ios -- Scripts/phonesuite --unit --only BetaTests/testWaits\n"
@@ -365,6 +445,8 @@ class Check:
         self.case("a test that never runs, though every shard passes", "missing", two, 1, "never ran: BetaTests/testOne")
         self.case("a test that two shards run", "twice", two, 1, "ran 2 times: BetaTests/testOne")
         self.case("a build that fails", "build-fails", two, 65, "cannot find 'x' in scope")
+        self.case("a build that exits 75, which would say to retry", "build-75", two, 1, "the build failed (75)")
+        self.case("a build that is killed", "build-killed", two, 1, "the build failed (-9)")
         self.times(TIMES + "unit GoneTests 90.0\n")
         output = self.case("a time for a class that is gone is said once and ignored", "pass", two, 0,
                            "doesn't hold GoneTests", "bundle's 6 unit tests ran once")
@@ -378,34 +460,255 @@ class Check:
 
         self.case("a stall", "stall", [*two, "--stall", "0.05"], 1, "stalled", "BetaTests/testWaits: was running")
         self.after_a_stop("a stalled shard's")
+        self.flag("fail-shutdown")
+        self.case("a stall whose simulator won't shut down at first", "stall", [*two, "--stall", "0.05"], 1, "stalled")
+        self.after_a_stop("its")
+        self.case("a shard whose xcodebuild is killed", "dies", two, 1, "xcodebuild was killed (-9)", "BetaTests/testWaits: was running")
+        self.after_a_stop("its")
+        self.case("one killed between two tests", "dies-between", two, 1, "xcodebuild was killed (-9)")
+        self.after_a_stop("its")
+        self.case("a shard that ends in the middle of a test", "ends-early", two, 1, "BetaTests/testWaits: was running")
+        self.after_a_stop("its")
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL):
             self.killed(f"{number.name} during the tests", "hold", number)
         self.killed("SIGTERM during the build", "build-holds", signal.SIGTERM)
         self.killed("SIGKILL during the build", "build-holds", signal.SIGKILL)
+        self.watching()
+        self.in_one_checkout()
+        self.letting_go()
         self.together()
         self.idle()
+        self.left_unrecorded()
 
-    def defaults(self) -> None:
+    def module(self):
+        """The runner itself, for what a whole run can't show."""
         spec = importlib.util.spec_from_loader("runner", importlib.machinery.SourceFileLoader("runner", self.runner))
         module = importlib.util.module_from_spec(spec)
         sys.modules["runner"] = module  # its dataclasses look themselves up there
         spec.loader.exec_module(module)
+        return module
+
+    def inside(self, name: str, look) -> None:
+        """`look(module)` gives what is wrong, if anything."""
+        try:
+            wrong = look(self.module())
+        except Exception as error:  # a runner without what it reads
+            wrong = f"could not be run: {error!r}"
+        self.report(name, [wrong] if wrong else [])
+
+    def defaults(self, module) -> str | None:
         unit, ui = module.KINDS["unit"], module.KINDS["ui"]
         there, here = os.path.expanduser("~/lamp-remote/0a1b/lamp-bible-ios"), os.path.expanduser("~/code/lamp-bible-ios")
-        self.expect("two shards by default for the unit tests on minitail, and one for all else",
-                    two_there=module.default_shards(unit, there) == 2, one_here=module.default_shards(unit, here) == 1,
-                    one_for_ui=module.default_shards(ui, there) == module.default_shards(ui, here) == 1)
+        got = [module.default_shards(kind, root) for kind in (unit, ui) for root in (there, here)]
+        return None if got == [2, 1, 1, 1] else f"unit there and here, UI there and here: {got}"
+
+    def failing_list(self, module) -> str | None:
+        path = os.path.join(self.root, "failed.log")
+        wanted = {"NoteEditorPageTests/testAPageWhoseProcessEndsAnswersEveryRequestOnce"}
+        others = ("Failing tests:\n\tLamp BibleTests:\n\t\tLamp_BibleTests.BetaTests.testOne()\n"
+                  "\t-[AlphaTests testTwo]\n\t-[Lamp_BibleTests.AlphaTests testOne]\n\n")
+        for text, names in ((REAL_END, wanted), (others, {"BetaTests/testOne", "AlphaTests/testTwo", "AlphaTests/testOne"})):
+            with open(path, "w") as handle:
+                handle.write(text)
+            if module.read_log(path).named != names:
+                return f"read {sorted(module.read_log(path).named)}"
+        return None
+
+    def quiet_end(self, module) -> str | None:
+        """A job that has ended, its log still for longer than the limit."""
+        log = os.path.join(self.root, "quiet.log")
+        open(log, "w").close()
+        module.processes = types.SimpleNamespace(stop=lambda process: (0, []), started=[])
+        run = module.Run(argparse.Namespace(only=None, logs=self.root, derived_data=self.root),
+                         types.SimpleNamespace(ended=set))
+        got: list = []
+        run.follow({"unit-1": (types.SimpleNamespace(pid=1, returncode=0), log)}, 0, lambda *each: got.append(each), None)
+        return None if len(got) == 1 and got[0][3] is False else f"{got}"
+
+    def killed_as_it_saves(self, module) -> str | None:
+        """A place's file, by a run killed before it cut the file to length."""
+        path = os.path.join(self.root, "place")
+        real = os.ftruncate
+
+        def killed(*_):
+            raise KeyboardInterrupt
+
+        for before, dirty in (("AAAA-1 dirty\n", False), ("AAAA-1\n", True)):
+            with open(path, "w") as handle:
+                handle.write(before)
+            os.ftruncate = killed
+            with module.lock(path) as file:
+                try:
+                    module.Simulator(path, file).save(dirty)
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    os.ftruncate = real
+            with module.lock(path) as file:
+                after = module.Simulator(path, file)
+            if (after.udid, after.dirty) != ("AAAA-1", dirty):
+                return f"{before!r} became {after.udid!r}, dirty {after.dirty}"
+        return None
+
+    def used_as_it_tidies(self, module) -> str | None:
+        """Another run uses an idle simulator, and lets it go, between tidy's
+        first look at it and its lock."""
+        module.POOL = os.path.join(self.root, "pool-tidied")
+        os.makedirs(module.POOL)
+        path = os.path.join(module.POOL, "unit-1")
+        with open(path, "w") as handle:
+            handle.write("AAAA-1\n")
+        asked: list = []
+        module.simctl = lambda *args, **_: asked.append(args)
+        lock = module.lock
+        for used, wanted in ((True, []), (False, [("shutdown", "AAAA-1"), ("delete", "AAAA-1")])):
+            then = time.time() - 200 * 3600
+            os.utime(path, (then, then))
+
+            def late(place):
+                if used:
+                    os.utime(place)
+                return lock(place)
+
+            module.lock = late
+            module.tidy({"AAAA-1": {"state": "Booted"}})
+            if asked != wanted:
+                return f"{'just used' if used else 'idle'}: {asked}"
+        return None
+
+    def watcher(self, lines: list[str], limit: int) -> tuple[subprocess.Popen, str]:
+        """A watcher alone, told `lines`, then left by its run. It holds the
+        lock on the file named."""
+        path = os.path.join(self.root, f"held-{time.monotonic_ns()}")
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], PHONESUITE_CHECK_STATE=self.state)
+        with open(path, "w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            process = subprocess.Popen([sys.executable, "-B", self.runner, "--watch", str(limit)], env=env,
+                                       stdin=subprocess.PIPE, pass_fds=[handle.fileno()])
+        process.stdin.write("".join(line + "\n" for line in lines).encode())
+        process.stdin.close()
+        return process, path
+
+    def watching(self) -> None:
+        self.forget()
+        shard = subprocess.Popen([os.path.join(self.bin, "nap"), "600"], start_new_session=True)
+        watcher, path = self.watcher([f"={shard.pid}"], 60)
+        time.sleep(1.5)
+        held = not self.is_free(path)
+        shard.kill()
+        shard.wait()
+        self.expect("the locks are held until a killed run's processes have gone, and no longer",
+                    held=held, let_go=self.soon(lambda: self.is_free(path), 5))
+        watcher.kill()
+        watcher.wait()
+        self.flag("hang-shutdown")
+        watcher, path = self.watcher(["+AAAA-1"], 3)
+        gone = self.soon(lambda: watcher.poll() is not None, 10)
+        free = self.is_free(path)
+        self.unflag("hang-shutdown")
+        watcher.kill()
+        watcher.wait()
+        self.expect("a simulator that won't shut down doesn't hold the locks for good", watcher_ended=gone, let_go=free,
+                    it_had_hung=bool(self.lines("pids")))
+
+    def flag(self, name: str) -> None:
+        open(os.path.join(self.state, name), "w").close()
+
+    def unflag(self, name: str) -> None:
+        if os.path.exists(os.path.join(self.state, name)):
+            os.remove(os.path.join(self.state, name))
+
+    def soon(self, condition, seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        return bool(condition())
+
+    def in_one_checkout(self) -> None:
+        """A second run where one is going touches nothing of the first's."""
+        self.forget()
+        run, printed = self.start("hold", "--unit", "--shards", "2")
+        up = self.soon(lambda: len(self.lines("pids")) >= 2, PATIENCE)
+        problems = [] if up else ["the first never started"]
+        output = ""
+        for args, logs in ((["--ui"], "logs"), (["--ui"], "logs2"), (["--ui", "--derived-data", os.path.join(self.root, "dd2")], "logs")):
+            code, output = self.end(*self.start("pass", *args, logs=logs))
+            if code != 75 or "another run is using" not in output:
+                problems.append(f"with {' '.join(args)} in {logs} it exited {code}")
+        if run.poll() is not None:
+            problems.append("the first run ended")
+        if not os.path.exists(os.path.join(self.root, "logs", "unit-rest.log")):
+            problems.append("the first run's log is gone")
+        run.terminate()
+        self.end(run, printed)
+        self.report("a second run in one checkout exits 75 and leaves the first alone", problems, output)
+
+    def left_unrecorded(self) -> None:
+        """Runs killed as they make a simulator leave one no file names."""
+        for place in os.listdir(self.pool):
+            os.remove(os.path.join(self.pool, place))
+        self.devices({"PEER": {"name": "a peer's iPhone", "state": "Booted"}})
+        self.forget()
+        self.flag("slow-create")
+        run, printed = self.start("pass", "--unit", "--shards", "1")
+        up = self.soon(lambda: len(self.lines("pids")) == 1, PATIENCE)
+        run.send_signal(signal.SIGKILL)
+        self.end(run, printed)
+        self.unflag("slow-create")
+        self.report("SIGKILL as a simulator is made", [] if up else ["it was never asked to make one"])
+        made = [u for u in self.devices() if u != "PEER"]
+        code, output = self.run("pass", "--unit", "--shards", "1")
+        self.report("  the next run takes over the one left", [] if code == 0 and len(made) == 1
+                    and self.simulator("unit-1")[0] == made[0] and len(self.devices()) == 2
+                    else [f"exit {code}; left {made}, now {self.devices()}"], output)
+        self.devices({**self.devices(), "STRAY": {"name": "phonesuite unit-1", "state": "Booted"},
+                      "OTHER": {"name": "phonesuite unit-1 (a peer's)", "state": "Booted"}})
+        code, output = self.run("pass", "--unit", "--shards", "1")
+        self.report("  one left beside a recorded one is deleted, and nothing else", [] if code == 0
+                    and set(self.devices()) == {"PEER", "OTHER", made[0]} else [f"exit {code}, now {self.devices()}"], output)
+
+    def devices(self, new: dict | None = None) -> dict:
+        path = os.path.join(self.state, "devices.json")
+        if new is not None:
+            with open(path, "w") as handle:
+                json.dump(new, handle)
+        with open(path) as handle:
+            return json.load(handle)
+
+    def odd_times(self) -> None:
+        """Both kinds' tests in one log, among lines that look like times."""
+        path = os.path.join(self.root, "odd.log")
+        with open(path, "wb") as handle:
+            handle.write(b"\xff\xfe not text\nunit tests passed\nui took 12\n")
+            for module, test in (("Lamp_BibleTests", "AlphaTests testOne"), ("Lamp_BibleUITests", "ScreenTests testBar")):
+                for event in ("started.", "passed (2.500 seconds)."):
+                    handle.write(f"Test Case '-[{module}.{test}]' {event}\n".encode())
+        self.case("times from a log of both kinds with odd lines in it", "pass", ["--times", path], 0, "1 unit, 1 ui")
+        with open(os.path.join(self.repo, "Scripts", "phonesuite-times.txt")) as handle:
+            text = handle.read()
+        self.expect("each kind has its own tests only", right=text == "unit AlphaTests 2.5\nui ScreenTests/testBar 2.5\n")
+        self.times(TIMES)
+
+    def letting_go(self) -> None:
+        """The unit tests' simulators are let go before the UI tests end."""
+        self.forget()
+        run, printed = self.start("hold-ui", "--shards", "1")
+        up = self.soon(lambda: len(self.lines("pids")) >= 2, PATIENCE)
+        facts = dict(up=up, unit_free=self.is_free("unit-1"), ui_held=not self.is_free("ui-1"))
+        run.terminate()
+        self.end(run, printed)
+        self.expect("with both kinds, each one's simulators are let go when its tests are done", **facts)
 
     def killed(self, name: str, mode: str, number: signal.Signals) -> None:
         self.forget()
         run, printed = self.start(mode, "--unit", "--shards", "2")
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + PATIENCE
         while len(self.lines("pids")) < 2 and time.monotonic() < deadline:
             time.sleep(0.1)
         up = len(self.lines("pids")) >= 2
         run.send_signal(number)
         run.wait()
-        free = mode == "hold" and number == signal.SIGKILL and self.is_free("unit-1")
+        free = mode == "hold" and number == signal.SIGKILL and (self.is_free("unit-1") or self.is_free("unit-2"))
         code, output = self.end(run, printed)
         wanted = -number if number == signal.SIGKILL else 128 + number
         self.report(name, ([] if up else ["it never started"]) + ([] if code == wanted else [f"exit {code}, not {wanted}"])
@@ -425,11 +728,12 @@ class Check:
         """The simulator a shard was stopped on is shut down, which ends the
         test in it, and erased before the next run uses it."""
         places = [p for p in ("unit-1", "unit-2") if self.simulator(p)[2]]
-        for _ in range(50):
+        for _ in range(300):
             if all(self.simulator(p)[1]["state"] == "Shutdown" for p in places):
                 break
             time.sleep(0.2)
-        stopped = bool(places) and all(self.simulator(p)[1]["state"] == "Shutdown" for p in places)
+        # testWaits, which holds, is on the last shard's.
+        stopped = "unit-2" in places and all(self.simulator(p)[1]["state"] == "Shutdown" for p in places)
         code, output = self.run("pass", "--unit", "--shards", "2")
         erased = [l.split()[1] for l in self.lines("simctl") if l.startswith("erase")]
         self.report(f"  {whose} simulator is shut down, then erased for the next run",
@@ -440,16 +744,16 @@ class Check:
         """Runs side by side, from two checkouts, never share a simulator."""
         self.forget()
         run, printed = self.start("hold", "--unit", "--shards", "3")
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + PATIENCE
         while len(self.lines("pids")) < 2 and time.monotonic() < deadline:
             time.sleep(0.1)
-        held = {line.split()[0] for line in self.lines("ran")}
+        held = {self.simulator(place)[0] for place in ("unit-1", "unit-2", "unit-3")}
         data = os.path.join(self.root, "dd2")
         second = self.end(*self.start("pass", "--unit", "--shards", "2", "--derived-data", data, logs="logs2"))
         others = {line.split()[0] for line in self.lines("ran")} - held
         problems = [] if second[0] == 0 and len(others) == 1 else [f"the second exited {second[0]} on {len(others)} of its own"]
         third, third_printed = self.start("hold", "--unit", "--shards", "1", "--derived-data", data, logs="logs2")
-        while len(self.lines("pids")) < 4 and time.monotonic() < deadline + 30:
+        while len(self.lines("pids")) < 4 and time.monotonic() < deadline + PATIENCE:
             time.sleep(0.1)
         fourth = self.end(*self.start("pass", "--unit", "--derived-data", data, logs="logs3"))
         if fourth[0] != 75:
@@ -460,13 +764,15 @@ class Check:
         self.report("runs at once keep to their own simulators, and one with none exits 75", problems, second[1] + fourth[1])
 
     def idle(self) -> None:
-        self.run("pass", "--unit", "--shards", "1")
+        self.run("pass", "--unit", "--shards", "3")
+        self.run("pass", "--ui", "--shards", "1")
         for place, hours in (("unit-2", 3), ("unit-3", 200), ("ui-1", 1)):
             then = time.time() - hours * 3600
             os.utime(os.path.join(self.pool, place), (then, then))
         before = {p: self.simulator(p) for p in ("unit-2", "unit-3", "ui-1")}
         self.run("pass", "--unit", "--shards", "1")
         self.expect("an idle simulator is shut down, a long idle one deleted, a recent one left",
+                    all_were_booted=all(b[1].get("state") == "Booted" for b in before.values()),
                     shut_down=self.simulator("unit-2")[1].get("state") == "Shutdown", deleted=not self.simulator("unit-3")[1],
                     left=before["ui-1"][1]["state"] == self.simulator("ui-1")[1]["state"] == "Booted")
         self.case("the deleted one is made again", "pass", ["--unit", "--shards", "3"], 0, "made a simulator for unit-3")
