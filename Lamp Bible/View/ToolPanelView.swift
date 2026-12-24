@@ -1814,6 +1814,10 @@ private func noteFingerprint(_ sections: [NoteSection]) -> [LampExactID] {
 /// the turn that asked for the save. Only the debounce belongs to the asker.
 @MainActor @Observable
 final class NotesPane {
+    /// Every window's, to tell the others what one has saved.
+    private static let all = NSHashTable<NotesPane>.weakObjects()
+    init() { Self.all.add(self) }
+
     var sections: [NoteSection] = []
     var load = NotesLoad()
     private(set) var generation = 0
@@ -1826,7 +1830,7 @@ final class NotesPane {
     @ObservationIgnored var debounce: () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }
     private(set) var hasUnsavedNotes = false
     /// Counts saves that left the store with a note this pane hasn't shown,
-    /// for the view to read the chapter again.
+    /// its own or another window's, for the view to read the chapter again.
     private(set) var unseenNotes = 0
     /// The note whose deletion is being confirmed.
     var deletionAsked: NoteDeletion?
@@ -2188,6 +2192,7 @@ final class NotesPane {
                         }
                     }
                 }
+                for pane in Self.all.allObjects where pane !== self && pane.load.scope == scope { pane.unseenNotes += 1 }
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
                     let saved = Self.saved(draft, over: base, in: scope)
                     var isUnseen = !kept.isEmpty

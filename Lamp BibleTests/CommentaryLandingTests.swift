@@ -1231,6 +1231,40 @@ final class VerseListFocusTests: XCTestCase {
     }
 
     /// The row stays, drawn again without the editor.
+    /// Two windows on one chapter: a note typed in and closed in the first
+    /// is typed in again in the second, which had read the chapter before.
+    func testTypingInANoteAnotherWindowHasChanged() async throws {
+        try await typing("another window") { shown, notes in
+            let suite = TemporaryDefaults()
+            defer { withExtendedLifetime(suite) {} }
+            let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+            tools.mode = .notes
+            let others = Notes(notes.store)
+            others.asked = nil
+            let other = Hosted(Panel(notes: others, tools: tools))
+            defer { close(other) }
+            try await other.eventually("the other window's notes") {
+                others.pane.sections.contains { $0.content.contains("Three") }
+            }
+
+            notes.editor.run("insertScriptureQuote('Genesis 1:4', 'First window')")
+            notes.editor.dismissKeyboard()
+            try await other.eventually("the first window's words") {
+                others.pane.sections.contains { $0.content.contains("Just typed") && $0.content.contains("First window") }
+            }
+            others.asked = 3
+            try await editing("the note in the other window", in: other)
+            others.editor.run("insertScriptureQuote('Genesis 1:5', 'Second window')")
+            others.editor.dismissKeyboard()
+            try await shown.eventually("the words of both windows") {
+                let stored = try await notes.store.all(moduleId: "notes").map(\.content)
+                return [stored, notes.pane.sections.map(\.content)].allSatisfy { notes in
+                    notes.contains { note in ["Just typed", "First window", "Second window"].allSatisfy(note.contains) }
+                }
+            }
+        }
+    }
+
     func testClosingAnOpenNote() async throws {
         try await typing("closed") { _, notes in notes.editor.run("blur()") }
     }
