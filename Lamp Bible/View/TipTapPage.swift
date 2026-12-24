@@ -503,8 +503,11 @@ struct NoteFormatting: Equatable {
 final class NoteEditorHandle: ObservableObject {
     @Published fileprivate(set) var formatting = NoteFormatting()
     fileprivate weak var host: NoteEditorHostView?
-    /// The editor the focus came to last.
+    /// The editor the focus came to last, here or in the panel's other list.
     fileprivate weak var focused: NoteEditorHostView?
+    /// The controls of the panel's other list, where an open note has another
+    /// editor.
+    weak var other: NoteEditorHandle?
 
     /// Where the section was tapped to open it, in its drawing, which lays
     /// its text out where the editor will: the caret goes there.
@@ -744,7 +747,10 @@ final class NoteEditorHostView: UIView {
     @MainActor
     private func focusChanged(to hasFocus: Bool) {
         editorHasFocus = hasFocus
-        if hasFocus { handle?.focused = self }
+        if hasFocus {
+            handle?.focused = self
+            handle?.other?.focused = self
+        }
         guard handle?.focused == nil || handle?.focused === self else { return }
         if !hasFocus { NoteEditorFocus.shared.lastBlurredKey = key }
         NoteEditorFocus.shared.isEditing = hasFocus

@@ -1237,6 +1237,31 @@ final class VerseListFocusTests: XCTestCase {
         notes.editor.run("blur()")
     }
 
+    /// The panel's editor loses the keyboard to the sheet's, however late it
+    /// says so: that isn't the end of typing in the note.
+    func testANoteStaysOpenAsTheKeyboardMovesToTheSheet() async throws {
+        try await typing("moved") { shown, notes in
+            @MainActor func editors() -> [NoteEditorHostView] { seen(NoteEditorHostView.self, in: shown.window) }
+            let first = try XCTUnwrap(editors().first)
+            notes.pane.isMaximized = true
+            try await shown.eventually("the sheet") {
+                shown.window.rootViewController?.presentedViewController?.isBeingPresented == false && editors().count == 2
+            }
+            notes.maximizedEditor.resumeTyping()
+            try await editing("the note in the sheet", in: shown, after: first)
+            let page = try XCTUnwrap(seen(WKWebView.self, in: first).first)
+            _ = try await page.evaluateJavaScript("document.dispatchEvent(new Event('focusout')); true")
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(editors().count, 2)
+            XCTAssertTrue(NoteEditorFocus.shared.isEditing)
+
+            notes.maximizedEditor.dismissKeyboard()
+            try await shown.eventually("the note to close") { editors().isEmpty }
+            notes.pane.isMaximized = false
+            try await shown.eventually("the sheet to go") { shown.window.rootViewController?.presentedViewController == nil }
+        }
+    }
+
     /// The note stays open in both lists, and each list's controls work its
     /// own editor.
     func testTheControlsWorkTheNoteInSightAsTheNotesAreMaximized() async throws {

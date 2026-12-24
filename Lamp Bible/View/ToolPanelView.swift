@@ -3761,6 +3761,10 @@ struct ToolPanelView: View {
 
     private var panelBody: some View {
         panelWithSheets
+        .onAppear {
+            panelNoteEditor.other = maximizedNoteEditor
+            maximizedNoteEditor.other = panelNoteEditor
+        }
         .modifier(FollowsNotesSync(status: pane.notesSync, module: notesModuleId))
         .task { await loadNote() }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
