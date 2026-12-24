@@ -483,6 +483,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             case "Lamp Bible/Data/Sync/WipeLeftovers.swift":
                 // The rows saved with an item that couldn't be moved.
                 try allow("isPersonal", requiring: "try? DatabaseQueue(path: rows.path, configuration: config).read(")
+                // Only the latest date in the frozen rows, before they go.
+                try allow("requireNothingSavedLater", requiring: #"sql: "SELECT MAX(last_modified) FROM \(table)")"#)
             default: break
             }
             XCTAssertEqual(remaining, 0, path)

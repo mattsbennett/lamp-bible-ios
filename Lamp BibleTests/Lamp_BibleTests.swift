@@ -13212,6 +13212,591 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual([found.unplaced, found.unlisted], [4, 0])
     }
 
+    // MARK: The old store, once enough passes have gone well
+
+    private struct Later {
+        let store: ModuleDatabase
+        let server: LibraryServer
+        let suite: TemporaryDefaults
+        var defaults: UserDefaults { suite.defaults }
+        var documents: URL { store.documentsURL }
+        var library: URL { store.phone.library.rootURL }
+        func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: documents.appendingPathComponent(path).path) }
+        func data(_ path: String) -> Data? { try? Data(contentsOf: documents.appendingPathComponent(path)) }
+        var hasStore: Bool { FileManager.default.fileExists(atPath: store.fileURL.path) }
+        var storeFiles: [String] {
+            ["", "-wal", "-shm", "-journal"].filter { FileManager.default.fileExists(atPath: store.fileURL.path + $0) }
+        }
+        func tally() throws -> ClaimedPassTally { try ClaimedPassTally.stored(in: defaults) }
+    }
+
+    private static let oldFolders = [
+        "WritingWorkspaces", "WritingReview", "NoteMedia", "WritingMedia", "DevotionalMedia",
+        "ModuleMediaCache", "CommentaryMediaCache", "DictionaryMediaCache"
+    ]
+    private static let asideFolder = "Set Aside/Not moved"
+
+    private func put(_ data: Data, _ path: String, in folder: URL) throws {
+        let url = folder.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url)
+    }
+
+    /// The launch after a claim that `prepare` came before, and fifty passes.
+    private func later(_ prepare: (ModuleDatabase) async throws -> Void = { _ in }) async throws -> Later {
+        let (store, server, _) = try await settledNotes()
+        try await prepare(store)
+        try await claimAll(in: store)
+        let suite = TemporaryDefaults()
+        let (relaunched, _) = try await relaunch(store.fileURL, defaults: suite.defaults)
+        XCTAssertTrue(relaunched.isRetired)
+        let device = Later(store: relaunched, server: server, suite: suite)
+        try await prove(device)
+        return device
+    }
+
+    /// Two saves of an item in one second are stamped a second apart, so the
+    /// fixture's own can be ahead of the clock.
+    private func claimAll(in store: ModuleDatabase) async throws {
+        let claimed = ModuleDatabase.nowMilliseconds() + 3_000
+        try await Task.detached {
+            try store.write { try $0.execute(sql: "UPDATE library_claims SET claimed_at = ?", arguments: [claimed]) }
+        }.value
+        try await Task.sleep(for: .milliseconds(3_020))
+    }
+
+    private func prove(_ device: Later, _ changes: [String: Any] = [:]) async throws {
+        let first = try await Task.detached { [store = device.store] in try store.frozenTablesFingerprint() }.value
+        var tally = ClaimedPassTally(since: Date())
+        (tally.passes, tally.succeeded, tally.lastOutcome) = (50, 50, .ok)
+        tally.fingerprint = try XCTUnwrap(first)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(tally)) as? [String: Any])
+        for (key, value) in changes { fields[key] = value is NSNull ? nil : value }
+        device.defaults.set(try JSONSerialization.data(withJSONObject: fields), forKey: ClaimedPassTally.key)
+    }
+
+    /// Each launch says why it did what it did, in one line.
+    private func removeOld(
+        _ device: Later, launch store: ModuleDatabase? = nil, manager: ModuleSyncManager? = nil
+    ) async throws -> OldStoreRemoval.Report {
+        let store = store ?? device.store
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        let report = await OldStoreRemoval(database: store, defaults: device.defaults)
+            .atLaunch(manager: manager ?? .forPass(in: store), schedule: {}) { lines.append($0) }
+        let made = try XCTUnwrap(report)
+        XCTAssertEqual(lines, [.init(publicText: made.line)])
+        return made
+    }
+
+    private func relaunched(_ device: Later) async throws -> ModuleDatabase {
+        try await relaunch(device.store.fileURL, defaults: device.defaults).0
+    }
+
+    /// As a build from before the claims would, on a connection of its own.
+    @concurrent private func olderBuild(_ device: Later, _ sql: String) async throws {
+        let queue = try DatabaseQueue(path: device.store.fileURL.path)
+        try await queue.write { try $0.execute(sql: sql) }
+        try queue.close()
+    }
+
+    /// Files the library has in every old folder.
+    private func fillOldFolders(in store: ModuleDatabase) throws {
+        let documents = store.documentsURL, library = store.phone.library.rootURL
+        let roots = PhoneRoots(documents: documents, library: library)
+        let picture = Data("a picture".utf8), marks = Data("{\"marks\":1}".utf8)
+        try put(outline, "WritingWorkspaces/late/outline.md", in: documents)
+        try put(outline, "late/outline.md", in: roots.documentStore.rootURL)
+        try put(marks, "WritingReview/late.json", in: documents)
+        try put(marks, "late.json", in: roots.reviewStore.directoryURL)
+        for (old, new) in [
+            ("NoteMedia/notes/1001002/late.png", "Notes/other/late.png"),
+            ("WritingMedia/writing/late/late.png", "Devotionals/late/late.png"),
+            ("DevotionalMedia/devotionals/late/late.png", "Devotionals/late/late.png"),
+            ("ModuleMediaCache/guide/map.png", "Books/guide/map.png"),
+            ("ModuleMediaCache/atlas/map.png", "Modules/atlas/map.png"),
+            ("CommentaryMediaCache/origins/map.png", "Commentaries/origins/map.png"),
+            ("DictionaryMediaCache/places/map.png", "Dictionaries/places/map.png")
+        ] {
+            let bytes = picture + Data(new.utf8)
+            try put(bytes, old, in: documents)
+            try put(bytes, "Media/" + new, in: library)
+        }
+    }
+
+    func testTheOldStoreAndFoldersGoAfterFiftyPassesAndStayGone() async throws {
+        let backups = ["Set Aside/Before moving notes 2026-12-01T09-30-00.125Z/Rows.sqlite",
+                       "Set Aside/usermodules.db 2026-12-01 09.30.00/usermodules.db", "Exports/mine.lamp"]
+        let device = try await later { store in
+            try self.fillOldFolders(in: store)
+            for path in backups { try self.put(Data(path.utf8), path, in: store.documentsURL) }
+        }
+        for name in Self.oldFolders { XCTAssertTrue(device.exists(name), name) }
+        let before = try files(in: device.library.appendingPathComponent("Media"))
+        let report = try await removeOld(device)
+        XCTAssertEqual(report.files, report.held)
+        XCTAssertEqual(report.line, "LIBRARY OLD STORE stopped=none store=removed folders=8 foldersKept=0 files=\(report.files)"
+            + " held=\(report.files) setAside=0 owners=0 ownersUnknown=0 stuck=0")
+        XCTAssertEqual(device.storeFiles, [])
+        for name in Self.oldFolders { XCTAssertFalse(device.exists(name), name) }
+        for path in backups { XCTAssertEqual(device.data(path), Data(path.utf8), path) }
+        XCTAssertFalse(device.exists(Self.asideFolder))
+        XCTAssertEqual(try files(in: device.library.appendingPathComponent("Media")), before)
+        XCTAssertTrue(try LibraryExceptions.load(device.defaults).items.isEmpty)
+
+        let next = try await relaunched(device)
+        XCTAssertTrue(next.isRetired)
+        await ClaimedPassTally.atLaunch(next, defaults: device.defaults)
+        let again = await OldStoreRemoval(database: next, defaults: device.defaults).atLaunch(manager: .forPass(in: next), schedule: {})
+        XCTAssertNil(again)
+        XCTAssertEqual(device.storeFiles, [])
+        XCTAssertEqual(try device.tally().flags, [])
+        let notes = try await next.phone.library.verseNotes()
+        XCTAssertFalse(notes.isEmpty)
+    }
+
+    func testNothingGoesUntilThePassesProveIt() async throws {
+        let device = try await later()
+        let before = try files(in: device.documents)
+        func expect(_ stop: OldStoreRemoval.Stop, _ label: String) async throws {
+            let report = try await removeOld(device)
+            XCTAssertEqual(report.stop, stop, label)
+            XCTAssertTrue(report.line.hasPrefix("LIBRARY OLD STORE stopped=\(stop.rawValue) "), report.line)
+            // A read may make the shared memory file.
+            let now = try files(in: device.documents).filter { !$0.key.hasSuffix("-shm") }
+            XCTAssertEqual(now, before.filter { !$0.key.hasSuffix("-shm") }, label)
+        }
+        try await prove(device, ["succeeded": 49])
+        try await expect(.passes, "49")
+        try await prove(device, ["lastOutcome": "failed"])
+        try await expect(.lastPass, "failed")
+        try await prove(device, ["lastOutcome": NSNull()])
+        try await expect(.lastPass, "no pass")
+        try await prove(device, ["fingerprint": NSNull()])
+        try await expect(.noFingerprint, "no fingerprint")
+        for flag in ["tablesChanged", "claimsRestored", "markerRepaired", "markerRepairFailed", "recordsUnreadable"] {
+            try await prove(device, [flag: true])
+            try await expect(.flagged, flag)
+        }
+        device.defaults.set(Data("{".utf8), forKey: ClaimedPassTally.key)
+        try await expect(.tally, "unreadable")
+        XCTAssertEqual(device.defaults.data(forKey: ClaimedPassTally.key), Data("{".utf8))
+        device.defaults.removeObject(forKey: ClaimedPassTally.key)
+        try await expect(.passes, "no tally")
+        try await prove(device)
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop)
+    }
+
+    /// What an older build saved, put back for a while, is only there.
+    func testAnythingSavedInTheOldStoreSinceTheClaimKeepsItForGood() async throws {
+        let device = try await later()
+        let ahead = ModuleDatabase.nowMilliseconds() + 60_000, seconds = ahead / 1_000 + 60
+        let dates = { (kind: String, value: String) in
+            "PRAGMA ignore_check_constraints = 1; UPDATE library_claims SET claimed_at = \(value) WHERE kind = '\(kind)'"
+        }
+        let cases: [(String, String, OldStoreRemoval.Stop)] = [
+            ("note saved", "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('note', 'late', \(ahead))", .savedLater),
+            ("note deleted", "INSERT INTO personal_sync_ledger (kind, item_key, deleted_at) VALUES ('note', 'late', \(ahead))", .savedLater),
+            ("mark saved", "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('highlight', 'late', \(ahead))", .savedLater),
+            ("unknown kind", "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('later', 'late', 1)", .savedLater),
+            ("date in words", "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('note', 'late', 'soon')", .savedLater),
+            ("note row", "UPDATE note_entries SET last_modified = \(seconds) WHERE rowid = (SELECT MIN(rowid) FROM note_entries)", .savedLater),
+            ("writing row", "UPDATE devotional_entries SET last_modified = \(seconds) WHERE rowid = (SELECT MIN(rowid) FROM devotional_entries)", .savedLater),
+            ("set row", "UPDATE highlight_sets SET last_modified = \(seconds) WHERE rowid = (SELECT MIN(rowid) FROM highlight_sets)", .savedLater),
+            ("no claim", "DELETE FROM library_claims WHERE kind = 'highlights'", .savedLater),
+            ("claim at 0", dates("notes", "0"), .savedLater),
+            ("claim in words", dates("devotional", "'soon'"), .savedLater),
+            ("no ledger", "DROP TABLE personal_sync_ledger", .changed),
+            ("no claims", "DROP TABLE library_claims", .changed),
+            ("a record", "UPDATE sync_file_records SET updated_at = updated_at + 1", .changed)
+        ]
+        let kept = device.documents.appendingPathComponent("kept.db")
+        try await olderBuild(device, "PRAGMA user_version = user_version")
+        try await copyStore(device, to: kept)
+        for (label, sql, stop) in cases {
+            try await prove(device)
+            try await olderBuild(device, sql)
+            var report = try await removeOld(device)
+            XCTAssertEqual(report.stop, stop, "\(label) \(report.line)")
+            XCTAssertTrue(device.hasStore, label)
+            XCTAssertTrue(device.exists("NoteMedia"), label)
+            XCTAssertEqual(try device.tally().flags, ["tablesChanged"], label)
+            // The flag is what stops it from here on, whatever the file says.
+            try await restoreStore(device, from: kept)
+            report = try await removeOld(device)
+            XCTAssertEqual(report.stop, .flagged, label)
+        }
+        try await prove(device)
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+    }
+
+    @concurrent private func copyStore(_ device: Later, to file: URL) async throws {
+        let from = try DatabaseQueue(path: device.store.fileURL.path)
+        try await from.vacuum(into: file.path)
+        try from.close()
+    }
+
+    @concurrent private func restoreStore(_ device: Later, from file: URL) async throws {
+        for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: device.store.fileURL.path + suffix) }
+        try FileManager.default.copyItem(at: file, to: device.store.fileURL)
+    }
+
+    /// An earlier build's tally has fewer fields.
+    func testAnOlderFlagStillStopsItAndNoPassClearsIt() async throws {
+        let device = try await later()
+        try await prove(device, ["tablesChanged": true, "markerRepaired": NSNull(), "recordsUnreadable": NSNull(), "removedItems": NSNull()])
+        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: device.server), source: UserModulesFixture.source,
+                                   database: device.store, defaults: device.defaults)
+        guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a pass") }
+        for _ in 0 ..< 2 {
+            let attempt = ClaimedPassTally.Attempt()
+            attempt.report = report
+            await attempt.finish(pass)
+        }
+        let next = try await relaunched(device)
+        await ClaimedPassTally.atLaunch(next, defaults: device.defaults)
+        let tally = try device.tally()
+        XCTAssertEqual(tally.succeeded, 52)
+        XCTAssertEqual(tally.flags, ["tablesChanged"])
+        let removal = try await removeOld(device, launch: next)
+        XCTAssertEqual(removal.stop, .flagged)
+        XCTAssertTrue(device.hasStore)
+        XCTAssertTrue(device.exists("NoteMedia"))
+    }
+
+    /// Neither is anything of the store's, so they set no flag.
+    func testAWipeOrALibraryThatDoesNotOpenPutsItOff() async throws {
+        let device = try await later(), store = device.store, files = FileManager.default
+        // A new one opens the library.
+        let manager = QuietManager(database: store)
+        await manager.initialConflictLoad?.value
+        func expect(_ stop: OldStoreRemoval.Stop, _ label: String) async throws {
+            let report = try await removeOld(device, manager: manager)
+            XCTAssertEqual(report.stop, stop, "\(label) \(report.line)")
+            XCTAssertTrue(device.hasStore, label)
+            XCTAssertTrue(device.exists("NoteMedia"), label)
+            XCTAssertEqual(try device.tally().flags, [], label)
+        }
+        try await prepareSwitch(in: store)
+        try await expect(.switching, "asked")
+        try await Task.detached { try store.userDatabase.clearPendingBackendTransition(restoring: true) }.value
+
+        let settings = String(decoding: try JSONEncoder().encode(SyncSettings.default), as: UTF8.self)
+        try await olderBuild(device, "INSERT INTO sync_backend_transition (id, previous_settings_json) VALUES (1, '\(settings)')")
+        try await expect(.switching, "an earlier build's")
+        try await olderBuild(device, "DELETE FROM sync_backend_transition")
+
+        let user = device.library.appendingPathComponent("UserData.sqlite"), away = device.documents.appendingPathComponent("away")
+        try files.moveItem(at: user, to: away)
+        try await expect(.library, "no library")
+        XCTAssertFalse(files.fileExists(atPath: user.path))
+        try files.moveItem(at: away, to: user)
+        let records = device.library.appendingPathComponent(LampSyncFileRecords.filename)
+        let saved = try? Data(contentsOf: records)
+        try Data("{".utf8).write(to: records)
+        try await expect(.library, "records")
+        if let saved { try saved.write(to: records) } else { try files.removeItem(at: records) }
+
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: store.fileURL.path)
+        try await expect(.unread, "locked away")
+        try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: store.fileURL.path)
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+    }
+
+    /// A launch makes an empty one where there is none, which opens and lists.
+    func testALibraryMadeAnewKeepsTheOldStore() async throws {
+        let device = try await later()
+        for suffix in ["", "-wal", "-shm"] {
+            try? FileManager.default.removeItem(at: device.library.appendingPathComponent("UserData.sqlite" + suffix))
+        }
+        let next = try await relaunched(device)
+        XCTAssertTrue(next.isRetired)
+        let notes = try await next.phone.library.verseNotes()
+        XCTAssertTrue(notes.isEmpty)
+        let report = try await removeOld(device, launch: next)
+        XCTAssertEqual(report.stop, .library, report.line)
+        XCTAssertTrue(device.hasStore)
+        XCTAssertTrue(device.exists("NoteMedia"))
+        XCTAssertEqual(try device.tally().flags, [])
+    }
+
+    /// It waits its turn, and then goes by what the one before it left.
+    func testItWaitsForAPassAndSeesAWipeAskedForMeanwhile() async throws {
+        let device = try await later(), store = device.store
+        let manager = ModuleSyncManager.forPass(in: store)
+        var removal: Task<OldStoreRemoval.Report?, Never>?
+        try await LibrarySyncPass.withPassGate(manager, schedule: {}) {
+            removal = Task { await OldStoreRemoval(database: store, defaults: device.defaults).atLaunch(manager: manager, schedule: {}) }
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertTrue(device.hasStore)
+            XCTAssertTrue(device.exists("NoteMedia"))
+            try await prepareSwitch(in: store)
+        }
+        let report = await removal?.value
+        XCTAssertEqual(report?.stop, .switching)
+        XCTAssertTrue(device.hasStore)
+    }
+
+    func testWhatTheLibraryDoesNotHoldIsSetAsideBeforeItGoes() async throws {
+        let older = Data("Before".utf8), newer = Data("After".utf8)
+        let device = try await later { store in
+            let documents = store.documentsURL, library = store.phone.library.rootURL
+            let roots = PhoneRoots(documents: documents, library: library)
+            @MainActor func writing(_ path: String, _ old: Data, _ new: Data?) throws {
+                try self.put(old, "WritingWorkspaces/" + path, in: documents)
+                if let new { try self.put(new, path, in: roots.documentStore.rootURL) }
+            }
+            try writing("late/gone.md", self.outline, nil)
+            try writing("late/edited.md", older, newer)
+            try writing("late/agreed.md", older, newer)
+            try writing("late/agreed, then edited.md", Data("Between".utf8), newer)
+            try writing("late/same.md", older, older)
+            try self.put(older, "WritingReview/late.json", in: documents)
+            try self.put(newer, "WritingReview/agreed.json", in: documents)
+            try self.put(older, "agreed.json", in: roots.reviewStore.directoryURL)
+            // The same name and size, and another picture.
+            for (old, new) in [("NoteMedia/notes/1001002/map.png", "Notes/1001002/map.png"),
+                               ("ModuleMediaCache/guide/map.png", "Books/guide/map.png"),
+                               ("CommentaryMediaCache/origins/map.png", "Commentaries/origins/map.png"),
+                               ("DictionaryMediaCache/places/map.png", "Dictionaries/places/map.png")] {
+                try self.put(Data("Sea".utf8), old, in: documents)
+                try self.put(Data("Hill".utf8.prefix(3)), "Media/" + new, in: library)
+            }
+            // Held, though of another kind.
+            try self.put(self.outline, "Media/Books/guide/outline.png", in: library)
+            try self.put(self.outline, "DevotionalMedia/devotionals/late/outline.png", in: documents)
+            try FileManager.default.createSymbolicLink(
+                atPath: documents.appendingPathComponent("NoteMedia/link").path, withDestinationPath: "../elsewhere")
+            // A name an earlier item has.
+            try self.put(newer, "Set Aside/Not moved/devotional/Older files/WritingWorkspaces/late/gone.md", in: documents)
+            for (path, data) in [
+                (try LampWritingWorkspaceLayout.documentPath(folder: "late", name: "agreed.md"), older),
+                (try LampWritingWorkspaceLayout.documentPath(folder: "late", name: "agreed, then edited.md"), older),
+                ("WritingReview/agreed.json", newer)
+            ] { try await self.addRecord(path, LibrarySyncPass.digest(data), to: store) }
+        }
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(report.store, .removed)
+        let aside: [String: Data] = [
+            "devotional/Older files/WritingWorkspaces/late/gone.md": newer,
+            "devotional/Older files/WritingWorkspaces/late/gone 2.md": outline,
+            "devotional/Older files/WritingWorkspaces/late/edited.md": older,
+            "devotional/Older files/WritingWorkspaces/late/agreed, then edited.md": Data("Between".utf8),
+            "devotional/Older files/WritingReview/late.json": older,
+            "devotional/Older files/DevotionalMedia/devotionals/late/outline.png": outline,
+            "notes/Older files/NoteMedia/notes/1001002/map.png": Data("Sea".utf8),
+            "book/Older files/ModuleMediaCache/guide/map.png": Data("Sea".utf8),
+            "commentary/Older files/CommentaryMediaCache/origins/map.png": Data("Sea".utf8),
+            "dictionary/Older files/DictionaryMediaCache/places/map.png": Data("Sea".utf8)
+        ]
+        XCTAssertEqual(try files(in: device.documents.appendingPathComponent(Self.asideFolder)), aside)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(
+            atPath: device.documents.appendingPathComponent(Self.asideFolder + "/notes/Older files/NoteMedia/link").path), "../elsewhere")
+        XCTAssertEqual(report.setAside, aside.count)
+        XCTAssertEqual(report.files, report.held + report.setAside)
+        XCTAssertEqual(device.storeFiles, [])
+        for name in Self.oldFolders { XCTAssertFalse(device.exists(name), name) }
+        let items = try LibraryExceptions.load(device.defaults).items
+        XCTAssertEqual(items.map(\.kind), [.book, .commentary, .devotional, .dictionary, .notes])
+        XCTAssertEqual(Set(items.map(\.folder)), ["Older files"])
+        XCTAssertEqual(items.map(\.personal), [nil, nil, true, nil, true])
+    }
+
+    @concurrent private func addRecord(_ path: String, _ digest: String, to store: ModuleDatabase) async throws {
+        // Before the fingerprint, as the claim's own records are.
+        let queue = try DatabaseQueue(path: store.fileURL.path)
+        try await queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO sync_file_records (source, path, last_revision, uploaded_digest, updated_at) VALUES (?, ?, 'r', ?, 1)
+                """, arguments: [UserModulesFixture.source, path, digest])
+        }
+        try queue.close()
+    }
+
+    func testNothingGoesUnlessEveryCopyReadsBackTheSame() async throws {
+        let device = try await later { store in
+            for name in ["one.md", "two.md"] { try self.put(self.outline, "WritingWorkspaces/late/" + name, in: store.documentsURL) }
+        }
+        let folders = Self.oldFolders.filter(device.exists)
+        func expect(_ label: String, _ copying: @escaping @Sendable (URL) throws -> Void) async throws {
+            let report = try await OldStoreRemoval.$copying.withValue(copying) { try await removeOld(device) }
+            XCTAssertEqual(report.stop, .copy, label)
+            XCTAssertTrue(device.hasStore, label)
+            XCTAssertEqual(Self.oldFolders.filter(device.exists), folders, label)
+            for name in ["one.md", "two.md"] { XCTAssertEqual(device.data("WritingWorkspaces/late/" + name), outline, label) }
+            XCTAssertTrue(try LibraryExceptions.load(device.defaults).items.isEmpty, label)
+            XCTAssertEqual(try device.tally().flags, [], label)
+        }
+        try await expect("no room") { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        try await expect("cut short") { try Data("Outl".utf8).write(to: $0) }
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        try await expect("the second") { _ in
+            if count.withLock({ $0 += 1; return $0 }) == 2 { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        // A link in the way leads out of Lamp's folder.
+        let aside = device.documents.appendingPathComponent(Self.asideFolder), elsewhere = device.documents.appendingPathComponent("Mine")
+        try FileManager.default.removeItem(at: aside)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: aside, withDestinationURL: elsewhere)
+        try await expect("a link") { _ in }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
+        try FileManager.default.removeItem(at: aside)
+        // A list that can't be read may have items this one would lose.
+        device.defaults.set(Data("{".utf8), forKey: LibraryExceptions.key)
+        var report = try await removeOld(device)
+        XCTAssertEqual(report.stop, .list)
+        XCTAssertTrue(device.hasStore)
+        XCTAssertEqual(Self.oldFolders.filter(device.exists), folders)
+        device.defaults.removeObject(forKey: LibraryExceptions.key)
+        report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(try files(in: aside).keys.sorted(), ["one.md", "two.md"].map { "devotional/Older files/WritingWorkspaces/late/" + $0 })
+    }
+
+    /// Wherever a launch is cut short, the next one finishes, with one copy
+    /// of what was set aside.
+    func testARemovalCutShortFinishesAtTheNextLaunch() async throws {
+        func device() async throws -> Later {
+            try await later { try self.put(self.outline, "WritingWorkspaces/late/one.md", in: $0.documentsURL) }
+        }
+        func finish(_ device: Later, _ label: String) async throws {
+            let next = try await relaunched(device)
+            if !device.storeFiles.isEmpty {
+                let report = try await removeOld(device, launch: next)
+                XCTAssertNil(report.stop, "\(label) \(report.line)")
+                XCTAssertEqual(report.store, .removed, label)
+            }
+            XCTAssertEqual(device.storeFiles, [], label)
+            let left = try FileManager.default.contentsOfDirectory(atPath: device.documents.path)
+            XCTAssertEqual(left.filter { name in Self.oldFolders.contains { name.hasSuffix($0) } }, [], label)
+            let aside = try files(in: device.documents.appendingPathComponent(Self.asideFolder))
+            XCTAssertEqual(aside, ["devotional/Older files/WritingWorkspaces/late/one.md": outline], label)
+            XCTAssertEqual(try LibraryExceptions.load(device.defaults).items.count, 1, label)
+        }
+        for step in OldStoreRemoval.Step.allCases {
+            let device = try await device()
+            let report = try await OldStoreRemoval.$reached.withValue({ if $0 == step { throw Interrupted() } }) {
+                try await removeOld(device)
+            }
+            XCTAssertNotNil(report.stop, "\(step)")
+            XCTAssertEqual(device.hasStore, step != .removedStore, "\(step)")
+            XCTAssertEqual(device.exists("NoteMedia"), step == .copied || step == .listed, "\(step)")
+            try await finish(device, "\(step)")
+        }
+        for name in [".lamp-removing-NoteMedia", ".lamp-removing-WritingMedia", "usermodules.db", "usermodules.db-wal"] {
+            let device = try await device()
+            let report = try await WipeLeftovers.$removing.withValue({ if $0.lastPathComponent == name { throw Interrupted() } }) {
+                try await removeOld(device)
+            }
+            XCTAssertEqual(report.stop, .stuck, name)
+            XCTAssertEqual(report.stuck, 1, name)
+            XCTAssertEqual(device.hasStore, name != "usermodules.db-wal", name)
+            XCTAssertTrue(device.exists(name), name)
+            if name.hasPrefix(".") {
+                let found = await WipeLeftovers(database: device.store, defaults: device.defaults).find()
+                XCTAssertEqual(found.documents.map(\.lastPathComponent), [name], "A wipe takes it too")
+            }
+            try await finish(device, name)
+        }
+    }
+
+    func testAFolderOfThePersonsOwnWithAnOldNameStays() async throws {
+        let device = try await later()
+        let own = ["DevotionalMedia", "ModuleMediaCache"]
+        for name in own { try put(outline, name + "/Sermon.txt", in: device.documents) }
+        try FileManager.default.createSymbolicLink(at: device.documents.appendingPathComponent("DictionaryMediaCache"),
+                                                   withDestinationURL: device.documents.appendingPathComponent("DevotionalMedia"))
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(report.foldersKept, 3)
+        XCTAssertFalse(device.exists("NoteMedia"))
+        XCTAssertEqual(device.storeFiles, [])
+        for name in own + ["DictionaryMediaCache"] { XCTAssertEqual(device.data(name + "/Sermon.txt"), outline, name) }
+        XCTAssertFalse(device.exists(Self.asideFolder))
+    }
+
+    /// Files can add to a folder while it is being judged.
+    func testAFolderChangedOnceJudgedStays() async throws {
+        let device = try await later()
+        let outline = outline
+        let report = try await OldStoreRemoval.$taking.withValue({ folder in
+            guard folder.lastPathComponent == "NoteMedia" else { return }
+            try outline.write(to: folder.appendingPathComponent("Sermon.txt"))
+        }) { try await removeOld(device) }
+        XCTAssertEqual(report.stop, .folderChanged)
+        XCTAssertEqual(device.data("NoteMedia/Sermon.txt"), outline)
+        XCTAssertTrue(device.hasStore)
+    }
+
+    func testAStoreStillInUseStays() async throws {
+        let (store, server, _) = try await settledNotes()
+        let device = Later(store: store, server: server, suite: TemporaryDefaults())
+        try await claimAll(in: store)
+        try await prove(device)
+        XCTAssertFalse(store.isRetired)
+        let report = await OldStoreRemoval(database: store, defaults: device.defaults).atLaunch(manager: .forPass(in: store), schedule: {})
+        XCTAssertNil(report)
+        XCTAssertTrue(device.hasStore)
+        XCTAssertTrue(device.exists("NoteMedia"))
+    }
+
+    /// It may hold something, and the folders' dates can't be told without it.
+    func testADamagedOldStoreIsSetAsideWhole() async throws {
+        let device = try await later()
+        try ModuleDatabase.removeOldStore(at: device.store.fileURL)
+        let bytes = ["usermodules.db": Data(repeating: 7, count: 9_000), "usermodules.db-wal": Data("a log".utf8)]
+        for (name, data) in bytes { try put(data, name, in: device.documents) }
+        // Its log goes first, so a kill leaves no log alone to be removed.
+        let file = device.store.fileURL.path
+        let report = try await ModuleDatabase.$settingStoreAside.withValue({ url in
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file))
+            if url.path == file { XCTAssertFalse(FileManager.default.fileExists(atPath: file + "-wal")) }
+        }) { try await removeOld(device) }
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(report.store, .setAside)
+        XCTAssertEqual(device.storeFiles, [])
+        XCTAssertTrue(device.exists("NoteMedia"))
+        let parent = device.documents.appendingPathComponent("Set Aside")
+        let folder = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: parent.path).first { $0.hasPrefix("usermodules.db ") })
+        XCTAssertEqual(try files(in: parent.appendingPathComponent(folder)), bytes)
+        XCTAssertEqual(try device.tally().flags, [])
+        let next = try await relaunched(device)
+        XCTAssertTrue(next.isRetired)
+        XCTAssertEqual(device.storeFiles, [])
+    }
+
+    /// Only the old store can say whose an item saved alone is, so that is
+    /// kept for a wipe before it goes.
+    func testAWipeStillTakesThePersonsOwnOnceTheOldStoreIsGone() async throws {
+        let device = try await later { store in
+            try self.put(self.outline, "WritingWorkspaces/late/one.md", in: store.documentsURL)
+            try self.put(self.outline, "ModuleMediaCache/guide/one.png", in: store.documentsURL)
+            try await self.notMoved("Alone 1", kind: .devotional, owner: "journal", editable: nil, in: store)
+            try await self.notMoved("Class 1", kind: .notes, owner: "class", editable: false, in: store)
+            try await self.notMoved("Orphan 1", kind: .devotional, owner: "nobody", editable: nil, in: store)
+        }
+        var listed = LibraryExceptions()
+        listed.items = [.init(name: "Alone", kind: .devotional, folder: "Alone 1"), .init(name: "Class", kind: .notes, folder: "Class 1"),
+                        .init(name: "Orphan", kind: .devotional, folder: "Orphan 1")]
+        try listed.save(device.defaults)
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual([report.owners, report.ownersUnknown], [2, 1])
+        XCTAssertEqual(device.storeFiles, [])
+        XCTAssertEqual(try LibraryExceptions.load(device.defaults).items.map(\.personal), [true, false, nil, nil, true])
+
+        let (next, _) = try await relaunch(device.store.fileURL, defaults: device.defaults)
+        let checks = try await provider(next, defaults: device.defaults)
+        try await checks.switchBackend(to: .none, migrateData: false)
+        for name in ["devotional/Alone 1", "devotional/Older files"] { XCTAssertFalse(device.exists(Self.asideFolder + "/" + name), name) }
+        for name in ["notes/Class 1", "devotional/Orphan 1", "book/Older files"] {
+            XCTAssertTrue(device.exists(Self.asideFolder + "/" + name), name)
+        }
+    }
+
     /// Format 3's name is free once sync is claimed.
     func testAFolderWithAnOldNameStaysInItsPlaceThroughALaunchAndAWipe() async throws {
         let (store, _, pass) = try await settledNotes()

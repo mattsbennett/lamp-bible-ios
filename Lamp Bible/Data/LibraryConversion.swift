@@ -36,13 +36,15 @@ struct LibraryConversion {
         guard !enabledKinds.isEmpty else { return }
         await PhoneLibrary.launchTask.value
         await SearchIndexMaintenance.waitUntilFinished()
-        await live.runAtLaunch(manager: .shared) {
+        @MainActor func schedule() {
             if let storage = libraryEndpoint(for: ModuleSyncManager.shared.getStorage()) {
                 LibrarySyncPass.schedule(on: storage, after: 0)
             }
         }
+        await live.runAtLaunch(manager: .shared, schedule: schedule)
         LibraryRecordsMove.schedule()
         await ClaimedPassTally.atLaunch(live.database)
+        await OldStoreRemoval(database: live.database, defaults: .standard).atLaunch(manager: .shared, schedule: schedule)
     }
 
     // Older editors copied the bundle into Documents for file access.

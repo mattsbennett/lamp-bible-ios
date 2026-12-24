@@ -400,6 +400,46 @@ class ModuleDatabase {
         for url in [fileURL] + sidecars where FileManager.default.fileExists(atPath: url.path) { try remove(url) }
     }
 
+    enum RetiredStore: Equatable { case whole, sidecars }
+
+    /// What there is of the old store's file, once retired. Its log can be
+    /// left alone where a kill came after the database went.
+    var retiredStore: RetiredStore? {
+        let files = FileManager.default
+        guard isRetired else { return nil }
+        if files.fileExists(atPath: fileURL.path) { return .whole }
+        return sidecars.contains { files.fileExists(atPath: $0.path) } ? .sidecars : nil
+    }
+
+    /// Whether it is a sound database that no build with the claims made, as
+    /// an older one put back can leave, and not damaged or never filled.
+    func retiredStoreLacksClaims() throws -> Bool {
+        guard isRetired, try hasSQLiteHeader() == true else { return false }
+        do {
+            var config = Configuration()
+            config.readonly = true
+            config.busyMode = .timeout(5)
+            let queue = try Self.openStore(at: fileURL, config)
+            defer { try? queue.close() }
+            return try queue.read { db in
+                try !db.tableExists("library_claims") && Int.fetchOne(db, sql: "SELECT 1 FROM sqlite_master LIMIT 1") != nil
+            }
+        } catch let error as GRDB.DatabaseError
+            where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB { return false }
+    }
+
+    /// For one that can't be read, which may still hold something. Its log
+    /// goes first: one left alone is taken for what a removal left.
+    func setAsideRetiredStore() throws {
+        guard isRetired else { return }
+        _ = try moveStoreAside(sidecars + [fileURL])
+    }
+
+    #if DEBUG
+    /// For a test to know which file moves next.
+    @TaskLocal static var settingStoreAside: (@Sendable (URL) throws -> Void)?
+    #endif
+
     func syncClaimDate() throws -> Int64? { try frozenRead(Self.syncClaimed) ?? nil }
 
     /// When sync was claimed, for a transaction to go by.
@@ -906,14 +946,24 @@ class ModuleDatabase {
     private func recoverCorruptedDatabase() throws {
         precondition(!readOnly)
         try opened?.close()
-        let manager = FileManager.default
-        let folder = try makeSetAsideFolder()
         // Move the database first. If we're stopped between moves the next
         // launch sets aside the orphan log. A database left without its log
         // could open without the person's latest writes.
+        let folder = try moveStoreAside([fileURL] + sidecars)
+        setAsideFolder = folder
+        print("[ModuleDatabase] Set aside database at \(folder.path)")
+        try openNew()
+    }
+
+    private func moveStoreAside(_ urls: [URL]) throws -> URL {
+        let manager = FileManager.default
+        let folder = try makeSetAsideFolder()
         var moved: [URL] = []
         do {
-            for url in [fileURL] + sidecars where manager.fileExists(atPath: url.path) {
+            for url in urls where manager.fileExists(atPath: url.path) {
+                #if DEBUG
+                try Self.settingStoreAside?(url)
+                #endif
                 try manager.moveItem(at: url, to: folder.appendingPathComponent(url.lastPathComponent))
                 moved.append(url)
             }
@@ -924,9 +974,7 @@ class ModuleDatabase {
             }
             throw error
         }
-        setAsideFolder = folder
-        print("[ModuleDatabase] Set aside database at \(folder.path)")
-        try openNew()
+        return folder
     }
 
     /// With the file gone. A new one would claim nothing, so if the library

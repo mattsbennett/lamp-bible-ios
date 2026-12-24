@@ -283,7 +283,8 @@ final class PersonalWriteDoorTests: XCTestCase {
             "highlightPassage", "highlightSets", "highlightThemes", "installedDatabaseURL", "installedModuleFiles",
             "installedModules", "isWritingUnsent", "isWritingWaiting", "itemsHeldElsewhere", "moduleVerseNotes", "notesAndHighlights", "pendingErasure",
             "pendingRescueNotices", "pendingSyncConflictPairs", "pendingSyncConflicts", "personalArchive",
-            "personalChangeStamp", "personalHighlightsDocument", "pictureFault", "searchDatabases", "syncConflictCopies", "verseHighlights",
+            "personalChangeStamp", "personalDeletionLedger", "personalHighlightsDocument", "pictureFault", "searchDatabases",
+            "syncConflictCopies", "verseHighlights",
             "verseNotes", "writingImportStore",
             // Of the app's own that share the name: the quizzes, a
             // translation's file, the module list.

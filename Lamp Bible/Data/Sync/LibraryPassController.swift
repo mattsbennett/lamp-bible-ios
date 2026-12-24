@@ -173,6 +173,17 @@ struct ClaimedPassTally: Codable {
     // Gate C also needs a successful last pass and independent safety checks.
     var hasEnoughPassesForGateC: Bool { succeeded >= 50 }
 
+    /// What has gone wrong since the claim. Nothing takes one back.
+    var flags: [String] {
+        var flags: [String] = []
+        if tablesChanged { flags.append("tablesChanged") }
+        if claimsRestored { flags.append("claimsRestored") }
+        if markerRepaired { flags.append("markerRepaired") }
+        if markerRepairFailed { flags.append("markerRepairFailed") }
+        if recordsUnreadable { flags.append("recordsUnreadable") }
+        return flags
+    }
+
     init(since: Date) { self.since = since }
 
     // Older tallies cannot prove how many successes moved files. Start new counters
@@ -339,6 +350,10 @@ struct ClaimedPassTally: Codable {
         }
     }
 
+    static func stored(in defaults: UserDefaults) throws -> Self {
+        try lock.withLock { try load(defaults) }
+    }
+
     static func recordRepair(_ flag: WritableKeyPath<Self, Bool>, defaults: UserDefaults?) {
         guard let defaults else { return }
         save(defaults) { $0[keyPath: flag] = true }
@@ -394,13 +409,7 @@ struct ClaimedPassTally: Codable {
     }
 
     private func publicLine(tables: String) -> String {
-        var flags: [String] = []
-        if tablesChanged { flags.append("tablesChanged") }
-        if claimsRestored { flags.append("claimsRestored") }
-        if markerRepaired { flags.append("markerRepaired") }
-        if markerRepairFailed { flags.append("markerRepairFailed") }
-        if recordsUnreadable { flags.append("recordsUnreadable") }
-        return "LIBRARY SOAK sync passes=\(passes) succeeded=\(succeeded) moved=\(moved) cancelled=\(cancelled)"
+        "LIBRARY SOAK sync passes=\(passes) succeeded=\(succeeded) moved=\(moved) cancelled=\(cancelled)"
             + " last=\(lastOutcome?.rawValue ?? "none") quiet=\(quiet) sent=\(sent) down=\(broughtDown)"
             + " deletedHere=\(deletedHere) removedItems=\(removedItems)"
             + " deletionsSent=\(deletionsSent) fetchedAgain=\(fetchedAgain) notCarriedOut=\(notCarriedOut) failed=\(failed) tables=\(tables)"
@@ -1458,6 +1467,9 @@ struct LibraryExceptions: Codable, Sendable {
         let folder: String
         var path: String?
         var source: String?
+        /// Whether it is the person's own rather than an installed module's,
+        /// kept for a wipe once the old store that could say is gone.
+        var personal: Bool?
     }
     struct Refused: Codable, Sendable {
         let member: Member
