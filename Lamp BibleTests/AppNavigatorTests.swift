@@ -1834,6 +1834,27 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertEqual(nav.path.last?.writing, b.open)
     }
 
+    /// A reader that goes knows whether a link's has taken its place, at a
+    /// verse: not one gone back from, covered, or opened with no verse.
+    func testAReaderKnowsALinksReaderInItsPlace() {
+        let nav = AppNavigator()
+        let own = AppNavigator.Screen.passage(.init(verseID: 1_002_005)), link = AppNavigator.Screen.passage(.init(verseID: 1_002_005))
+        nav.open(own)
+        XCTAssertFalse(nav.hasVerseLink(inPlaceOf: own))
+        nav.open(.search)
+        XCTAssertFalse(nav.hasVerseLink(inPlaceOf: own), "Covered")
+        nav.open(link)
+        XCTAssertTrue(nav.hasVerseLink(inPlaceOf: own), "The same verse, linked again")
+        XCTAssertFalse(nav.hasVerseLink(inPlaceOf: nil))
+        nav.open(.search)
+        XCTAssertEqual(nav.path, [link, .search])
+        XCTAssertFalse(nav.hasVerseLink(inPlaceOf: .search), "Over the link's, not replaced by it")
+        nav.open(.passage(.init()))
+        XCTAssertFalse(nav.hasVerseLink(inPlaceOf: own), "It opens at the place left")
+        nav.stack(for: nav.selectedTab).wrappedValue = []
+        XCTAssertFalse(nav.hasVerseLink(inPlaceOf: own), "Gone back from")
+    }
+
     /// A passage takes the place of the reader, and of a form over it.
     func testAVerseLinkWaitsForSomethingUnsaved() async throws {
         let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()

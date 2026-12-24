@@ -1328,7 +1328,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             in: commit, acrossLines: true
         ).count, 1)
         XCTAssertTrue(source.contains(
-            ".modifier(PlaceAfterNote(source: verseSource, place: { currentVerseId }, take: commitVisibleVerseIfNeeded) {\n"
+            ".modifier(PlaceAfterNote(source: verseSource, place: { currentVerseId }, isReplaced: { [positions] in\n"
+                + "            positions.contains { $0.navigator?.hasVerseLink(inPlaceOf: $0.page) == true }\n"
+                + "        }, take: commitVisibleVerseIfNeeded) {\n"
                 + "            currentVerseId = $0\n"
         ))
         // A note left open under another tool, or under Chat, keeps nothing.

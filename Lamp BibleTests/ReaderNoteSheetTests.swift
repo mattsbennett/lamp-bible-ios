@@ -482,6 +482,7 @@ final class ReaderLoadTests: XCTestCase {
         var place = 0
         var note: Int?
         var isPanelVisible = true
+        @ObservationIgnored var isReplaced = false
         @ObservationIgnored let source = PhoneVerseSource()
         @ObservationIgnored let notes = NotesPane()
         @ObservationIgnored let editor = NoteEditorHandle()
@@ -520,7 +521,8 @@ final class ReaderLoadTests: XCTestCase {
             )
             .environment(\.openingNotesModule, .constant("notes"))
             .modifier(PlaceAfterNote(
-                source: request.source, place: { request.place }, take: { request.place = $0 }, leave: { request.place = $0 }
+                source: request.source, place: { request.place }, isReplaced: { request.isReplaced },
+                take: { request.place = $0 }, leave: { request.place = $0 }
             ))
         }
     }
@@ -774,15 +776,19 @@ final class ReaderLoadTests: XCTestCase {
     }
 
     /// A reader left with a note open reopens at the verse its page was at.
-    /// One a link has replaced leaves the place to the link's.
+    /// One a link has replaced leaves the place to the link's, even where
+    /// that is the verse it kept.
     func testAReaderLeftWithANoteOpenLeavesThePagesVerse() async throws {
-        for isReplaced in [false, true] {
+        for link in [nil, 43_003_016, 1_002_005] {
             try await holding { shown, request, _ in
-                if isReplaced { request.place = 43_003_016 }
+                if let link {
+                    request.place = link
+                    request.isReplaced = true
+                }
                 request.isPanelVisible = false
                 try await shown.eventually("the panel to go") { !request.source.isNoteOpen }
                 try await settle()
-                XCTAssertEqual(request.place, isReplaced ? 43_003_016 : 1_003_001)
+                XCTAssertEqual(request.place, link ?? 1_003_001)
             }
         }
     }

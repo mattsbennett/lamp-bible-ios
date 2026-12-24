@@ -760,6 +760,17 @@ final class AppNavigator {
         return Array(path.prefix(isItem && !path[start].isItem ? start + 1 : start))
     }
 
+    /// `page` has left the path, and a passage opened at a verse is in it.
+    /// Over that passage, as a book found from it in Search, it is covered
+    /// and not replaced.
+    func hasVerseLink(inPlaceOf page: Screen?) -> Bool {
+        guard let page, !path.contains(page) else { return false }
+        return path.contains { screen in
+            guard case .passage(let passage) = screen else { return false }
+            return passage.verseID != nil
+        }
+    }
+
     /// Takes every page and sheet in its way with it, whoever asks and from
     /// wherever, but nothing unsaved. False where it can't yet.
     private func replacePages(with screen: Screen?) -> Bool {

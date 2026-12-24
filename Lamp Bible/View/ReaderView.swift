@@ -2528,6 +2528,7 @@ struct ReaderView: View {
     }
 
     @Environment(\.studyNavigator) private var studyNavigator
+    @Environment(\.positions) private var positions
 
     private func applyPendingBible() {
         guard let navigator = studyNavigator, let choice = navigator.pendingBible else { return }
@@ -4406,7 +4407,9 @@ struct ReaderView: View {
             .statusBarHidden(toolbarsHidden)
         }
         .onChange(of: showStrongsHints, initial: true) { verseSource.showStrongsHints = showStrongsHints }
-        .modifier(PlaceAfterNote(source: verseSource, place: { currentVerseId }, take: commitVisibleVerseIfNeeded) {
+        .modifier(PlaceAfterNote(source: verseSource, place: { currentVerseId }, isReplaced: { [positions] in
+            positions.contains { $0.navigator?.hasVerseLink(inPlaceOf: $0.page) == true }
+        }, take: commitVisibleVerseIfNeeded) {
             currentVerseId = $0
             NavigationHistory.shared.updateCurrentPosition(to: $0)
         })

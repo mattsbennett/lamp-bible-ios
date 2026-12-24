@@ -88,6 +88,9 @@ struct PlaceAfterNote: ViewModifier {
     /// Read as it's needed: a link can put another reader here, and its
     /// verse is the place by the time this one goes.
     let place: () -> Int
+    /// A link's reader is here instead, at a verse of its own, which can be
+    /// the very one this reader kept.
+    let isReplaced: () -> Bool
     let take: (Int) -> Void
     let leave: (Int) -> Void
 
@@ -97,7 +100,7 @@ struct PlaceAfterNote: ViewModifier {
                 if !isOpen, let verse = source.verseWaiting(at: place()) { take(verse) }
             }
             .onDisappear {
-                if let verse = source.verseWaiting(at: place()) { leave(verse) }
+                if !isReplaced(), let verse = source.verseWaiting(at: place()) { leave(verse) }
             }
     }
 }
