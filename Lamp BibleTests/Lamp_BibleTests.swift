@@ -11361,6 +11361,90 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(try ModuleDatabase.oldStore(at: file), before)
     }
 
+    /// Without its date, a folder that stays once could never be placed again.
+    func testTheRetiredStoreStaysWhileTheNextWipeNeedsIt() async throws {
+        for unlisted in [false, true] {
+            let (live, _, pass) = try await settledNotes()
+            let file = live.fileURL
+            let folder = live.documentsURL.appendingPathComponent("NoteMedia")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+            let (store, _) = try await relaunch(file, defaults: pass.defaults)
+            let before = try ModuleDatabase.oldStore(at: file)
+            XCTAssertEqual(before.count, 2)
+            let closed = store.setAsidePlace.appendingPathComponent("\(LibraryConversion.notMovedFolder)/notes")
+            func allow(_ allowed: Bool) throws {
+                try FileManager.default.setAttributes([.posixPermissions: allowed ? 0o755 : 0], ofItemAtPath: closed.path)
+            }
+            if unlisted {
+                try FileManager.default.createDirectory(at: closed, withIntermediateDirectories: true)
+                try allow(false)
+            }
+            defer { if unlisted { try? allow(true) } }
+
+            var checks = try await provider(store, defaults: pass.defaults)
+            try await WipeLeftovers.$removing.withValue({ url in
+                if !unlisted, url.lastPathComponent == "NoteMedia" { throw CocoaError(.fileWriteNoPermission) }
+            }) {
+                try await checks.switchBackend(to: .none, migrateData: false)
+            }
+            XCTAssertTrue(checks.wipeLeftCopies)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: folder.path), !unlisted)
+            XCTAssertEqual(try ModuleDatabase.oldStore(at: file), before, "unlisted=\(unlisted)")
+
+            if unlisted { try allow(true) }
+            checks = try await provider(store, defaults: pass.defaults)
+            try await checks.switchBackend(to: .none, migrateData: false)
+            XCTAssertFalse(checks.wipeLeftCopies)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+            XCTAssertEqual(try ModuleDatabase.oldStore(at: file), [:], "unlisted=\(unlisted)")
+        }
+    }
+
+    /// With the wipe's record still there, and the old store gone or only its
+    /// log left.
+    func testAWipeKilledAsItTakesTheRetiredStoreIsFinished() async throws {
+        let (live, _, pass) = try await settledNotes()
+        let (store, _) = try await relaunch(live.fileURL, defaults: pass.defaults)
+        // The person's own, which has no date to go by once the store is gone.
+        let kept = "DevotionalMedia"
+        let folder = store.documentsURL
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent(kept), withIntermediateDirectories: true)
+        try await ask(store, from: Self.fixtureProvider, to: .default)
+        let stops = OSAllocatedUnfairLock(initialState: [URL]())
+        @Sendable func stop() throws {
+            let copy = folder.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.copyItem(at: folder, to: copy)
+            stops.withLock { $0.append(copy.appendingPathComponent("usermodules.db")) }
+        }
+        let leftovers = WipeLeftovers(database: store, defaults: pass.defaults)
+        try await WipeLeftovers.$removing.withValue({ url in
+            if url.lastPathComponent == "usermodules.db-wal" { try stop() }
+        }) {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), removingCopies: {
+                let removed = await leftovers.remove()
+                XCTAssertTrue(removed)
+            }, schedule: {}) { if $0 == .removedCopies { try stop() } }
+        }
+        let files = stops.withLock { $0 }
+        addTeardownBlock {
+            for file in files { try FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        }
+        XCTAssertEqual(try files.map { try ModuleDatabase.oldStore(at: $0).keys.sorted() }, [["-wal"], []])
+        for file in files {
+            let (reopened, checks) = try await relaunch(file, defaults: pass.defaults)
+            let phase = try await phase(reopened), wiped = try await lastWipe(reopened)
+            XCTAssertNil(phase)
+            XCTAssertNotNil(wiped)
+            XCTAssertNil(checks.wipeNotice)
+            XCTAssertFalse(checks.wipeLeftCopies)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: reopened.documentsURL.appendingPathComponent(kept).path))
+            for suffix in ["", "-wal", "-shm"] {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path + suffix), suffix)
+            }
+            XCTAssertEqual(ModuleDatabase.opens(of: file), [])
+        }
+    }
+
     func testRecoveryFromErasingTakesWhatWasSavedSinceWithIt() async throws {
         struct Interrupted: Error {}
         let (store, server, pass) = try await settledNotes()
@@ -23494,6 +23578,7 @@ final class LibraryPassControllerTests: XCTestCase {
             await ClaimedPassTally.atLaunch(store, defaults: f.suite.defaults, log: { lines.append($0.publicText) })
             XCTAssertEqual(lines.first, "LIBRARY PREFLIGHT sync retired")
             XCTAssertTrue(try XCTUnwrap(lines.last).hasSuffix(" tables=retired flags=none"), "\(lines)")
+            await SearchIndexMaintenance.maintain(store, defaults: f.suite.defaults).value
             await SearchIndexMaintenance.refreshWordLists(in: store).value
             try await f.run()
             let manager = ModuleSyncManager.forPass(in: store)
@@ -24501,13 +24586,16 @@ final class LibraryPassControllerTests: XCTestCase {
     }
 
     /// The database after a reset, or the one a launch opens in place of a
-    /// damaged file it sets aside.
+    /// damaged file. It sets that aside, or leaves it alone once the library
+    /// holds everything.
     nonisolated private static func replaceDatabase(_ store: ModuleDatabase, recovery: Bool) throws -> ModuleDatabase {
         if recovery {
             let url = store.documentsURL.appendingPathComponent("damaged.db")
-            try Data("not a database".utf8).write(to: url)
+            let damaged = Data("not a database".utf8)
+            try damaged.write(to: url)
             let fresh = try ModuleDatabase(at: url)
-            XCTAssertNotNil(fresh.setAsideFolder)
+            XCTAssertEqual(fresh.setAsideFolder == nil, fresh.isRetired)
+            XCTAssertEqual(try Data(contentsOf: url) == damaged, fresh.isRetired)
             return fresh
         }
         let before = store.generation
@@ -24545,7 +24633,7 @@ final class LibraryPassControllerTests: XCTestCase {
                                Set(ModuleType.allCases.map(\.rawValue) + ["sync"]), "\(loss)")
                 XCTAssertTrue(reopened.isSyncClaimed, "\(loss)")
                 XCTAssertTrue(reopened.isRetired, "\(loss)")
-                XCTAssertEqual(FileManager.default.fileExists(atPath: store.fileURL.path), loss == .sync, "\(loss)")
+                XCTAssertEqual(FileManager.default.fileExists(atPath: store.fileURL.path), loss != .reset, "\(loss)")
                 XCTAssertEqual(reopened.claimedKinds, Set(ModuleType.allCases))
                 if loss == .setAside {
                     XCTAssertNil(reopened.legacyTranslations.snapshot, "a claimed store never observes the old rows")
@@ -26825,9 +26913,16 @@ extension FinalConversionTests {
         }
     }
 
+    /// Nor where a power cut took the claim's date and left the marker.
+    func testAFrozenDeletionIsNotHandedOverAfterAWipeThatLostTheClaimsDate() async throws {
+        try await expectFrozenDeletionsStay(at: 1_000, clockSetBack: false, relaunched: true, dated: false)
+    }
+
     private static let ahead: Int64 = 4_000_000_000_000
 
-    private func expectFrozenDeletionsStay(at date: Int64, clockSetBack: Bool, relaunched: Bool) async throws {
+    private func expectFrozenDeletionsStay(
+        at date: Int64, clockSetBack: Bool, relaunched: Bool, dated: Bool = true
+    ) async throws {
         var (first, copies) = try await offlineQueue(at: date, claimed: false)
         // As a build that wrote format 3 left it.
         let earlier = "Devotionals/journal.lamp"
@@ -26841,6 +26936,11 @@ extension FinalConversionTests {
                 }
             }.value
         }
+        if !dated {
+            try await Task.detached { [store = first.store] in
+                try store.write { try $0.execute(sql: "DELETE FROM library_claims WHERE kind = 'sync'") }
+            }.value
+        }
         if relaunched { first = try await reopened(first) }
         XCTAssertEqual(first.store.isRetired, relaunched)
         let f = try await wipedAndReopened(first)
@@ -26849,7 +26949,8 @@ extension FinalConversionTests {
             let wiped = try store.userDatabase.lastWipe()
             return try XCTUnwrap(store.frozenRead { db in
                 func paths(_ wiped: Int64?) throws -> [String] {
-                    try LibraryRecordsMove.deletions(in: db, source: UserModulesFixture.source, wiped: wiped).map(\.path).sorted()
+                    try LibraryRecordsMove.deletions(in: db, source: UserModulesFixture.source, wiped: wiped, retired: true)
+                        .map(\.path).sorted()
                 }
                 return try (paths(nil), paths(wiped))
             })

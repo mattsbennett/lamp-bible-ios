@@ -207,8 +207,9 @@ struct WipeLeftovers {
             }
         }
         for url in found.going { try? remove(url) }
-        // Last, as finding the others reads it.
-        try? database.removeRetiredStore(remove)
+        // Last, as finding the others reads it. The next wipe goes by its date
+        // and owners for any of them still there.
+        if stuck.isEmpty, found.unlisted == 0 { try? database.removeRetiredStore(remove) }
         Logger().notice("""
             WIPE LEFTOVERS documents=\(found.documents.count) backups=\(found.backups.count) \
             notMoved=\(found.notMoved.count) stuck=\(stuck.count) databases=\(found.databases) \

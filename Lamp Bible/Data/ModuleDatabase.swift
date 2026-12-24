@@ -5652,9 +5652,14 @@ enum SearchIndexMaintenance {
 
     static func start(defaults: UserDefaults = .standard) {
         guard task == nil else { return }
+        task = maintain(defaults: defaults)
+    }
+
+    /// Apart from `start`, so a test can run it on a store of its own.
+    static func maintain(_ database: ModuleDatabase? = nil, defaults: UserDefaults) -> Task<Void, Never> {
         let needsRepair = !defaults.bool(forKey: completedKey)
-        task = Task.detached(priority: .utility) {
-            guard let url = ModuleDatabase.shared.storeURL else { return }
+        return Task.detached(priority: .utility) {
+            guard let url = (database ?? .shared).storeURL else { return }
             do {
                 var config = Configuration()
                 config.busyMode = .timeout(10)

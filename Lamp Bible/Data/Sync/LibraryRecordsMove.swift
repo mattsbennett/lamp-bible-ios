@@ -578,10 +578,13 @@ enum LibraryRecordsMove {
     /// The deletions the old store holds for this server. What is on it stays
     /// when this device is wiped. A wipe before the claim took the person's own
     /// rows with it, and one since finds them all older, whatever their dates.
-    /// A module's removal still goes.
-    static func deletions(in db: Database, source: String, wiped: Int64?) throws -> [SyncPendingManifestChange] {
+    /// A module's removal still goes. A `retired` store with no date lost it to
+    /// a power cut, which kept only the marker, so any wipe counts as since.
+    static func deletions(
+        in db: Database, source: String, wiped: Int64?, retired: Bool
+    ) throws -> [SyncPendingManifestChange] {
         let claimed = try ModuleDatabase.syncClaimed(in: db)
-        let over = if let wiped, let claimed { wiped >= claimed } else { false }
+        let over = if let wiped { claimed.map { wiped >= $0 } ?? retired } else { false }
         return try SyncPendingManifestChange.filter(Column("source") == source)
             .order(Column("at"), Column("path")).fetchAll(db)
             .filter { $0.change == .delete && !(over && isPersonal($0)) }
@@ -601,7 +604,7 @@ enum LibraryRecordsMove {
         init(_ db: Database, active: String?, wiped: Int64?) throws {
             queue = try Self.queue(in: db)
             if let active {
-                deletions = try LibraryRecordsMove.deletions(in: db, source: active, wiped: wiped)
+                deletions = try LibraryRecordsMove.deletions(in: db, source: active, wiped: wiped, retired: false)
             } else {
                 deletions = []
             }
