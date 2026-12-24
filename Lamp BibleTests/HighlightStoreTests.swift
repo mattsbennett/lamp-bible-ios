@@ -350,26 +350,56 @@ final class HighlightStoreTests: XCTestCase {
         }
     }
 
+    /// A window made narrower, as turning an iPad does, sets the text again.
+    /// The panel goes on pointing at its words, and closes if they were
+    /// drawn again as others.
+    func testThePanelFollowsItsWordsAsTheTextIsSetAgain() async throws {
+        let store = try await oneSet([], claimed: false), reader = HighlightManager(database: store)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        let earlier = String(repeating: "And there was evening and there was morning. ", count: 6)
+        let (hosting, highlight) = try await menuItem(over: reader, after: earlier)
+        let window = try XCTUnwrap(shownWindow)
+        defer { window.isHidden = true }
+        let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
+        let words = (textView.attributedText.string as NSString).range(of: "the beginning")
+        func drawn() -> CGRect {
+            let glyphs = textView.layoutManager.glyphRange(forCharacterRange: words, actualCharacterRange: nil)
+            return textView.layoutManager.boundingRect(forGlyphRange: glyphs, in: textView.textContainer)
+                .offsetBy(dx: textView.textContainerInset.left, dy: textView.textContainerInset.top)
+        }
+        highlight.performWithSender(nil, target: nil)
+        let panel = try XCTUnwrap(hosting.presentedViewController as? UIHostingController<HighlightPanel>)
+        let popover = try XCTUnwrap(panel.popoverPresentationController)
+        try await settled { !panel.isBeingPresented }
+        var places = [drawn()]
+        for width in [320.0, 390] {
+            window.frame.size.width = width
+            try await settled { textView.frame.width == width }
+            try await Task.sleep(for: .milliseconds(500))
+            places.append(drawn())
+            XCTAssertGreaterThan(abs(places[places.count - 1].midY - places[places.count - 2].midY), 20, "The words moved")
+            XCTAssertEqual(popover.sourceRect.midY, drawn().midY, accuracy: 8, "\(width)")
+            XCTAssertEqual(popover.sourceRect.midX, drawn().midX, accuracy: 8, "\(width)")
+            XCTAssertNotNil(hosting.presentedViewController)
+        }
+
+        hosting.rootView = page("Now " + earlier + "In the beginning God created", over: reader)
+        try await settled { textView.attributedText.string.contains("Now And") }
+        XCTAssertNotNil(hosting.presentedViewController)
+        window.frame.size.width = 320
+        try await settled { hosting.presentedViewController == nil }
+    }
+
     /// The reader's own text view over "In the beginning God created", and the
     /// Highlight item of the menu for "the beginning".
     private func menuItem(
-        over reader: HighlightManager, presented: Bool = false
+        over reader: HighlightManager, after earlier: String = "", presented: Bool = false
     ) async throws -> (UIHostingController<AnyView>, UIAction) {
-        let verse = TranslationVerse(
-            translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning God created"
-        )
-        let view = ChapterTextView(
-            verses: [verse], headings: [], fontSize: 22, bookName: "Genesis", translationId: "DEMO", chapter: 1,
-            showBookTitle: false, showStrongsHints: false, highlightsByVerse: reader.highlightsByVerse,
-            highlightManager: reader, onAddNote: { _ in }, onShowStrongs: { _ in },
-            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
-            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
-        )
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
         shownWindow = window
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
-        let hosting = UIHostingController(rootView: AnyView(view.frame(width: 390, height: 600)))
+        let hosting = UIHostingController(rootView: page(earlier + "In the beginning God created", over: reader))
         hosting.modalPresentationStyle = .fullScreen
         window.rootViewController = presented ? UIViewController() : hosting
         window.makeKeyAndVisible()
@@ -378,10 +408,24 @@ final class HighlightStoreTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(300))
         let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
         let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
-        let whole = try XCTUnwrap(coordinator.verseTextRanges[verse.ref])
-        let range = NSRange(location: whole.location + 3, length: 13)
+        let whole = try XCTUnwrap(coordinator.verseTextRanges[1001001])
+        let range = NSRange(location: whole.location + (earlier as NSString).length + 3, length: 13)
         let menu = coordinator.textView(textView, editMenuForTextIn: range, suggestedActions: [])
         return (hosting, try XCTUnwrap(menu?.children.first { $0.title == "Highlight" } as? UIAction))
+    }
+
+    /// As wide as its window.
+    private func page(_ text: String, over reader: HighlightManager) -> AnyView {
+        let verse = TranslationVerse(translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: text)
+        return AnyView(ChapterTextView(
+            verses: [verse], headings: [], fontSize: 22, bookName: "Genesis", translationId: "DEMO", chapter: 1,
+            showBookTitle: false, showStrongsHints: false, highlightsByVerse: reader.highlightsByVerse,
+            highlightManager: reader, onAddNote: { _ in }, onShowStrongs: { _ in },
+            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
+            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false,
+            // Other words under the same verse are drawn as another reading of it.
+            contentGeneration: text.count
+        ).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top))
     }
 
     private func settled(_ done: () -> Bool, line: UInt = #line) async throws {

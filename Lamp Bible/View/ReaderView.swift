@@ -1252,6 +1252,8 @@ struct ChapterTextView: UIViewRepresentable {
         weak var textView: UITextView?
         /// The highlight panel opened on these words, while it's up.
         fileprivate weak var panel: HighlightPanelModel?
+        /// The words it points at, and all the text as it was drawn then.
+        private var panelWords: (range: NSRange, text: String)?
         var verseRanges: [Int: NSRange] = [:]
         var verseNumberRanges: [Int: NSRange] = [:]
         var verseTextRanges: [Int: NSRange] = [:]  // Verse text content ranges (excluding verse number)
@@ -1962,11 +1964,11 @@ struct ChapterTextView: UIViewRepresentable {
             }
             model.onRemove = { [weak self] shown in self?.removeHighlights(in: removing, of: shown, since: target.since) }
             model.onNameTheme = parent.onEditTheme
-            present(HighlightPanel(model: model), from: rect(for: range, in: textView), in: textView, model: model)
+            present(HighlightPanel(model: model), for: range, in: textView, model: model)
         }
 
         /// The panel as a popover by the words, on a phone too.
-        private func present(_ panel: HighlightPanel, from rect: CGRect, in textView: UITextView, model: HighlightPanelModel) {
+        private func present(_ panel: HighlightPanel, for range: NSRange, in textView: UITextView, model: HighlightPanelModel) {
             guard var presenter = textView.window?.rootViewController else { return }
             while let presented = presenter.presentedViewController { presenter = presented }
             let host = UIHostingController(rootView: panel)
@@ -1974,7 +1976,7 @@ struct ChapterTextView: UIViewRepresentable {
             host.modalPresentationStyle = .popover
             if let popover = host.popoverPresentationController {
                 popover.sourceView = textView
-                popover.sourceRect = rect
+                popover.sourceRect = rect(for: range, in: textView)
                 popover.permittedArrowDirections = [.up, .down]
                 popover.delegate = self
             }
@@ -1994,11 +1996,26 @@ struct ChapterTextView: UIViewRepresentable {
                 presenter.dismiss(animated: true) { then?() }
             }
             self.panel = model
+            panelWords = (range, textView.attributedText.string)
             presenter.present(host, animated: true)
         }
 
         func adaptivePresentationStyle(for controller: UIPresentationController, traitCollection: UITraitCollection) -> UIModalPresentationStyle {
             .none
+        }
+
+        /// Turning an iPad, or resizing its window, sets the text again and
+        /// moves the words. This comes before the text has its new width.
+        func popoverPresentationController(
+            _ popover: UIPopoverPresentationController, willRepositionPopoverTo rect: UnsafeMutablePointer<CGRect>,
+            in view: AutoreleasingUnsafeMutablePointer<UIView>
+        ) {
+            guard let textView, let panelWords else { return }
+            popover.presentingViewController.view.layoutIfNeeded()
+            guard let range = ChapterTextView.keptSelection(
+                panelWords.range, from: panelWords.text, to: textView.attributedText.string
+            ) else { panel?.dismiss(nil); return }
+            rect.pointee = self.rect(for: range, in: textView)
         }
 
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
