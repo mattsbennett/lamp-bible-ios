@@ -982,6 +982,7 @@ struct WritingDocumentPage: View {
     @State private var leavingUnsaved = false
     /// Going back, which asks for itself what a refused save would say.
     @State private var asksOnLeaving = false
+    @State private var failedOnLeaving = false
     /// To be asked what to keep once `problem` is answered.
     @State private var asksNext = false
     @State private var problem: String?
@@ -1173,16 +1174,7 @@ struct WritingDocumentPage: View {
             Text("This file was deleted elsewhere while you were editing it. Your text can be kept as a copy.")
         }
         .leftBehindAlert($leftBehind) { Task { await keepAsCopy() } }
-        .alert("File Couldn’t Be Saved", isPresented: $leavingUnsaved) {
-            Button("Copy Text") {
-                UIPasteboard.general.string = text
-                dismiss()
-            }
-            Button("Discard", role: .destructive) { dismiss() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Your last changes to “\(name)” couldn’t be saved. You can still copy your text.")
-        }
+        .leavingUnsavedAlert($leavingUnsaved, name: name, text: text) { dismiss() }
         .alert(
             "Can’t Save",
             isPresented: Binding(get: { problem != nil }, set: { if !$0 { problemAnswered() } })
@@ -1403,7 +1395,7 @@ struct WritingDocumentPage: View {
         } catch WritingDocumentProblem.leftBehind {
             leftBehind = true
         } catch {
-            problem = error.localizedDescription
+            if asksOnLeaving { failedOnLeaving = true } else { problem = error.localizedDescription }
         }
     }
 
@@ -1482,8 +1474,10 @@ struct WritingDocumentPage: View {
     /// stays here, to say so and ask what to keep.
     private func leave() async {
         asksOnLeaving = true
+        failedOnLeaving = false
         defer { asksOnLeaving = false }
-        guard await stopEditingAndSave() else { return }
+        // It may never save, and this is the only way out.
+        guard await stopEditingAndSave() || failedOnLeaving else { return }
         await dismissOrAsk()
     }
 
@@ -1665,6 +1659,8 @@ struct WritingDocumentPage: View {
             await takeStored()
         } catch {
             refused(error)
+            // Nowhere to keep it. The question before offers no other way out.
+            asksNext = problem != nil
         }
     }
 
@@ -2413,6 +2409,24 @@ private extension View {
     }
 }
 
+private extension View {
+    /// Asked before closing on words that couldn't be saved.
+    func leavingUnsavedAlert(
+        _ isPresented: Binding<Bool>, name: String, text: String, leave: @escaping () -> Void
+    ) -> some View {
+        alert("File Couldn’t Be Saved", isPresented: isPresented) {
+            Button("Copy Text") {
+                UIPasteboard.general.string = text
+                leave()
+            }
+            Button("Discard", role: .destructive, action: leave)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Your last changes to “\(name)” couldn’t be saved. You can still copy your text.")
+        }
+    }
+}
+
 /// What the editor sheet is opened on: a file of the writing's, or a new one.
 struct WritingDocumentEditing: Identifiable {
     let id = UUID()
@@ -2449,6 +2463,9 @@ struct WritingDocumentEditor: View {
     @State private var leftBehind = false
     @State private var confirmingDelete = false
     @State private var working = false
+    /// Save was asked for, and what's here still isn't stored.
+    @State private var notSaved = false
+    @State private var leavingUnsaved = false
 
     private var isNew: Bool { editing.document == nil }
 
@@ -2480,7 +2497,9 @@ struct WritingDocumentEditor: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if notSaved, isEdited { leavingUnsaved = true } else { dismiss() }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { Task { await save() } }
@@ -2511,11 +2530,13 @@ struct WritingDocumentEditor: View {
                 Text("This file changed while you were editing it. Your text can be kept beside it as a copy.")
             }
             .leftBehindAlert($leftBehind) { Task { await keepAsCopy() } }
+            .leavingUnsavedAlert($leavingUnsaved, name: editing.document?.name ?? name, text: text) { dismiss() }
         }
         .interactiveDismissDisabled(isEdited)
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
             text = ""
             changedMeanwhile = false
+            leavingUnsaved = false
             dismiss()
         }
         .staysForLinks(whileUnsaved: isEdited)
@@ -2545,6 +2566,7 @@ struct WritingDocumentEditor: View {
             problem = "That can't be a file's name."
             return
         }
+        notSaved = true
         working = true
         defer { working = false }
         do {

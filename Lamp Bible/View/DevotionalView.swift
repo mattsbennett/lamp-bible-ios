@@ -497,7 +497,10 @@ final class WritingSaveLine {
 
     let access = Access()
     private var discardedEmptyDraft = false
-    private let openedAfter: Int
+    /// What this device had deleted when the row was last known to be stored:
+    /// before the writing was read, or before a copy was taken in or saved.
+    /// One deleted here and brought back since is the copy held now.
+    private var openedAfter: Int
     var moduleName: String?
     private(set) var recovery: LampWritingRecovery?
     private var recoverySnapshot: Int?
@@ -517,12 +520,15 @@ final class WritingSaveLine {
         OpenFiles.Hold { self.openFiles }
     }
 
-    init(moduleId: String? = nil, writingID: String? = nil, store: WritingStore = .shared, since: Int) {
+    init(moduleId: String? = nil, writingID: String? = nil, store: WritingStore = .shared, openedAfter: Int, since: Int) {
         self.writingID = writingID
         self.since = since
+        self.openedAfter = openedAfter
         door = store.database.personalWrites
-        openedAfter = moduleId.map { store.database.moduleDeletions($0).completed } ?? 0
     }
+
+    /// The stored copy, read or saved after `deletions`, is the one held now.
+    func holdsStoredCopy(after deletions: Int) { openedAfter = max(openedAfter, deletions) }
 
     func didRecover(_ snapshot: Int) -> Bool { recoverySnapshot == snapshot }
 
@@ -576,6 +582,7 @@ final class WritingSaveLine {
         let current = followingRecovery(edit)
         let owner = recovery == nil ? moduleId : WritingCollection.id
         let revision = LampExactID.same(current.writing.id, edit.writing.id) ? base : storedRevision
+        let deletions = door.deletions
         let result: ModuleDatabase.HeldWritingSave
         do {
             result = puttingBack
@@ -584,7 +591,7 @@ final class WritingSaveLine {
                                               await beforeStop()
                                               self.access.stop(reason)
                                           })
-                : try await store.saveHeld(current.writing, moduleId: owner, over: revision, since: since)
+                : try await store.saveHeld(current.writing, moduleId: owner, over: revision, openedAfter: openedAfter, since: since)
         } catch {
             defer {
                 if let reservation { Self.reserved.remove(reservation) }
@@ -641,6 +648,7 @@ final class WritingSaveLine {
         switch result {
         case .saved(let second), .putBack(let second):
             stored(snapshot, as: second)
+            holdsStoredCopy(after: deletions)
             waitingDocuments = []
             NotificationCenter.default.post(name: .writingPageSaved, object: current.writing.writingPin(moduleID: owner).id)
         // Deleted here, and it stays so. The words are the person's to copy.
@@ -793,7 +801,9 @@ struct LinkedWriting: Identifiable {
     /// Taken before the writing was read, for the view that shows it to end
     /// once it holds the files itself.
     var files: OpenFiles.Hold?
-    /// What this device had ended before it was read, which its saves give.
+    /// What this device had deleted, and ended, before it was read. Its
+    /// saves give both.
+    let openedAfter: Int
     let since: Int
 
     /// The writing of this id, read off the main thread; nil if it's gone.
@@ -802,10 +812,11 @@ struct LinkedWriting: Identifiable {
         id: String, opensAssistant: Bool = false, store: WritingStore = .shared
     ) async -> LinkedWriting? {
         let files = OpenFiles.Hold(writings: [id, id.uppercased(), id.lowercased()])
-        let since = store.database.personalWrites.count
+        let since = store.database.personalWrites.count, openedAfter = store.database.personalWrites.deletions
         guard let entry = try? await store.held(spelled: id),
               let devotional = entry.toDevotional() else { return nil }
-        return LinkedWriting(devotional: devotional, moduleId: entry.moduleId, opensAssistant: opensAssistant, files: files, since: since)
+        return LinkedWriting(devotional: devotional, moduleId: entry.moduleId, opensAssistant: opensAssistant, files: files,
+                             openedAfter: openedAfter, since: since)
     }
 
     /// The writing a link in another names; nil where that is the one it is
@@ -1044,18 +1055,18 @@ struct DevotionalView: View {
 
     init(linked: LinkedWriting, closeHost: (() -> Void)? = nil) {
         self.init(devotional: linked.devotional, moduleId: linked.moduleId,
-                  closeHost: closeHost, since: linked.since)
+                  closeHost: closeHost, openedAfter: linked.openedAfter, since: linked.since)
         openingFiles = linked.files
     }
 
-    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, closeHost: (() -> Void)? = nil, store: WritingStore = .shared, line: WritingSaveLine? = nil, since: Int) {
+    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, closeHost: (() -> Void)? = nil, store: WritingStore = .shared, line: WritingSaveLine? = nil, openedAfter: Int, since: Int) {
         self.store = store
         _reviewSession = StateObject(wrappedValue: WritingReviewSession(store: store))
         self.closeHost = closeHost
         self.initialDevotional = devotional
         openedAs = .init(id: devotional.meta.id, module: moduleId)
         _moduleId = State(initialValue: moduleId)
-        _saveLine = State(initialValue: line ?? WritingSaveLine(moduleId: moduleId, writingID: devotional.id, store: store, since: since))
+        _saveLine = State(initialValue: line ?? WritingSaveLine(moduleId: moduleId, writingID: devotional.id, store: store, openedAfter: openedAfter, since: since))
         self.onBack = onBack
         self.initialMode = initialMode
         _devotional = State(initialValue: devotional)
@@ -2028,7 +2039,7 @@ struct DevotionalView: View {
     private func takeInNewerStoredCopy(regardless: Bool = false) async {
         // Keep the page stable while taking its last edits for a pin or the assistant.
         guard regardless || !preparingSavedPage, !saveLine.access.isOver else { return }
-        let generation = documentGeneration
+        let generation = documentGeneration, deletions = store.database.personalWrites.deletions
         let stored = await saveLine.load(id: devotional.meta.id, moduleId: moduleId, store: store)
         // Read or presented only, with nothing here waiting to be saved: while
         // editing, typing the editor hasn't reported yet can't be ruled out,
@@ -2044,6 +2055,7 @@ struct DevotionalView: View {
               (regardless && generation == documentGeneration) || (stored.meta.lastModified ?? 0) > (devotional.meta.lastModified ?? 0),
               mode != .edit, !hasUnsavedChanges, !isSaving, saveTask == nil, regardless || !preparingSavedPage,
               page === tiptapCoordinator else { return }
+        saveLine.holdsStoredCopy(after: deletions)
         replace(with: stored)
     }
 
@@ -5093,7 +5105,7 @@ extension Devotional {
                     DevotionalContentBlock(type: .paragraph, content: DevotionalAnnotatedText(text: "This is a sample devotional with some content."))
                 ])
             ),
-            moduleId: WritingCollection.id, since: 0
+            moduleId: WritingCollection.id, openedAfter: 0, since: 0
         )
     }
 }

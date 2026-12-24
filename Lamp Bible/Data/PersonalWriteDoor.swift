@@ -1,4 +1,5 @@
 import Foundation
+import LampModuleKit
 import os
 
 /// A write asked for by something that began before this device ended what
@@ -43,9 +44,13 @@ struct PersonalWritesBusy: LocalizedError {
 /// sync pass goes through here, so a wipe can hold them off and none begun
 /// before it lands after it.
 ///
-/// Its count is of what this device has ended, a committed wipe for now.
-/// Whatever can write later keeps the count from when it read or began, and
-/// gives that, never the count as it writes.
+/// Its count is of the wipes this device has committed. Whatever can write
+/// later keeps the count from when it read or began, and gives that, never
+/// the count as it writes.
+///
+/// It counts the writings deleted here apart (`deletions`). A wipe ends
+/// everything; a deletion ends one writing or one module, and must refuse
+/// nothing else.
 ///
 /// Go through the door before joining a line or taking a lock that others
 /// write under: a writer waiting here with a place in one would hold up
@@ -94,6 +99,10 @@ final class PersonalWriteDoor: Sendable {
         var inside = 0
         var waiting: [Waiting] = []
         var drained: CheckedContinuation<Bool, Never>?
+        var deletions = 0
+        /// The count each was last deleted at, by its ID's exact bytes.
+        var writings: [LampExactID: Int] = [:]
+        var writingModules: [LampExactID: Int] = [:]
     }
 
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
@@ -259,6 +268,39 @@ final class PersonalWriteDoor: Sendable {
             return state.drained
         }
         drained?.resume(returning: true)
+    }
+
+    // MARK: Deletions here
+
+    /// Of writings and their modules, deleted on this device. An editor keeps
+    /// it from before it read its writing, and gives it where the row has
+    /// gone. One deleted since isn't put back, even into a module made again
+    /// under the same ID. Nothing deleted since: another device did it.
+    var deletions: Int { state.withLockUnchecked { $0.deletions } }
+
+    /// Call as soon as the deletion has committed, whatever fails after, and
+    /// in the turn on `writingChanges` that made it. A save asks in its own
+    /// turn, so none comes between the two.
+    func deleted(writing id: String) {
+        state.withLockUnchecked { state in
+            state.deletions += 1
+            state.writings[LampExactID(id)] = state.deletions
+        }
+    }
+
+    func deleted(writingModule id: String) {
+        state.withLockUnchecked { state in
+            state.deletions += 1
+            state.writingModules[LampExactID(id)] = state.deletions
+        }
+    }
+
+    func wasDeleted(writing id: String, after count: Int) -> Bool {
+        state.withLockUnchecked { $0.writings[LampExactID(id)].map { $0 > count } ?? false }
+    }
+
+    func wasDeleted(writingModule id: String, after count: Int) -> Bool {
+        state.withLockUnchecked { $0.writingModules[LampExactID(id)].map { $0 > count } ?? false }
     }
 
     // MARK: Wiping

@@ -235,7 +235,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
     func testWritingRevisionUsesOnlyTheHeldSecond() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/WritingStore.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-        XCTAssertEqual(try capture(#"library\.heldWritingSavedAt\s*\("#, in: code).count, 1)
+        // The second one asks only whether a writing core wouldn't delete is still here.
+        XCTAssertEqual(try capture(#"library\.heldWritingSavedAt\s*\("#, in: code).count, 2)
     }
 
     func testWritingTitlesUseTheHeldPairs() throws {

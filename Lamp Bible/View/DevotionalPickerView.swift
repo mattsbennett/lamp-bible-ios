@@ -819,7 +819,7 @@ struct DevotionalPickerView: View {
     ) async {
         let start = DispatchTime.now().uptimeNanoseconds
         let files = OpenFiles.Hold(writing: row.meta.id)
-        let since = store.database.personalWrites.count
+        let since = store.database.personalWrites.count, openedAfter = store.database.personalWrites.deletions
         do {
             let entry = try await store.writing(id: row.meta.id, in: moduleId)
             guard !Task.isCancelled else { return }
@@ -827,7 +827,7 @@ struct DevotionalPickerView: View {
             guard let whole = entry.toDevotional() else { return failed(CocoaError(.fileReadCorruptFile)) }
             let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             WritingStore.logger.notice("WRITING OPEN store=\(store.usesLibrary ? "library" : "legacy", privacy: .public) ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
-            show(LinkedWriting(devotional: whole, moduleId: moduleId, files: files, since: since))
+            show(LinkedWriting(devotional: whole, moduleId: moduleId, files: files, openedAfter: openedAfter, since: since))
         } catch {
             guard !Task.isCancelled else { return }
             failed(error)
@@ -1265,8 +1265,8 @@ struct DevotionalEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var moduleId: String
     @State private var moduleName: String
+    /// What this device had deleted, and ended, as the sheet opened.
     @State private var openedAfter: Int
-    /// What this device had ended as the sheet opened.
     @State private var since: Int
     @State private var saving = false
     @State private var saveFailure: String?
@@ -1280,7 +1280,7 @@ struct DevotionalEditorSheet: View {
         _since = State(initialValue: store.database.personalWrites.count)
         _moduleId = State(initialValue: moduleId)
         _moduleName = State(initialValue: moduleName)
-        _openedAfter = State(initialValue: store.database.moduleDeletions(moduleId).completed)
+        _openedAfter = State(initialValue: store.database.personalWrites.deletions)
         self.onSave = onSave
     }
 

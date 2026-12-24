@@ -250,8 +250,9 @@ final class PersonalWriteDoorTests: XCTestCase {
         "ModuleDatabase": ["wipeAllSyncableData", "debugReset"],
         // An installed module's file, and a notice read.
         "ModuleSyncManager": ["importModule", "dismissRescueNotice"],
-        // Goes in on the count its target carries.
-        "ModuleManagerView": ["perform"],
+        // Private, called from `perform`, which goes in on the count its
+        // target carries.
+        "ModuleManagerView": ["removePersonal"],
         // On a copy of its own.
         "PersonalConversionDryRun": ["stage", "join"],
         // Screenshots, in a debug build.
@@ -399,7 +400,8 @@ final class PersonalWriteDoorTests: XCTestCase {
         XCTAssertFalse(try check("func save(_ a: Int, since count: Int = 0) {"))
         XCTAssertFalse(try check("func save(_ a: Int, since count: Int? = nil) {"))
         for late in ["door.write(since: door.count) {", "store.save(a, since: store.database\n.personalWrites.count)",
-                     "func save(_ a: Int, since count: Int = 0) {", "init(a: Int, since: Int = 0) {"] {
+                     "func save(_ a: Int, since count: Int = 0) {", "init(a: Int, since: Int = 0) {",
+                     "store.recover(a, openedAfter: door.deletions, since: count)", "func put(openedAfter deletions: Int = 0) {"] {
             XCTAssertEqual(try Self.lateCounts(in: late).count, 1, late)
         }
         let direct = "{ try await phone.library.saveVerseNote(note) }"
@@ -453,6 +455,7 @@ final class PersonalWriteDoorTests: XCTestCase {
     /// The count taken as it's given, or a default that stands for one.
     private static func lateCounts(in code: String) throws -> [String] {
         let pattern = #"\bsince:\s*[\w.\s]*\b(?:personalWrites|door)\s*\.\s*count\b|\bsince(?: count)?: Int\??\s*="#
+            + #"|\bopenedAfter:\s*[\w.\s]*\b(?:personalWrites|door)\s*\.\s*deletions\b|\bopenedAfter(?: deletions)?: Int\??\s*="#
         let regex = try NSRegularExpression(pattern: pattern)
         return regex.matches(in: code, range: NSRange(code.startIndex..., in: code)).compactMap {
             Range($0.range, in: code).map { String(code[$0]) }

@@ -673,39 +673,24 @@ struct ModuleDeletion: Sendable {
             }
             return
         case .notes where database.isClaimed(.notes), .devotional where database.isClaimed(.devotional):
-            let phone = database.phone
-            database.beginModuleDeletion(moduleID)
-            var stamp: Int64?
-            queuedByCore = database.isSyncClaimed
-            do {
-                #if DEBUG
-                if type == .notes { try await Self.beforeNotesDeletion?() }
-                #endif
-                if let editable = try await phone.library.editableModule(id: moduleID) {
-                    guard editable.kind == type else { throw ModuleSyncError.moduleNotEditable(moduleID) }
-                    #if DEBUG
-                    try await Self.afterFindingModule?()
-                    #endif
-                    do {
-                        stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: queuedByCore)
-                    } catch LampLibraryError.moduleNotFound(let id) {
-                        throw LampLibraryError.moduleNotFound(id)
-                    } catch {
-                        // Core commits the deletion before it queues it, so
-                        // this can be for the queue alone.
-                        let left = try? await phone.library.editableModules()
-                        guard queuedByCore, let left, !left.contains(where: { LampExactID.same($0.id, moduleID) })
-                        else { throw error }
-                        Notice.deletionNotRecorded()
+            let asked = database.isSyncClaimed
+            queuedByCore = asked
+            let stamp: Int64?
+            if type == .devotional {
+                let door = database.personalWrites
+                stamp = try await database.writingChanges.run {
+                    try await removePersonal(from: database.phone, queuedByCore: asked) {
+                        door.deleted(writingModule: moduleID)
                     }
-                } else {
-                    try await phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
                 }
-            } catch {
-                database.finishModuleDeletion(moduleID, succeeded: false)
-                throw error
+            } else {
+                database.beginModuleDeletion(moduleID)
+                do { stamp = try await removePersonal(from: database.phone, queuedByCore: asked) } catch {
+                    database.finishModuleDeletion(moduleID, succeeded: false)
+                    throw error
+                }
+                database.finishModuleDeletion(moduleID, succeeded: true)
             }
-            database.finishModuleDeletion(moduleID, succeeded: true)
             if let write {
                 if !queuedByCore {
                     await database.recordRemoval(of: moduleID, type: type, source: source, stamp: stamp, in: write)
@@ -716,13 +701,6 @@ struct ModuleDeletion: Sendable {
             else { await database.refreshWritingList() }
             return
         case .commentary, .dictionary, .book, .notes, .devotional, .quiz:
-            // A writing editor can outlive both a local module deletion
-            // and the claim, in that order.
-            if type == .devotional { database.beginModuleDeletion(moduleID) }
-            var removed = false
-            defer {
-                if type == .devotional { database.finishModuleDeletion(moduleID, succeeded: removed) }
-            }
             if database.isClaimed(type) {
                 queuedByCore = database.isSyncClaimed
                 try await database.phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
@@ -731,14 +709,58 @@ struct ModuleDeletion: Sendable {
             } else {
                 // Its entries clear the commentary book, units and front matter too.
                 try database.deleteModuleAndEntries(id: moduleID)
+                // An editor can outlive both this and the claim, which waits
+                // for `endEdit`. Only then does a save ask.
+                if type == .devotional { database.personalWrites.deleted(writingModule: moduleID) }
             }
-            removed = true
         }
         guard !queuedByCore else { return }
         if let write {
             await database.recordRemoval(of: moduleID, type: type, source: source, in: write)
         } else {
             await removed(moduleID)
+        }
+    }
+
+    /// Core's stamp for the removal of an editable module. `committed` is
+    /// called once it's the person's last word, before anything else is
+    /// waited for, even where this then throws.
+    private func removePersonal(
+        from phone: PhoneLibrary, queuedByCore: Bool, committed: () -> Void = {}
+    ) async throws -> Int64? {
+        #if DEBUG
+        if type == .notes { try await Self.beforeNotesDeletion?() }
+        #endif
+        guard let editable = try await phone.library.editableModule(id: moduleID) else {
+            try await phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
+            committed()
+            return nil
+        }
+        guard editable.kind == type else { throw ModuleSyncError.moduleNotEditable(moduleID) }
+        #if DEBUG
+        try await Self.afterFindingModule?()
+        #endif
+        do {
+            let stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: queuedByCore)
+            committed()
+            return stamp
+        } catch LampLibraryError.moduleNotFound(let id) {
+            // Another device's deletion came first. Core notes this one all
+            // the same.
+            committed()
+            throw LampLibraryError.moduleNotFound(id)
+        } catch {
+            // Core commits the deletion before it queues it, so this can be
+            // for the queue alone. It throws after the commit for nothing else.
+            guard queuedByCore else { throw error }
+            let left = try? await phone.library.editableModules()
+            if left?.contains(where: { LampExactID.same($0.id, moduleID) }) == true { throw error }
+            // Unread, it counts as committed. That refuses only a put-back,
+            // and a module still there has its rows.
+            committed()
+            guard left != nil else { throw error }
+            Notice.deletionNotRecorded()
+            return nil
         }
     }
 }

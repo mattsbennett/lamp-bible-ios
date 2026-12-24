@@ -300,6 +300,7 @@ class ModuleDatabase {
     let phone: PhoneLibrary
     let legacyTranslations = LegacyTranslationCatalog()
 
+    // Of notes modules: `personalWrites` counts writing's.
     // A pre-claim editor has no source and predates every local deletion.
     // A fresh install of the same ID starts with the current deletion count.
     struct ModuleDeletions {

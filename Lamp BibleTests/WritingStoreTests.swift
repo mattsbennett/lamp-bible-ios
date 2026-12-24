@@ -3146,7 +3146,10 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertNil(entry)
         let refused = try await store.saveHeld(draft(id: "gone"), moduleId: module, over: 42)
         XCTAssertEqual(refused, .notStored)
-        let later = try await store.saveHeld(draft(id: "gone"), moduleId: module, over: 43)
+        // A copy opened since is another one.
+        let later = try await store.saveHeld(
+            draft(id: "gone"), moduleId: module, over: 42, openedAfter: store.database.personalWrites.deletions
+        )
         guard case .putBack = later else { return XCTFail("\(later)") }
     }
 
@@ -3192,9 +3195,8 @@ final class WritingStoreTests: XCTestCase {
             if wholeModule {
                 // Deleted elsewhere once, and put back since.
                 ledger.recordDeletion(.devotional, "abc", at: 1_000)
-                database.beginModuleDeletion("journal")
-                try database.deleteModuleAndEntries(id: "journal")
-                database.finishModuleDeletion("journal", succeeded: true)
+                try await ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
+                    .perform(in: database, removed: { _ in })
             } else {
                 try await store.delete(id: "abc", moduleId: "journal", copySavedAt: 42)
                 ledger = try database.personalDeletionLedger()
@@ -3224,6 +3226,183 @@ final class WritingStoreTests: XCTestCase {
             let what = wholeModule ? "This module" : "This writing"
             XCTAssertEqual(line.access.stopped?.hasPrefix("\(what) was deleted"), true, line.access.stopped ?? "")
         }
+    }
+
+    /// Every way of deleting it here, and its module made again after each.
+    @MainActor func testAStaleEditorPutsNothingIntoAModuleMadeAgain() async throws {
+        enum Way: CaseIterable { case module, writing, reset, undoneImport, moduleGoneElsewhere, writingGoneElsewhere }
+        for way in Way.allCases {
+            for puttingBack in [false, true] {
+                let store = try await claimedStore(), name = "\(way), \(puttingBack)"
+                let library = store.database.phone.library
+                func open() -> WritingSaveLine { WritingSaveLine(moduleId: "journal", writingID: "abc", store: store) }
+                let stale = open()
+                switch way {
+                case .module:
+                    try await ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
+                        .perform(in: store.database, removed: { _ in })
+                case .writing: try await store.delete(id: "abc", moduleId: "journal", copySavedAt: 42)
+                case .reset: try await store.reset(moduleId: "journal")
+                case .undoneImport:
+                    let adapter = try await store.importStore(newWritingsInto: "journal")
+                    let held = try await library.heldWriting(id: "abc")
+                    let gone = try await adapter.deleteImportedWriting(id: "abc", expecting: XCTUnwrap(held))
+                    XCTAssertTrue(gone, name)
+                case .moduleGoneElsewhere: try await deleteHere(.module, in: store)
+                case .writingGoneElsewhere: try await deleteHere(.writing, in: store)
+                }
+                if try await library.editableModule(id: "journal") != nil {
+                    try await library.deleteEditableModule(id: "journal", recordingRemoval: false)
+                }
+                _ = try await library.createEditableModule(kind: .devotional, name: "Journal", id: "journal")
+                // Core's own answer is out of the way: these ask the phone's.
+                try await forgetWhoDeleted(store)
+                func save(_ line: WritingSaveLine) async throws -> ModuleDatabase.HeldWritingSave {
+                    try await line.saveHeld(.init(writing: draft(), markdown: "Text of Edited"), moduleId: "journal", over: 42,
+                                            snapshot: line.takeSnapshot(), puttingBack: puttingBack, store: store)
+                }
+                let result = try? await save(stale)
+                XCTAssertTrue(result == nil || result == .notStored, "\(name): \(String(describing: result))")
+                XCTAssertTrue(stale.access.isStopped, name)
+                XCTAssertTrue(stale.access.message?.contains("Copy your text") == true, name)
+                let second = try await store.storedSecond(id: "abc")
+                XCTAssertNil(second, name)
+
+                try await forgetWhoDeleted(store)
+                guard case .putBack = try await save(open()) else { XCTFail("Opened since, \(name)"); continue }
+            }
+        }
+    }
+
+    /// As where another device deleted what has gone.
+    private func forgetWhoDeleted(_ store: WritingStore) async throws {
+        let path = store.database.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path
+        try await DatabaseQueue(path: path).write { try $0.execute(sql: "UPDATE absent_writings SET deleted_here = 0") }
+    }
+
+    /// Another device deletes the writing.
+    private func loseWritingElsewhere(_ store: WritingStore) async throws {
+        try await store.database.phone.library.deleteEditableModuleWriting(moduleID: "journal", id: "abc")
+        try await forgetWhoDeleted(store)
+    }
+
+    /// Deleted once its row was read and before its view was there, it's the
+    /// deleted copy the view has.
+    @MainActor func testAWritingDeletedAsItOpensIsDeletedForItsEditor() async throws {
+        let ways: [(String, @MainActor (WritingStore) async -> LinkedWriting?)] = [
+            ("link", { await LinkedWriting.load(id: "abc", store: $0) }),
+            ("pin", { await self.draft().writingPin(moduleID: "journal").loadWriting(store: $0) }),
+            ("list", { store in
+                var shown: LinkedWriting?
+                await DevotionalPickerView.open(self.draft(), in: "journal", store: store, missing: {}, failed: { _ in }) { shown = $0 }
+                return shown
+            }),
+        ]
+        for (name, open) in ways {
+            var store = try await claimedStore()
+            let door = store.database.personalWrites
+            store.afterRead = { door.deleted(writing: "abc") }
+            let linked = await open(store)
+            XCTAssertTrue(door.wasDeleted(writing: "abc", after: try XCTUnwrap(linked, name).openedAfter), name)
+        }
+    }
+
+    /// Everything else deleted here leaves the writing as it was, to save
+    /// and to put back.
+    @MainActor func testOtherDeletionsHereRefuseNothing() async throws {
+        let store = try await claimedStore(), door = store.database.personalWrites
+        _ = try await store.saveNew(draft(id: "other"), moduleId: "journal")
+        _ = try await store.database.phone.library.createEditableModule(kind: .devotional, name: "Second", id: "second")
+        let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store), since = door.count
+        func save(over base: Int?) async throws -> ModuleDatabase.HeldWritingSave {
+            try await line.saveHeld(.init(writing: draft(), markdown: "Text of Edited"), moduleId: "journal", over: base,
+                                    snapshot: line.takeSnapshot(), store: store)
+        }
+        try await loseWritingElsewhere(store)
+        try await store.delete(id: "other", moduleId: "journal", copySavedAt: nil)
+        try await ModuleDeletion(type: .devotional, moduleID: "second", name: "Second").perform(in: store.database, removed: { _ in })
+        guard case .putBack(let back) = try await save(over: 42) else { return XCTFail("Refused") }
+        guard case .saved = try await save(over: back) else { return XCTFail("Refused") }
+        XCTAssertEqual(door.deletions, 2)
+        // What a wipe ends is told by this one.
+        XCTAssertEqual(door.count, since)
+    }
+
+    /// Deleted here, then back from another device, it's that copy the editor
+    /// has saved over. Deleted elsewhere after that, a save brings it back.
+    @MainActor func testAWritingBackSinceItsDeletionHereCanBePutBack() async throws {
+        let store = try await claimedStore(), library = store.database.phone.library
+        let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
+        func save(over base: Int?) async throws -> ModuleDatabase.HeldWritingSave {
+            try await line.saveHeld(.init(writing: draft(), markdown: "Text of Edited"), moduleId: "journal", over: base,
+                                    snapshot: line.takeSnapshot(), store: store)
+        }
+        try await store.delete(id: "abc", moduleId: "journal", copySavedAt: 42)
+        try await library.savePersonalDevotional(
+            WritingStore.libraryWriting(draft("Held"), moduleId: "journal", moduleName: "Journal"), preserveLastModified: true)
+        guard case .saved(let second) = try await save(over: 42) else { return XCTFail("Refused") }
+        try await loseWritingElsewhere(store)
+        guard case .putBack(let back) = try await save(over: second) else { return XCTFail("Refused") }
+        // Deleted here once more, it stays deleted.
+        try await store.delete(id: "abc", moduleId: "journal", copySavedAt: back)
+        let last = try await save(over: back)
+        XCTAssertEqual(last, .notStored)
+        XCTAssertTrue(line.access.isStopped)
+    }
+
+    /// The same for a view that only took the copy in.
+    @MainActor func testACopyTakenInSinceADeletionHereCanBePutBack() async throws {
+        let store = try await claimedStore(), library = store.database.phone.library
+        let (hosted, line) = try await openHeld(store)
+        defer { hosted.close() }
+        try await store.delete(id: "abc", moduleId: "journal", copySavedAt: 42)
+        var theirs = draft("Theirs")
+        theirs.meta.lastModified = 100
+        try await library.savePersonalDevotional(
+            WritingStore.libraryWriting(theirs, moduleId: "journal", moduleName: "Journal"), preserveLastModified: true)
+        NotificationCenter.default.post(name: .writingsDidChange, object: nil)
+        try await hosted.eventually("their copy") { await hosted.pageText() == "Text of Theirs" }
+        try await loseWritingElsewhere(store)
+        try await startEditing(hosted, "Visual Edit")
+        try await type(" Mine.", in: hosted, markdown: false)
+        try await hosted.eventually("a save") { line.storedRevision != nil || line.access.isStopped }
+        XCTAssertFalse(line.access.isStopped, line.access.message ?? "")
+        let words = try await text(store)
+        XCTAssertEqual(words, "Text of Theirs Mine.")
+    }
+
+    /// A save asks whether its writing was deleted, then stores it. A module
+    /// deleted in between would leave the answer wrong.
+    @MainActor func testAModulesDeletionWaitsForASaveUnderWay() async throws {
+        var store = try await claimedStore()
+        try await loseWritingElsewhere(store)
+        let entered = AsyncStream<Void>.makeStream(), resume = AsyncStream<Void>.makeStream()
+        store.beforePutBack = {
+            entered.continuation.finish()
+            for await _ in resume.stream {}
+        }
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let saving = Task { [store] in
+            let result = try await store.saveHeld(draft(), moduleId: "journal", over: 42)
+            events.withLock { $0.append("saved") }
+            return result
+        }
+        for await _ in entered.stream {}
+        let database = store.database
+        let deleting = Task {
+            try await ModuleDeletion.$afterFindingModule.withValue({ events.withLock { $0.append("deleting") } }) {
+                try await ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
+                    .perform(in: database, removed: { _ in })
+            }
+        }
+        // Long enough to get there if nothing held it back.
+        for _ in 0..<50 where events.withLock({ $0.isEmpty }) { try await Task.sleep(for: .milliseconds(20)) }
+        resume.continuation.finish()
+        guard case .putBack = try await saving.value else { return XCTFail("Not put back") }
+        try await deleting.value
+        XCTAssertEqual(events.withLock { $0 }, ["saved", "deleting"])
+        let left = try await store.storedSecond(id: "abc")
+        XCTAssertNil(left)
     }
 
     /// Telling core of a deletion must not make one.
@@ -3354,7 +3533,7 @@ final class WritingStoreTests: XCTestCase {
             try await deleteHere(way, in: store)
             try await type(" Later.", in: hosted, markdown: false)
             try await hosted.eventually("the editor to stop, \(way)") { line.access.isStopped }
-            XCTAssertTrue(line.access.message?.hasPrefix("This writing was deleted on \(LibrarySyncPass.here).") == true, "\(way)")
+            XCTAssertTrue(line.access.message?.hasPrefix(way.said) == true, "\(way)")
             try await hosted.eventually("reading, \(way)") { await hosted.pageTakesTyping() == false }
             let page = await hosted.pageText()
             XCTAssertEqual(page, "Text of Held Later.", "\(way)")
@@ -3855,6 +4034,50 @@ final class WritingStoreTests: XCTestCase {
         try await shown.eventually("the save") { manager.reached }
         XCTAssertFalse(shown.takesTyping(name))
         XCTAssertFalse(shown.takesTyping(text))
+    }
+
+    /// Markdown that couldn't be saved is asked about, not dropped.
+    @MainActor func testMarkdownThatCouldNotBeSavedIsAskedAboutBeforeItCloses() async throws {
+        struct Host: View {
+            let editing: WritingDocumentEditing
+            let store: WritingStore
+            @State private var isUp = true
+            var body: some View {
+                Text("Under").sheet(isPresented: $isUp) {
+                    WritingDocumentEditor(editing: editing, current: editing.file, store: store, line: nil) {}
+                }
+            }
+        }
+        for way in ["Copy Text", "Discard"] {
+            let store = try await claimedStore(), documents = store.database.roots.documentStore
+            XCTAssertTrue(try documents.write(Data("First".utf8), writingID: "kept", name: "outline.md", replacing: nil))
+            let file = WritingFile(try XCTUnwrap(documents.documents(writingID: "kept").first))
+            let folder = documents.folderURL(writingID: "kept").path
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+            let editing = try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: file, since: 0))
+            let shown = Hosted(Host(editing: editing, store: store))
+            defer { shown.close() }
+            var sheet: UIView? { shown.window.rootViewController?.presentedViewController?.view }
+            func field() -> UITextView? { sheet.flatMap { shown.find(UITextView.self, in: $0) } }
+            try await shown.eventually("the editor") { field()?.text == "First" }
+            field()?.becomeFirstResponder()
+            field()?.insertText(" Mine")
+            try await shown.press("Save", in: sheet)
+            try await shown.eventually("the save to fail, \(way)") { field().map(shown.takesTyping) == true }
+            try await Task.sleep(for: .milliseconds(300))
+            try await shown.tap("Cancel")
+            try await shown.eventually("the question, \(way)") { shown.alert?.title == "File Couldn’t Be Saved" }
+            try await shown.choose("Cancel")
+            try await shown.eventually("the words still there") { field()?.text.contains("Mine") == true && shown.alert == nil }
+            // Asked again before SwiftUI sees the last one go, it wouldn't be.
+            try await Task.sleep(for: .milliseconds(300))
+            UIPasteboard.general.string = ""
+            try await shown.tap("Cancel")
+            try await shown.choose(way)
+            try await shown.eventually("it to close") { shown.window.rootViewController?.presentedViewController == nil }
+            XCTAssertEqual(UIPasteboard.general.string?.contains("Mine") == true, way == "Copy Text", way)
+        }
     }
 
     /// What fills the screen over a form hides it, and it appears again.
@@ -4569,10 +4792,9 @@ final class WritingStoreTests: XCTestCase {
             XCTAssertEqual(line.didRecover(snapshot), first)
             XCTAssertNil(line.recovery)
         }
-        store.database.beginModuleDeletion("journal")
+        store.database.personalWrites.deleted(writingModule: "journal")
         try await mustRefuse(nil)
         XCTAssertNotNil(line.access.stopped)
-        store.database.finishModuleDeletion("journal", succeeded: true)
         let again = try await line.saveHeld(edit, moduleId: "journal", over: nil,
                                             snapshot: line.takeSnapshot(), store: store)
         XCTAssertEqual(again, .notStored)
@@ -4898,9 +5120,8 @@ final class WritingStoreTests: XCTestCase {
                 _ = await line.access.check { throw CocoaError(.fileReadUnknown) }
                 XCTAssertFalse(line.access.canType)
             } else {
-                store.database.beginModuleDeletion(owner)
-                try await library.deleteEditableModule(id: owner, recordingRemoval: false)
-                store.database.finishModuleDeletion(owner, succeeded: true)
+                try await ModuleDeletion(type: .devotional, moduleID: owner, name: "Journal")
+                    .perform(in: store.database, removed: { _ in })
             }
             let attempts = OSAllocatedUnfairLock(initialState: 0)
             store.beforeWrite = { attempts.withLock { $0 += 1 } }
@@ -4941,8 +5162,15 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertTrue(access.message?.hasPrefix("This writing was deleted on \(LibrarySyncPass.here).") == true)
     }
 
-    /// Deletions here that only core knows of: each meets another device's.
-    private enum DeletedHere: CaseIterable { case module, writing, duringRecovery }
+    /// Deletions here that meet another device's: core refuses each, and
+    /// notes it. The last only core hears of.
+    private enum DeletedHere: CaseIterable {
+        case module, writing, duringRecovery
+
+        @MainActor var said: String {
+            self == .module ? "This module was deleted here." : "This writing was deleted on \(LibrarySyncPass.here)."
+        }
+    }
 
     private func deleteHere(_ way: DeletedHere, in store: WritingStore) async throws {
         switch way {
@@ -4964,15 +5192,18 @@ final class WritingStoreTests: XCTestCase {
         case .duringRecovery:
             try await loseJournalElsewhere(store)
         }
-        XCTAssertEqual(store.database.moduleDeletions("journal").completed, 0)
+        let owner = store.database.personalWrites
+        XCTAssertEqual(owner.wasDeleted(writingModule: "journal", after: 0), way == .module)
+        XCTAssertEqual(owner.wasDeleted(writing: "abc", after: 0), way == .writing)
         XCTAssertFalse(store.database.wasDeletedHere("abc", over: 42))
     }
 
     @MainActor func testASaveAfterADeletionOnlyCoreKnowsOfSaysSo() async throws {
         for way in [DeletedHere.module, .writing] {
             let store = try await claimedStore()
-            let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
             try await deleteHere(way, in: store)
+            // Opened after them, as in a later launch, so the phone can't say.
+            let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
             let edit = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
             do {
                 let result = try await line.saveHeld(edit, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
@@ -5050,9 +5281,7 @@ final class WritingStoreTests: XCTestCase {
         await refused(WritingCollection.id, .moduleNotFound(LampPersonalModule.writing.id))
         await refused("missing", .moduleNotFound("different"))
         await refused("missing", .invalidPersonalContent("refused"))
-        store.database.beginModuleDeletion("local")
-        await refused("local", .moduleNotFound("local"))
-        store.database.finishModuleDeletion("local", succeeded: true)
+        store.database.personalWrites.deleted(writingModule: "local")
         await refused("local", .moduleNotFound("local"))
         let row = WritingStore.libraryWriting(draft(id: "reading"), moduleId: "daily", moduleName: "Daily")
         let url = store.database.documentsURL.appendingPathComponent("daily.lamp")
@@ -5289,7 +5518,7 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual((store.manager as? FixtureManager)?.passes.withLock { $0 }, 1)
     }
 
-    func testLibraryDeletionRecordsOnlyTheSecondActuallyRemoved() async throws {
+    func testLibraryDeletionsAreCountedByTheirOwner() async throws {
         let store = try await claimedStore()
         let library = store.database.phone.library
         try await library.savePersonalDevotional(
@@ -5298,8 +5527,11 @@ final class WritingStoreTests: XCTestCase {
         )
         for (id, module, displayed) in [("mine", WritingCollection.id, 10), ("abc", "journal", 99)] {
             try await store.delete(id: id, moduleId: module, copySavedAt: displayed)
-            XCTAssertTrue(store.database.wasDeletedHere(id, over: 42))
-            XCTAssertFalse(store.database.wasDeletedHere(id, over: 43))
+            // The old store's note isn't this one's to write.
+            XCTAssertFalse(store.database.wasDeletedHere(id, over: 0))
+            let owner = store.database.personalWrites
+            XCTAssertTrue(owner.wasDeleted(writing: id, after: owner.deletions - 1))
+            XCTAssertFalse(owner.wasDeleted(writing: id, after: owner.deletions))
         }
     }
 

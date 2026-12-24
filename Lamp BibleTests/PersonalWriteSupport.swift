@@ -77,9 +77,9 @@ extension WritingStore {
 
     @discardableResult
     @concurrent nonisolated func saveHeld(
-        _ devotional: Devotional, moduleId: String, over base: Int?
+        _ devotional: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int = 0
     ) async throws -> ModuleDatabase.HeldWritingSave {
-        try await saveHeld(devotional, moduleId: moduleId, over: base, since: now)
+        try await saveHeld(devotional, moduleId: moduleId, over: base, openedAfter: deletions, since: now)
     }
 
     @concurrent nonisolated func recover(
@@ -306,6 +306,22 @@ extension WritingSaveLine {
     convenience init(moduleId: String? = nil, writingID: String? = nil, store: WritingStore = .shared) {
         self.init(moduleId: moduleId, writingID: writingID, store: store, since: store.database.personalWrites.count)
     }
+
+    /// Opened just now, as far as deletions here go.
+    convenience init(moduleId: String? = nil, writingID: String? = nil, store: WritingStore = .shared, since: Int) {
+        self.init(moduleId: moduleId, writingID: writingID, store: store,
+                  openedAfter: store.database.personalWrites.deletions, since: since)
+    }
+}
+
+extension DevotionalView {
+    init(
+        devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil,
+        store: WritingStore = .shared, line: WritingSaveLine? = nil, since: Int
+    ) {
+        self.init(devotional: devotional, moduleId: moduleId, initialMode: initialMode, onBack: onBack, store: store, line: line,
+                  openedAfter: store.database.personalWrites.deletions, since: since)
+    }
 }
 
 extension WritingSaveLine.Edit {
@@ -485,7 +501,7 @@ extension WritingSaveLine {
 
 extension LinkedWriting {
     init(devotional: Devotional, moduleId: String) {
-        self.init(devotional: devotional, moduleId: moduleId, since: 0)
+        self.init(devotional: devotional, moduleId: moduleId, openedAfter: 0, since: 0)
     }
 }
 

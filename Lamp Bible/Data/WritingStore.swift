@@ -529,7 +529,7 @@ struct WritingStore {
     }
 
     @concurrent nonisolated func saveHeld(
-        _ devotional: Devotional, moduleId: String, over base: Int?, since count: Int
+        _ devotional: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int, since count: Int
     ) async throws -> ModuleDatabase.HeldWritingSave {
         try await write(since: count) {
             let result = try database.saveHeldDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId), over: base)
@@ -540,7 +540,7 @@ struct WritingStore {
             return result
         } claimed: {
             let result = try await database.writingChanges.run {
-                try await saveLibraryEdit(devotional, moduleId: moduleId, over: base)
+                try await saveLibraryEdit(devotional, moduleId: moduleId, over: base, openedAfter: deletions)
             }
             switch result {
             case .saved, .putBack: await manager.scheduleLibraryPass()
@@ -550,8 +550,18 @@ struct WritingStore {
         }
     }
 
+    private func moduleWasDeletedHere(_ moduleId: String, after deletions: Int) -> Bool {
+        database.personalWrites.wasDeleted(writingModule: Self.libraryID(moduleId), after: deletions)
+    }
+
+    /// `base` is for one deleted before the library held writing, which only
+    /// the old store's note knows of.
+    private func writingWasDeletedHere(_ id: String, over base: Int?, after deletions: Int) -> Bool {
+        database.personalWrites.wasDeleted(writing: id, after: deletions) || database.wasDeletedHere(id, over: base ?? 0)
+    }
+
     private func saveLibraryEdit(
-        _ draft: Devotional, moduleId: String, over base: Int?
+        _ draft: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int
     ) async throws -> ModuleDatabase.HeldWritingSave {
         let writing = try await prepared(draft, moduleId: moduleId, editor: true)
         let revision = Self.revision(base ?? 0)
@@ -559,7 +569,9 @@ struct WritingStore {
         case .saved(let saved): return .saved(Self.second(saved))
         case .newer: return .newer
         case .notStored:
-            guard !database.wasDeletedHere(writing.id, over: base ?? 0) else { return .notStored }
+            // A module made again under its ID is another module.
+            guard !moduleWasDeletedHere(moduleId, after: deletions),
+                  !writingWasDeletedHere(writing.id, over: base, after: deletions) else { return .notStored }
             await beforePutBack()
             guard let saved = try await library.savePersonalDevotional(writing, ifNotNewerThan: revision)
             else { return .newer }
@@ -570,8 +582,7 @@ struct WritingStore {
     /// Puts back a writing whose row has gone, for a document the person saved
     /// beside it. Core says whether it may come back: never one deleted here,
     /// nor one whose module was, even if a module has its ID again. One deleted
-    /// here before the library held writing, only this device's own notes know:
-    /// the writing's, or its module's count since the editor opened.
+    /// here before the library held writing, only this device's own notes know.
     @concurrent nonisolated func putBack(
         _ draft: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int, since count: Int,
         stopped: @MainActor @Sendable (StopReason) async -> Void = { _ in }
@@ -580,14 +591,12 @@ struct WritingStore {
         defer { write.end() }
         let result: ModuleDatabase.HeldWritingSave = try await database.writingChanges.run {
             let owner = Self.libraryID(moduleId)
-            let module = database.moduleDeletions(moduleId)
-            guard LampExactID.same(owner, LampPersonalModule.writing.id)
-                    || (module.pending == 0 && module.completed == deletions) else {
-                if module.pending == 0 { try await noteDeletedHere(draft, moduleId: moduleId) }
+            guard !moduleWasDeletedHere(moduleId, after: deletions) else {
+                try await noteDeletedHere(draft, moduleId: moduleId)
                 await stopped(.moduleDeleted)
                 throw LampLibraryError.moduleNotFound(owner)
             }
-            guard !database.wasDeletedHere(draft.id, over: base ?? 0) else {
+            guard !writingWasDeletedHere(draft.id, over: base, after: deletions) else {
                 try await noteDeletedHere(draft, moduleId: moduleId)
                 return .notStored
             }
@@ -646,12 +655,11 @@ struct WritingStore {
                 await stopped(.readOnly)
                 throw error
             }
-            let local = database.moduleDeletions(moduleId)
-            guard local.pending == 0, local.completed == deletions else {
+            guard !moduleWasDeletedHere(moduleId, after: deletions) else {
                 await stopped(.moduleDeleted)
                 throw error
             }
-            guard !database.wasDeletedHere(draft.id, over: base ?? 0) else {
+            guard !writingWasDeletedHere(draft.id, over: base, after: deletions) else {
                 await stopped(.writingDeleted)
                 throw error
             }
@@ -679,24 +687,27 @@ struct WritingStore {
             try database.deleteDevotionalEntry(id: id, copySavedAt: copySavedAt)
             try await exportLegacy(moduleId)
         } claimed: {
-            try await deleteFromLibrary(id: id, moduleId: moduleId, copySavedAt: copySavedAt)
+            try await deleteFromLibrary(id: id, moduleId: moduleId)
         }
     }
 
-    private func deleteFromLibrary(id: String, moduleId: String, copySavedAt: Int?) async throws {
+    private func deleteFromLibrary(id: String, moduleId: String) async throws {
         let deleted = try await database.writingChanges.run(onWait: waitingToDelete) {
             let owner = Self.libraryID(moduleId)
             let removed: Date?
-            if LampExactID.same(owner, LampPersonalModule.writing.id) {
-                removed = try await library.deletePersonalDevotional(id: id)
-            } else {
-                removed = try await library.deleteEditableModuleWriting(moduleID: owner, id: id)
+            do {
+                if LampExactID.same(owner, LampPersonalModule.writing.id) {
+                    removed = try await library.deletePersonalDevotional(id: id)
+                } else {
+                    removed = try await library.deleteEditableModuleWriting(moduleID: owner, id: id)
+                }
+            } catch let error as LampLibraryError {
+                // Another device's deletion came first. Core refuses this one
+                // and still notes it: it's the person's last word.
+                if (try? await library.heldWritingSavedAt(id: id)) == nil { database.personalWrites.deleted(writing: id) }
+                throw error
             }
-            // Still inside the held-save line. Only a committed delete can
-            // supply the revision, even if the editor displayed an older one.
-            if let second = removed.map({ Int($0.timeIntervalSince1970) }) ?? copySavedAt {
-                database.noteWritingDeletedHere(id, second: second)
-            }
+            database.personalWrites.deleted(writing: id)
             return removed != nil
         }
         if deleted { await manager.scheduleLibraryPass() }
@@ -849,9 +860,7 @@ struct WritingStore {
             }
             let deleted = try await store.database.writingChanges.run {
                 guard try await self.claimed.deleteImportedWriting(id: id, expecting: current) else { return false }
-                if let saved = current.lastModified {
-                    self.store.database.noteWritingDeletedHere(id, second: Int(saved.timeIntervalSince1970))
-                }
+                self.store.database.personalWrites.deleted(writing: id)
                 return true
             }
             if deleted { changedLibrary = true }
@@ -891,8 +900,7 @@ struct WritingStore {
             let owner = Self.libraryID(moduleId)
             guard try await canEdit(moduleId: moduleId) else { throw ModuleSyncError.moduleNotEditable(moduleId) }
             for row in try await libraryRows(moduleId: moduleId) where LampExactID.same(row.moduleID, owner) {
-                try await deleteFromLibrary(id: row.id, moduleId: moduleId,
-                                            copySavedAt: row.lastModified.map { Int($0.timeIntervalSince1970) })
+                try await deleteFromLibrary(id: row.id, moduleId: moduleId)
             }
         }
     }

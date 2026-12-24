@@ -6991,7 +6991,7 @@ final class PersonalLibraryTests: XCTestCase {
         let base = try await writings.storedSecond(id: "w")
         let draft = Devotional(meta: DevotionalMeta(id: "w", title: "w", created: 1, lastModified: 1_730_000_010),
                                markdownContent: "Mended")
-        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base,
+        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, openedAfter: store.personalWrites.deletions,
                                                 since: store.personalWrites.count)
         guard case .saved = saved else { return XCTFail("\(saved)") }
         _ = try await synced(pass)
@@ -7069,7 +7069,7 @@ final class PersonalLibraryTests: XCTestCase {
             draft.markdownContent = (draft.markdownContent ?? "") + "\n\n![New](media/\(ref.id))"
             draft.media = (draft.media ?? []) + [ref]
             let base = try await writings.storedSecond(id: "w")
-            _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, since: store.personalWrites.count)
+            _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, openedAfter: store.personalWrites.deletions, since: store.personalWrites.count)
             _ = try await synced(pass)
             XCTAssertEqual(checks.heldWritings, [], step.name)
             let sent = await unsent("w", store, pass)
@@ -7083,7 +7083,7 @@ final class PersonalLibraryTests: XCTestCase {
         var draft = try XCTUnwrap(stored?.toDevotional())
         draft.markdownContent = (draft.markdownContent ?? "") + more
         let base = try await writings.storedSecond(id: id)
-        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base,
+        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, openedAfter: writings.database.personalWrites.deletions,
                                                 since: writings.database.personalWrites.count)
         guard case .saved = saved else { XCTFail("\(saved)"); return draft }
         return draft
@@ -7104,7 +7104,7 @@ final class PersonalLibraryTests: XCTestCase {
         var draft = draft
         draft.markdownContent = text
         let base = try await writings.storedSecond(id: draft.id)
-        return try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base,
+        return try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, openedAfter: writings.database.personalWrites.deletions,
                                            since: writings.database.personalWrites.count)
     }
 
@@ -7228,7 +7228,7 @@ final class PersonalLibraryTests: XCTestCase {
             .init(module: LampPersonalModule.writing.id, writing: "w", file: "sun.png")
         ], needsAnotherPass: false)
         // Deleted elsewhere since the page opened, so the save puts it back.
-        let put = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: 1_730_000_010,
+        let put = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: 1_730_000_010, openedAfter: store.personalWrites.deletions,
                                               since: store.personalWrites.count)
         guard case .putBack = put else { return XCTFail("\(put)") }
         let back = try await listed("w", store)
@@ -7260,7 +7260,7 @@ final class PersonalLibraryTests: XCTestCase {
             words("w", "Theirs ![Sun](\(link))", media: list([(link, "sun.png")]), at: 1_730_000_020), preserveLastModified: true)
         var draft = open
         draft.markdownContent = "Words"
-        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, since: store.personalWrites.count)
+        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, openedAfter: store.personalWrites.deletions, since: store.personalWrites.count)
         guard case .newer = saved else { return XCTFail("\(saved)") }
         let ids = try await listed("w", store)
         XCTAssertEqual(ids, [link])
@@ -7491,7 +7491,7 @@ final class PersonalLibraryTests: XCTestCase {
             let base = try await writings.storedSecond(id: "w")
             var draft = Devotional(meta: DevotionalMeta(id: "w", title: "w", created: 1, lastModified: 1), markdownContent: text)
             draft.media = media
-            _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, since: store.personalWrites.count)
+            _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, openedAfter: store.personalWrites.deletions, since: store.personalWrites.count)
             return try await library.heldWriting(id: "w")?.mediaJSON
         }
         let links = kept.map { "![](\($0.id.hasPrefix("lamp-media") ? $0.id : "media/\($0.id)"))" }.joined(separator: "\n\n")
@@ -7525,7 +7525,7 @@ final class PersonalLibraryTests: XCTestCase {
         var draft = try XCTUnwrap(stored?.toDevotional())
         draft.markdownContent = "Words and more"
         let base = try await writings.storedSecond(id: "w")
-        _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, since: store.personalWrites.count)
+        _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, openedAfter: store.personalWrites.deletions, since: store.personalWrites.count)
         _ = try await synced(pass)
         XCTAssertEqual(checks.heldWritings, [])
     }
@@ -7540,7 +7540,7 @@ final class PersonalLibraryTests: XCTestCase {
         try XCTSkipUnless(store.mayCopyOldPictures, "Nothing is brought over here")
         let writings = await writings(store)
         let draft = Devotional(meta: DevotionalMeta(id: "w", title: "w", created: 1, lastModified: 1), markdownContent: foreign)
-        _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: nil, since: store.personalWrites.count)
+        _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: nil, openedAfter: store.personalWrites.deletions, since: store.personalWrites.count)
         let row = try await store.phone.library.heldWriting(id: "w")
         XCTAssertEqual(row?.content, foreign)
     }
@@ -9522,6 +9522,81 @@ final class PersonalLibraryTests: XCTestCase {
             try await shown.choose("Copy Text")
             try await shown.eventually("the list") { shown.find(WKWebView.self) == nil }
         }
+    }
+
+    /// The page can still be edited, and nothing it saves can be written.
+    func testAPageWhoseSavesKeepFailingCanBeLeft() async throws {
+        for way in ["Copy Text", "Discard", "saved"] {
+            let (store, _, _) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("open"))
+            _ = try workspace(store, "open")
+            let folder = outline(store, "open").deletingLastPathComponent().path
+            func allow(_ allowed: Bool) throws {
+                try FileManager.default.setAttributes([.posixPermissions: allowed ? 0o755 : 0o555], ofItemAtPath: folder)
+            }
+            let shown = Hosted(FilesHost(shown: ShownWriting("open"), store: await writings(store)))
+            defer { shown.close() }
+            try await shown.openFile(0, of: 1)
+            try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+            try await shown.press("Edit")
+            try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+            try allow(false)
+            defer { try? allow(true) }
+            try await shown.typeOnPage(9)
+            try await shown.eventually("the failure, \(way)") { shown.alert?.title == "Can’t Save" }
+            try await shown.choose("OK")
+            try await shown.tap("Files")
+            try await shown.eventually("the question, \(way)") { shown.alert?.title == "File Couldn’t Be Saved" }
+            try await shown.choose("Cancel")
+            try await shown.eventually("editing still, \(way)") { await shown.pageTakesTyping() == true }
+            let text = await shown.pageText()
+            XCTAssertEqual(text?.contains("[^9]"), true, way)
+            UIPasteboard.general.string = ""
+            if way == "saved" { try allow(true) }
+            try await shown.tap("Files")
+            if way != "saved" { try await shown.choose(way) }
+            try await shown.eventually("the list, \(way)") { shown.find(WKWebView.self) == nil }
+            XCTAssertNil(shown.alert, way)
+            let stored = try String(contentsOf: outline(store, "open"), encoding: .utf8)
+            XCTAssertEqual(stored.contains("[^9]"), way == "saved")
+            XCTAssertEqual(UIPasteboard.general.string?.contains("[^9]") == true, way == "Copy Text", way)
+        }
+    }
+
+    /// Its writing went on without it, and the copy can't be written either.
+    func testAPageWhoseCopyCannotBeKeptCanBeLeft() async throws {
+        let (store, server, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+        _ = try workspace(store, "Paged")
+        XCTAssertTrue(try store.readRoots.documentStore.write(Data("Old".utf8), writingID: "Paged", name: "source.txt", replacing: nil))
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (view, line) = try await hosting("Paged", in: "journal", writings)
+        defer { view.close() }
+        let shownAs = ShownWriting("Paged"), putBack = try XCTUnwrap(line.putBack)
+        line.putBack = { id, write in
+            let outcome = await putBack(id, write)
+            _ = try? self.block(line.home(of: "Paged"), store)
+            shownAs.id = line.home(of: "Paged")
+            return outcome
+        }
+        let shown = Hosted(FilesHost(shown: shownAs, store: writings, line: line, since: line.since))
+        defer { shown.close() }
+        try await shown.openFile(0, of: 2)
+        try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+        try await shown.press("Edit")
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+        try await moduleGone("Paged", server, pass)
+        try await shown.typeOnPage(9)
+        try await shown.eventually("what happened") { shown.alert?.title == "File Not Saved" }
+        try await shown.choose("Keep Mine as a Copy")
+        try await shown.eventually("why not") { shown.alert?.title == "Can’t Save" }
+        try await shown.choose("OK")
+        try await shown.eventually("the question") { shown.alert?.title == "File Couldn’t Be Saved" }
+        UIPasteboard.general.string = ""
+        try await shown.choose("Copy Text")
+        try await shown.eventually("the list") { shown.find(WKWebView.self) == nil }
+        XCTAssertEqual(UIPasteboard.general.string?.contains("[^9]"), true)
     }
 
     func testASaveNeverRecordedIsOfferedToCopy() async throws {
@@ -32214,12 +32289,18 @@ extension FinalConversionTests {
                 try await Task.detached { try DatabaseQueue(path: personal).write { try $0.execute(sql: sql) } }.value
             }
             let unblock = try blockQueue(of: f)
+            let door = store.personalWrites, opened = door.deletions
+            func isCounted() -> Bool {
+                type == .notes ? store.moduleDeletions("study").completed == 1
+                    : door.wasDeleted(writingModule: "study", after: opened)
+            }
             try await execute("CREATE TRIGGER keep BEFORE DELETE ON editable_modules BEGIN SELECT RAISE(ABORT, 'kept'); END")
             let kept = await delete()
             XCTAssertEqual(kept.failures.count, 1)
             XCTAssertEqual(kept.said, [])
             let held = try await f.library.editableModule(id: "study")
             XCTAssertNotNil(held)
+            XCTAssertFalse(isCounted(), "\(type) is still there")
             try await execute("DROP TRIGGER keep")
 
             let deleted = await delete()
@@ -32227,7 +32308,7 @@ extension FinalConversionTests {
             XCTAssertEqual(deleted.said, [deletionNotRecorded])
             let gone = try await f.library.editableModule(id: "study")
             XCTAssertNil(gone)
-            XCTAssertEqual(store.moduleDeletions("study").completed, 1)
+            XCTAssertTrue(isCounted(), "\(type)")
             XCTAssertEqual(store.moduleDeletions("study").pending, 0)
             try unblock()
             let again = await delete()

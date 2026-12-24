@@ -303,12 +303,12 @@ final class PhoneStudyPane {
 extension LampPinnedItem {
     @concurrent nonisolated func loadWriting(store: WritingStore = .shared) async -> LinkedWriting? {
         let files = OpenFiles.Hold(writing: key)
-        let since = store.database.personalWrites.count
+        let since = store.database.personalWrites.count, openedAfter = store.database.personalWrites.deletions
         guard kind == .writing,
               let entry = try? await store.writing(id: key, in: moduleID),
               LampExactID.same(entry.moduleId, moduleID), LampExactID.same(entry.id, key),
               let whole = entry.toDevotional() else { return nil }
-        return LinkedWriting(devotional: whole, moduleId: entry.moduleId, files: files, since: since)
+        return LinkedWriting(devotional: whole, moduleId: entry.moduleId, files: files, openedAfter: openedAfter, since: since)
     }
 
     var articlePlace: DictionaryArticlePlace {
