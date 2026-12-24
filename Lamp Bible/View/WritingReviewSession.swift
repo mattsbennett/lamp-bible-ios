@@ -442,6 +442,9 @@ final class WritingReviewSession: ObservableObject {
     /// saved. A save that commits records the restore if it holds it
     /// (`WritingRestoreObligations`).
     var saveRestored: (@MainActor (PersonalWriteDoor.Entry) async -> Bool)?
+    /// The open writing's saves, which share a restore's way in: its own save
+    /// can have to wait its turn behind them.
+    var line: WritingSaveLine?
     /// For one of a writing's files instead (`document`): writes the
     /// restored text over the file and records the restore with it, as one,
     /// since a file is written as it's saved, not through the writing's
@@ -713,6 +716,9 @@ final class WritingReviewSession: ObservableObject {
             return
         }
         defer { write.end() }
+        let line = line
+        let inLine = line.flatMap { line in write.handOn().map(line.hold) }
+        defer { if let inLine { line?.release(inLine) } }
         let writingID = key.writingID
         let base = restore.base
         let plan = restore.plan

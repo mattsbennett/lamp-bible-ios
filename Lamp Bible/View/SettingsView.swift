@@ -977,7 +977,7 @@ struct SettingsView: View {
                                 try await LibrarySyncPass.withPassGate(.shared, schedule: {
                                     Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
                                 }) {
-                                    try await ModuleDatabase.shared.debugReset()
+                                    try await ModuleDatabase.shared.debugReset(.shared)
                                 }
                                 generator.notificationOccurred(.success)
                             } catch {

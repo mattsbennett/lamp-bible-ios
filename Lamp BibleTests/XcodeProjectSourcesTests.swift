@@ -50,12 +50,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
         check("""
             .onDisappear {
                 syncPollingTask?.cancel()
-                if WritingStore.shared.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
+                if store.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
                 saveTask?.cancel()
                 let departure = WritingSaveLine.Departure(liveEdit)
-                if hasUnsavedChanges { saveNowSync(departure) }
+                let closing = hasUnsavedChanges ? saveNowSync(departure) : nil
+                saveUnreported(departure)
+                saveLine.putBack = nil
                 countOpen(nil)
-                unstored?.retainIfStopped(saveLine, dirty: hasUnsavedChanges, departure: departure)
+                unstored?.retainIfStopped(saveLine, dirty: hasUnsavedChanges, closing: closing, departure: departure)
                 onBack?()
             """)
         check("""
@@ -65,6 +67,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             """)
         check("""
             .onAppear {
+                saveLine.putBack = { id, write in await putBack(id, in: write) }
                 countOpen(LampExactID(devotional.id))
                 unstored?.remove(liveEdit)
             """)
@@ -103,7 +106,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     func testFormsAreFilledInOnce() throws {
         for (file, form, load) in [
             ("WritingFilesSheet", "WritingDocumentEditor", "text = editing.source?.text"),
-            ("DevotionalView", "MetadataEditorSheet", "loadValues()"),
+            ("DevotionalView", "MetadataEditorSheet", "details = WritingDetails(devotional.meta)"),
             ("DevotionalView", "LinkEditorSheet", "detectReference()"),
         ] {
             let source = try strippingTrivia(viewSource(file)).filter { !$0.isWhitespace }
@@ -2034,7 +2037,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// document. Counting it must also remember the text its marks name.
     func testWritingDocumentCountLoadsTheReviewTexts() throws {
         let source = try viewSource("DevotionalView")
-        let load = #"\bawait\s+WritingDocuments\.load\(\s*writingID:\s*\w+\s*\)\.count\b"#
+        let load = #"\bawait\s+WritingDocuments\.load\(\s*writingID:\s*\w+\s*,\s*store:\s*store\s*\)\.count\b"#
         XCTAssertFalse(try capture(load, in: source).isEmpty)
     }
 
@@ -2070,8 +2073,12 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try capture(#"\bLampWritingDocumentText\s*\(\s*opening\s*:"#, in: source).count, 1)
         let start = try XCTUnwrap(source.range(of: "enum WritingDocuments"))
         var code = String(source[start.lowerBound...])
-        for task in try capture(#"\bTask\.detached\b.*?\}\.value"#, in: code, acrossLines: true) {
-            code = code.replacingOccurrences(of: task[0], with: "")
+        // `saving` runs what it is given in one too.
+        XCTAssertTrue(code.contains("Task.detached(priority: .userInitiated, operation: body).value"))
+        for pattern in [#"\bTask\.detached\b.*?\}\.value"#, #"\bawait saving\(.*?\n        \}\n"#] {
+            for task in try capture(pattern, in: code, acrossLines: true) {
+                code = code.replacingOccurrences(of: task[0], with: "")
+            }
         }
         let rebuild = #"\bWritingDocumentContents\s*(?:\(|\.init\b)"#
         XCTAssertTrue(try capture(rebuild, in: code).isEmpty, "Prepare the stored copy in the detached task")

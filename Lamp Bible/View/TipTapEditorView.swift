@@ -476,7 +476,12 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ container: TipTapWebViewContainer, coordinator: TipTapEditorCoordinator) {
-        container.webView.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge")
+        // What was typed can still be on its way from a busy page. Its answer
+        // comes after that, and the page is kept until then.
+        let page = container.webView
+        coordinator.getContent { _ in
+            page.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge")
+        }
     }
 
     // MARK: - Helpers

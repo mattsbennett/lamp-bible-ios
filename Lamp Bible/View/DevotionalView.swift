@@ -18,7 +18,7 @@ import SwiftUI
 final class WritingSaveLine {
     private var last: Task<Void, Never>?
     private var pending = 0
-    private var snapshots = 0
+    private(set) var snapshots = 0
     /// The newest snapshot stored, and the newest revision a save stored as.
     private(set) var storedSnapshot = 0
     private(set) var storedRevision: Int?
@@ -46,18 +46,25 @@ final class WritingSaveLine {
     // finishing. A recovery copies only the files its draft names by then.
     private var earlierMedia: [UUID: Task<Void, Never>] = [:]
 
+    /// `turnedAway` where the door refuses it, and `add` never runs.
     func addMedia(
-        store: WritingStore = .shared, _ add: @escaping @MainActor (PersonalWriteDoor.Entry) async -> Void
+        store: WritingStore = .shared, turnedAway: @escaping @MainActor () -> Void = {},
+        _ add: @escaping @MainActor (PersonalWriteDoor.Entry) async -> Void
     ) {
         switch enterNow() {
         case .enter(let write): addMedia(store: store, in: write, add)
-        case .refused(let why): refused(why)
+        case .refused(let why):
+            refused(why)
+            turnedAway()
         case .wait:
             // Neither in line nor waited for until it's through the door.
             let files = holdFiles()
             Task {
                 defer { files.end() }
-                do { addMedia(store: store, in: try await enter(), add) } catch { refused(error) }
+                do { addMedia(store: store, in: try await enter(), add) } catch {
+                    refused(error)
+                    turnedAway()
+                }
             }
         }
     }
@@ -80,6 +87,57 @@ final class WritingSaveLine {
                 release(key)
                 earlierMedia[key] = nil
             }
+        }
+    }
+
+    /// What came of adding something to the page. `unknown` where it was sent
+    /// and the page never said: it may be there, or be there later.
+    enum Inserted {
+        case placed, refused, unknown
+
+        /// What's said over the writing, where no sheet is up to say it. Never
+        /// an offer to add what may be there already.
+        func notice(sheetIsUp: Bool = false) -> LampToast? {
+            switch self {
+            case .refused where !sheetIsUp:
+                LampToast(
+                    title: "Not Added", message: "The writing couldn’t take what you were adding. Please add it again.",
+                    systemImage: "exclamationmark.circle.fill", isError: true, seconds: 8
+                )
+            case .unknown:
+                LampToast(
+                    title: "Check Your Writing",
+                    message: "It’s slow to respond, so what you added may still appear. Look for it before adding it again.",
+                    systemImage: "exclamationmark.circle.fill", seconds: 8
+                )
+            case .placed, .refused: nil
+            }
+        }
+    }
+
+    /// Saves a file and has the page place it in the text, then says whether
+    /// the page took it. Nothing is copied for a page that takes none.
+    /// Turned away, there's no writing left to add it to. Every save waits
+    /// behind this, and a wipe too, so the page has only `seconds` to answer
+    /// each time.
+    func insertMedia(
+        store: WritingStore, within seconds: Double = 5, page: @escaping @MainActor () -> TipTapEditorCoordinator?,
+        listed media: Binding<[DevotionalMediaReference]?>,
+        save: @escaping @MainActor (String, PersonalWriteDoor.Entry) async throws -> DevotionalMediaReference,
+        place: @escaping @MainActor (TipTapEditorCoordinator, DevotionalMediaReference, @escaping (Bool) -> Void) -> Void,
+        finished: @escaping @MainActor (Inserted) -> Void
+    ) {
+        addMedia(store: store, turnedAway: { finished(.placed) }) { write in
+            guard let page = page(), await page.answers(within: seconds) else { return finished(.refused) }
+            let ref: DevotionalMediaReference
+            do { ref = try await save(UUID().uuidString, write) } catch {
+                print("[DevotionalView] Error saving media: \(error)")
+                return finished(.refused)
+            }
+            media.wrappedValue = (media.wrappedValue ?? []) + [ref]
+            let placed: Bool? = await TipTapEditorCoordinator.answer(within: seconds) { place(page, ref, $0) }
+            if placed == false { media.wrappedValue?.removeAll { $0.id == ref.id } }
+            finished(placed.map { $0 ? .placed : .refused } ?? .unknown)
         }
     }
 
@@ -126,6 +184,49 @@ final class WritingSaveLine {
         case .unfinished: access.stopUnfinished(holdingText: true)
         }
         return .ended
+    }
+
+    /// Puts the writing back from the text its open view holds. Set while the
+    /// view is there: once the row has gone, nothing else has the words.
+    /// Given the writing asked for, which the view may no longer show.
+    var putBack: (@MainActor (String, PersonalWriteDoor.Entry) async -> DevotionalView.WriteOutcome)?
+
+    /// Asks the view to put the writing back, in its turn and as part of
+    /// `write`, for a document saved beside it.
+    @discardableResult
+    func bringBack(_ writingID: String, in write: PersonalWriteDoor.Entry) async -> DevotionalView.WriteOutcome {
+        guard putBack != nil, let inside = write.handOn() else { return .ended }
+        return await run {
+            await self.door.run(as: inside) { await self.putBack?(writingID, inside) ?? .ended }
+        }
+    }
+
+    // MARK: Its documents
+
+    /// The ID `writingID` is saved under now. A recovery gives this line's
+    /// writing another.
+    func home(of writingID: String) -> String {
+        guard let recovery, LampExactID.same(writingID, self.writingID ?? "") else { return writingID }
+        return recovery.writing.id
+    }
+
+    /// The documents being saved beside the writing. If it's recovered
+    /// meanwhile they go with it, and the others can't.
+    private var savingDocuments: [String: Int] = [:]
+    private(set) var leftDocuments = false
+    /// Those saved while the writing couldn't be put back, or the library
+    /// told. A recovery takes them along too.
+    private var waitingDocuments: Set<String> = []
+
+    func waits(document name: String) { waitingDocuments.insert(name) }
+
+    func isSaving(document name: String) -> Bool { savingDocuments[name] != nil }
+
+    func began(document name: String) { savingDocuments[name, default: 0] += 1 }
+
+    func ended(document name: String) {
+        let left = (savingDocuments[name] ?? 1) - 1
+        savingDocuments[name] = left > 0 ? left : nil
     }
 
     /// A wipe took the writing, and with it what this line remembers of it.
@@ -263,34 +364,68 @@ final class WritingSaveLine {
     // last text in its own scene until the writer copies or discards it.
     @MainActor @Observable final class Unstored {
         private(set) var edits: [Edit] = []
+        /// Those of a writing that can still be edited, whose closing save
+        /// failed. A later save by the same view has the words.
+        private struct Failed {
+            let edit: Edit
+            let line: WritingSaveLine
+            /// The last taken as the view went.
+            let snapshot: Int
+            @MainActor var isSavedSince: Bool { line.storedSnapshot > snapshot }
+        }
+        private var failed: [Failed] = []
+
+        func isFailure(_ edit: Edit) -> Bool { failed.contains { $0.edit.matches(edit) } }
 
         var next: Edit? {
-            edits.first { DevotionalView.openWritings[LampExactID($0.writing.id)] == nil }
+            edits.first { edit in
+                DevotionalView.openWritings[LampExactID(edit.writing.id)] == nil
+                    && !failed.contains { $0.edit.matches(edit) && $0.isSavedSince }
+            }
         }
 
         func remove(_ edit: Edit) {
             edits.removeAll { $0.matches(edit) }
+            failed.removeAll { $0.edit.matches(edit) }
         }
 
         /// A wipe took what they were edits of.
-        func forget() { edits = [] }
-
-        private func retain(_ edit: Edit) {
-            guard !edits.contains(where: { $0.matches(edit) }) else { return }
-            edits.append(edit)
+        func forget() {
+            edits = []
+            failed = []
         }
 
+        private func retain(_ edit: Edit, failed: Failed? = nil) {
+            guard failed?.isSavedSince != true, !edits.contains(where: { $0.matches(edit) }) else { return }
+            edits.append(edit)
+            if let failed { self.failed.append(failed) }
+        }
+
+        /// `closing` is the save made as the view went, whose failure leaves
+        /// the words nowhere else.
         @discardableResult
-        func retainIfStopped(_ line: WritingSaveLine, dirty: Bool, departure: Departure) -> Task<Void, Never>? {
+        func retainIfStopped(
+            _ line: WritingSaveLine, dirty: Bool, closing: Task<DevotionalView.WriteOutcome, Never>? = nil,
+            departure: Departure
+        ) -> Task<Void, Never>? {
             guard !line.access.isOver else { return nil }
             if line.access.stopped != nil {
                 if dirty { retain(departure.edit) }
                 return nil
             }
-            guard line.isBusy else { return nil }
+            guard line.isBusy || closing != nil else { return nil }
+            let snapshot = line.snapshots
             return Task {
+                let failed = await closing?.value == .failed
+                // Before a later save can take in more.
+                let edit = departure.edit
                 await line.drained()
-                if line.access.stopped != nil, !line.access.isOver { retain(departure.edit) }
+                guard !line.access.isOver else { return }
+                if line.access.stopped != nil {
+                    retain(departure.edit)
+                } else if failed {
+                    retain(edit, failed: .init(edit: edit, line: line, snapshot: snapshot))
+                }
             }
         }
     }
@@ -395,6 +530,12 @@ final class WritingSaveLine {
         recovery?.updatingLinks(in: text) ?? text
     }
 
+    /// The same for a document of the writing.
+    func documentText(_ text: String) -> String {
+        guard let writingID, let recovery else { return text }
+        return WritingDocuments.relinked(text, from: writingID, to: recovery.writing.id)
+    }
+
     /// A snapshot can already be queued when recovery changes the ID.
     func followingRecovery(_ edit: Edit) -> Edit {
         guard let recovery, !LampExactID.same(edit.writing.id, recovery.writing.id) else { return edit }
@@ -411,8 +552,10 @@ final class WritingSaveLine {
     }
 
     /// Advance the line's base before another save can take its turn.
+    /// `puttingBack` where the row is known to have gone.
     func saveHeld(
-        _ edit: Edit, moduleId: String, over base: Int?, snapshot: Int, store: WritingStore = .shared,
+        _ edit: Edit, moduleId: String, over base: Int?, snapshot: Int, puttingBack: Bool = false,
+        store: WritingStore = .shared,
         liveMedia: (@MainActor () -> [DevotionalMediaReference]?)? = nil,
         beforeStop: @escaping @MainActor () async -> Void = {}
     ) async throws -> ModuleDatabase.HeldWritingSave {
@@ -423,7 +566,13 @@ final class WritingSaveLine {
         let revision = LampExactID.same(current.writing.id, edit.writing.id) ? base : storedRevision
         let result: ModuleDatabase.HeldWritingSave
         do {
-            result = try await store.saveHeld(current.writing, moduleId: owner, over: revision, since: since)
+            result = puttingBack
+                ? try await store.putBack(current.writing, moduleId: owner, over: revision, openedAfter: openedAfter,
+                                          since: since, stopped: { reason in
+                                              await beforeStop()
+                                              self.access.stop(reason)
+                                          })
+                : try await store.saveHeld(current.writing, moduleId: owner, over: revision, since: since)
         } catch {
             defer {
                 if let reservation { Self.reserved.remove(reservation) }
@@ -453,6 +602,19 @@ final class WritingSaveLine {
                 discardedEmptyDraft = true
                 return .notStored
             }
+            let old = draft.id
+            var going = Set(savingDocuments.keys)
+            // One being saved goes as its save ends.
+            for name in waitingDocuments.subtracting(going) {
+                if await WritingDocuments.takeAlong(name, from: old, to: saved.writing.id, store: store, since: since) {
+                    going.insert(name)
+                }
+            }
+            leftDocuments = await Task.detached { [going] in
+                let documents = try? store.database.readRoots.documentStore.documents(writingID: old)
+                return documents?.contains { !going.contains($0.name) } ?? false
+            }.value
+            waitingDocuments = []
             recoverySnapshot = snapshot
             recovery = saved
             keptCopy = nil
@@ -462,8 +624,13 @@ final class WritingSaveLine {
         switch result {
         case .saved(let second), .putBack(let second):
             stored(snapshot, as: second)
+            waitingDocuments = []
             NotificationCenter.default.post(name: .writingPageSaved, object: current.writing.writingPin(moduleID: owner).id)
-        case .newer, .notStored: break
+        // Deleted here, and it stays so. The words are the person's to copy.
+        case .notStored:
+            await beforeStop()
+            access.stop(.writingDeleted)
+        case .newer: break
         }
         return result
     }
@@ -475,7 +642,9 @@ final class WritingSaveLine {
             await drained()
             let before = last
             let stored = await Task.detached(priority: .userInitiated) {
-                try? await store.writing(id: id, in: moduleId)?.toDevotional()
+                let read = try? await store.writing(id: id, in: moduleId)?.toDevotional()
+                await store.afterRefreshRead(read)
+                return read
             }.value
             if before == last { return stored }
         }
@@ -679,6 +848,7 @@ struct DevotionalView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     // Configuration
+    private let store: WritingStore
     let initialDevotional: Devotional
     private let openedAs: AppNavigator.OpenWriting
     @State private var moduleId: String
@@ -761,7 +931,7 @@ struct DevotionalView: View {
     /// doesn't, so the assistant isn't offered for it.
     private var writingIsEditable: Bool { saveLine.access.canEdit }
     private var canType: Bool {
-        WritingStore.shared.usesLibrary ? saveLine.access.canType : !saveLine.access.isStopped
+        store.usesLibrary ? saveLine.access.canType : !saveLine.access.isStopped
     }
     @Environment(WritingSaveLine.Unstored.self) private var unstored: WritingSaveLine.Unstored?
     private struct AccessRequest: Equatable {
@@ -772,7 +942,7 @@ struct DevotionalView: View {
     @ObservedObject private var aiFeatures = AIFeatures.shared
     /// What the assistant changed that the writer hasn't read yet, where
     /// they keep marks (`AIFeatures.marksReviews`).
-    @StateObject private var reviewSession = WritingReviewSession()
+    @StateObject private var reviewSession: WritingReviewSession
     @State private var hasUnsavedChanges: Bool = false
     @State private var fontSize: CGFloat = 18
 
@@ -811,6 +981,13 @@ struct DevotionalView: View {
     // Scripture quote state
     @State private var showingScriptureQuoteSheet: Bool = false
     @State private var showingQuotePopover: Bool = false
+
+    /// The insert the page has yet to answer, while its sheet is up.
+    @State private var insertion: UUID?
+    @State private var insertRefused = false
+    @State private var unplacedPicture: UIImage?
+    /// A recording chosen from Files, whose picker has closed by then.
+    @State private var unplacedRecording: URL?
 
     // Media insertion state
     @State private var showingImagePicker: Bool = false
@@ -854,12 +1031,14 @@ struct DevotionalView: View {
         openingFiles = linked.files
     }
 
-    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, closeHost: (() -> Void)? = nil, since: Int) {
+    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, closeHost: (() -> Void)? = nil, store: WritingStore = .shared, line: WritingSaveLine? = nil, since: Int) {
+        self.store = store
+        _reviewSession = StateObject(wrappedValue: WritingReviewSession(store: store))
         self.closeHost = closeHost
         self.initialDevotional = devotional
         openedAs = .init(id: devotional.meta.id, module: moduleId)
         _moduleId = State(initialValue: moduleId)
-        _saveLine = State(initialValue: WritingSaveLine(moduleId: moduleId, writingID: devotional.id, since: since))
+        _saveLine = State(initialValue: line ?? WritingSaveLine(moduleId: moduleId, writingID: devotional.id, store: store, since: since))
         self.onBack = onBack
         self.initialMode = initialMode
         _devotional = State(initialValue: devotional)
@@ -907,7 +1086,7 @@ struct DevotionalView: View {
     }
 
     private var accessNotice: String? {
-        guard WritingStore.shared.usesLibrary || saveLine.access.failure != nil || saveLine.access.stopped != nil
+        guard store.usesLibrary || saveLine.access.failure != nil || saveLine.access.stopped != nil
         else { return nil }
         return saveLine.access.message
     }
@@ -929,11 +1108,11 @@ struct DevotionalView: View {
     }
 
     private func checkEditorAccess() async {
-        if WritingStore.shared.database.personalWrites.isUnfinished {
+        if store.database.personalWrites.isUnfinished {
             saveLine.access.stopUnfinished(holdingText: false)
         }
         if let name = await saveLine.access.check({
-            try await WritingStore.shared.editorAccess(moduleId: moduleId)
+            try await store.editorAccess(moduleId: moduleId)
         }) { saveLine.moduleName = name }
     }
 
@@ -949,7 +1128,7 @@ struct DevotionalView: View {
             .onChange(of: navigator?.returned) { _, request in comeBack(request) }
     }
 
-    private var editorWithSheets: some View {
+    private var editorWithBars: some View {
         VStack(spacing: 0) {
             accessMessage
             linkedPage
@@ -976,6 +1155,7 @@ struct DevotionalView: View {
             putBackToast = note.userInfo?["notice"] as? LampToast ?? Self.putBackNotice(title)
         }
         .onAppear {
+            saveLine.putBack = { id, write in await putBack(id, in: write) }
             countOpen(LampExactID(devotional.id))
             unstored?.remove(liveEdit)
         }
@@ -998,6 +1178,11 @@ struct DevotionalView: View {
         .onChange(of: mode) { stopTyping() }
         .onChange(of: editMode) { stopTyping() }
         .overlay { bottomBar }
+    }
+
+    /// Apart from the bars, which with these are too much for one expression.
+    private var editorWithSheets: some View {
+        editorWithBars
         .alert(
             "Can’t Restore Original Wording",
             isPresented: Binding(
@@ -1066,6 +1251,8 @@ struct DevotionalView: View {
                 canEdit: writingIsEditable,
                 showsMarks: marksReviewable,
                 fontSize: fontSize,
+                store: store,
+                line: saveLine,
                 since: saveLine.since
             )
             .presentationDetents([.medium, .large])
@@ -1113,7 +1300,7 @@ struct DevotionalView: View {
             )
             .staysForLinks()
         }
-        .sheet(isPresented: $showingFootnoteEditor) {
+        .sheet(isPresented: $showingFootnoteEditor, onDismiss: { insertion = nil }) {
             FootnoteEditorSheet(
                 onSave: { content in
                     insertFootnote(content)
@@ -1122,9 +1309,10 @@ struct DevotionalView: View {
                     showingFootnoteEditor = false
                 }
             )
+            .notAddedAlert($insertRefused)
             .staysForLinks()
         }
-        .sheet(isPresented: $showingScriptureQuoteSheet) {
+        .sheet(isPresented: $showingScriptureQuoteSheet, onDismiss: { insertion = nil }) {
             ScriptureQuoteSheet(
                 onInsert: { citation, quotation in
                     insertScriptureQuote(citation: citation, quotation: quotation)
@@ -1133,21 +1321,36 @@ struct DevotionalView: View {
                     showingScriptureQuoteSheet = false
                 }
             )
+            .notAddedAlert($insertRefused)
             .staysForLinks()
         }
-        .sheet(isPresented: $showingImagePicker) {
-            ImagePickerSheet(isPresented: $showingImagePicker) { image in
-                print("[DevotionalView] Image picker callback received image: \(image.size)")
-                insertImageBlock(image)
-            }
+        .sheet(isPresented: $showingImagePicker, onDismiss: {
+            insertion = nil
+            unplacedPicture = nil
+        }) {
+            ImagePickerSheet(
+                isPresented: $showingImagePicker, onImageSelected: insertImageBlock,
+                adding: insertion != nil ? .underWay : unplacedPicture.map { .refused($0) } ?? .nothing
+            )
             .staysForLinks()
         }
-        .sheet(isPresented: $showingAudioRecorder) {
-            AudioRecorderSheet(isPresented: $showingAudioRecorder) { audioURL in
-                print("[DevotionalView] Audio recorder callback received URL: \(audioURL)")
-                insertAudioBlock(from: audioURL)
+        .sheet(isPresented: $showingAudioRecorder, onDismiss: { insertion = nil }) {
+            AudioRecorderSheet(isPresented: $showingAudioRecorder, isAdding: insertion != nil) { audioURL in
+                guard let turn = beginInsert() else { return }
+                insertAudioBlock(from: audioURL) { finishInsert(turn, $0, closing: $showingAudioRecorder) }
             }
+            .notAddedAlert($insertRefused)
             .staysForLinks()
+        }
+        .alert(
+            "Recording Not Added",
+            isPresented: Binding(get: { unplacedRecording != nil }, set: { if !$0 { unplacedRecording = nil } }),
+            presenting: unplacedRecording
+        ) { url in
+            Button("Try Again") { importRecording(url) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The writing couldn’t take the recording just now.")
         }
         .sheet(isPresented: $showingTableInsert) {
             TableInsertSheet(
@@ -1217,12 +1420,14 @@ struct DevotionalView: View {
         .onDisappear {
             syncPollingTask?.cancel()
             // A full-screen cover leaves the editor open.
-            if WritingStore.shared.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
+            if store.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
             saveTask?.cancel()
             let departure = WritingSaveLine.Departure(liveEdit)
-            if hasUnsavedChanges { saveNowSync(departure) }
+            let closing = hasUnsavedChanges ? saveNowSync(departure) : nil
+            saveUnreported(departure)
+            saveLine.putBack = nil
             countOpen(nil)
-            unstored?.retainIfStopped(saveLine, dirty: hasUnsavedChanges, departure: departure)
+            unstored?.retainIfStopped(saveLine, dirty: hasUnsavedChanges, closing: closing, departure: departure)
             onBack?()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -1235,13 +1440,16 @@ struct DevotionalView: View {
                         markdownContent = saveLine.pageText(markdown)
                     }
                 }
-            case .background where hasUnsavedChanges:
+            case .background where hasUnsavedChanges || mode == .edit:
                 // Saved as the app leaves the foreground, not after the
                 // pause: one closed from the switcher while suspended never
                 // comes back to make the save.
                 saveTask?.cancel()
                 saveTask = nil
-                UIApplication.shared.finishing("SaveWriting") { await saveNow() }
+                UIApplication.shared.finishing("SaveWriting") {
+                    await takeUnreported()
+                    if hasUnsavedChanges { await saveNow() }
+                }
             default:
                 break
             }
@@ -1280,7 +1488,7 @@ struct DevotionalView: View {
                 // What was typed there is reported before the page answers.
                 let visual = editMode == .visual
                 // The view can close before the page answers.
-                let files = saveLine.holdFiles()
+                let files = saveLine.holdFiles(), page = tiptapCoordinator?.webView
                 Task {
                     defer { files.end() }
                     if let coordinator = tiptapCoordinator {
@@ -1294,11 +1502,20 @@ struct DevotionalView: View {
                             hasUnsavedChanges = true
                         }
                     }
+                    withExtendedLifetime(page) {}
                     guard mode != .edit else { return }
                     // Saved now, so an autosave still queued has nothing to do.
                     saveTask?.cancel()
                     saveTask = nil
-                    if hasUnsavedChanges { await saveNow() }
+                    let saving = hasUnsavedChanges ? Task { await saveNow() } : nil
+                    _ = await saving?.value
+                    // Closed meanwhile: a view that's gone can't show words
+                    // that couldn't be saved.
+                    if countedID == nil {
+                        unstored?.retainIfStopped(
+                            saveLine, dirty: hasUnsavedChanges, closing: saving, departure: .init(liveEdit)
+                        )
+                    }
                     _ = await inFlightWrite?.value
                     await takeInNewerStoredCopy()
                 }
@@ -1446,7 +1663,7 @@ struct DevotionalView: View {
         documentReads += 1
         let read = documentReads
         // Count every file and remember its text before sync can replace it.
-        let count = await WritingDocuments.load(writingID: id).count
+        let count = await WritingDocuments.load(writingID: id, store: store).count
         guard !Task.isCancelled, read == documentReads, id == devotional.meta.id else { return }
         documentCount = count
     }
@@ -1539,14 +1756,11 @@ struct DevotionalView: View {
                 }
             )
             .onChange(of: markdownContent) { _, _ in
-                if takingInStoredCopy {
-                    takingInStoredCopy = false
-                    return
-                }
-                if mode == .edit {
-                    hasUnsavedChanges = true
-                    scheduleAutoSave()
-                }
+                let tookInStoredCopy = takingInStoredCopy
+                takingInStoredCopy = false
+                // Typing reported in the same update comes as one change with
+                // the stored copy, and is still to be saved.
+                if mode == .edit, !tookInStoredCopy || hasUnsavedChanges { scheduleAutoSave() }
             }
             .onChange(of: mode) { oldMode, newMode in
                 if newMode == .present {
@@ -1778,7 +1992,7 @@ struct DevotionalView: View {
         // brings has to be known to it first.
         var mediaMap: [String: EditorPicture] = [:]
         for ref in stored.media ?? [] {
-            if let url = try? WritingStore.shared.mediaURL(for: ref, writingId: stored.meta.id, moduleId: moduleId) {
+            if let url = try? store.mediaURL(for: ref, writingId: stored.meta.id, moduleId: moduleId) {
                 mediaMap[ref.id] = EditorPicture(url, mimeType: ref.mimeType)
             }
         }
@@ -1797,7 +2011,8 @@ struct DevotionalView: View {
     private func takeInNewerStoredCopy(regardless: Bool = false) async {
         // Keep the page stable while taking its last edits for a pin or the assistant.
         guard regardless || !preparingSavedPage, !saveLine.access.isOver else { return }
-        let stored = await saveLine.load(id: devotional.meta.id, moduleId: moduleId)
+        let generation = documentGeneration
+        let stored = await saveLine.load(id: devotional.meta.id, moduleId: moduleId, store: store)
         // Read or presented only, with nothing here waiting to be saved: while
         // editing, typing the editor hasn't reported yet can't be ruled out,
         // and asking the assistant leaves editing first (askAssistant).
@@ -1807,7 +2022,9 @@ struct DevotionalView: View {
         // still on its way would be saved over this version as an edit of it.
         // A page not yet told that editing is over is left to what follows
         // editing, which takes the stored copy in itself.
-        guard let stored, let page = tiptapCoordinator, await page.hasReportedItsEdits(), !saveLine.access.isOver, regardless || (stored.meta.lastModified ?? 0) > (devotional.meta.lastModified ?? 0),
+        guard let stored, let page = tiptapCoordinator, await page.hasReportedItsEdits(), !saveLine.access.isOver,
+              // Another version shown since this was read can be newer.
+              (regardless && generation == documentGeneration) || (stored.meta.lastModified ?? 0) > (devotional.meta.lastModified ?? 0),
               mode != .edit, !hasUnsavedChanges, !isSaving, saveTask == nil, regardless || !preparingSavedPage,
               page === tiptapCoordinator else { return }
         replace(with: stored)
@@ -1954,112 +2171,122 @@ struct DevotionalView: View {
         showingFootnoteEditor = true
     }
 
+    /// Nil while the page has yet to answer about another.
+    private func beginInsert() -> UUID? {
+        guard insertion == nil else { return nil }
+        insertion = UUID()
+        return insertion
+    }
+
+    /// The sheet stays up, with what was entered, until the page has it.
+    private func finishInsert(_ turn: UUID, _ outcome: WritingSaveLine.Inserted, closing sheet: Binding<Bool>) {
+        if outcome != .refused { scheduleAutoSave() }
+        // Closed by the person meanwhile, and perhaps opened again.
+        let isUp = insertion == turn
+        if let notice = outcome.notice(sheetIsUp: isUp) { putBackToast = notice }
+        guard isUp else { return }
+        insertion = nil
+        if outcome == .refused { insertRefused = true } else { sheet.wrappedValue = false }
+    }
+
     private func insertFootnote(_ content: String) {
-        showingFootnoteEditor = false
-
-        guard let coordinator = tiptapCoordinator,
-              !content.isEmpty else { return }
-
-        coordinator.insertFootnote(content, avoiding: devotional.takenFootnoteNumbers(in: markdownContent))
-        hasUnsavedChanges = true
-        scheduleAutoSave()
+        guard !content.isEmpty, let turn = beginInsert() else { return }
+        guard let coordinator = tiptapCoordinator else {
+            return finishInsert(turn, .refused, closing: $showingFootnoteEditor)
+        }
+        coordinator.insertFootnote(content, avoiding: devotional.takenFootnoteNumbers(in: markdownContent)) {
+            finishInsert(turn, $0 ? .placed : .refused, closing: $showingFootnoteEditor)
+        }
     }
 
     private func insertScriptureQuote(citation: String, quotation: String) {
-        showingScriptureQuoteSheet = false
-
-        guard let coordinator = tiptapCoordinator else { return }
-
-        coordinator.insertScriptureQuote(citation: citation, quotation: quotation)
-        hasUnsavedChanges = true
-        scheduleAutoSave()
+        guard let turn = beginInsert() else { return }
+        guard let coordinator = tiptapCoordinator else {
+            return finishInsert(turn, .refused, closing: $showingScriptureQuoteSheet)
+        }
+        coordinator.insertScriptureQuote(citation: citation, quotation: quotation) {
+            finishInsert(turn, $0 ? .placed : .refused, closing: $showingScriptureQuoteSheet)
+        }
     }
 
     // MARK: - Media Insertion
 
+    private func insertMedia(
+        _ save: @escaping @MainActor (String, PersonalWriteDoor.Entry) async throws -> DevotionalMediaReference,
+        place: @escaping @MainActor (TipTapEditorCoordinator, DevotionalMediaReference, @escaping (Bool) -> Void) -> Void,
+        finished: @escaping @MainActor (WritingSaveLine.Inserted) -> Void
+    ) {
+        saveLine.insertMedia(
+            store: store, page: { tiptapCoordinator }, listed: $devotional.media, save: save, place: place
+        ) { outcome in
+            // So the editor can resolve the new file.
+            if outcome != .refused { tiptapCoordinator?.setMediaMap(buildMediaMap()) }
+            finished(outcome)
+        }
+    }
+
     private func insertImageBlock(_ image: UIImage) {
-        print("[DevotionalView] insertImageBlock called")
-        saveLine.addMedia { write in
-            do {
-                let mediaId = UUID().uuidString
-                print("[DevotionalView] Saving image with mediaId: \(mediaId)")
-                let mediaRef = try WritingStore.shared.saveImage(
-                    image,
-                    id: mediaId,
-                    writingId: devotional.meta.id,
-                    moduleId: moduleId,
-                    in: write
-                )
-                print("[DevotionalView] Image saved: \(mediaRef.filename)")
-
-                // Add to media array
-                if devotional.media == nil {
-                    devotional.media = []
-                }
-                devotional.media?.append(mediaRef)
-
-                // Get local file URL for display
-                let localURL = try WritingStore.shared.mediaURL(
-                    for: mediaRef, writingId: devotional.meta.id, moduleId: moduleId
-                )
-
-                await MainActor.run {
-                    // Insert via TipTap
-                    let picture = localURL.map { EditorPicture($0, mimeType: mediaRef.mimeType) }
-                    tiptapCoordinator?.insertImage(mediaId: mediaId, caption: "", picture: picture)
-
-                    // Update media map so editor can resolve the new image
-                    tiptapCoordinator?.setMediaMap(buildMediaMap())
-
-                    hasUnsavedChanges = true
-                    scheduleAutoSave()
-                    print("[DevotionalView] Image block inserted successfully")
-                }
-            } catch {
-                print("[DevotionalView] Error saving image: \(error)")
+        guard let turn = beginInsert() else { return }
+        unplacedPicture = nil
+        insertMedia { id, write in
+            try store.saveImage(image, id: id, writingId: devotional.meta.id, moduleId: moduleId, in: write)
+        } place: { page, ref, placed in
+            let url = try? store.mediaURL(for: ref, writingId: devotional.meta.id, moduleId: moduleId)
+            let picture = url.map { EditorPicture($0, mimeType: ref.mimeType) }
+            page.insertImage(mediaId: ref.id, caption: "", picture: picture, placed: placed)
+        } finished: { outcome in
+            guard outcome == .refused, insertion == turn else {
+                return finishInsert(turn, outcome, closing: $showingImagePicker)
             }
+            // Said in the sheet itself, which offers it again.
+            insertion = nil
+            unplacedPicture = image
         }
     }
 
     @concurrent nonisolated private static func saveRecording(
-        from url: URL, id: String, writingId: String, moduleId: String, in write: PersonalWriteDoor.Entry
+        from url: URL, id: String, writingId: String, moduleId: String, store: WritingStore, in write: PersonalWriteDoor.Entry
     ) async throws -> DevotionalMediaReference {
-        try await WritingStore.shared.saveAudio(from: url, id: id, writingId: writingId, moduleId: moduleId, in: write)
+        try await store.saveAudio(from: url, id: id, writingId: writingId, moduleId: moduleId, in: write)
             .withMetadata()
     }
 
-    private func insertAudioBlock(from audioURL: URL) {
-        print("[DevotionalView] insertAudioBlock called with URL: \(audioURL)")
-        saveLine.addMedia { write in
-            do {
-                let mediaId = UUID().uuidString
-                print("[DevotionalView] Saving audio with mediaId: \(mediaId)")
-                let mediaRef = try await Self.saveRecording(
-                    from: audioURL,
-                    id: mediaId,
-                    writingId: devotional.meta.id,
-                    moduleId: moduleId,
-                    in: write
-                )
-                print("[DevotionalView] Audio saved: \(mediaRef.filename)")
+    private func insertAudioBlock(from audioURL: URL, finished: @escaping @MainActor (WritingSaveLine.Inserted) -> Void) {
+        insertMedia { id, write in
+            try await Self.saveRecording(
+                from: audioURL, id: id, writingId: devotional.meta.id, moduleId: moduleId, store: store, in: write
+            )
+        } place: { page, ref, placed in
+            page.insertAudioBlock(mediaId: ref.id, caption: "Audio", placed: placed)
+        } finished: { finished($0) }
+    }
 
-                // Add to media array
-                if devotional.media == nil {
-                    devotional.media = []
+    private func importRecording(_ url: URL) {
+        insertAudioBlock(from: url) { outcome in
+            switch outcome {
+            case .placed: scheduleAutoSave()
+            case .refused:
+                Task {
+                    await pickerHasGone()
+                    unplacedRecording = url
                 }
-                devotional.media?.append(mediaRef)
-
-                await MainActor.run {
-                    // Insert via TipTap
-                    tiptapCoordinator?.insertAudioBlock(mediaId: mediaId, caption: "Audio")
-
-                    hasUnsavedChanges = true
-                    scheduleAutoSave()
-                    print("[DevotionalView] Audio block inserted successfully")
-                }
-            } catch {
-                print("[DevotionalView] Error saving audio: \(error)")
+            case .unknown:
+                scheduleAutoSave()
+                putBackToast = outcome.notice()
             }
+        }
+    }
+
+    /// The choice comes while its picker is still closing, and an alert asked
+    /// for before that has gone is never shown.
+    private func pickerHasGone() async {
+        func isClosing(_ controller: UIViewController?) -> Bool {
+            guard let controller else { return false }
+            return controller is UIDocumentPickerViewController || controller.isBeingDismissed
+                || isClosing(controller.presentedViewController)
+        }
+        while isClosing(tiptapCoordinator?.webView?.window?.rootViewController) {
+            try? await Task.sleep(for: .milliseconds(50))
         }
     }
 
@@ -2079,7 +2306,7 @@ struct DevotionalView: View {
             do {
                 try FileManager.default.copyItem(at: url, to: tempURL)
                 url.stopAccessingSecurityScopedResource()
-                insertAudioBlock(from: tempURL)
+                importRecording(tempURL)
             } catch {
                 print("[DevotionalView] Audio import error: \(error)")
                 url.stopAccessingSecurityScopedResource()
@@ -2327,19 +2554,7 @@ struct DevotionalView: View {
     /// The page's Markdown, or nothing from a page that doesn't answer in
     /// `seconds`: leaving doesn't wait on it for ever.
     static func readPage(_ coordinator: TipTapEditorCoordinator, within seconds: Double) async -> String? {
-        final class Once {
-            var continuation: CheckedContinuation<String?, Never>?
-            func resume(_ value: String?) {
-                continuation?.resume(returning: value)
-                continuation = nil
-            }
-        }
-        let once = Once()
-        return await withCheckedContinuation { continuation in
-            once.continuation = continuation
-            coordinator.getContent { once.resume($0) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { once.resume(nil) }
-        }
+        await TipTapEditorCoordinator.answer(within: seconds) { coordinator.getContent(completion: $0) } ?? nil
     }
 
     /// The current mode's own icon, as its item in the mode menu shows it.
@@ -2426,6 +2641,7 @@ struct DevotionalView: View {
     // MARK: - Auto-save
 
     @State private var saveLine: WritingSaveLine
+    @State private var owesPutBack = false
     /// A save is running or waiting its turn.
     private var isSaving: Bool { saveLine.isBusy }
 
@@ -2512,18 +2728,92 @@ struct DevotionalView: View {
         }
 
         // Before the door, which the files' own writes go through too.
-        if WritingStore.shared.usesLibrary { await saveLine.finishEarlierMedia() }
+        if store.usesLibrary { await saveLine.finishEarlierMedia() }
         let write: PersonalWriteDoor.Entry
         do { write = try await saveLine.enter() } catch {
             if error as? PersonalWriteEnded == .unfinished { await readMarkdownBeforeStop() }
             saveState = .idle
             return saveLine.refused(error)
         }
-        return await WritingStore.shared.database.personalWrites.run(as: write) { await performSave(in: write) }
+        return await store.database.personalWrites.run(as: write) {
+            guard await stillOwesPutBack() else { return await performSave(in: write) }
+            let outcome = await performSave(in: write, puttingBack: true)
+            owesPutBack = outcome == .failed
+            return outcome
+        }
+    }
+
+    /// A put-back failed, and the row is still gone. Only a put-back asks
+    /// core whether the writing may return.
+    private func stillOwesPutBack() async -> Bool {
+        guard owesPutBack else { return false }
+        if let _ = try? await store.storedSecond(id: devotional.meta.id) { owesPutBack = false }
+        return owesPutBack
+    }
+
+    /// A document was saved beside this writing after another device deleted
+    /// it, and the row has gone. The text here may be the only copy left, so
+    /// it goes back even with nothing typed. How that ends is settled as any
+    /// save's is.
+    private func putBack(_ id: String, in write: PersonalWriteDoor.Entry) async -> WriteOutcome {
+        // A recovery moved this view on to a copy with an ID of its own.
+        guard !saveLine.access.isStopped, LampExactID.same(id, devotional.meta.id) else { return .ended }
+        await saveLine.finishEarlierMedia()
+        // Back already: a save ahead of this one in line put it there.
+        if let second = try? await store.storedSecond(id: devotional.meta.id) { return .saved(second) }
+        // Typing the page has yet to report is part of what's saved.
+        let page = await takeUnreported()
+        let outcome = await performSave(in: write, puttingBack: true)
+        // Stored nowhere now, so it's still to save, typed in again or not.
+        owesPutBack = outcome == .failed
+        if owesPutBack { scheduleAutoSave() }
+        // So may be what a page that didn't answer holds.
+        if page == .unread { hasUnsavedChanges = true }
+        return outcome
+    }
+
+    private enum PageRead { case unread, nothingNew, typed }
+
+    /// Takes in what was typed in the page's last moment: it reports typing
+    /// only after a pause, so nothing unsaved here says nothing of the page.
+    @discardableResult
+    private func takeUnreported(within seconds: Double = 1) async -> PageRead {
+        guard mode == .edit, let page = tiptapCoordinator, !saveLine.access.isStopped else { return .nothingNew }
+        let generation = documentGeneration
+        guard let live = await Self.readPage(page, within: seconds) else { return .unread }
+        guard generation == documentGeneration, page === tiptapCoordinator, mode == .edit,
+              live != markdownContent, isTyped(live) else { return .nothingNew }
+        markdownContent = saveLine.pageText(live)
+        hasUnsavedChanges = true
+        return .typed
+    }
+
+    /// Reads the page a last time as the view goes, whatever was saved
+    /// before, and saves what that adds. After the saves in line, which can
+    /// take some of it themselves. Nobody waits for this, so a slow page has
+    /// longer to answer.
+    private func saveUnreported(_ departure: WritingSaveLine.Departure) {
+        guard mode == .edit, !saveLine.access.isStopped, let page = tiptapCoordinator?.webView else { return }
+        let files = saveLine.holdFiles()
+        Task {
+            defer { files.end() }
+            await saveLine.drained()
+            await takeUnreported(within: 5)
+            // It would have gone with the view.
+            withExtendedLifetime(page) {}
+            // Read just now, or reported while this waited.
+            guard hasUnsavedChanges, markdownContent != departure.edit.markdown else { return }
+            let earlier = departure.edit
+            departure.received(markdownContent)
+            let closing = saveNowSync(departure)
+            await unstored?.retainIfStopped(saveLine, dirty: true, closing: closing, departure: departure)?.value
+            // This one has all of it, saved or kept.
+            unstored?.remove(earlier)
+        }
     }
 
     @MainActor
-    private func performSave(in write: PersonalWriteDoor.Entry) async -> WriteOutcome {
+    private func performSave(in write: PersonalWriteDoor.Entry, puttingBack: Bool = false) async -> WriteOutcome {
         // The write as the view goes is in this line too, so it's stored
         // already if it was asked for first; what it stored is judged from.
         let base = saveLine.base(over: baseLastModified)
@@ -2532,7 +2822,7 @@ struct DevotionalView: View {
         // edits here are kept as a copy of their own beside it. Asked before
         // the text is taken, so nothing reported meanwhile is left out of
         // what's saved.
-        let storedIsNewer = await Self.storedIsNewer(id: devotional.meta.id, than: base)
+        let storedIsNewer = await Self.storedIsNewer(id: devotional.meta.id, than: base, in: store)
 
         // If in visual edit mode, sync from visual editor first
         if mode == .edit && editMode == .visual {
@@ -2567,7 +2857,7 @@ struct DevotionalView: View {
             let written: ModuleDatabase.HeldWritingSave
             do {
                 written = try await saveLine.saveHeld(edit, moduleId: moduleId, over: base, snapshot: snapshot,
-                                                       liveMedia: { devotional.media },
+                                                       puttingBack: puttingBack, store: store, liveMedia: { devotional.media },
                                                        beforeStop: readMarkdownBeforeStop)
             } catch {
                 carry?.reservation.giveUp()
@@ -2591,8 +2881,9 @@ struct DevotionalView: View {
                 return saveState == .error ? .failed : .keptCopy
             case .notStored:
                 // Deleted on this device while it was open: it stays deleted.
+                // Stopped, what was typed is kept to copy.
                 carry?.reservation.giveUp()
-                hasUnsavedChanges = false
+                if !saveLine.access.isStopped { hasUnsavedChanges = false }
                 saveState = .idle
                 return .deletedHere
             }
@@ -2663,7 +2954,7 @@ struct DevotionalView: View {
         // went, while that read was under way, took older text than this.
         let through = saveLine.takeSnapshot()
         guard let copy = await Self.keepAsCopy(
-            kept, moduleId: moduleId, over: saveLine.keptCopy, since: saveLine.since
+            kept, moduleId: moduleId, over: saveLine.keptCopy, store: store, since: saveLine.since
         ) else {
             // Not kept: the edits stay here, unsaved, for the next try.
             saveState = .error
@@ -2673,14 +2964,15 @@ struct DevotionalView: View {
         keptEdits(as: copy.title, holding: kept)
     }
 
-    private func saveNowSync(_ departure: WritingSaveLine.Departure) {
-        guard !saveLine.access.isStopped else { return }
+    /// Nil where nothing can be saved any more.
+    private func saveNowSync(_ departure: WritingSaveLine.Departure) -> Task<WriteOutcome, Never>? {
+        guard !saveLine.access.isStopped else { return nil }
         // If in visual edit mode, sync from visual editor first
         if mode == .edit && editMode == .visual {
             syncMarkdownFromVisualEditor()
         }
 
-        guard syncBlocksFromMarkdown() else { return }
+        guard syncBlocksFromMarkdown() else { return Task { .failed } }
 
         let base = baseLastModified
         // Dated for good when its turn comes, after what's before it in
@@ -2699,7 +2991,7 @@ struct DevotionalView: View {
         // In line after a save under way (an autosave's), rather than not
         // at all: it holds what was typed since that save took its text.
         let line = saveLine
-        inFlightWrite = line.enqueueLeaving(over: base, text: captured.markdown, carry: { write in
+        let write = line.enqueueLeaving(over: base, text: captured.markdown, carry: { write in
             marked.map { WritingReviewMarks.reserveCarry(for: $0, in: write) }
         }) { base, keptCopy, snapshot, carry in
             guard let edit = await line.leavingEdit(captured, live: {
@@ -2723,9 +3015,10 @@ struct DevotionalView: View {
             }
             let moved = !LampExactID.same(edit.writing.id, captured.writing.id)
             if moved { carry?.reservation.giveUp() }
+            let puttingBack = await stillOwesPutBack()
             return await Self.writeAsTheViewGoes(
                 edit, moduleId: moved ? WritingCollection.id : modId,
-                base: moved ? line.storedRevision : base, line: line, snapshot: snapshot,
+                base: moved ? line.storedRevision : base, line: line, store: store, snapshot: snapshot, puttingBack: puttingBack,
                 liveMedia: { devotional.media }, recovered: { followRecovery(of: edit) },
                 keptCopy: keptCopy, previous: previous, carry: moved ? nil : carry,
                 stored: { committed in
@@ -2743,7 +3036,9 @@ struct DevotionalView: View {
                 }
             )
         }
+        inFlightWrite = write
         hasUnsavedChanges = false
+        return write
     }
 
     private func countOpen(_ next: LampExactID?) {
@@ -2757,7 +3052,9 @@ struct DevotionalView: View {
 
     private func followRecovery(of edit: WritingSaveLine.Edit) -> WriteOutcome {
         let name = saveLine.moduleName ?? "The writing module"
-        defer { Self.sayRecovery(saveLine.recovery, moduleName: name, id: devotional.id) }
+        defer {
+            Self.sayRecovery(saveLine.recovery, moduleName: name, id: devotional.id, leftDocuments: saveLine.leftDocuments)
+        }
         let live = liveEdit
         if live == edit { hasUnsavedChanges = false }
         guard saveLine.recovery != nil, let second = saveLine.storedRevision else {
@@ -2784,7 +3081,9 @@ struct DevotionalView: View {
         return .saved(second)
     }
 
-    static func sayRecovery(_ recovery: LampWritingRecovery?, moduleName: String, id: String) {
+    static func sayRecovery(
+        _ recovery: LampWritingRecovery?, moduleName: String, id: String, leftDocuments: Bool = false
+    ) {
         var message: String
         if let recovery {
             let title = recovery.writing.title
@@ -2797,6 +3096,7 @@ struct DevotionalView: View {
                 message = "\(moduleName) was deleted. Your edits to “\(title)” were saved as a new item beside the rescued copy in My Writing."
             }
             if recovery.droppedPictures { message += " Its pictures and recordings could not be kept." }
+            if leftDocuments { message += " Its other files could not come with it." }
         } else {
             message = "\(moduleName) was deleted, so the empty draft was discarded."
         }
@@ -2842,7 +3142,7 @@ struct DevotionalView: View {
     /// is kept, and these edits saved beside it.
     nonisolated private static func writeAsTheViewGoes(
         _ edit: WritingSaveLine.Edit, moduleId modId: String, base: Int?,
-        line: WritingSaveLine, snapshot: Int, liveMedia: @escaping @MainActor () -> [DevotionalMediaReference]?,
+        line: WritingSaveLine, store: WritingStore, snapshot: Int, puttingBack: Bool, liveMedia: @escaping @MainActor () -> [DevotionalMediaReference]?,
         recovered: @escaping @MainActor () -> WriteOutcome,
         keptCopy: WritingSaveLine.KeptCopy?,
         previous: String?, carry: LampWritingReviewWork.Carry?,
@@ -2852,16 +3152,16 @@ struct DevotionalView: View {
     ) async -> WriteOutcome {
         let devToSave = edit.writing, keptMarkdown = edit.markdown
         // Not inherited by what outlives the view.
-        let door = WritingStore.shared.database.personalWrites
+        let door = store.database.personalWrites
         guard let write = door.handOn() else { return .ended }
         return await Task.detached { await door.run(as: write) {
             // Stored unless what's stored is newer, checked as it's written;
             // only then is it what the next save is judged against.
-            if await !Self.storedIsNewer(id: devToSave.meta.id, than: base) {
+            if await !Self.storedIsNewer(id: devToSave.meta.id, than: base, in: store) {
                 do {
                     let written = try await line.saveHeld(
                         edit, moduleId: modId, over: base,
-                        snapshot: snapshot, liveMedia: liveMedia
+                        snapshot: snapshot, puttingBack: puttingBack, store: store, liveMedia: liveMedia
                     )
                     if await line.didRecover(snapshot) {
                         carry?.reservation.giveUp()
@@ -2911,7 +3211,7 @@ struct DevotionalView: View {
             // Newer: these edits are kept beside it. Not this writing's
             // text, so its marks stay as they are.
             carry?.reservation.giveUp()
-            guard let copy = await Self.keepAsCopy(edit, moduleId: modId, over: keptCopy, since: line.since) else {
+            guard let copy = await Self.keepAsCopy(edit, moduleId: modId, over: keptCopy, store: store, since: line.since) else {
                 // Not kept: still unsaved here, for the next try.
                 await MainActor.run { failed() }
                 return .failed
@@ -3100,7 +3400,7 @@ struct DevotionalView: View {
             // A newer copy stored since this one was loaded would take the
             // save as a copy of its own beside it: the restore would never
             // reach this writing.
-            guard await !Self.storedIsNewer(id: devotional.meta.id, than: baseLastModified) else { return nil }
+            guard await !Self.storedIsNewer(id: devotional.meta.id, than: baseLastModified, in: store) else { return nil }
             guard editing else { return nil }
             let generation = documentGeneration
             let restored = await withCheckedContinuation { continuation in
@@ -3114,10 +3414,8 @@ struct DevotionalView: View {
             markdownContent = restored
             return restored
         }
-        reviewSession.saveRestored = { write in
-            // A save ahead of this one in line shares its way in.
-            let held = write.handOn().map(saveLine.hold)
-            defer { if let held { saveLine.release(held) } }
+        reviewSession.line = saveLine
+        reviewSession.saveRestored = { _ in
             // Its own save, after any in flight, which took the text before
             // the restore. One that fails is tried again a few times; one
             // kept as a copy beside a newer writing isn't, and one whose
@@ -3292,8 +3590,8 @@ struct DevotionalView: View {
     /// Whether the writing as stored is newer than `base`, the revision this
     /// copy began from. Read from the row itself: decoding a writing with no
     /// date gives it the time it was read, which would look newer every time.
-    nonisolated static func storedIsNewer(id: String, than base: Int?) async -> Bool {
-        guard let stored = try? await WritingStore.shared.storedSecond(id: id) else { return false }
+    nonisolated static func storedIsNewer(id: String, than base: Int?, in store: WritingStore = .shared) async -> Bool {
+        guard let stored = try? await store.storedSecond(id: id) else { return false }
         return stored > (base ?? 0)
     }
 
@@ -3551,7 +3849,7 @@ struct DevotionalView: View {
     /// Handle image tap from TipTap editor (by mediaId)
     private func handleImageTapByMediaId(_ mediaId: String) {
         guard let mediaRef = devotional.media?.first(where: { $0.id == mediaId }) else { return }
-        let url = try? WritingStore.shared.mediaURL(
+        let url = try? store.mediaURL(
             for: mediaRef, writingId: devotional.meta.id, moduleId: moduleId
         )
         handleImageTap(mediaRef: mediaRef, imageURL: url)
@@ -3560,7 +3858,7 @@ struct DevotionalView: View {
     /// Handle audio block tap from TipTap editor
     private func handleAudioBlockTap(_ mediaId: String) {
         guard let mediaRef = devotional.media?.first(where: { $0.id == mediaId }) else { return }
-        if let url = try? WritingStore.shared.mediaURL(
+        if let url = try? store.mediaURL(
             for: mediaRef, writingId: devotional.meta.id, moduleId: moduleId
         ) {
             editorAudioPlayer.load(url: url)
@@ -3573,7 +3871,7 @@ struct DevotionalView: View {
         guard let refs = devotional.media else { return [:] }
         var map: [String: EditorPicture] = [:]
         for ref in refs {
-            if let url = try? WritingStore.shared.mediaURL(
+            if let url = try? store.mediaURL(
                 for: ref, writingId: devotional.meta.id, moduleId: moduleId
             ) {
                 map[ref.id] = EditorPicture(url, mimeType: ref.mimeType)
@@ -4540,26 +4838,30 @@ struct MetadataEditorSheet: View {
     @Binding var devotional: Devotional
     let onSave: () -> Void
 
-    @State private var title: String = ""
-    @State private var subtitle: String = ""
-    @State private var author: String = ""
-    @State private var date: Date = Date()
-    @State private var category: String = ""
-    @State private var tagsText: String = ""
+    @State private var details = WritingDetails()
+    /// The details as the sheet opened.
+    @State private var shown = WritingDetails()
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Details") {
-                    TextField("Title", text: $title)
-                    TextField("Subtitle", text: $subtitle)
-                    TextField("Author", text: $author)
-                    DatePicker("Date", selection: $date, displayedComponents: .date)
-                    DevotionalCategoryField(category: $category)
+                    TextField("Title", text: $details.title)
+                    TextField("Subtitle", text: $details.subtitle)
+                    TextField("Author", text: $details.author)
+                    if let date = details.date {
+                        DatePicker(
+                            "Date", selection: Binding(get: { date }, set: { details.date = $0 }), displayedComponents: .date
+                        )
+                    } else {
+                        // An undated writing isn't shown a date it doesn't have.
+                        Button("Add Date", systemImage: "calendar.badge.plus") { details.date = Date() }
+                    }
+                    DevotionalCategoryField(category: $details.category)
                 }
 
                 Section("Tags") {
-                    TextField("Tags (comma-separated)", text: $tagsText)
+                    TextField("Tags (comma-separated)", text: $details.tags)
                         .textInputAutocapitalization(.never)
                 }
             }
@@ -4578,56 +4880,75 @@ struct MetadataEditorSheet: View {
                 }
             }
             .onFirstAppear {
-                loadValues()
+                details = WritingDetails(devotional.meta)
+                shown = details
             }
         }
-        .staysForLinks(whileUnsaved: isEdited)
-    }
-
-    private var isEdited: Bool {
-        let meta = devotional.meta
-        return title != meta.title || subtitle != (meta.subtitle ?? "") || author != (meta.author ?? "")
-            || category != (meta.categoryName ?? "") || tagsText != (meta.tags?.joined(separator: ", ") ?? "")
-            || (storedDate.map { $0 != date } ?? !Calendar.current.isDateInToday(date))
-    }
-
-    private var storedDate: Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withFullDate]
-        formatter.timeZone = TimeZone.current  // Use local timezone to avoid date shifting
-        return devotional.meta.date.flatMap(formatter.date)
-    }
-
-    private func loadValues() {
-        title = devotional.meta.title
-        subtitle = devotional.meta.subtitle ?? ""
-        author = devotional.meta.author ?? ""
-        category = devotional.meta.categoryName ?? ""
-        tagsText = devotional.meta.tags?.joined(separator: ", ") ?? ""
-
-        if let storedDate { date = storedDate }
+        .staysForLinks(whileUnsaved: details != shown)
     }
 
     private func saveChanges() {
+        if details != shown {
+            details.write(to: &devotional.meta, over: shown)
+            devotional.meta.lastModified = Int(Date().timeIntervalSince1970)
+            onSave()
+        }
+        dismiss()
+    }
+}
+
+/// A writing's details as its sheet has them. Only what was changed there is
+/// written: a newer version can be taken in under the sheet while it's up.
+struct WritingDetails: Equatable {
+    var title = ""
+    var subtitle = ""
+    var author = ""
+    /// Nil for a writing with none.
+    var date: Date?
+    var category = ""
+    var tags = ""
+
+    init() {}
+
+    init(_ meta: DevotionalMeta) {
+        title = meta.title
+        subtitle = meta.subtitle ?? ""
+        author = meta.author ?? ""
+        category = meta.categoryName ?? ""
+        tags = meta.tags?.joined(separator: ", ") ?? ""
+        date = meta.date.flatMap { Self.day.date(from: $0) }
+    }
+
+    func write(to meta: inout DevotionalMeta, over shown: Self) {
+        if title != shown.title { meta.title = title }
+        if subtitle != shown.subtitle { meta.subtitle = subtitle.isEmpty ? nil : subtitle }
+        if author != shown.author { meta.author = author.isEmpty ? nil : author }
+        if let date, date != shown.date { meta.date = Self.day.string(from: date) }
+        if category != shown.category { meta.setCategory(fromField: category) }
+        if tags != shown.tags {
+            meta.tags = tags.isEmpty ? nil : tags
+                .components(separatedBy: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+    }
+
+    private static var day: ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate]
         formatter.timeZone = TimeZone.current  // Use local timezone to avoid date shifting
+        return formatter
+    }
+}
 
-        let tags = tagsText.isEmpty ? nil : tagsText
-            .components(separatedBy: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-
-        devotional.meta.title = title
-        devotional.meta.subtitle = subtitle.isEmpty ? nil : subtitle
-        devotional.meta.author = author.isEmpty ? nil : author
-        devotional.meta.date = formatter.string(from: date)
-        devotional.meta.setCategory(fromField: category)
-        devotional.meta.tags = tags
-        devotional.meta.lastModified = Int(Date().timeIntervalSince1970)
-
-        onSave()
-        dismiss()
+private extension View {
+    /// Over a sheet the page took nothing from, which stays up as it was.
+    func notAddedAlert(_ isPresented: Binding<Bool>) -> some View {
+        alert("Not Added", isPresented: isPresented) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The writing couldn’t take this just now. It’s still here, so try again in a moment.")
+        }
     }
 }
 

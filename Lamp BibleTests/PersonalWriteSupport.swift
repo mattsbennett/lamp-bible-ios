@@ -1,12 +1,28 @@
 import LampCore
 import LampModuleKit
 import UIKit
+import XCTest
 import os
 @testable import Lamp_Bible
 
 // Most tests have no wipe in them, so what they write began just now. The
 // app has none of these: there, whatever writes says when it began
 // (`PersonalWriteDoorTests.testNoWriteTakesTheCountAsItWrites`).
+
+/// Waits for what another task is about to do. A wait with no end would hang
+/// the whole run instead of failing its test.
+func until(
+    _ what: String, isolation: isolated (any Actor)? = #isolation, file: StaticString = #filePath, line: UInt = #line,
+    _ condition: () throws -> Bool
+) async rethrows {
+    let limit = ContinuousClock.now + .seconds(20)
+    while try !condition() {
+        guard ContinuousClock.now < limit else {
+            return XCTFail("Timed out waiting until \(what)", file: file, line: line)
+        }
+        await Task.yield()
+    }
+}
 
 extension PersonalWriteDoor {
     /// A write that began just now, for a caller that can't wait.
@@ -390,7 +406,7 @@ extension WritingDocuments {
     ) async throws -> WritingDocumentContents? {
         try await save(
             text, writingID: writingID, name: name, opened: opened, store: store,
-            since: store.database.personalWrites.count
+            beside: nil, since: store.database.personalWrites.count
         )
     }
 
@@ -400,7 +416,7 @@ extension WritingDocuments {
     ) async throws -> WritingDocumentContents? {
         try await saveRestored(
             restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: known,
-            store: store, since: store.database.personalWrites.count
+            store: store, beside: nil, since: store.database.personalWrites.count
         )
     }
 
@@ -409,7 +425,7 @@ extension WritingDocuments {
     ) async throws -> String {
         try await saveAsCopy(
             text, writingID: writingID, of: name, source: source, store: store,
-            since: store.database.personalWrites.count
+            beside: nil, since: store.database.personalWrites.count
         )
     }
 
@@ -417,7 +433,7 @@ extension WritingDocuments {
         writingID: String, name: String, seen: Data, store: WritingStore = .shared
     ) async throws -> String? {
         try await delete(
-            writingID: writingID, name: name, seen: seen, store: store, since: store.database.personalWrites.count
+            writingID: writingID, name: name, seen: seen, store: store, beside: nil, since: store.database.personalWrites.count
         )
     }
 }

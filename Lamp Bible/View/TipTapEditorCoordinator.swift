@@ -294,8 +294,25 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// too from a page that has gone, whose place another is taking.
     func hasReportedItsEdits() async -> Bool {
         guard appliedViewMode != DevotionalViewMode.edit.rawValue else { return false }
-        return await withCheckedContinuation { continuation in
-            ask("!!window.editorAPI") { continuation.resume(returning: $0 as? Bool == true) }
+        return await answers()
+    }
+
+    /// Whether the page has its text and answers, in `seconds` if given.
+    func answers(within seconds: Double? = nil) async -> Bool {
+        await Self.answer(within: seconds) { reply in ask("!!window.editorAPI") { reply($0 as? Bool == true) } } ?? false
+    }
+
+    /// What `ask` is told, or nil if nothing comes in `seconds`: a page too
+    /// busy to answer may never do so.
+    static func answer<Reply>(within seconds: Double?, _ ask: (@escaping (Reply) -> Void) -> Void) async -> Reply? {
+        await withCheckedContinuation { continuation in
+            var waiting: CheckedContinuation<Reply?, Never>? = continuation
+            func resume(_ reply: Reply?) {
+                waiting?.resume(returning: reply)
+                waiting = nil
+            }
+            ask { resume($0) }
+            if let seconds { DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { resume(nil) } }
         }
     }
 
@@ -499,13 +516,18 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
         evaluateJS("window.editorAPI.removeLink()")
     }
 
+    /// Runs an insert, and says whether the page took it. One that's loading
+    /// takes none, and one that went before it could answer has lost it.
+    private func insert(_ js: String, placed: @escaping (Bool) -> Void) {
+        ask("(function () { \(js); return true; })()") { placed($0 as? Bool == true) }
+    }
+
     /// Labels a new footnote with the first number that's neither `taken`
     /// nor one the page shows. The page numbers footnotes as it loads them,
     /// whatever their labels, and writes a note under a number it showed back
     /// as that footnote's, even once the footnote is gone.
-    func insertFootnote(_ content: String, avoiding taken: Set<Int>) {
-        guard isReady else { return }
-        evaluateJS("""
+    func insertFootnote(_ content: String, avoiding taken: Set<Int>, placed: @escaping (Bool) -> Void = { _ in }) {
+        insert("""
         (function () {
           const taken = new Set("\(taken.map(String.init).joined(separator: ","))".split(","));
           document.querySelectorAll(".footnote-ref").forEach(function (marker) {
@@ -521,33 +543,32 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
           while (taken.has(String(number))) number++;
           window.editorAPI.insertFootnote(String(number), "\(content.jsEscaped())");
         })()
-        """)
+        """, placed: placed)
     }
 
-    func insertScriptureQuote(citation: String, quotation: String) {
-        guard isReady else { return }
+    func insertScriptureQuote(citation: String, quotation: String, placed: @escaping (Bool) -> Void = { _ in }) {
         let escapedCitation = citation.jsEscaped()
         let escapedQuotation = quotation.jsEscaped()
-        evaluateJS("window.editorAPI.insertScriptureQuote(\"\(escapedCitation)\", \"\(escapedQuotation)\")")
+        insert("window.editorAPI.insertScriptureQuote(\"\(escapedCitation)\", \"\(escapedQuotation)\")", placed: placed)
     }
 
     private var pictures: WritingPictures? {
         webView?.configuration.urlSchemeHandler(forURLScheme: WritingPictures.scheme) as? WritingPictures
     }
 
-    func insertImage(mediaId: String, caption: String, picture: EditorPicture?) {
-        guard isReady else { return }
+    func insertImage(
+        mediaId: String, caption: String, picture: EditorPicture?, placed: @escaping (Bool) -> Void = { _ in }
+    ) {
         let escapedId = mediaId.jsEscaped()
         let escapedCaption = caption.jsEscaped()
         let escapedURL = picture.flatMap { pictures?.address($0) } ?? ""
-        evaluateJS("window.editorAPI.insertImage(\"\(escapedId)\", \"\(escapedCaption)\", \"\(escapedURL)\")")
+        insert("window.editorAPI.insertImage(\"\(escapedId)\", \"\(escapedCaption)\", \"\(escapedURL)\")", placed: placed)
     }
 
-    func insertAudioBlock(mediaId: String, caption: String) {
-        guard isReady else { return }
+    func insertAudioBlock(mediaId: String, caption: String, placed: @escaping (Bool) -> Void = { _ in }) {
         let escapedId = mediaId.jsEscaped()
         let escapedCaption = caption.jsEscaped()
-        evaluateJS("window.editorAPI.insertAudioBlock(\"\(escapedId)\", \"\(escapedCaption)\")")
+        insert("window.editorAPI.insertAudioBlock(\"\(escapedId)\", \"\(escapedCaption)\")", placed: placed)
     }
 
     func insertHorizontalRule() {

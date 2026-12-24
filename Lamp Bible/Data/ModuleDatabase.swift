@@ -587,6 +587,7 @@ class ModuleDatabase {
     let writingChanges = WritingChangeLine()
     /// The way in for every write of notes, writing and highlights outside a pass.
     let personalWrites = PersonalWriteDoor()
+    let unrecordedDocumentSaves = UnrecordedDocumentSaves()
 
     func wasDeletedHere(_ id: String, over second: Int) -> Bool {
         writingsDeletedHere.withLock { $0[LampExactID(id)].map { second <= $0 } ?? false }
@@ -4746,11 +4747,21 @@ class ModuleDatabase {
     }
 
     #if DEBUG
-    @concurrent func debugReset() async throws {
-        try forceResetDatabase()
-        try await phone.library.erasePersonalData(
-            kinds: [.highlights, .notes, .writing], includingLedger: true, keepingModules: false
-        )
+    /// Ends what is open or being saved, as a wipe does: with the ledger gone,
+    /// nothing else would say a writing put back afterwards had been erased.
+    @concurrent func debugReset(_ manager: ModuleSyncManager) async throws {
+        try await personalWrites.close()
+        do {
+            try forceResetDatabase()
+            try await phone.library.erasePersonalData(
+                kinds: [.highlights, .notes, .writing], includingLedger: true, keepingModules: false
+            )
+        } catch {
+            personalWrites.reopen()
+            throw error
+        }
+        // It has all gone, whatever comes of the rest.
+        await SyncCoordinator.commitWipe(of: self, manager: manager)
         let pending = try await phone.library.pendingErasure()
         try await phone.library.clearPendingErasure(pending)
     }

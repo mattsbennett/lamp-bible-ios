@@ -44,6 +44,10 @@ final class PhotoLoad {
 struct ImagePickerSheet: View {
     @Binding var isPresented: Bool
     let onImageSelected: (UIImage) -> Void
+    /// How the host is getting on with the picture, where it closes the
+    /// sheet itself once the picture is in.
+    var adding: Adding?
+    enum Adding { case nothing, underWay, refused(UIImage) }
     @State var photo = PhotoLoad()
 
     @State private var showCamera = false
@@ -53,6 +57,18 @@ struct ImagePickerSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if case .refused(let image) = adding {
+                    Section {
+                        Button {
+                            onImageSelected(image)
+                        } label: {
+                            Label("Add the Chosen Picture", systemImage: "photo.badge.plus")
+                        }
+                    } footer: {
+                        Text("The writing couldn’t take the picture just now. Try again in a moment.")
+                    }
+                }
+
                 Section {
                     // Use PhotosPicker directly as a view instead of modifier
                     PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
@@ -73,12 +89,13 @@ struct ImagePickerSheet: View {
                         Label("Import from Files", systemImage: "folder")
                     }
                 }
+                .disabled(isAdding)
 
-                if photo.isLoading {
+                if photo.isLoading || isAdding {
                     Section {
                         HStack {
                             ProgressView()
-                            Text("Loading image...")
+                            Text(isAdding ? "Adding picture…" : "Loading image...")
                                 .foregroundColor(.secondary)
                         }
                     }
@@ -106,7 +123,7 @@ struct ImagePickerSheet: View {
             CameraImagePicker { image in
                 print("[ImagePickerSheet] Camera captured image: \(image.size)")
                 onImageSelected(image)
-                isPresented = false
+                close()
             }
             .ignoresSafeArea()
         }
@@ -119,13 +136,21 @@ struct ImagePickerSheet: View {
         }
     }
 
+    private var isAdding: Bool {
+        if case .underWay = adding { true } else { false }
+    }
+
+    private func close() {
+        if adding == nil { isPresented = false }
+    }
+
     private func loadImage(from item: PhotosPickerItem) {
         photo.start { try await item.loadTransferable(type: Data.self) } finish: { image in
             if let image {
                 onImageSelected(image)
                 // Small delay to ensure callback completes before dismissing
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    isPresented = false
+                    close()
                 }
             }
             // Clear selection to allow selecting same image again
@@ -150,7 +175,7 @@ struct ImagePickerSheet: View {
                let image = UIImage(data: data) {
                 print("[ImagePickerSheet] File imported successfully, size: \(image.size)")
                 onImageSelected(image)
-                isPresented = false
+                close()
             } else {
                 print("[ImagePickerSheet] Failed to load image from file")
             }

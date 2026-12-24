@@ -35,6 +35,7 @@ struct WritingStore {
     var afterRead: @Sendable () async -> Void = {}
 
     var beforePutBack: @Sendable () async -> Void = {}
+    var afterRefreshRead: @Sendable (Devotional?) async -> Void = { _ in }
     var waitingToDelete: @Sendable () -> Void = {}
     var beforeWrite: @Sendable () async throws -> Void = {}
     // Tests can join the detached exports before inspecting or removing their fixture.
@@ -515,6 +516,54 @@ struct WritingStore {
             else { return .newer }
             return .putBack(Self.second(saved))
         }
+    }
+
+    /// Puts back a writing whose row has gone, for a document the person saved
+    /// beside it. Core says whether it may come back: never one deleted here,
+    /// nor one whose module was, even if a module has its ID again. One deleted
+    /// here before the library held writing, only this device's own notes know:
+    /// the writing's, or its module's count since the editor opened.
+    @concurrent nonisolated func putBack(
+        _ draft: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int, since count: Int,
+        stopped: @MainActor @Sendable (StopReason) async -> Void = { _ in }
+    ) async throws -> ModuleDatabase.HeldWritingSave {
+        let write = try await database.personalWrites.entry(since: count)
+        defer { write.end() }
+        let result: ModuleDatabase.HeldWritingSave = try await database.writingChanges.run {
+            let owner = Self.libraryID(moduleId)
+            let module = database.moduleDeletions(moduleId)
+            guard LampExactID.same(owner, LampPersonalModule.writing.id)
+                    || (module.pending == 0 && module.completed == deletions) else {
+                if module.pending == 0 { try await noteDeletedHere(draft, moduleId: moduleId) }
+                await stopped(.moduleDeleted)
+                throw LampLibraryError.moduleNotFound(owner)
+            }
+            guard !database.wasDeletedHere(draft.id, over: base ?? 0) else {
+                try await noteDeletedHere(draft, moduleId: moduleId)
+                return .notStored
+            }
+            let writing = try prepared(draft, moduleId: moduleId, editor: true)
+            await beforePutBack()
+            switch try await library.putBackWriting(writing, heldAt: Self.revision(base ?? 0)) {
+            case .saved(let saved): return .putBack(Self.second(saved))
+            case .newer: return .newer
+            case .deletedHere: return .notStored
+            }
+        }
+        if case .putBack = result { await manager.scheduleLibraryPass() }
+        return result
+    }
+
+    /// Tells core what it can't know from the ledger it was given: a writing
+    /// with no row was deleted on this device. It then answers for the next
+    /// save itself, and stops keeping the files. Asked to delete a copy that
+    /// can't be the stored one, it deletes nothing if there is a row after all.
+    private func noteDeletedHere(_ draft: Devotional, moduleId: String) async throws {
+        var none = draft
+        none.meta.title = UUID().uuidString
+        _ = try await library.deleteImportedWriting(
+            id: draft.id, expecting: Self.libraryWriting(none, moduleId: moduleId, moduleName: moduleId)
+        )
     }
 
     enum StopReason: Sendable { case readOnly, moduleDeleted, writingDeleted }

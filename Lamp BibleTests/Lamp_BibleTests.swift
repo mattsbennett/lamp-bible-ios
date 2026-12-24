@@ -6086,6 +6086,11 @@ final class BackendJournalTests: XCTestCase {
 
 @MainActor
 final class PersonalLibraryTests: XCTestCase {
+    override func tearDown() async throws {
+        let isUp = await TopAlert.isUp
+        XCTAssertFalse(isUp, "An alert over everything is left for the next test")
+    }
+
     @concurrent private func studyFile(
         in store: ModuleDatabase, id: String = "study", verse: Int = 1_001_001
     ) async throws -> URL {
@@ -7027,6 +7032,821 @@ final class PersonalLibraryTests: XCTestCase {
         open.end()
     }
 
+    // MARK: - A document saved beside a writing deleted elsewhere
+
+    private func deleteElsewhere(_ id: String, _ pass: LibrarySyncPass, at time: Int64? = nil) async throws {
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.devotional, id, at: time ?? ModuleDatabase.nowMilliseconds())
+        let incoming = try ledger.encoded()
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { $0.personalDeletions = incoming }
+    }
+
+    /// Counts how often a document save asked an open view for its writing.
+    @MainActor private final class Asked { var count = 0 }
+
+    /// The line of an open view that holds the writing's text, unedited.
+    private func openLine(
+        _ id: String, in module: String = WritingCollection.id, _ writings: WritingStore
+    ) -> (WritingSaveLine, Asked) {
+        let line = WritingSaveLine(moduleId: module, writingID: id, store: writings,
+                                   since: writings.database.personalWrites.count)
+        let asked = Asked()
+        line.putBack = { [weak line] _, _ in
+            asked.count += 1
+            guard let line else { return .ended }
+            let draft = Devotional(meta: DevotionalMeta(id: id, title: id, created: 1, lastModified: 1_730_000_010),
+                                   markdownContent: "Held")
+            let result = try? await line.saveHeld(
+                .init(writing: draft, markdown: "Held"), moduleId: module, over: 1_730_000_010,
+                snapshot: line.takeSnapshot(), puttingBack: true, store: writings
+            )
+            guard case .putBack(let second) = result else { return .failed }
+            return .saved(second)
+        }
+        return (line, asked)
+    }
+
+    private func saveDocument(
+        _ text: String, over old: String? = "Draft", beside id: String, _ line: WritingSaveLine?, _ writings: WritingStore,
+        since: Int? = nil
+    ) async throws {
+        let saved = try await WritingDocuments.save(
+            text, writingID: id, name: "outline.md", opened: old.map { .init(Data($0.utf8)) }, store: writings,
+            beside: line, since: since ?? writings.database.personalWrites.count
+        )
+        XCTAssertEqual(saved?.decoded?.text, text)
+    }
+
+    private func documentTexts(_ id: String, _ store: ModuleDatabase) throws -> [String?] {
+        try store.readRoots.documentStore.documents(writingID: id).map(\.text)
+    }
+
+    private func userDatabase(_ store: ModuleDatabase, unsafe: Bool = false) throws -> DatabaseQueue {
+        var configuration = Configuration()
+        configuration.allowsUnsafeTransactions = unsafe
+        return try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path,
+                                 configuration: configuration)
+    }
+
+    /// Runs `body` while something else holds the library's write.
+    private func whileBusy(_ store: ModuleDatabase, _ body: () async throws -> Void) async throws {
+        let holder = try userDatabase(store, unsafe: true)
+        try await holder.writeWithoutTransaction { try $0.execute(sql: "BEGIN IMMEDIATE") }
+        do { try await body() } catch {
+            try await holder.writeWithoutTransaction { try $0.execute(sql: "ROLLBACK") }
+            throw error
+        }
+        try await holder.writeWithoutTransaction { try $0.execute(sql: "ROLLBACK") }
+    }
+
+    /// The writing's own view, once it's there.
+    private func hosting(
+        _ id: String, in module: String = WritingCollection.id, _ writings: WritingStore, mode: DevotionalViewMode = .read,
+        unstored: WritingSaveLine.Unstored? = nil
+    ) async throws -> (Hosted, WritingSaveLine) {
+        let entry = try await writings.writing(id: id, in: module)
+        let held = try XCTUnwrap(entry?.toDevotional())
+        let line = WritingSaveLine(moduleId: module, writingID: id, store: writings,
+                                   since: writings.database.personalWrites.count)
+        let view = Hosted(NavigationStack {
+            DevotionalView(devotional: held, moduleId: module, initialMode: mode,
+                           store: writings, line: line, since: line.since)
+        }.environment(unstored ?? .init()))
+        try await view.eventually("the view") { line.putBack != nil && OpenFiles.writings.contains(id) }
+        if mode == .edit { try await view.eventually("editing") { await view.pageTakesTyping() == true } }
+        return (view, line)
+    }
+
+    /// The writing's own view, with nothing typed, or typed and not reported.
+    func testADocumentSavedBesideAnOpenWritingDeletedElsewherePutsItBack() async throws {
+        enum Case: CaseIterable { case clean, deletedLater, typed }
+        for step in Case.allCases {
+            let (store, server, pass) = try await settledNotes()
+            let library = store.phone.library
+            try await library.savePersonalDevotional(writing("open"))
+            let path = try workspace(store, "open").document
+            _ = try await synced(pass)
+            let writings = await writings(store)
+            let (view, line) = try await hosting("open", writings, mode: step == .typed ? .edit : .read)
+            defer { view.close() }
+
+            try await deleteElsewhere(
+                "open", pass, at: ModuleDatabase.nowMilliseconds() + (step == .deletedLater ? 3_600_000 : 0)
+            )
+            _ = try await synced(pass)
+            let gone = try await writings.storedSecond(id: "open")
+            XCTAssertNil(gone, "\(step)")
+            XCTAssertEqual(try documentTexts("open", store), ["Draft"], "\(step)")
+            if step == .typed { try await view.typeOnPage(9, reported: false) }
+
+            try await saveDocument("More", beside: "open", line, writings)
+            let row = try await library.heldWriting(id: "open")
+            let text = try XCTUnwrap(row, "\(step)").content
+            XCTAssertTrue(text.contains("Text of open"), text)
+            XCTAssertEqual(text.contains("[^9]"), step == .typed, text)
+
+            _ = try await synced(pass)
+            _ = try await synced(pass)
+            let kept = try await library.heldWriting(id: "open")
+            XCTAssertEqual(kept?.content, text, "\(step)")
+            XCTAssertEqual(try documentTexts("open", store), ["More"], "\(step)")
+            let unsent = await LibrarySyncPass.hasUnsentWriting(
+                "open", inModule: WritingCollection.id, source: pass.source, database: store
+            )
+            XCTAssertFalse(unsent, "\(step)")
+            let member = try await isMember(path, on: server)
+            XCTAssertEqual(member, true, "\(step)")
+            let sent = await server.file(path)
+            XCTAssertEqual(sent?.data, Data("More".utf8), "\(step)")
+        }
+    }
+
+    /// The footnotes field can hold definitions the text has none of, as the
+    /// Mac writes them.
+    func testAWritingPutBackUntouchedKeepsItsFootnotes() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let library = store.phone.library
+        try await library.savePersonalDevotional(LampDevotional(
+            id: "open", moduleID: LampPersonalModule.writing.id, moduleName: "Mine", title: "open", content: "Text[^one]",
+            footnotes: "[^one]: The words.",
+            created: Date(timeIntervalSince1970: 1_730_000_000), lastModified: Date(timeIntervalSince1970: 1_730_000_010)
+        ))
+        _ = try workspace(store, "open")
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (view, line) = try await hosting("open", writings)
+        defer { view.close() }
+        try await deleteElsewhere("open", pass)
+        _ = try await synced(pass)
+        try await saveDocument("More", beside: "open", line, writings)
+        let held = try await library.heldWriting(id: "open")
+        let row = try XCTUnwrap(held)
+        let read = row.content + "\n" + (row.footnotes ?? "")
+        XCTAssertTrue(read.contains("Text[^one]"), read)
+        XCTAssertTrue(read.contains("The words."), read)
+    }
+
+    @MainActor private final class Typist { var view: Hosted? }
+
+    /// Typed with nothing else unsaved, or after a put-back read the page.
+    func testAWordTypedInThePagesLastMomentIsSavedAsTheViewCloses() async throws {
+        for puttingBack in [false, true] {
+            let (store, _, pass) = try await settledNotes()
+            let library = store.phone.library
+            try await library.savePersonalDevotional(writing("open"))
+            _ = try workspace(store, "open")
+            _ = try await synced(pass)
+            var writings = await writings(store)
+            let typist = Typist()
+            if puttingBack { writings.beforePutBack = { try? await typist.view?.typeOnPage(9, reported: false) } }
+            let (view, line) = try await hosting("open", writings, mode: .edit)
+            typist.view = view
+            if puttingBack {
+                try await deleteElsewhere("open", pass)
+                _ = try await synced(pass)
+                try await saveDocument("More", beside: "open", line, writings)
+                let row = try await library.heldWriting(id: "open")
+                XCTAssertEqual(row?.content.contains("[^9]"), false)
+            } else {
+                try await view.typeOnPage(9, reported: false)
+            }
+            view.close()
+            try await view.eventually("the last word") {
+                try await library.heldWriting(id: "open")?.content.contains("[^9]") == true
+            }
+            await line.drained()
+        }
+    }
+
+    func testAClosedViewWithNothingTypedSavesNothing() async throws {
+        let (store, _, _) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("open"))
+        let writings = await writings(store)
+        let before = try await writings.storedSecond(id: "open")
+        let (view, line) = try await hosting("open", writings, mode: .edit)
+        view.close()
+        try await view.eventually("the last read") { !OpenFiles.writings.contains("open") }
+        await line.drained()
+        let after = try await writings.storedSecond(id: "open")
+        XCTAssertEqual(after, before)
+    }
+
+    /// It may hold typing nobody has seen, so the put-back leaves the writing
+    /// still to save.
+    func testAPageThatDoesNotAnswerIsNotTakenAsSaved() async throws {
+        let (store, _, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("open"))
+        _ = try workspace(store, "open")
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (view, line) = try await hosting("open", writings, mode: .edit)
+        try await deleteElsewhere("open", pass)
+        _ = try await synced(pass)
+        let page = try XCTUnwrap(view.find(WKWebView.self))
+        _ = try await page.evaluateJavaScript("window.editorAPI.getContent = () => null; true")
+        try await saveDocument("More", beside: "open", line, writings)
+        let back = try await writings.storedSecond(id: "open")
+        let second = try XCTUnwrap(back)
+        view.close()
+        try await view.eventually("another save") { try await writings.storedSecond(id: "open") ?? 0 > second }
+        await line.drained()
+    }
+
+    /// A recovery can move a view on to a copy with an ID of its own, while
+    /// something still saves beside the writing it showed.
+    func testAViewPutsBackOnlyTheWritingItShows() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let library = store.phone.library
+        for id in ["shown", "earlier"] { try await library.savePersonalDevotional(writing(id)) }
+        _ = try workspace(store, "earlier")
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (view, line) = try await hosting("shown", writings)
+        defer { view.close() }
+        let files = OpenFiles.Hold(writing: "earlier")
+        defer { files.end() }
+        for id in ["shown", "earlier"] {
+            try await deleteElsewhere(id, pass)
+            _ = try await synced(pass)
+        }
+        try await saveDocument("More", beside: "earlier", line, writings)
+        for id in ["shown", "earlier"] {
+            let second = try await writings.storedSecond(id: id)
+            XCTAssertNil(second, id)
+        }
+    }
+
+    /// Typed in the Files sheet over the writing.
+    func testTypingInTheFilesSheetAsksForTheWriting() async throws {
+        let (store, _, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("open"))
+        _ = try workspace(store, "open")
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (line, asked) = openLine("open", writings)
+        let view = OpenFiles.Hold { line.openFiles }
+        defer { view.end() }
+        let shown = Hosted(FilesHost(shown: ShownWriting("open"), store: writings, line: line, since: line.since))
+        defer { shown.close() }
+        try await shown.openFile(0, of: 1)
+        try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+        try await shown.press("Edit")
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+        try await deleteElsewhere("open", pass)
+        _ = try await synced(pass)
+        try await shown.typeOnPage(9)
+        try await shown.eventually("the writing") {
+            try await store.phone.library.heldWriting(id: "open")?.content == "Held"
+        }
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertTrue(try XCTUnwrap(documentTexts("open", store).first ?? nil).contains("[^9]"))
+    }
+
+    func testADocumentSavedWithNoViewOfItsWritingKeepsItsFilesAlone() async throws {
+        let (store, _, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("open"))
+        _ = try workspace(store, "open")
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let open = OpenFiles.Hold(writing: "open")
+        try await deleteElsewhere("open", pass)
+        _ = try await synced(pass)
+        try await saveDocument("More", beside: "open", nil, writings)
+        open.end()
+        _ = try await synced(pass)
+        let second = try await writings.storedSecond(id: "open")
+        XCTAssertNil(second)
+        XCTAssertEqual(try documentTexts("open", store), ["More"])
+    }
+
+    /// The writing, its module, or its module after another device had
+    /// deleted the writing.
+    func testADocumentSavedAfterADeletionHereBringsNothingBack() async throws {
+        enum Case: CaseIterable { case writing, module, moduleAfterwards }
+        for step in Case.allCases {
+            let (store, _, pass) = try await settledNotes()
+            let library = store.phone.library
+            try await library.savePersonalDevotional(writing("open", in: "journal"))
+            _ = try workspace(store, "open")
+            _ = try await synced(pass)
+            let writings = await writings(store)
+            let (line, asked) = openLine("open", in: "journal", writings)
+            let view = OpenFiles.Hold { line.openFiles }
+            defer { view.end() }
+            switch step {
+            case .writing: _ = try await library.deleteEditableModuleWriting(moduleID: "journal", id: "open")
+            case .module: try await library.deleteEditableModule(id: "journal")
+            case .moduleAfterwards:
+                try await deleteElsewhere("open", pass)
+                _ = try await synced(pass)
+                try await library.deleteEditableModule(id: "journal")
+                // One made again under its ID is another module.
+                try await library.createEditableModule(kind: .devotional, name: "Journal", id: "journal", renamedAt: 1_000)
+            }
+            do {
+                try await saveDocument("More", beside: "open", line, writings)
+                XCTFail("Not said, \(step)")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, line.access.stopped, "\(step)")
+                XCTAssertTrue(error.localizedDescription.hasPrefix("This writing was deleted"), "\(step): \(error)")
+            }
+            XCTAssertEqual(asked.count, 1, "\(step)")
+            // Asked anyway, core still says no.
+            let draft = Devotional(meta: DevotionalMeta(id: "open", title: "open"), markdownContent: "Held")
+            let answer = try await writings.putBack(
+                draft, moduleId: "journal", over: 1_730_000_010, openedAfter: 0, since: store.personalWrites.count
+            )
+            XCTAssertEqual(answer, .notStored, "\(step)")
+            _ = try await synced(pass)
+            let second = try await writings.storedSecond(id: "open")
+            XCTAssertNil(second, "\(step)")
+        }
+    }
+
+    /// Recorded once the library is free, before a pass weighs the deletion.
+    func testASaveTheLibraryWasTooBusyToRecordIsRecordedByTheNextPass() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let library = store.phone.library
+        try await library.savePersonalDevotional(writing("busy"))
+        _ = try workspace(store, "busy")
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let unrecorded = store.unrecordedDocumentSaves
+        try await deleteElsewhere("busy", pass)
+        try await Task.sleep(for: .milliseconds(5))
+        try await whileBusy(store) {
+            try await saveDocument("More", beside: "busy", nil, writings)
+            XCTAssertEqual(try documentTexts("busy", store), ["More"])
+            XCTAssertEqual(unrecorded.count, 1)
+            await unrecorded.retry(through: store.personalWrites)
+            XCTAssertEqual(unrecorded.count, 1, "Still busy")
+        }
+        _ = try await synced(pass)
+        XCTAssertEqual(unrecorded.count, 0)
+        let row = try await library.heldWriting(id: "busy")
+        XCTAssertEqual(row?.content, "Text of busy")
+        XCTAssertEqual(try documentTexts("busy", store), ["More"])
+    }
+
+    /// A save of "busy" kept for later, its row gone, and a try
+    /// of it under way that `release` lets finish.
+    private func startTry() async throws -> (ModuleDatabase, WritingStore, WritingSaveLine, Asked, Task<Void, Never>, release: () async throws -> Void) {
+        let store = try await markedWriting(claimed: true)
+        let library = store.phone.library
+        let writings = await writings(store)
+        try await library.savePersonalDevotional(writing("busy"))
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.devotional, "busy", at: ModuleDatabase.nowMilliseconds())
+        try await library.mergePersonalDeletionLedger(ledger)
+        try await library.applyPersonalDeletionLedger()
+        let (line, asked) = openLine("busy", writings)
+        try await whileBusy(store) { try await saveDocument("Words", over: nil, beside: "busy", line, writings) }
+        XCTAssertEqual(store.unrecordedDocumentSaves.count, 1)
+        let holder = try userDatabase(store, unsafe: true)
+        try await holder.writeWithoutTransaction { try $0.execute(sql: "BEGIN IMMEDIATE") }
+        let door = store.personalWrites
+        let trying = Task { await store.unrecordedDocumentSaves.retry(through: door) }
+        await until("the write is inside") { door.insideCount > 0 }
+        return (store, writings, line, asked, trying, {
+            try await holder.writeWithoutTransaction { try $0.execute(sql: "ROLLBACK") }
+        })
+    }
+
+    private func outline(_ store: ModuleDatabase, _ id: String) -> URL {
+        store.readRoots.documentStore.folderURL(writingID: id).appendingPathComponent("outline.md")
+    }
+
+    /// The document went before the library heard of it, so there's nothing
+    /// to bring the writing back for.
+    func testASaveWhoseFileHasGoneAsksForNothing() async throws {
+        let (store, _, _, asked, trying, release) = try await startTry()
+        try FileManager.default.removeItem(at: outline(store, "busy"))
+        try await release()
+        await trying.value
+        await untilOutside(store.personalWrites)
+        XCTAssertEqual(asked.count, 0)
+        XCTAssertEqual(store.unrecordedDocumentSaves.count, 0)
+    }
+
+    private func untilOutside(_ door: PersonalWriteDoor) async {
+        await until("nobody is inside") { door.insideCount == 0 }
+    }
+
+    /// As in `testAWipeWaitsForADocumentSaveAndTheWritingItPutsBack`, for a
+    /// save recorded by a later try.
+    func testAWipeWaitsForATryAndTheWritingItPutsBack() async throws {
+        for undone in [false, true] {
+            let (store, _, line, asked, trying, release) = try await startTry()
+            let door = store.personalWrites
+            var entered = false
+            line.enqueue {
+                await until("the wipe is at the door") { door.isClosing }
+                guard let write = try? await line.enter() else { return .failed }
+                entered = true
+                write.end()
+                return .ended
+            }
+            let closing = Task { try await door.close() }
+            await untilShut(door)
+            try await release()
+            try await closing.value
+            await trying.value
+            XCTAssertTrue(entered)
+            XCTAssertEqual(asked.count, 1)
+            let row = try await store.phone.library.heldWriting(id: "busy")
+            XCTAssertEqual(row?.content, "Held")
+            door.reopen()
+            try await wipe(store, undone: undone)
+            let after = try await store.phone.library.heldWriting(id: "busy")
+            XCTAssertEqual(after?.content, undone ? "Held" : nil)
+        }
+    }
+
+    /// What a pass asks for as it begins.
+    func testASecondRoundOfTriesWaitsForTheOneUnderWay() async throws {
+        let (store, _, _, _, first, release) = try await startTry()
+        let door = store.personalWrites
+        let inside = door.insideCount
+        var left: Int?
+        let second = Task {
+            await store.unrecordedDocumentSaves.retry(through: door)
+            left = store.unrecordedDocumentSaves.count
+        }
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(door.insideCount, inside, "Tried twice at once")
+        try await release()
+        await second.value
+        XCTAssertEqual(left, 0)
+        await first.value
+        await untilOutside(door)
+    }
+
+    /// Recorded, the newer save asked the view itself. Kept, it's still to
+    /// be tried.
+    func testANewerSaveEndsOneBeingTried() async throws {
+        for recorded in [true, false] {
+            let (store, _, line, asked, trying, release) = try await startTry()
+            let unrecorded = store.unrecordedDocumentSaves
+            let turn = unrecorded.begin()
+            if recorded { unrecorded.forget("busy", upTo: turn) } else {
+                let saver = LampDocumentSaver.person(writingID: "busy", inLibraryAt: store.phone.library.rootURL)
+                unrecorded.keep(
+                    .init(saver: saver, file: outline(store, "busy"), savedAt: ModuleDatabase.nowMilliseconds(), reason: "Busy"),
+                    of: "outline.md", beside: "busy", line, store: await writings(store), since: store.personalWrites.count,
+                    turn: turn
+                )
+            }
+            try await release()
+            await trying.value
+            await untilOutside(store.personalWrites)
+            XCTAssertEqual(asked.count, 0)
+            XCTAssertEqual(unrecorded.count, recorded ? 0 : 1)
+            await unrecorded.retry(through: store.personalWrites)
+            await untilOutside(store.personalWrites)
+            XCTAssertEqual(asked.count, recorded ? 0 : 1)
+            XCTAssertEqual(unrecorded.count, 0)
+        }
+    }
+
+    /// The first waits for the lock its file is written under, which a copy
+    /// kept beside it doesn't take.
+    func testASaveThatEndsLateLeavesOneThatBeganAfterIt() async throws {
+        let store = try await markedWriting(claimed: true)
+        let writings = await writings(store)
+        let door = store.personalWrites, unrecorded = store.unrecordedDocumentSaves
+        let release = DispatchSemaphore(value: 0)
+        await withCheckedContinuation { locked in
+            Thread.detachNewThread {
+                LibrarySyncPass.documentChanges.withLock {
+                    locked.resume()
+                    release.wait()
+                }
+            }
+        }
+        let first = Task { try await saveDocument("First", over: nil, beside: "w", nil, writings) }
+        await until("the write is inside") { door.insideCount > 0 }
+        do {
+            defer { release.signal() }
+            let source = try XCTUnwrap(LampWritingDocumentText(opening: Data("Draft".utf8)))
+            try await whileBusy(store) {
+                _ = try await WritingDocuments.saveAsCopy(
+                    "Second", writingID: "w", of: "outline.md", source: source, store: writings, beside: nil, since: door.count
+                )
+            }
+            XCTAssertEqual(unrecorded.count, 1)
+        }
+        try await first.value
+        XCTAssertEqual(unrecorded.count, 1, "The later save is still to record")
+        // Nor does one that wasn't recorded either take its place.
+        let saver = LampDocumentSaver.person(writingID: "w", inLibraryAt: store.phone.library.rootURL)
+        unrecorded.keep(
+            .init(saver: saver, file: outline(store, "w"), savedAt: 1_000, reason: "Busy"),
+            of: "outline.md", beside: "w", nil, store: writings, since: door.count, turn: 0
+        )
+        unrecorded.forget("w", upTo: 0)
+        XCTAssertEqual(unrecorded.count, 1)
+        await unrecorded.retry(through: door)
+        XCTAssertEqual(unrecorded.count, 0)
+    }
+
+    /// A later try that finds the row gone asks the view, if it's still open.
+    func testASaveRecordedLaterStillAsksItsOpenView() async throws {
+        let (store, _, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("busy"))
+        _ = try workspace(store, "busy")
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (line, asked) = openLine("busy", writings)
+        let view = OpenFiles.Hold { line.openFiles }
+        defer { view.end() }
+        try await deleteElsewhere("busy", pass)
+        _ = try await synced(pass)
+        try await whileBusy(store) { try await saveDocument("More", beside: "busy", line, writings) }
+        XCTAssertEqual(asked.count, 0)
+        await store.unrecordedDocumentSaves.retry(through: store.personalWrites)
+        await untilOutside(store.personalWrites)
+        XCTAssertEqual(asked.count, 1)
+        let row = try await store.phone.library.heldWriting(id: "busy")
+        XCTAssertEqual(row?.content, "Held")
+    }
+
+    func testAnUnrecordedSaveIsTriedAFewTimesOnly() async throws {
+        let (store, _, _) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("busy"))
+        _ = try workspace(store, "busy")
+        let writings = await writings(store)
+        let unrecorded = store.unrecordedDocumentSaves
+        let app = Hosted(Text("Under"))
+        defer { app.close() }
+        try await whileBusy(store) {
+            try await saveDocument("More", beside: "busy", nil, writings)
+            for _ in 1...4 { await unrecorded.retry(through: store.personalWrites) }
+            XCTAssertEqual(unrecorded.count, 1)
+            XCTAssertTrue(OpenFiles.writings.contains("busy"))
+            await unrecorded.retry(through: store.personalWrites)
+        }
+        XCTAssertEqual(unrecorded.count, 0)
+        // Though what it offers to copy is still up.
+        XCTAssertTrue(TopAlert.isUp)
+        XCTAssertFalse(OpenFiles.writings.contains("busy"))
+        try await app.choose("OK")
+    }
+
+    func testAWipeDropsTheSavesKeptBeforeIt() async throws {
+        for undone in [false, true] {
+            let store = try await markedWriting(claimed: true)
+            let writings = await writings(store)
+            try await whileBusy(store) { try await saveDocument("More", over: nil, beside: "w", nil, writings) }
+            XCTAssertEqual(store.unrecordedDocumentSaves.count, 1)
+            try await wipe(store, undone: undone)
+            XCTAssertEqual(store.unrecordedDocumentSaves.count, undone ? 1 : 0)
+            XCTAssertEqual(OpenFiles.writings.contains("w"), undone)
+        }
+    }
+
+    /// Tried from inside another write, whose way in it must not borrow: at
+    /// a door that is shutting, and from before a wipe.
+    func testATryGoesInAtTheDoorOnItsOwn() async throws {
+        let store = try await markedWriting(claimed: true)
+        let writings = await writings(store)
+        let library = store.phone.library, door = store.personalWrites, unrecorded = store.unrecordedDocumentSaves
+        try await whileBusy(store) { try await saveDocument("More", over: nil, beside: "w", nil, writings) }
+        let since = door.count
+        var closing: Task<Void, any Error>?
+        try await door.write(since: since) {
+            closing = Task.detached { try await door.close() }
+            await untilShut(door)
+            await unrecorded.retry(through: door)
+            XCTAssertEqual(unrecorded.count, 1, "Not now")
+        }
+        try await closing?.value
+        door.reopen()
+        try await wipe(store)
+
+        // One deleted elsewhere, which the library would record, were it asked.
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.devotional, "gone", at: 1_000)
+        try await library.mergePersonalDeletionLedger(ledger)
+        let saver = LampDocumentSaver.person(writingID: "gone", inLibraryAt: library.rootURL)
+        unrecorded.keep(
+            .init(saver: saver, file: outline(store, "gone"), savedAt: 2_000, reason: "Busy"),
+            of: "outline.md", beside: "gone", nil, store: writings, since: since, turn: unrecorded.begin()
+        )
+        try await door.write(since: door.count) { await unrecorded.retry(through: door) }
+        XCTAssertEqual(unrecorded.count, 0)
+        let absent = try await userDatabase(store).read {
+            try String.fetchAll($0, sql: "SELECT id FROM absent_writings WHERE id = 'gone'")
+        }
+        XCTAssertEqual(absent, [])
+    }
+
+    /// The page's edit and the line of marks come between a restore's way in
+    /// and its save. A save ahead in the writing's line gets in meanwhile.
+    func testARestoreSharesItsWayInFromTheStart() async throws {
+        for document in [nil, "outline.md"] {
+            let store = try await markedWriting(claimed: true)
+            let writings = await writings(store)
+            let door = store.personalWrites
+            let session = WritingReviewSession(
+                root: store.readRoots.reviewStore.rootURL, work: LampWritingReviewWork(), texts: LampWritingReviewTexts(),
+                cleared: { _ in }, door: door, onWrite: {}, sleep: { _ in throw CancellationError() }
+            )
+            let line = WritingSaveLine(moduleId: WritingCollection.id, writingID: "w", store: writings, since: door.count)
+            session.line = line
+            await session.follow(writingID: "w", document: document, text: "Revised words.", isShown: true, since: door.count)
+            await session.engine.drawn()
+            var closing: Task<Void, any Error>?
+            var shared = false
+            session.applyRestore = { text, _ in
+                closing = Task { try await door.close() }
+                await self.untilShut(door)
+                if case .enter(let write) = line.enterNow() {
+                    shared = true
+                    write.end()
+                }
+                return text
+            }
+            session.saveRestored = { _ in true }
+            session.saveRestoredDocument = { _, _, _, _ in true }
+            let change = try XCTUnwrap(session.markedChanges.first??.id)
+            let restore = try XCTUnwrap(session.restore(changeID: change, pageText: "Revised words."))
+            await restore.value
+            XCTAssertTrue(shared, document ?? "The writing")
+            // Let go as it ended, or this waits.
+            try await closing?.value
+            XCTAssertEqual(door.insideCount, 0)
+        }
+    }
+
+    /// The put-back waits in line behind a save of the prose, and that save
+    /// goes to the door only once the wipe has shut it.
+    func testAWipeWaitsForADocumentSaveAndTheWritingItPutsBack() async throws {
+        for undone in [false, true] {
+            let store = try await markedWriting(claimed: true)
+            let library = store.phone.library, door = store.personalWrites
+            let writings = await writings(store)
+            try await library.savePersonalDevotional(writing("open"))
+            var ledger = LampPersonalDeletionLedger()
+            ledger.recordDeletion(.devotional, "open", at: ModuleDatabase.nowMilliseconds())
+            try await library.mergePersonalDeletionLedger(ledger)
+            try await library.applyPersonalDeletionLedger()
+            let gone = try await writings.storedSecond(id: "open")
+            XCTAssertNil(gone)
+            let (line, asked) = openLine("open", writings)
+            var entered = false
+            line.enqueue {
+                await until("the wipe is at the door") { door.isClosing }
+                guard let write = try? await line.enter() else { return .failed }
+                entered = true
+                write.end()
+                return .ended
+            }
+            try await prepareSwitch(in: store)
+            let saving = Task { try await saveDocument("Words", over: nil, beside: "open", line, writings) }
+            try await until("the file is there") { try !documentTexts("open", store).isEmpty }
+            XCTAssertEqual(asked.count, 0)
+            try await finishWipe(store, undone: undone)
+            XCTAssertTrue(entered)
+            XCTAssertEqual(asked.count, 1)
+            try await saving.value
+            let row = try await library.heldWriting(id: "open")
+            XCTAssertEqual(row?.content, undone ? "Held" : nil)
+            XCTAssertEqual(try documentTexts("open", store), undone ? ["Words"] : [])
+        }
+    }
+
+    /// Bytes put back after a failure and the copy a deletion keeps are
+    /// nobody's save.
+    /// Core records one before its bytes and again after, at the same time.
+    func testOnlyThePersonsOwnSavesAreRecorded() async throws {
+        let (store, _, _) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("w"))
+        let writings = await writings(store)
+        let documents = store.readRoots.documentStore, reviews = store.readRoots.reviewStore
+        let queue = try userDatabase(store)
+        try await queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE test_saves (id TEXT);
+                CREATE TRIGGER test_save AFTER UPDATE ON personal_sync_ledger
+                WHEN NEW.item_key = 'w' AND NEW.present_since IS NOT OLD.present_since BEGIN
+                    INSERT INTO test_saves VALUES (NEW.item_key);
+                END
+                """)
+        }
+        func recorded() async throws -> Int {
+            try await queue.write { db in
+                let count = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM test_saves") ?? 0
+                try db.execute(sql: "DELETE FROM test_saves")
+                return count
+            }
+        }
+        let since = store.personalWrites.count
+        let base = "One new word. More."
+        try await saveDocument(base, over: nil, beside: "w", nil, writings)
+        var count = try await recorded()
+        XCTAssertEqual(count, 1, "A new file")
+
+        let review = LampWritingReview(writingID: "w", document: "outline.md")
+            .markingAssistantChange(from: "One old word. More.", to: base)
+        let range = try XCTUnwrap(review.highlightedRanges(in: base).first)
+        let plan = try XCTUnwrap(review.restorePlan(for: range, in: base))
+        try reviews.save(review)
+        let marks = try reviews.url(writingID: "w", document: "outline.md")
+        let opened = WritingDocumentContents(Data(base.utf8))
+        try Data([0xFF]).write(to: marks)
+        func restore() async throws -> WritingDocumentContents? {
+            try await WritingDocuments.saveRestored(
+                plan.applied(to: base), writingID: "w", name: "outline.md", opened: opened, plan: plan, base: base,
+                known: [base], store: writings, beside: nil, since: since
+            )
+        }
+        let failed = try? await restore()
+        XCTAssertNil(failed)
+        XCTAssertEqual(try documentTexts("w", store), [base])
+        count = try await recorded()
+        XCTAssertEqual(count, 1, "The restore, and not the bytes put back")
+        try reviews.save(review)
+        let restored = try await restore()
+        XCTAssertNotNil(restored)
+        count = try await recorded()
+        XCTAssertEqual(count, 1, "A restore")
+
+        _ = try await WritingDocuments.saveAsCopy(
+            "Mine", writingID: "w", of: "outline.md", source: XCTUnwrap(LampWritingDocumentText(opening: Data("Mine".utf8))),
+            store: writings, beside: nil, since: since
+        )
+        count = try await recorded()
+        XCTAssertEqual(count, 1, "Keep Mine as a Copy")
+
+        // Changed since it was seen, so its text is kept beside.
+        let kept = try await WritingDocuments.delete(
+            writingID: "w", name: "outline.md", seen: Data("Older".utf8), store: writings, beside: nil, since: since
+        )
+        XCTAssertNotNil(kept)
+        XCTAssertEqual(try documents.documents(writingID: "w").count, 2)
+        count = try await recorded()
+        XCTAssertEqual(count, 0, "A deletion's copy")
+    }
+
+    func testADocumentSavedBeforeTheLibraryHoldsWritingIsAsEver() async throws {
+        let store = try await Task.detached { [self] in try UserModulesFixture.empty(in: self) }.value
+        let writings = await writings(store)
+        XCTAssertFalse(writings.usesLibrary)
+        try await saveDocument("Words", over: nil, beside: "w", nil, writings)
+        XCTAssertEqual(try documentTexts("w", store), ["Words"])
+        XCTAssertEqual(store.unrecordedDocumentSaves.count, 0)
+    }
+
+    /// A save made while a pass takes that deletion in, on either side of it.
+    func testADocumentSavedWhileAPassTakesInTheDeletionKeepsItsWriting() async throws {
+        for before in [true, false] {
+            let (store, _, pass) = try await settledNotes()
+            let library = store.phone.library
+            try await library.savePersonalDevotional(writing("open"))
+            _ = try workspace(store, "open")
+            _ = try await synced(pass)
+            let writings = await writings(store)
+            let (line, asked) = openLine("open", writings)
+            let view = OpenFiles.Hold { line.openFiles }
+            defer { view.end() }
+            try await deleteElsewhere("open", pass)
+            try await Task.sleep(for: .milliseconds(5))
+            let hits = Asked()
+            if before {
+                let once = OSAllocatedUnfairLock(initialState: false)
+                let reached = AsyncStream.makeStream(of: Void.self)
+                let go = DispatchSemaphore(value: 0)
+                let saving = Task {
+                    for await _ in reached.stream { break }
+                    defer { go.signal() }
+                    hits.count += 1
+                    try await saveDocument("More", beside: "open", line, writings)
+                }
+                _ = try await LampLibrary.$beforeApplyingDeletions.withValue({
+                    guard once.withLock({ let was = $0; $0 = true; return !was }) else { return }
+                    reached.continuation.yield()
+                    go.wait()
+                }) { try await synced(pass) }
+                reached.continuation.finish()
+                try await saving.value
+            } else {
+                _ = try await LampLibrary.$beforeWritingSweep.withValue({
+                    guard hits.count == 0 else { return }
+                    hits.count += 1
+                    let second = try await writings.storedSecond(id: "open")
+                    XCTAssertNil(second)
+                    try await self.saveDocument("More", beside: "open", line, writings)
+                }) { try await synced(pass) }
+            }
+            XCTAssertEqual(hits.count, 1)
+            XCTAssertEqual(asked.count, before ? 0 : 1)
+            _ = try await synced(pass)
+            let row = try await library.heldWriting(id: "open")
+            XCTAssertEqual(row?.content, before ? "Text of open" : "Held")
+            XCTAssertEqual(try documentTexts("open", store), ["More"])
+        }
+    }
+
     /// Through the real Files sheet and its editor. The writing is recovered
     /// with a document open, and typed in after.
     func testWordsTypedAfterARecoveryAreKeptUnderTheNewID() async throws {
@@ -7059,10 +7879,13 @@ final class PersonalLibraryTests: XCTestCase {
         writing.id = copy
         shown.window.layoutIfNeeded()
         try await shown.typeOnPage(9)
-        try await shown.choose("Keep Mine as a Copy")
-        try await shown.eventually("the copy") { try !documents.documents(writingID: copy).isEmpty }
+        // Saved with the writing, not asked about as if the file were deleted.
+        try await shown.eventually("the file") { try !documents.documents(writingID: copy).isEmpty }
+        XCTAssertNil(shown.alert)
         let kept = try documents.documents(writingID: copy).compactMap(\.text)
-        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(try documents.documents(writingID: copy).map(\.name), ["outline.md"])
+        let still = await shown.pageText()
+        XCTAssertEqual(still?.contains("[^9]"), true)
         XCTAssertTrue(kept[0].contains("[^9]") && kept[0].contains("Draft"), kept[0])
         XCTAssertEqual(try documents.documents(writingID: "Paged").map(\.data), old)
         // Nothing here writes to the old folder any more.
@@ -7070,6 +7893,545 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertTrue(OpenFiles.writings.contains(copy))
         _ = try await synced(pass)
         XCTAssertEqual(try documents.documents(writingID: copy).compactMap(\.text), kept)
+    }
+
+    /// The writing and its module deleted on another device.
+    private func moduleGone(_ id: String, _ server: LibraryServer, _ pass: LibrarySyncPass) async throws {
+        try await deleteElsewhere(id, pass)
+        try await removeModuleElsewhere(journal, server, pass)
+        _ = try await synced(pass)
+    }
+
+    /// Something in the way of a folder for the writing's documents.
+    private func block(_ id: String, _ store: ModuleDatabase) throws -> URL {
+        let folder = store.readRoots.documentStore.folderURL(writingID: id)
+        try FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: folder)
+        return folder
+    }
+
+    /// Typed in the Files sheet over the writing's own view. The save puts the
+    /// writing back under another ID, and the page goes on there. Then the
+    /// same with nowhere to write it.
+    func testADocumentTypedInAfterItsModuleWentStaysWithItsWriting() async throws {
+        for (blocked, others) in [(false, false), (false, true), (true, true)] {
+            let name = "blocked \(blocked), others \(others)"
+            let (store, server, pass) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+            _ = try workspace(store, "Paged")
+            let documents = store.readRoots.documentStore
+            if others { XCTAssertTrue(try documents.write(Data("Old".utf8), writingID: "Paged", name: "source.txt", replacing: nil)) }
+            _ = try await synced(pass)
+            let writings = await writings(store)
+            let (view, line) = try await hosting("Paged", in: "journal", writings)
+            defer { view.close() }
+            let writing = ShownWriting("Paged"), putBack = try XCTUnwrap(line.putBack)
+            var blocker: URL?
+            line.putBack = { id, write in
+                let outcome = await putBack(id, write)
+                let home = line.home(of: "Paged")
+                if blocked { blocker = try? self.block(home, store) }
+                writing.id = home
+                return outcome
+            }
+            var notices: [String] = []
+            let heard = NotificationCenter.default.addObserver(forName: .writingPutBack, object: nil, queue: nil) { note in
+                MainActor.assumeIsolated { notices.append((note.userInfo?["notice"] as? LampToast)?.message ?? "") }
+            }
+            defer { NotificationCenter.default.removeObserver(heard) }
+            let shown = Hosted(FilesHost(shown: writing, store: writings, line: line, since: line.since))
+            defer { shown.close() }
+            try await shown.openFile(0, of: others ? 2 : 1)
+            try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+            try await shown.press("Edit")
+            try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+            try await moduleGone("Paged", server, pass)
+            try await shown.typeOnPage(9)
+            try await shown.eventually("the writing, \(name)") { line.recovery != nil }
+            let home = line.home(of: "Paged")
+            XCTAssertNotEqual(home, "Paged")
+            func saved() throws -> String? { try documents.documents(writingID: home).first?.text }
+            if blocked {
+                try await shown.eventually("what happened") { shown.alert?.title == "File Not Saved" }
+                let page = await shown.pageText()
+                XCTAssertEqual(page?.contains("[^9]"), true, name)
+                try FileManager.default.removeItem(at: XCTUnwrap(blocker))
+                try await shown.choose("Keep Mine as a Copy")
+                try await shown.eventually("the copy") { try saved()?.contains("[^9]") == true }
+                XCTAssertNotEqual(try documents.documents(writingID: home).map(\.name), ["outline.md"])
+            } else {
+                try await shown.eventually("the file, \(name)") { try saved()?.contains("[^9]") == true }
+                XCTAssertEqual(try documents.documents(writingID: home).map(\.name), ["outline.md"])
+                // Its page is up still, on the file as it is there.
+                let old = try documents.documents(writingID: "Paged").map(\.data)
+                try await Task.sleep(for: .seconds(1))
+                XCTAssertNil(shown.alert, name)
+                try await shown.typeOnPage(8)
+                try await shown.eventually("typed after, \(name)") { try saved()?.contains("[^8]") == true }
+                XCTAssertEqual(try saved()?.contains("[^9]"), true, name)
+                XCTAssertEqual(try documents.documents(writingID: "Paged").map(\.data), old, name)
+            }
+            XCTAssertEqual(notices.count, 1, name)
+            XCTAssertEqual(notices.first?.contains("Its other files could not come with it"), others, notices.first ?? "")
+            let kept = try documents.documents(writingID: home).map(\.data)
+            for _ in 1...2 { _ = try await synced(pass) }
+            XCTAssertEqual(try documents.documents(writingID: home).map(\.data), kept, name)
+        }
+    }
+
+    /// What fills the screen over the Files sheet hides the writing too, which
+    /// is still open.
+    func testADocumentSavedUnderACoverBringsItsWritingBack() async throws {
+        let (store, server, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+        _ = try workspace(store, "Paged")
+        _ = try await synced(pass)
+        let (view, line) = try await hosting("Paged", in: "journal", await writings(store))
+        defer { view.close() }
+        try await view.tap("Files")
+        var files: UIViewController? { view.window.rootViewController?.presentedViewController }
+        try await view.openFile(0, of: 1)
+        func page() -> WKWebView? { files.flatMap { view.find(WKWebView.self, in: $0.view) } }
+        func text() async -> String? {
+            try? await page()?.evaluateJavaScript("window.editorAPI?.getContent()") as? String
+        }
+        try await view.eventually("the page") { await text()?.contains("Draft") == true }
+        try await view.press("Edit", in: files?.view)
+        let web = try XCTUnwrap(page())
+        try await view.eventually("editing") {
+            try await web.evaluateJavaScript("document.querySelector('.ProseMirror').isContentEditable") as? Bool == true
+        }
+        try await moduleGone("Paged", server, pass)
+        // Reported by the page, and yet to be saved.
+        _ = try await web.evaluateJavaScript("window.editorAPI.insertFootnoteRef('9'); true")
+        try await Task.sleep(for: .milliseconds(500))
+        let cover = UIHostingController(rootView: Text("Cover"))
+        cover.modalPresentationStyle = .fullScreen
+        let shown = try XCTUnwrap(files)
+        await withCheckedContinuation { done in shown.present(cover, animated: false) { done.resume() } }
+        XCTAssertNil(line.recovery, "Saved before the cover was up")
+        try await view.eventually("the writing") { line.recovery != nil }
+        let documents = store.readRoots.documentStore, home = line.home(of: "Paged")
+        try await view.eventually("the file") {
+            try documents.documents(writingID: home).first?.text?.contains("[^9]") == true
+        }
+        await withCheckedContinuation { done in cover.dismiss(animated: false) { done.resume() } }
+        try await view.eventually("the page still") { await text()?.contains("[^9]") == true }
+        view.close()
+        try await view.eventually("the writing to go") { line.putBack == nil }
+    }
+
+    /// New File, and a plain-text one.
+    func testTheSourceEditorsFileGoesWithARecoveredWriting() async throws {
+        for (isNew, blocked) in [(true, false), (true, true), (false, false), (false, true)] {
+            let name = "new \(isNew), blocked \(blocked)"
+            let (store, server, pass) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+            let documents = store.readRoots.documentStore
+            if !isNew { XCTAssertTrue(try documents.write(Data("Draft".utf8), writingID: "Paged", name: "source.txt", replacing: nil)) }
+            _ = try await synced(pass)
+            let writings = await writings(store)
+            let (line, asked) = openLine("Paged", in: "journal", writings)
+            let view = OpenFiles.Hold { line.openFiles }
+            defer { view.end() }
+            let putBack = try XCTUnwrap(line.putBack)
+            var blocker: URL?
+            line.putBack = { id, write in
+                let outcome = await putBack(id, write)
+                if blocked { blocker = try? self.block(line.home(of: "Paged"), store) }
+                return outcome
+            }
+            let file = try documents.documents(writingID: "Paged").first.map(WritingFile.init)
+            var changes = 0
+            let shown = Hosted(WritingDocumentEditor(
+                editing: try XCTUnwrap(WritingDocumentEditing(writingID: "Paged", file: file, since: line.since)),
+                current: file, store: writings, line: line
+            ) { changes += 1 })
+            defer { shown.close() }
+            try await shown.eventually("the editor") {
+                shown.find(UITextView.self)?.text == (isNew ? "" : "Draft") && (!isNew || shown.find(UITextField.self) != nil)
+            }
+            try await moduleGone("Paged", server, pass)
+            if isNew {
+                let field = try XCTUnwrap(shown.find(UITextField.self))
+                field.becomeFirstResponder()
+                field.insertText("source.txt")
+            }
+            let text = try XCTUnwrap(shown.find(UITextView.self))
+            text.becomeFirstResponder()
+            text.insertText("Mine ")
+            try await shown.press("Save")
+            func saved() throws -> [String] { try documents.documents(writingID: line.home(of: "Paged")).compactMap(\.text) }
+            if blocked {
+                if isNew {
+                    try await shown.eventually("what happened, \(name)") { shown.says("couldn’t be saved there with it") }
+                } else {
+                    try await shown.eventually("what happened, \(name)") { shown.alert?.title == "File Not Saved" }
+                }
+                XCTAssertEqual(changes, 0, name)
+                XCTAssertTrue(shown.find(UITextView.self)?.text.contains("Mine") == true, name)
+                try FileManager.default.removeItem(at: XCTUnwrap(blocker))
+                if isNew { try await shown.press("Save") } else { try await shown.choose("Keep Mine as a Copy") }
+            }
+            try await shown.eventually("the file, \(name)") { changes == 1 }
+            XCTAssertEqual(asked.count, 1, name)
+            XCTAssertNotEqual(line.home(of: "Paged"), "Paged")
+            let texts = try saved()
+            XCTAssertEqual(texts.count, 1, name)
+            XCTAssertTrue(texts[0].contains("Mine"), name)
+        }
+    }
+
+    /// The list is read under the new ID before the file is there.
+    func testAPlainTextFilesReaderStaysWhileItsEditorSavesIt() async throws {
+        let (store, server, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+        let documents = store.readRoots.documentStore
+        XCTAssertTrue(try documents.write(Data("Draft".utf8), writingID: "Paged", name: "source.txt", replacing: nil))
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (line, _) = openLine("Paged", in: "journal", writings)
+        let view = OpenFiles.Hold { line.openFiles }
+        defer { view.end() }
+        let writing = ShownWriting("Paged"), putBack = try XCTUnwrap(line.putBack)
+        line.putBack = { id, write in
+            let outcome = await putBack(id, write)
+            writing.id = line.home(of: "Paged")
+            try? await Task.sleep(for: .seconds(1))
+            return outcome
+        }
+        let shown = Hosted(FilesHost(shown: writing, store: writings, line: line, since: line.since))
+        defer { shown.close() }
+        func title() -> String? { shown.find(UINavigationBar.self)?.topItem?.title }
+        func sheet() -> UIView? { shown.window.rootViewController?.presentedViewController?.view }
+        try await shown.openFile(0, of: 1)
+        try await shown.eventually("the reader") { title() == "source.txt" }
+        try await shown.press("Edit")
+        try await shown.eventually("the editor") { sheet().flatMap { shown.find(UITextView.self, in: $0) }?.text == "Draft" }
+        try await moduleGone("Paged", server, pass)
+        let text = try XCTUnwrap(sheet().flatMap { shown.find(UITextView.self, in: $0) })
+        text.becomeFirstResponder()
+        text.insertText("Mine ")
+        try await shown.press("Save", in: sheet())
+        try await shown.eventually("the editor gone") { sheet() == nil }
+        XCTAssertNotEqual(writing.id, "Paged")
+        XCTAssertEqual(try documents.documents(writingID: writing.id).first?.text?.contains("Mine"), true)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(title(), "source.txt")
+    }
+
+    /// A copy kept beside the file, and a save the library was too busy to
+    /// record, which asks for the writing only once it's tried again.
+    func testACopyAndASaveRecordedLaterGoWithARecoveredWriting() async throws {
+        for later in [false, true] {
+            let (store, server, pass) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+            _ = try workspace(store, "Paged")
+            _ = try await synced(pass)
+            let writings = await writings(store)
+            let (line, _) = openLine("Paged", in: "journal", writings)
+            let view = OpenFiles.Hold { line.openFiles }
+            defer { view.end() }
+            try await moduleGone("Paged", server, pass)
+            if later {
+                try await whileBusy(store) { try await saveDocument("Mine", beside: "Paged", line, writings) }
+                XCTAssertNil(line.recovery)
+                await store.unrecordedDocumentSaves.retry(through: store.personalWrites)
+                await untilOutside(store.personalWrites)
+            } else {
+                let source = try XCTUnwrap(LampWritingDocumentText(opening: Data("Draft".utf8)))
+                _ = try await WritingDocuments.saveAsCopy(
+                    "Mine", writingID: "Paged", of: "outline.md", source: source, store: writings, beside: line, since: line.since
+                )
+            }
+            XCTAssertNotEqual(line.home(of: "Paged"), "Paged")
+            XCTAssertEqual(try documentTexts(line.home(of: "Paged"), store), ["Mine"], "later \(later)")
+            // Only one of the two is a file the recovery left.
+            XCTAssertEqual(line.leftDocuments, !later)
+        }
+    }
+
+    /// Typed in the writing, and in a document of it, once it was deleted
+    /// here. The page says so, and both keep their words.
+    func testADocumentSavedAfterItsWritingWasDeletedHereSaysSo() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let library = store.phone.library
+        try await library.savePersonalDevotional(writing("open"))
+        _ = try workspace(store, "open")
+        _ = try await synced(pass)
+        let writings = await writings(store), unstored = WritingSaveLine.Unstored()
+        let (view, line) = try await hosting("open", writings, mode: .edit, unstored: unstored)
+        let shown = Hosted(FilesHost(shown: ShownWriting("open"), store: writings, line: line, since: line.since))
+        defer { shown.close() }
+        try await shown.openFile(0, of: 1)
+        try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+        try await shown.press("Edit")
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+        _ = try await library.deletePersonalDevotional(id: "open")
+        try await view.typeOnPage(9, reported: false)
+        try await shown.typeOnPage(8)
+        try await shown.eventually("what happened") { shown.alert?.title == "Can’t Save" }
+        XCTAssertEqual(shown.alert?.message, line.access.stopped)
+        XCTAssertTrue(line.access.stopped?.hasPrefix("This writing was deleted on") == true)
+        try await shown.choose("OK")
+        try await shown.eventually("reading") { await shown.pageTakesTyping() == false }
+        let page = await shown.pageText()
+        XCTAssertEqual(page?.contains("[^8]"), true)
+        let row = try await library.heldWriting(id: "open")
+        XCTAssertNil(row)
+        view.close()
+        try await view.eventually("the words to copy") { unstored.edits.first?.markdown.contains("[^9]") == true }
+        XCTAssertEqual(unstored.edits.count, 1)
+    }
+
+    /// The library is too busy to take the writing back, with nothing typed.
+    func testAPutBackThatFailsIsTriedAgain() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let library = store.phone.library
+        try await library.savePersonalDevotional(writing("open"))
+        _ = try workspace(store, "open")
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (view, line) = try await hosting("open", writings)
+        defer { view.close() }
+        try await deleteElsewhere("open", pass)
+        _ = try await synced(pass)
+        let write = try await store.personalWrites.entry(since: line.since)
+        try await whileBusy(store) { await line.bringBack("open", in: write) }
+        write.end()
+        let gone = try await writings.storedSecond(id: "open")
+        XCTAssertNil(gone)
+        try await view.eventually("another try") { try await writings.storedSecond(id: "open") != nil }
+    }
+
+    /// Meanwhile it was deleted here too, which only core knows: it says so
+    /// to a put-back alone.
+    func testAFailedPutBackIsTriedAgainAsOne() async throws {
+        for closing in [false, true] {
+            let (store, _, pass) = try await settledNotes()
+            let library = store.phone.library
+            try await library.savePersonalDevotional(writing("open"))
+            _ = try workspace(store, "open")
+            _ = try await synced(pass)
+            let writings = await writings(store), unstored = WritingSaveLine.Unstored()
+            let (view, line) = try await hosting("open", writings, unstored: unstored)
+            defer { view.close() }
+            try await deleteElsewhere("open", pass)
+            _ = try await synced(pass)
+            let write = try await store.personalWrites.entry(since: line.since)
+            try await whileBusy(store) { await line.bringBack("open", in: write) }
+            write.end()
+            _ = try await library.deleteImportedWriting(id: "open", expecting: writing("open"))
+            if closing { view.close() }
+            try await view.eventually("what happened, closing \(closing)") {
+                line.access.stopped?.hasPrefix("This writing was deleted on") == true
+            }
+            await line.drained()
+            let row = try await library.heldWriting(id: "open")
+            XCTAssertNil(row)
+            if closing { try await view.eventually("the words") { !unstored.edits.isEmpty } }
+        }
+    }
+
+    /// Typed once the writing was deleted here, with no document in it.
+    func testProseTypedAfterItsWritingWasDeletedHereIsKept() async throws {
+        for closing in [false, true] {
+            let (store, _, _) = try await settledNotes()
+            let library = store.phone.library
+            try await library.savePersonalDevotional(writing("open"))
+            let writings = await writings(store), unstored = WritingSaveLine.Unstored()
+            let (view, line) = try await hosting("open", writings, mode: .edit, unstored: unstored)
+            defer { view.close() }
+            try await view.eventually("editing") { await view.pageTakesTyping() == true }
+            try await writings.delete(id: "open", moduleId: WritingCollection.id, copySavedAt: nil, since: line.since)
+            try await view.typeOnPage(9)
+            if closing {
+                try await Task.sleep(for: .milliseconds(500))
+                view.close()
+            }
+            try await view.eventually("what happened, closing \(closing)") {
+                line.access.stopped?.hasPrefix("This writing was deleted on") == true
+            }
+            if !closing { view.close() }
+            try await view.eventually("the words") { unstored.edits.first?.markdown.contains("[^9]") == true }
+            let row = try await library.heldWriting(id: "open")
+            XCTAssertNil(row)
+        }
+    }
+
+    /// The library couldn't be told of the document's save, or the writing
+    /// couldn't be put back. A later save of the writing recovers it.
+    func testADocumentThatWaitedForItsWritingGoesWithIt() async throws {
+        for recorded in [false, true] {
+            let (store, server, pass) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+            _ = try workspace(store, "Paged")
+            _ = try await synced(pass)
+            let writings = await writings(store), (line, _) = openLine("Paged", in: "journal", writings)
+            line.putBack = { _, _ in .failed }
+            let open = OpenFiles.Hold { line.openFiles }
+            defer { open.end() }
+            try await moduleGone("Paged", server, pass)
+            let link = "![Map](lamp-media://Paged/map.png) ![Map](lamp-media://Other/map.png)"
+            if recorded { try await saveDocument(link, beside: "Paged", line, writings) } else {
+                try await whileBusy(store) { try await saveDocument(link, beside: "Paged", line, writings) }
+            }
+            let home = try await recover("Paged", line, writings)
+            // The picture is only the document's, so the writing's recovery
+            // didn't copy it, and would take its link out. The link stays.
+            XCTAssertEqual(line.recovery?.updatingLinks(in: "![Map](lamp-media://Paged/map.png)"), "Map")
+            let moved = "![Map](lamp-media://\(home)/map.png) ![Map](lamp-media://Other/map.png)"
+            XCTAssertEqual(try documentTexts(home, store), [moved], "recorded \(recorded)")
+            XCTAssertFalse(line.leftDocuments)
+            XCTAssertEqual(try documentTexts("Paged", store), [link])
+            XCTAssertFalse(OpenFiles.writings.contains("Paged"))
+
+            // Deleted from a page opened before it moved.
+            let kept = try await WritingDocuments.delete(
+                writingID: "Paged", name: "outline.md", seen: Data(link.utf8), store: writings, beside: line, since: line.since
+            )
+            XCTAssertNil(kept)
+            XCTAssertEqual(try documentTexts(home, store), [])
+            await store.unrecordedDocumentSaves.retry(through: store.personalWrites)
+            await untilOutside(store.personalWrites)
+            XCTAssertEqual(try documentTexts(home, store), [], "recorded \(recorded)")
+        }
+    }
+
+    /// The page goes on with what is on disk, though its links changed. Too
+    /// busy to take them, it doesn't hold up the save, or a wipe behind it.
+    func testADocumentsPictureLinksFollowItsWriting() async throws {
+        for busy in [false, true] {
+            let (store, server, pass) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+            let documents = store.readRoots.documentStore
+            let first = "Draft\n\n![Map](lamp-media://Paged/map.png)\n\nEnd"
+            XCTAssertTrue(try documents.write(Data(first.utf8), writingID: "Paged", name: "outline.md", replacing: nil))
+            _ = try await synced(pass)
+            let writings = await writings(store)
+            let (view, line) = try await hosting("Paged", in: "journal", writings)
+            defer { view.close() }
+            let writing = ShownWriting("Paged"), putBack = try XCTUnwrap(line.putBack)
+            var page: WKWebView?, answered = false
+            line.putBack = { id, write in
+                let outcome = await putBack(id, write)
+                writing.id = line.home(of: "Paged")
+                if busy {
+                    page?.evaluateJavaScript("(() => { const end = Date.now() + 15000; while (Date.now() < end) {} })()") { _, _ in
+                        answered = true
+                    }
+                }
+                return outcome
+            }
+            let shown = Hosted(FilesHost(shown: writing, store: writings, line: line, since: line.since))
+            defer { shown.close() }
+            try await shown.openFile(0, of: 1)
+            try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+            try await shown.press("Edit")
+            try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+            page = shown.find(WKWebView.self)
+            try await moduleGone("Paged", server, pass)
+            try await shown.typeOnPage(9)
+            try await shown.eventually("the writing") { line.recovery != nil }
+            let home = line.home(of: "Paged"), link = "lamp-media://\(home)/map.png"
+            func saved() throws -> String { try documents.documents(writingID: home).first?.text ?? "" }
+            try await shown.eventually("the file") { try saved().contains("[^9]") }
+            XCTAssertTrue(try saved().contains(link))
+            if busy {
+                try await shown.eventually("the save to end") { store.personalWrites.insideCount == 0 }
+                XCTAssertFalse(answered)
+                try await shown.eventually("the page to answer") { answered }
+            }
+            try await shown.eventually("the page's link") { await shown.pageText()?.contains(link) == true }
+            XCTAssertTrue(WritingReviewTexts.shared.known(for: home, document: "outline.md").contains(try saved()))
+            try await shown.typeOnPage(8)
+            try await shown.eventually("typed after") { try saved().contains("[^8]") }
+            XCTAssertTrue(try saved().contains("[^9]") && saved().contains(link))
+            try await Task.sleep(for: .milliseconds(500))
+            XCTAssertNil(shown.alert)
+            XCTAssertEqual(try documents.documents(writingID: home).map(\.name), ["outline.md"])
+        }
+    }
+
+    /// Its Markdown is open over the page as the file goes elsewhere.
+    func testMarkdownBeingTypedOutlivesItsFile() async throws {
+        let (store, _, _) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("open"))
+        _ = try workspace(store, "open")
+        let shown = Hosted(FilesHost(shown: ShownWriting("open"), store: await writings(store)))
+        defer { shown.close() }
+        try await shown.openFile(0, of: 1)
+        try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+        try await shown.modeChoice("Edit Markdown Source").performWithSender(nil, target: nil)
+        var source: UIViewController? { shown.window.rootViewController?.presentedViewController }
+        try await shown.eventually("the source") { source.flatMap { shown.find(UITextView.self, in: $0.view) } != nil }
+        let field = try XCTUnwrap(source.flatMap { shown.find(UITextView.self, in: $0.view) })
+        field.becomeFirstResponder()
+        field.insertText(" Mine")
+        try FileManager.default.removeItem(at: outline(store, "open"))
+        NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
+        // A page that closes takes what is over it along a little later.
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertTrue(source.flatMap { shown.find(UITextView.self, in: $0.view) }?.text.contains(" Mine") == true)
+        // With that closed, the page has nothing to show.
+        field.text = "Draft"
+        field.delegate?.textViewDidChange?(field)
+        try await Task.sleep(for: .milliseconds(100))
+        try await shown.tap("Cancel")
+        try await shown.eventually("the list") { shown.find(WKWebView.self) == nil }
+    }
+
+    /// Typed, then refused, so the words are on the page and nowhere else.
+    func testAPageThatCannotSaveAsksBeforeItCloses() async throws {
+        for gone in [false, true] {
+            let (store, _, _) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("open"))
+            _ = try workspace(store, "open")
+            let shown = Hosted(FilesHost(shown: ShownWriting("open"), store: await writings(store)))
+            defer { shown.close() }
+            try await shown.openFile(0, of: 1)
+            try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+            try await shown.press("Edit")
+            try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+            try await store.personalWrites.close()
+            store.personalWrites.leaveUnfinished()
+            defer { store.personalWrites.reopen() }
+            try await shown.typeOnPage(9)
+            try await shown.eventually("the refusal") { shown.alert?.title == "Can’t Save" }
+            try await shown.choose("OK")
+            if gone {
+                try FileManager.default.removeItem(at: outline(store, "open"))
+                NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
+            } else { try await shown.tap("Files") }
+            try await shown.eventually("the question, gone \(gone)") { shown.alert?.title == "File Couldn’t Be Saved" }
+            try await shown.choose("Cancel")
+            let text = await shown.pageText()
+            XCTAssertEqual(text?.contains("[^9]"), true)
+            try await shown.tap("Files")
+            try await shown.choose("Copy Text")
+            try await shown.eventually("the list") { shown.find(WKWebView.self) == nil }
+        }
+    }
+
+    func testASaveNeverRecordedIsOfferedToCopy() async throws {
+        let store = try await markedWriting(claimed: true)
+        let writings = await writings(store), unrecorded = store.unrecordedDocumentSaves
+        try await store.phone.library.savePersonalDevotional(writing("busy"))
+        let app = Hosted(Text("Under"))
+        defer { app.close() }
+        try await whileBusy(store) {
+            try await saveDocument("Words", over: nil, beside: "busy", nil, writings)
+            for _ in 1...4 { await unrecorded.retry(through: store.personalWrites) }
+            XCTAssertNil(app.alertOverAll)
+            await unrecorded.retry(through: store.personalWrites)
+        }
+        XCTAssertEqual(unrecorded.count, 0)
+        try await app.eventually("the offer") { app.alertOverAll?.title == "File Not Fully Saved" }
+        XCTAssertEqual(app.alertOverAll?.message?.hasPrefix("Lamp couldn’t finish saving “outline.md”."), true)
+        UIPasteboard.general.string = ""
+        try await app.choose("Copy Text")
+        XCTAssertEqual(UIPasteboard.general.string, "Words")
+        XCTAssertNil(app.alertOverAll)
     }
 
     // MARK: - What deleted writing and notes leave
@@ -8116,9 +9478,55 @@ final class PersonalLibraryTests: XCTestCase {
     func testDebugResetClearsPendingErasure() async throws {
         let (store, _, _) = try await UserModulesFixture.agreedPersonal(in: self)
         await LibraryConversion(database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"), kinds: [.highlights], exceptionDefaults: conversionDefaults()).run(nil)
-        try await store.debugReset()
+        try await store.debugReset(ModuleSyncManager(database: store))
         let pending = try await store.phone.library.pendingErasure()
         XCTAssertEqual(pending.paths, [])
+    }
+
+    /// It empties the ledger too, so nothing from before may land after it.
+    func testTheDebugResetEndsWhatWasBeingSaved() async throws {
+        let store = try await markedWriting(claimed: true)
+        let writings = await writings(store)
+        let door = store.personalWrites, manager = ModuleSyncManager(database: store)
+        try await whileBusy(store) { try await saveDocument("More", over: nil, beside: "w", nil, writings) }
+        let since = door.count
+        var reset: Task<Void, any Error>?
+        try await door.write(since: since) {
+            reset = Task.detached { try await store.debugReset(manager) }
+            await untilShut(door)
+            let held = try await store.phone.library.heldWriting(id: "w")
+            XCTAssertNotNil(held)
+        }
+        try await reset?.value
+        XCTAssertEqual(store.unrecordedDocumentSaves.count, 0)
+        let draft = Devotional(meta: DevotionalMeta(id: "w", title: "w"), markdownContent: "Held")
+        await refused(.wiped) {
+            _ = try await writings.putBack(
+                draft, moduleId: WritingCollection.id, over: 1_730_000_010, openedAfter: 0, since: since
+            )
+        }
+        let after = try await store.phone.library.heldWriting(id: "w")
+        XCTAssertNil(after)
+    }
+
+    func testADebugResetThatFailsAfterItsEraseStillEndsWhatCameBefore() async throws {
+        let store = try await markedWriting(claimed: true)
+        let since = store.personalWrites.count
+        try await userDatabase(store).write {
+            try $0.execute(sql: """
+                INSERT INTO pending_erasure (path) VALUES ('Writing/w.lamp');
+                CREATE TRIGGER stuck BEFORE DELETE ON pending_erasure BEGIN SELECT RAISE(ABORT, 'Stuck'); END;
+                """)
+        }
+        do {
+            try await store.debugReset(ModuleSyncManager(database: store))
+            XCTFail("Cleared")
+        } catch {}
+        let left = try await store.phone.library.heldWriting(id: "w")
+        XCTAssertNil(left)
+        XCTAssertFalse(store.personalWrites.isShut)
+        let writings = await writings(store)
+        await refused(.wiped) { try await saveDraft(in: writings, since: since) }
     }
 
     private struct Interrupted: Error {}
@@ -8479,7 +9887,7 @@ final class PersonalLibraryTests: XCTestCase {
     /// Until the door is shut, or the wipe has gone past it.
     private func untilShut(_ door: PersonalWriteDoor) async {
         let count = door.count
-        while !door.isClosing, door.count == count { await Task.yield() }
+        await until("the door is shut") { door.isClosing || door.count != count }
     }
 
     private func refused(_ why: PersonalWriteEnded, line: UInt = #line, _ write: () async throws -> Void) async {
@@ -8616,7 +10024,7 @@ final class PersonalLibraryTests: XCTestCase {
                 guard case .saved = outcome else { return XCTFail("\(outcome)") }
                 XCTAssertEqual(row?.content, restored)
                 _ = try await WritingDocuments.save(
-                    "Words", writingID: id, name: "later.md", opened: nil, store: writings, since: since
+                    "Words", writingID: id, name: "later.md", opened: nil, store: writings, beside: nil, since: since
                 )
                 XCTAssertEqual(try documents.documents(writingID: id).map(\.text), ["Words"])
                 XCTAssertEqual(try shared.review(writingID: id).restorations.count, 1)
@@ -8625,7 +10033,7 @@ final class PersonalLibraryTests: XCTestCase {
                 XCTAssertNil(row)
                 await refused(.wiped) {
                     _ = try await WritingDocuments.save(
-                        "Words", writingID: id, name: "later.md", opened: nil, store: writings, since: since
+                        "Words", writingID: id, name: "later.md", opened: nil, store: writings, beside: nil, since: since
                     )
                 }
                 XCTAssertEqual(try documents.documents(writingID: id).count, 0)
@@ -8838,7 +10246,7 @@ final class PersonalLibraryTests: XCTestCase {
             let draft = Devotional(meta: DevotionalMeta(id: "parked", title: "New"), markdownContent: "Words")
             try await writings.saveNew(draft, moduleId: WritingCollection.id, publishing: false, since: since)
         }
-        while door.waitingCount == 0 { await Task.yield() }
+        await until("one waits at the door") { door.waitingCount > 0 }
         inside.end()
         do { try await switching.value } catch { return (error, parked) }
         return (nil, parked)
@@ -8904,7 +10312,7 @@ final class PersonalLibraryTests: XCTestCase {
                 }.value
                 let saved = try await WritingDocuments.save(
                     "Revised", writingID: "w", name: "outline.md", opened: WritingDocumentContents(outline), store: writings,
-                    since: since
+                    beside: nil, since: since
                 )
                 XCTAssertNotNil(saved, "\(refused)")
             })
@@ -9164,7 +10572,7 @@ final class PersonalLibraryTests: XCTestCase {
             try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { step in
                 if held == nil {
                     held = Task { try await saveDraft(in: writings, since: 0) }
-                    while door.waitingCount == 0 { await Task.yield() }
+                    await until("one waits at the door") { door.waitingCount > 0 }
                 }
                 if step == .erasedLibrary { throw Interrupted() }
             }

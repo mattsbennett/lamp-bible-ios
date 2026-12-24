@@ -1255,6 +1255,8 @@ extension LibrarySyncPass {
     }
 
     func runCore(started: ContinuousClock.Instant = .now) async throws -> Outcome {
+        // Before the deletions this pass takes in are weighed against them.
+        await database.unrecordedDocumentSaves.retry(through: database.personalWrites)
         let library = database.phone.library
         let stamp = try await library.personalChangeStamp()
         let marks = await localMarks()

@@ -183,6 +183,11 @@ final class PersonalWriteDoor: Sendable {
         }
     }
 
+    /// Asks as a new arrival even inside a write, for what is no part of it.
+    func enterAlone(since count: Int) -> Answer {
+        state.withLockUnchecked { admit(since: count, in: &$0) }
+    }
+
     /// The write this task is part of, for work it hands on that doesn't
     /// inherit it.
     func handOn() -> Entry? {

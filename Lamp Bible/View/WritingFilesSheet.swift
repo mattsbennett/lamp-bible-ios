@@ -9,6 +9,8 @@ typealias WritingDocument = LampWritingDocumentStore.Document
 struct WritingDocumentContents: Sendable {
     let bytes: Data
     let decoded: LampWritingDocumentText?
+    /// The writing it was saved beside, for one just saved.
+    fileprivate(set) var savedBeside: String?
 
     init(_ bytes: Data) {
         self.bytes = bytes
@@ -21,6 +23,15 @@ struct WritingDocumentContents: Sendable {
     }
 
     func editable(canEdit: Bool) -> Bool { canEdit && decoded != nil }
+
+    /// With its links to its writing's pictures under the ID the writing has
+    /// now (`WritingDocuments.relinked`).
+    fileprivate func relinked(from old: String, to new: String) -> WritingDocumentContents {
+        guard let decoded else { return self }
+        let text = WritingDocuments.relinked(decoded.text, from: old, to: new)
+        guard text != decoded.text, let bytes = try? decoded.encode(text) else { return self }
+        return WritingDocumentContents(bytes)
+    }
 
     /// Neither the file as stored nor the editor's spelling of it. With
     /// neither available, even an empty page would otherwise look edited.
@@ -66,41 +77,59 @@ enum WritingDocuments {
     /// The document's marks are carried onto what's written, from the texts
     /// of it held here (`LampWritingDocumentReview.carry`): without that,
     /// the first word typed after a mark would stray every one.
+    ///
+    /// `line` is the open writing's, which alone can put the writing back if
+    /// another device deleted it. So for each of the person's saves here.
+    /// Where that gives the writing another ID, what's saved goes with it.
+    ///
+    /// `home` is the writing it was opened beside, if not `writingID`.
     @MainActor
     static func save(
-        _ text: String, writingID: String, name: String, opened: WritingDocumentContents?,
-        store: WritingStore = .shared, since: Int
+        _ text: String, writingID: String, name: String, opened: WritingDocumentContents?, openedBeside home: String? = nil,
+        store: WritingStore = .shared, beside line: WritingSaveLine?, since: Int
     ) async throws -> WritingDocumentContents? {
+        let opener = home ?? writingID
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
         let source = try opened?.editableText(named: name)
         if let source {
-            WritingReviewTexts.shared.remember(source.text, for: writingID, document: name)
+            WritingReviewTexts.shared.remember(source.text, for: opener, document: name)
         }
-        let known = WritingReviewTexts.shared.known(for: writingID, document: name)
         let write = try await store.database.personalWrites.entry(since: since)
         defer { write.end() }
-        let (written, carried) = try await Task.detached(priority: .userInitiated) {
+        // Recovered since it was opened, so it isn't there yet, unless
+        // another view of it saved it there.
+        let writingID = line?.home(of: writingID) ?? writingID
+        let text = line?.documentText(text) ?? text
+        let moved = source != nil && !LampExactID.same(writingID, opener)
+        let known = WritingReviewTexts.shared.known(for: writingID, document: name)
+        let ((saved, carried), home): ((WritingDocumentContents?, Bool), String) = try await saving(
+            name, beside: writingID, line, store: store, in: write
+        ) {
             // Written and carried as one, under the lock a pass takes a
             // download in under: a body sync put in between would have its
             // marks carried onto text that's no longer the document's.
-            let (bytes, carried) = try LibrarySyncPass.documentChanges.withLock { () throws -> (Data?, Bool) in
+            try LibrarySyncPass.documentChanges.withLock {
                 let bytes = try LampWritingDocumentText.encode(text, keepingSignature: source?.hasSignature == true)
-                guard try store.database.roots.documentStore.write(
-                    bytes, writingID: writingID, name: name, replacing: source?.bytes
-                ) else { return (nil, false) }
+                let writing = { (expected: Data?) in
+                    try put(bytes, writingID: writingID, name: name, replacing: expected, store: store, in: write)
+                }
+                guard let outcome = try (moved ? writing(nil) : nil) ?? writing(source?.bytes)
+                else { return ((nil, false), .nothingToRecord) }
                 let carried = (try? LampWritingDocumentReview.carry(
                     text, ofDocument: name, writingID: writingID, from: known, in: store.database.roots.reviewStore
                 )) ?? false
-                return (bytes, carried)
+                return ((WritingDocumentContents(bytes), carried), outcome)
             }
-            return (bytes.map(WritingDocumentContents.init), carried)
-        }.value
-        if written != nil {
-            WritingReviewTexts.shared.remember(text, for: writingID, document: name)
-            if carried { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
-            await store.manager.scheduleLibraryPass()
         }
+        guard var written = saved else { return nil }
+        if !LampExactID.same(home, writingID) {
+            written = await Task.detached { [written] in written.relinked(from: writingID, to: home) }.value
+        }
+        written.savedBeside = home
+        WritingReviewTexts.shared.remember(line?.documentText(text) ?? text, for: home, document: name)
+        if carried { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
+        await store.manager.scheduleLibraryPass()
         return written
     }
 
@@ -111,23 +140,30 @@ enum WritingDocuments {
     @MainActor
     static func saveRestored(
         _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
-        plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore = .shared, since: Int
+        plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore = .shared,
+        beside line: WritingSaveLine?, since: Int
     ) async throws -> WritingDocumentContents? {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
         let write = try await store.database.personalWrites.entry(since: since)
         defer { write.end() }
-        let written = try await Task.detached(priority: .userInitiated) {
-            try writeRestored(
+        let (saved, home): (WritingDocumentContents?, String) = try await saving(
+            name, beside: writingID, line, store: store, in: write
+        ) {
+            guard let (bytes, outcome) = try writeRestored(
                 restored, writingID: writingID, name: name, opened: opened,
                 plan: plan, base: base, known: known, store: store, in: write
-            ).map(WritingDocumentContents.init)
-        }.value
-        if written != nil {
-            WritingReviewTexts.shared.remember(restored, for: writingID, document: name)
-            NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
-            await store.manager.scheduleLibraryPass()
+            ) else { return (nil, .nothingToRecord) }
+            return (WritingDocumentContents(bytes), outcome)
         }
+        guard var written = saved else { return nil }
+        if !LampExactID.same(home, writingID) {
+            written = await Task.detached { [written] in written.relinked(from: writingID, to: home) }.value
+        }
+        written.savedBeside = home
+        WritingReviewTexts.shared.remember(line?.documentText(restored) ?? restored, for: home, document: name)
+        NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
+        await store.manager.scheduleLibraryPass()
         return written
     }
 
@@ -137,18 +173,19 @@ enum WritingDocuments {
         _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
         plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore,
         in write: PersonalWriteDoor.Entry
-    ) throws -> Data? {
+    ) throws -> (bytes: Data, outcome: LampDocumentSaveOutcome)? {
         let reviews = store.database.roots.reviewStore
         return try LibrarySyncPass.documentChanges.withLock {
             let bytes = try opened.editableText(named: name).encode(restored)
-            guard try store.database.roots.documentStore.write(
-                bytes, writingID: writingID, name: name, replacing: opened.bytes
+            guard let outcome = try put(
+                bytes, writingID: writingID, name: name, replacing: opened.bytes, store: store, in: write
             ) else { return nil }
             do {
                 _ = try reviews.update(writingID: writingID, document: name) {
                     $0.restoringWording(plan, from: base, to: restored, carryingFrom: known)
                 }
             } catch {
+                // Not the person's save: nobody chose these bytes again.
                 _ = try? store.database.roots.documentStore.write(
                     opened.bytes, writingID: writingID, name: name, replacing: bytes
                 )
@@ -157,7 +194,7 @@ enum WritingDocuments {
             _ = try? LampWritingDocumentReview.carry(
                 restored, ofDocument: name, writingID: writingID, from: known + [base], in: reviews
             )
-            return bytes
+            return (bytes, outcome)
         }
     }
 
@@ -166,26 +203,171 @@ enum WritingDocuments {
     @MainActor
     static func saveAsCopy(
         _ text: String, writingID: String, of name: String, source: LampWritingDocumentText,
-        store: WritingStore = .shared, since: Int
+        store: WritingStore = .shared, beside line: WritingSaveLine?, since: Int
     ) async throws -> String {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
         let write = try await store.database.personalWrites.entry(since: since)
         defer { write.end() }
         let device = LibrarySyncPass.deviceName
-        return try await Task.detached(priority: .userInitiated) {
-            let documents = store.database.roots.documentStore
-            let folder = documents.folderURL(writingID: writingID)
-            let copy = LampWritingWorkspaceLayout.keptCopyName(
+        let writingID = line?.home(of: writingID) ?? writingID
+        let text = line?.documentText(text) ?? text
+        let copy = await Task.detached(priority: .userInitiated) {
+            let folder = store.database.roots.documentStore.folderURL(writingID: writingID)
+            return LampWritingWorkspaceLayout.keptCopyName(
                 of: name, device: device, at: Date(),
                 taken: { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
             )
-            // A name taken in the moment since it was chosen: nothing written.
-            guard try documents.write(source.encode(text), writingID: writingID, name: copy, replacing: nil) else {
-                throw CocoaError(.fileWriteFileExists)
-            }
-            return copy
         }.value
+        _ = try await saving(copy, beside: writingID, line, store: store, in: write) {
+            // A name taken in the moment since it was chosen: nothing written.
+            guard let outcome = try put(
+                source.encode(text), writingID: writingID, name: copy, replacing: nil, store: store, in: write
+            ) else { throw CocoaError(.fileWriteFileExists) }
+            return ((), outcome)
+        }
+        return copy
+    }
+
+    /// Writes a document as the person's own save, which core records against
+    /// a deletion of its writing made earlier on another device. Nil if the
+    /// file changed meanwhile. Before the library holds writing there is
+    /// nowhere to record it.
+    nonisolated private static func put(
+        _ data: Data, writingID: String, name: String, replacing expected: Data?, store: WritingStore,
+        in write: PersonalWriteDoor.Entry
+    ) throws -> LampDocumentSaveOutcome? {
+        let documents = store.database.roots.documentStore
+        guard store.usesLibrary else {
+            return try documents.write(data, writingID: writingID, name: name, replacing: expected) ? .nothingToRecord : nil
+        }
+        return try documents.write(
+            data, writingID: writingID, name: name, replacing: expected,
+            savedBy: .person(writingID: writingID, inLibraryAt: store.database.phone.library.rootURL)
+        )
+    }
+
+    /// Runs one of the person's saves of `name` off the main thread, then does
+    /// what core's answer asks for, all as part of `write`: a wipe waits for
+    /// the file, its record and the writing put back, or refuses all three.
+    /// Gives the writing it's saved beside in the end. Throws, though it's
+    /// written, if the writing couldn't be put back or the file couldn't go
+    /// with it.
+    @MainActor
+    fileprivate static func saving<Written: Sendable>(
+        _ name: String, beside writingID: String, _ line: WritingSaveLine?, store: WritingStore,
+        in write: PersonalWriteDoor.Entry, _ body: sending @escaping () throws -> (Written, LampDocumentSaveOutcome)
+    ) async throws -> (Written, home: String) {
+        line?.began(document: name)
+        defer { line?.ended(document: name) }
+        // A save ahead in the writing's line shares this way in. Left at a
+        // door shut meanwhile, it would hold up what the wipe waits for.
+        let place = line.flatMap { line in write.handOn().map(line.hold) }
+        defer { if let place { line?.release(place) } }
+        let unrecorded = store.database.unrecordedDocumentSaves
+        let turn = unrecorded.begin()
+        let (written, outcome) = try await Task.detached(priority: .userInitiated, operation: body).value
+        switch outcome {
+        case .nothingToRecord: return (written, writingID)
+        case .recorded(let fate):
+            unrecorded.forget(writingID, upTo: turn)
+            guard fate.asksForItsWriting else { break }
+            if await line?.bringBack(writingID, in: write) == .failed { line?.waits(document: name) }
+            if let stopped = line?.access.stopped { throw WritingDocumentProblem.stopped(stopped) }
+        case .notRecorded(let save):
+            line?.waits(document: name)
+            unrecorded.keep(save, of: name, beside: writingID, line, store: store, since: write.count, turn: turn)
+        }
+        return (written, try await follow(name, from: writingID, line, store: store, in: write))
+    }
+
+    /// As `saving` ends, for one that could be recorded only later.
+    @MainActor
+    fileprivate static func bringBack(
+        _ name: String, beside writingID: String, _ line: WritingSaveLine, store: WritingStore, in write: PersonalWriteDoor.Entry
+    ) async {
+        line.began(document: name)
+        defer { line.ended(document: name) }
+        await line.bringBack(writingID, in: write)
+        do {
+            guard try await follow(name, from: writingID, line, store: store, in: write) != writingID else { return }
+            NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
+        } catch { NSLog("%@", "[Writing] A document couldn't go with its writing: \(error)") }
+    }
+
+    /// Writes a document just saved beside its writing's new ID too, if a
+    /// recovery gave it one meanwhile. The old folder is left as it is.
+    @MainActor
+    private static func follow(
+        _ name: String, from writingID: String, _ line: WritingSaveLine?, store: WritingStore, in write: PersonalWriteDoor.Entry
+    ) async throws -> String {
+        guard let home = line?.home(of: writingID), !LampExactID.same(home, writingID) else { return writingID }
+        guard await copy(name, from: writingID, to: home, line, store: store, in: write)
+        else { throw WritingDocumentProblem.leftBehind }
+        return home
+    }
+
+    /// Takes a document saved earlier with its writing, as that is recovered.
+    @MainActor
+    static func takeAlong(
+        _ name: String, from writingID: String, to home: String, store: WritingStore, since: Int
+    ) async -> Bool {
+        guard let write = try? await store.database.personalWrites.entry(since: since) else { return false }
+        defer { write.end() }
+        return await copy(name, from: writingID, to: home, nil, store: store, in: write)
+    }
+
+    /// False if it couldn't be, or another file has its name there.
+    @MainActor
+    private static func copy(
+        _ name: String, from writingID: String, to home: String, _ line: WritingSaveLine?, store: WritingStore,
+        in write: PersonalWriteDoor.Entry
+    ) async -> Bool {
+        let files = OpenFiles.Hold(writing: home)
+        defer { files.end() }
+        let turn = store.database.unrecordedDocumentSaves.begin()
+        let outcome = try? await Task.detached(priority: .userInitiated) { () -> LampDocumentSaveOutcome? in
+            let documents = store.database.roots.documentStore
+            let file = documents.folderURL(writingID: writingID).appendingPathComponent(name)
+            let data = try WritingDocumentContents(Data(contentsOf: file)).relinked(from: writingID, to: home).bytes
+            if let outcome = try put(data, writingID: home, name: name, replacing: nil, store: store, in: write) { return outcome }
+            // Taken along already.
+            let there = try? Data(contentsOf: documents.folderURL(writingID: home).appendingPathComponent(name))
+            return there == data ? .nothingToRecord : nil
+        }.value
+        guard let outcome else { return false }
+        store.database.unrecordedDocumentSaves.forget(writingID, movedWith: name)
+        if case .notRecorded(let save) = outcome {
+            store.database.unrecordedDocumentSaves.keep(
+                save, of: name, beside: home, line, store: store, since: write.count, turn: turn
+            )
+        }
+        return true
+    }
+
+    /// A document's links to its writing's own pictures, under the ID the
+    /// writing has now. Only the ID changes, as core changes it when it moves
+    /// the file: it knows the two for one by their bytes. The recovery's
+    /// `updatingLinks` takes out a link to a picture the writing's own text
+    /// doesn't use, which a document's can be.
+    nonisolated static func relinked(_ text: String, from old: String, to new: String) -> String {
+        let key = LampBookMediaFiles.fileSystemKey(old)
+        return text.replacing(#/lamp-media:\/\/([^\/)\u{0}-\u{20}]+)\//#.matchingSemantics(.unicodeScalar)) { match in
+            let id = String(match.1)
+            guard LampBookMediaFiles.fileSystemKey(id.removingPercentEncoding ?? id) == key else { return String(match.0) }
+            return "lamp-media://\(new)/"
+        }
+    }
+
+    /// Whether a file no longer listed has really gone from its writing: one
+    /// being saved as the writing is recovered is on its way there.
+    @MainActor
+    fileprivate static func hasGone(
+        _ name: String, from writingID: String, beside line: WritingSaveLine?, store: WritingStore
+    ) async -> Bool {
+        while line?.isSaving(document: name) == true { try? await Task.sleep(for: .milliseconds(50)) }
+        let home = line?.home(of: writingID) ?? writingID
+        return await !load(writingID: home, store: store).contains { $0.id == name }
     }
 
     /// Removes a file everywhere, as the writer saw it (`seen`): here, and
@@ -194,8 +376,13 @@ enum WritingDocuments {
     /// is returned.
     @MainActor
     static func delete(
-        writingID: String, name: String, seen: Data, store: WritingStore = .shared, since: Int
+        writingID: String, name: String, seen: Data, store: WritingStore = .shared, beside line: WritingSaveLine?, since: Int
     ) async throws -> String? {
+        // The file may have gone with its writing since it was opened.
+        let home = line?.home(of: writingID) ?? writingID
+        let there = LampExactID.same(home, writingID) ? [] : await load(writingID: home, store: store)
+        let hasMoved = there.contains { $0.id == name }
+        let old = writingID, writingID = hasMoved ? home : writingID
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
         let write = try await store.database.personalWrites.entry(since: since)
@@ -203,7 +390,8 @@ enum WritingDocuments {
         let source = libraryEndpoint(for: store.manager.getStorage())?.librarySource
         let device = LibrarySyncPass.deviceName
         let kept = try await Task.detached(priority: .userInitiated) {
-            try LibrarySyncPass.deleteDocument(
+            let seen = hasMoved ? WritingDocumentContents(seen).relinked(from: old, to: home).bytes : seen
+            return try LibrarySyncPass.deleteDocument(
                 writingID: writingID, name: name, seen: seen, source: source, device: device, database: store.database,
                 in: write
             )
@@ -223,6 +411,172 @@ enum WritingDocuments {
     }
 }
 
+private extension LampDocumentSaveFate {
+    /// The row has gone, so a view still holding the text is to put it back.
+    /// Deleted here, it can't, and is the one to say so.
+    var asksForItsWriting: Bool { self != .kept }
+}
+
+/// A document's save that went no further than its own file.
+enum WritingDocumentProblem: LocalizedError {
+    /// Its writing can't be saved any more, for the reason given.
+    case stopped(String)
+    /// Its writing was recovered under another ID, where this couldn't go.
+    case leftBehind
+
+    var errorDescription: String? {
+        switch self {
+        case .stopped(let why): why
+        case .leftBehind: "This writing’s module was deleted on another device, so the writing was saved in My Writing. This file couldn’t be saved there with it."
+        }
+    }
+}
+
+/// Saves of documents that the library was too busy to record, the newest for
+/// each writing. Tried again as each pass begins, one round at a time and a
+/// few times each. A wipe drops them all. Newer is by when each save began:
+/// two of one writing can end in either order.
+@MainActor
+final class UnrecordedDocumentSaves {
+    private final class Kept {
+        let save: LampUnrecordedDocumentSave
+        let name: String
+        let store: WritingStore
+        weak var line: WritingSaveLine?
+        /// What this device had ended as the document was saved.
+        let since: Int
+        let turn: Int
+        /// A pass can take the writing before the library hears of the save.
+        let files: OpenFiles.Hold
+        var triesLeft = 5
+
+        init(
+            _ save: LampUnrecordedDocumentSave, of name: String, beside writingID: String, _ line: WritingSaveLine?,
+            store: WritingStore, since: Int, turn: Int
+        ) {
+            self.save = save
+            self.name = name
+            self.store = store
+            self.line = line
+            self.since = since
+            self.turn = turn
+            files = .init(writing: writingID)
+        }
+    }
+    private var kept: [LampExactID: Kept] = [:]
+    private var round: Task<Void, Never>?
+    private var turns = 0
+
+    nonisolated init() {}
+
+    var count: Int { kept.count }
+
+    /// A save is beginning. What it gives says which came first.
+    func begin() -> Int {
+        turns += 1
+        return turns
+    }
+
+    func keep(
+        _ save: LampUnrecordedDocumentSave, of name: String, beside writingID: String, _ line: WritingSaveLine?,
+        store: WritingStore, since: Int, turn: Int
+    ) {
+        let id = LampExactID(writingID)
+        if let other = kept[id], other.turn > turn { return }
+        kept[id] = Kept(save, of: name, beside: writingID, line, store: store, since: since, turn: turn)
+    }
+
+    /// The save that began at `turn` was recorded, and stands for any before it.
+    func forget(_ writingID: String, upTo turn: Int) {
+        let id = LampExactID(writingID)
+        if let other = kept[id], other.turn <= turn { kept[id] = nil }
+    }
+
+    /// The file has gone with its recovered writing, whose own save of it
+    /// stands for this one. Tried again, this would copy it there again,
+    /// deleted there since or not.
+    func forget(_ writingID: String, movedWith name: String) {
+        let id = LampExactID(writingID)
+        if kept[id]?.name == name { kept[id] = nil }
+    }
+
+    func forgetAll() { kept = [:] }
+
+    /// Tries each once, after any round under way: a pass is about to weigh
+    /// deletions against what these record.
+    func retry(through door: PersonalWriteDoor) async {
+        while let round { await round.value }
+        let next = Task {
+            defer { round = nil }
+            for id in kept.keys { await retry(id, through: door) }
+        }
+        round = next
+        await next.value
+    }
+
+    /// It's in its file, but a deletion made elsewhere can still take that.
+    /// Nothing is copied once a wipe has taken it.
+    private static func offer(_ text: String, of name: String, while isHere: @escaping () -> Bool) {
+        TopAlert(
+            title: "File Not Fully Saved",
+            message: "Lamp couldn’t finish saving “\(name)”. If its writing was deleted on another device, the file may be deleted here too. Copy your text to keep it.",
+            buttons: [
+                ("Copy Text", .default, { if isHere() { UIPasteboard.general.string = text } }),
+                ("OK", .cancel, {}),
+            ]
+        ).show()
+    }
+
+    private func retry(_ id: LampExactID, through door: PersonalWriteDoor) async {
+        guard let item = kept[id] else { return }
+        let write: PersonalWriteDoor.Entry
+        switch door.enterAlone(since: item.since) {
+        case .enter(let entry): write = entry
+        case .refused(.wiped): return kept[id] = nil
+        // Not now.
+        case .wait, .refused(.unfinished): return
+        }
+        // Shared with what's ahead in line until all this ends, as in `saving`.
+        let line = item.line
+        let place = line.flatMap { line in write.handOn().map(line.hold) }
+        func leave() {
+            if let place { line?.release(place) }
+            write.end()
+        }
+        let save = item.save
+        let outcome = await Task.detached(priority: .userInitiated) { save.retry() }.value
+        // A newer save stands for this one, whatever came of it.
+        guard kept[id] === item else { return leave() }
+        switch outcome {
+        case .notRecorded where item.triesLeft > 1:
+            item.triesLeft -= 1
+        case .notRecorded(let save):
+            NSLog("%@", "[Writing] Gave up recording a document's save: \(save.reason)")
+            let documents = item.store.database.readRoots.documentStore, name = item.name
+            let text = await Task.detached(priority: .userInitiated) {
+                (try? documents.documents(writingID: id.string))?.first { $0.name == name }?.text
+            }.value
+            guard kept[id] === item else { return leave() }
+            kept[id] = nil
+            // Not `item`, which would hold the writing open to sync until the
+            // offer is answered.
+            if let text { Self.offer(text, of: name) { [since = item.since] in (try? door.check(since: since)) != nil } }
+        case .nothingToRecord:
+            kept[id] = nil
+        case .recorded(let fate):
+            kept[id] = nil
+            guard fate.asksForItsWriting, let line else { break }
+            // The pass doesn't wait on the view's line.
+            Task {
+                await WritingDocuments.bringBack(item.name, beside: id.string, line, store: item.store, in: write)
+                leave()
+            }
+            return
+        }
+        leave()
+    }
+}
+
 /// A writing's files, as the Mac's workspace keeps them: the writing, and
 /// beside it its outline, notes and sources. Opened over the writing in any
 /// mode, so a file can be read while the writing is written or presented.
@@ -236,6 +590,8 @@ struct WritingFilesSheet: View {
     /// The writing's reading size, which a file is read at too.
     let fontSize: CGFloat
     var store: WritingStore = .shared
+    /// The open writing's saves, for one that has to put the writing back.
+    let line: WritingSaveLine?
     /// What this device had ended before the writing was read. Everything
     /// saved from here gives it.
     let since: Int
@@ -326,6 +682,7 @@ struct WritingFilesSheet: View {
                         showsMarks: showsMarks,
                         fontSize: fontSize,
                         store: store,
+                        line: line,
                         since: since
                     )
                 } else {
@@ -337,6 +694,7 @@ struct WritingFilesSheet: View {
                         showsMarks: showsMarks,
                         fontSize: fontSize,
                         store: store,
+                        line: line,
                         since: since,
                         onEdit: { editing = WritingDocumentEditing(writingID: writingID, file: $0, since: since) },
                         onDelete: { deleting = $0 }
@@ -344,7 +702,8 @@ struct WritingFilesSheet: View {
                 }
             }
         }
-        .task { await reload() }
+        // A recovery gives the writing another ID.
+        .task(id: writingID) { await reload() }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
             editing = nil
             files = []
@@ -360,7 +719,7 @@ struct WritingFilesSheet: View {
         .opensLinksOver()
         .sheet(item: $editing) { editing in
             let current = files.first { $0.id == editing.document?.name }
-            WritingDocumentEditor(editing: editing, current: current, store: store) {
+            WritingDocumentEditor(editing: editing, current: current, store: store, line: line) {
                 Task { await reload() }
             }
         }
@@ -456,7 +815,7 @@ struct WritingFilesSheet: View {
         do {
             // A copy sync brought in since it was shown is kept.
             if let kept = try await WritingDocuments.delete(
-                writingID: writingID, name: document.name, seen: document.data, store: store, since: since
+                writingID: writingID, name: document.name, seen: document.data, store: store, beside: line, since: since
             ) {
                 notice = "It changed on another device meanwhile, so that version is kept as \(kept)."
             }
@@ -535,13 +894,20 @@ struct WritingDocumentPage: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.positions) private var positions
     private let store: WritingStore
+    private let line: WritingSaveLine?
     @StateObject private var review: WritingReviewSession
     @State private var text = ""
     /// The stored copy the page's text is built on, which a save replaces.
     @State private var held: WritingDocumentContents?
+    /// The writing that copy is beside. A recovery can give the writing
+    /// another ID, and this file goes with it once it's saved again.
+    @State private var heldBeside: String
+    private var home: String { line?.home(of: writingID) ?? writingID }
     private var opened: Data? { held?.bytes }
     private var storedText: String? { held?.decoded?.text }
-    private var editable: Bool { ended == nil && held?.editable(canEdit: canEdit) == true }
+    private var editable: Bool {
+        ended == nil && line?.access.isStopped != true && held?.editable(canEdit: canEdit) == true
+    }
     /// The editor's own Markdown for the copy it holds, untouched.
     @State private var baseline: String?
     @State private var editing = false
@@ -555,6 +921,8 @@ struct WritingDocumentPage: View {
     @State private var restoreBase: WritingDocumentContents?
     @State private var changedMeanwhile = false
     @State private var deletedWhileEdited = false
+    @State private var leftBehind = false
+    @State private var leavingUnsaved = false
     @State private var problem: String?
     @State private var confirmingDelete = false
     /// The file's Markdown opened as written, for what the visual editor
@@ -579,7 +947,7 @@ struct WritingDocumentPage: View {
 
     init(
         writingID: String, name: String, file: WritingFile?, canEdit: Bool, showsMarks: Bool, fontSize: CGFloat,
-        store: WritingStore = .shared, since: Int
+        store: WritingStore = .shared, line: WritingSaveLine?, since: Int
     ) {
         self.writingID = writingID
         self.name = name
@@ -588,12 +956,20 @@ struct WritingDocumentPage: View {
         self.showsMarks = showsMarks
         self.fontSize = fontSize
         self.store = store
+        self.line = line
         self.since = since
         _review = StateObject(wrappedValue: WritingReviewSession(store: store))
         // Taken from the file as it's opened: set here, not on appearing,
         // since the page isn't there to appear until they are.
         _text = State(initialValue: file?.contents.decoded?.text ?? "")
         _held = State(initialValue: file?.contents)
+        _heldBeside = State(initialValue: writingID)
+    }
+
+    /// What the marks are followed for.
+    private struct Following: Equatable {
+        let writingID: String
+        let isShown: Bool?
     }
 
     /// Show the passages counted in Files as soon as the document opens.
@@ -607,8 +983,12 @@ struct WritingDocumentPage: View {
     /// While it's edited the page can hold typing it has yet to report, and
     /// what is being saved or kept can still be refused.
     private var holdsTyping: Bool {
-        editing || leaving || saving || keeping || takingIncoming || restoreBase != nil || isEdit(text)
+        editing || leaving || saving || keeping || takingIncoming || restoreBase != nil || holdsUnsaved
     }
+
+    /// Words here that are stored nowhere, though the writing may have
+    /// stopped taking them since they were typed.
+    private var holdsUnsaved: Bool { held?.isEdit(text, baseline: baseline, canEdit: true) == true }
 
     var body: some View {
         ZStack {
@@ -674,8 +1054,11 @@ struct WritingDocumentPage: View {
                 ToolbarItem(placement: .bottomBar) { reviewMenu }
             }
         }
-        .sheet(item: $editingSource) { editing in
-            WritingDocumentEditor(editing: editing, current: file, store: store) {
+        .sheet(item: $editingSource, onDismiss: {
+            // The file can have gone while that was open.
+            Task { await leftTheList() }
+        }) { editing in
+            WritingDocumentEditor(editing: editing, current: file, store: store, line: line) {
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             }
         }
@@ -693,9 +1076,7 @@ struct WritingDocumentPage: View {
         }
         .onChange(of: file == nil) { _, gone in
             guard gone else { return }
-            Task {
-                if editable, await hasEdits() { deletedWhileEdited = true } else { dismiss() }
-            }
+            Task { await leftTheList() }
         }
         // Lamp left with typing not yet saved: saved now, with time asked
         // for to finish.
@@ -707,7 +1088,7 @@ struct WritingDocumentPage: View {
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
             }
         }
-        .task(id: editable ? marksShown : nil) {
+        .task(id: Following(writingID: writingID, isShown: editable ? marksShown : nil)) {
             await review.follow(writingID: writingID, document: name, text: text, isShown: marksShown, hasMarks: editable, since: since)
         }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in letGo() }
@@ -729,6 +1110,17 @@ struct WritingDocumentPage: View {
             Button("Discard Mine", role: .destructive) { dismiss() }
         } message: {
             Text("This file was deleted elsewhere while you were editing it. Your text can be kept as a copy.")
+        }
+        .leftBehindAlert($leftBehind) { Task { await keepAsCopy() } }
+        .alert("File Couldn’t Be Saved", isPresented: $leavingUnsaved) {
+            Button("Copy Text") {
+                UIPasteboard.general.string = text
+                dismiss()
+            }
+            Button("Discard", role: .destructive) { dismiss() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Your last changes to “\(name)” couldn’t be saved. You can still copy your text.")
         }
         .alert(
             "Can’t Save",
@@ -855,6 +1247,7 @@ struct WritingDocumentPage: View {
             text = made
             return made
         }
+        review.line = line
         review.saveRestoredDocument = { plan, base, restored, known in
             defer { restoreBase = nil }
             guard editable, let from = restoreBase ?? held else { return false }
@@ -865,11 +1258,12 @@ struct WritingDocumentPage: View {
             defer { saving = false }
             let stored = try? await WritingDocuments.saveRestored(
                 restored, writingID: writingID, name: name, opened: from,
-                plan: plan, base: base, known: known, store: store, since: since
+                plan: plan, base: base, known: known, store: store, beside: line, since: since
             )
             if let stored {
-                held = stored
+                hold(stored)
                 baseline = restored
+                await followLinks(of: restored)
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
                 // Typed meanwhile: saved after.
                 if isEdit(text) { scheduleSave() }
@@ -929,10 +1323,13 @@ struct WritingDocumentPage: View {
         defer { saving = false }
         do {
             if let stored = try await WritingDocuments.save(
-                writing, writingID: writingID, name: name, opened: opened, store: store, since: since
+                writing, writingID: writingID, name: name, opened: opened, openedBeside: heldBeside, store: store,
+                beside: line, since: since
             ) {
-                held = stored
+                hold(stored)
+                leftBehind = false
                 baseline = writing
+                await followLinks(of: writing)
                 // Saved here while Delete was being asked: still what was seen.
                 if deleteSeen != nil { deleteSeen = self.opened }
                 await recordRestore(ifSaved: writing)
@@ -942,9 +1339,41 @@ struct WritingDocumentPage: View {
             } else {
                 changedMeanwhile = true
             }
+        } catch WritingDocumentProblem.leftBehind {
+            leftBehind = true
         } catch {
             problem = error.localizedDescription
         }
+    }
+
+    /// Shows the links as they were just saved, if the writing's new ID
+    /// changed them. A page typed in since is left for the next save.
+    private func followLinks(of written: String) async {
+        guard let coordinator, let line, line.documentText(written) != written, let stored = storedText else { return }
+        // Inside the save's write, which a wipe waits for.
+        let loaded = await TipTapEditorCoordinator.answer(within: 5) {
+            coordinator.load(stored, ifHolding: [written], completion: $0)
+        }
+        guard let loaded = loaded ?? nil else { return }
+        text = stored
+        baseline = loaded
+    }
+
+    private func hold(_ stored: WritingDocumentContents) {
+        held = stored
+        heldBeside = stored.savedBeside ?? home
+    }
+
+    /// The file isn't among the writing's any more. An edit of one the
+    /// writing left behind is saved with the writing; one deleted elsewhere
+    /// is the writer's to keep.
+    private func leftTheList() async {
+        guard await WritingDocuments.hasGone(name, from: writingID, beside: line, store: store) else { return }
+        // The source editor is over this page, and would close with it.
+        guard editingSource == nil else { return }
+        guard editable, await hasEdits() else { return await dismissOrAsk() }
+        guard !leftBehind, !keeping else { return }
+        if LampExactID.same(heldBeside, home) { deletedWhileEdited = true } else { await save() }
     }
 
     /// Not a failure: nothing to try again, and the page can be left.
@@ -991,7 +1420,16 @@ struct WritingDocumentPage: View {
     /// stays here, to say so and ask what to keep.
     private func leave() async {
         guard await stopEditingAndSave() else { return }
-        dismiss()
+        await dismissOrAsk()
+    }
+
+    /// Asks first if this closes on words that can't be saved any more.
+    private func dismissOrAsk() async {
+        if !editable, baseline != nil, let coordinator, let live = await TipTapEditorCoordinator.answer(within: 1, coordinator.getContent),
+           let live, live != text {
+            text = live
+        }
+        if ended != .wiped, holdsUnsaved { leavingUnsaved = true } else { dismiss() }
     }
 
     private func finishEditing() async {
@@ -1023,7 +1461,7 @@ struct WritingDocumentPage: View {
         // (undone or written over), there's nothing to record.
         unrecordedRestore = nil
         guard pending.plan.stands(from: pending.base, in: written) else { return }
-        let writingID = writingID
+        let writingID = heldBeside
         let name = name
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
@@ -1042,6 +1480,7 @@ struct WritingDocumentPage: View {
     /// first so the source editor opens on it.
     private func editSource() async {
         guard editable, await saveEverything() else { return }
+        let writingID = home
         // As stored now, which is what was just saved, or untouched.
         guard let stored = await WritingDocuments.load(writingID: writingID, store: store).first(where: { $0.id == name }) else { return }
         guard stored.contents.decoded != nil else { return await incoming(stored.contents) }
@@ -1097,7 +1536,7 @@ struct WritingDocumentPage: View {
     }
 
     private func accept(_ stored: WritingDocumentContents, baseline: String?) {
-        held = stored
+        hold(stored)
         text = stored.decoded?.text ?? ""
         self.baseline = baseline
         if stored.decoded == nil {
@@ -1118,7 +1557,7 @@ struct WritingDocumentPage: View {
     }
 
     private func takeStored() async {
-        guard let stored = await WritingDocuments.load(writingID: writingID, store: store).first(where: { $0.id == name }) else {
+        guard let stored = await WritingDocuments.load(writingID: home, store: store).first(where: { $0.id == name }) else {
             return dismiss()
         }
         changedMeanwhile = false
@@ -1133,7 +1572,9 @@ struct WritingDocumentPage: View {
         coordinator?.setMode(DevotionalViewMode.read.rawValue)
         if let live = await pageText() { text = live }
         do {
-            _ = try await WritingDocuments.saveAsCopy(text, writingID: writingID, of: name, source: source, store: store, since: since)
+            _ = try await WritingDocuments.saveAsCopy(
+                text, writingID: writingID, of: name, source: source, store: store, beside: line, since: since
+            )
             await store.manager.scheduleLibraryPass()
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             if file == nil { return dismiss() }
@@ -1153,7 +1594,7 @@ struct WritingDocumentPage: View {
         guard let opened = deleteSeen ?? opened else { return }
         do {
             // A copy sync brought in while this one was open is kept.
-            if let kept = try await WritingDocuments.delete(writingID: writingID, name: name, seen: opened, store: store, since: since) {
+            if let kept = try await WritingDocuments.delete(writingID: heldBeside, name: name, seen: opened, store: store, beside: line, since: since) {
                 problem = "It changed on another device while open, so that version is kept as \(kept)."
             }
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
@@ -1222,6 +1663,7 @@ struct WritingFileView: View {
     let showsMarks: Bool
     let fontSize: CGFloat
     var store: WritingStore = .shared
+    let line: WritingSaveLine?
     /// What this device had ended before the file was read.
     let since: Int
     let onEdit: (WritingFile) -> Void
@@ -1321,7 +1763,10 @@ struct WritingFileView: View {
             }
         }
         .onChange(of: file == nil) { _, gone in
-            if gone { dismiss() }
+            guard gone else { return }
+            Task {
+                if await WritingDocuments.hasGone(name, from: writingID, beside: line, store: store) { dismiss() }
+            }
         }
         .task(id: MarksKey(text: text, shown: showsMarks && editable)) { await reloadMarks() }
         .onReceive(NotificationCenter.default.publisher(for: .writingReviewsDidChange)) { _ in
@@ -1471,40 +1916,37 @@ struct WritingFileView: View {
             return
         }
         defer { write.end() }
-        let outcome: Result<String, RestoreRefused> = await Task.detached(priority: .userInitiated) { [store] in
-            let reviews = store.database.roots.reviewStore
-            guard let review = try? reviews.review(writingID: writingID, document: name) else {
-                return .failure(.with(WritingRestoreRefusal.moved))
-            }
-            let plan: LampWritingReview.RestorePlan
-            switch review.carryingToText(text, from: known).restoring(marks: wanted, in: text) {
-            case .plan(let found): plan = found
-            case .notKept: return .failure(.with(WritingRestoreRefusal.notKept))
-            case .notExact, .nothingTouched: return .failure(.with(WritingRestoreRefusal.edited))
-            }
-            let restored = plan.applied(to: text)
-            do {
-                guard try WritingDocuments.writeRestored(
+        do {
+            let (restored, home) = try await WritingDocuments.saving(
+                name, beside: writingID, line, store: store, in: write
+            ) { [store] in
+                let reviews = store.database.roots.reviewStore
+                guard let review = try? reviews.review(writingID: writingID, document: name) else {
+                    throw RestoreRefused(why: WritingRestoreRefusal.moved)
+                }
+                let plan: LampWritingReview.RestorePlan
+                switch review.carryingToText(text, from: known).restoring(marks: wanted, in: text) {
+                case .plan(let found): plan = found
+                case .notKept: throw RestoreRefused(why: WritingRestoreRefusal.notKept)
+                case .notExact, .nothingTouched: throw RestoreRefused(why: WritingRestoreRefusal.edited)
+                }
+                let restored = plan.applied(to: text)
+                guard let (_, outcome) = try WritingDocuments.writeRestored(
                     restored, writingID: writingID, name: name, opened: opened,
                     plan: plan, base: text, known: known, store: store, in: write
-                ) != nil else { return .failure(.with(WritingRestoreRefusal.moved)) }
-                return .success(restored)
-            } catch {
-                return .failure(.with(error.localizedDescription))
+                ) else { throw RestoreRefused(why: WritingRestoreRefusal.moved) }
+                return (restored, outcome)
             }
-        }.value
-        switch outcome {
-        case .success(let restored):
-            WritingReviewTexts.shared.remember(restored, for: writingID, document: name)
+            WritingReviewTexts.shared.remember(restored, for: home, document: name)
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             WritingReviewMarks.marksChanged(store.manager)
-        case .failure(.with(let why)):
-            refusal = why
+        } catch {
+            refusal = (error as? RestoreRefused)?.why ?? error.localizedDescription
         }
     }
 
-    enum RestoreRefused: Error {
-        case with(String)
+    private struct RestoreRefused: Error {
+        let why: String
     }
 }
 
@@ -1875,6 +2317,18 @@ struct WritingFileText: UIViewRepresentable {
 }
 
 
+private extension View {
+    /// A file that couldn't go with its writing, whose editor still has the words.
+    func leftBehindAlert(_ isPresented: Binding<Bool>, keep: @escaping () -> Void) -> some View {
+        alert("File Not Saved", isPresented: isPresented) {
+            Button("Keep Mine as a Copy", action: keep)
+            Button("Keep Editing", role: .cancel) {}
+        } message: {
+            Text("\(WritingDocumentProblem.leftBehind.localizedDescription) Your text is still here.")
+        }
+    }
+}
+
 /// What the editor sheet is opened on: a file of the writing's, or a new one.
 struct WritingDocumentEditing: Identifiable {
     let id = UUID()
@@ -1900,6 +2354,7 @@ struct WritingDocumentEditor: View {
     let editing: WritingDocumentEditing
     let current: WritingFile?
     var store: WritingStore = .shared
+    let line: WritingSaveLine?
     /// Told when a file was saved, kept or deleted, so the list reads again.
     let onChange: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -1907,6 +2362,7 @@ struct WritingDocumentEditor: View {
     @State private var text = ""
     @State private var problem: String?
     @State private var changedMeanwhile = false
+    @State private var leftBehind = false
     @State private var confirmingDelete = false
     @State private var working = false
 
@@ -1970,6 +2426,7 @@ struct WritingDocumentEditor: View {
             } message: {
                 Text("This file changed while you were editing it. Your text can be kept beside it as a copy.")
             }
+            .leftBehindAlert($leftBehind) { Task { await keepAsCopy() } }
         }
         .interactiveDismissDisabled(isEdited)
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
@@ -2009,7 +2466,7 @@ struct WritingDocumentEditor: View {
         do {
             if try await WritingDocuments.save(
                 text, writingID: editing.writingID, name: fileName, opened: editing.file?.contents, store: store,
-                since: editing.since
+                beside: line, since: editing.since
             ) != nil {
                 onChange()
                 dismiss()
@@ -2018,6 +2475,8 @@ struct WritingDocumentEditor: View {
             } else {
                 changedMeanwhile = true
             }
+        } catch WritingDocumentProblem.leftBehind where !isNew {
+            leftBehind = true
         } catch { refused(error) }
     }
 
@@ -2038,7 +2497,7 @@ struct WritingDocumentEditor: View {
         do {
             _ = try await WritingDocuments.saveAsCopy(
                 text, writingID: editing.writingID, of: document.name, source: source, store: store,
-                since: editing.since
+                beside: line, since: editing.since
             )
             await store.manager.scheduleLibraryPass()
             onChange()
@@ -2054,7 +2513,7 @@ struct WritingDocumentEditor: View {
             // A copy sync brought in while this one was open is kept.
             if let kept = try await WritingDocuments.delete(
                 writingID: editing.writingID, name: document.name, seen: document.data, store: store,
-                since: editing.since
+                beside: line, since: editing.since
             ) {
                 onChange()
                 problem = "It changed on another device while open, so that version is kept as \(kept)."

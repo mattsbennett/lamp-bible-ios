@@ -775,8 +775,9 @@ class SyncCoordinator: ObservableObject {
     /// The erase is done and its journal is gone, which happens once. One
     /// turn on the main actor, which waits for nothing: no tap falls between
     /// the new count and a screen still showing what went.
-    private static func commitWipe(of database: ModuleDatabase, manager: ModuleSyncManager) {
+    static func commitWipe(of database: ModuleDatabase, manager: ModuleSyncManager) {
         database.personalWrites.commit()
+        database.unrecordedDocumentSaves.forgetAll()
         manager.forgetConflicts()
         NotificationCenter.default.post(name: .personalDataWiped, object: database)
         // What only lists them reads again.

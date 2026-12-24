@@ -40,7 +40,7 @@ final class PersonalWriteDoorTests: XCTestCase {
         let door = PersonalWriteDoor { _ in await patience.wait() }
         let inside = try await door.entry(since: 0)
         let closed = Task { try await door.close() }
-        await fulfillment(of: [patience.asked])
+        await fulfillment(of: [patience.asked], timeout: 20)
         XCTAssertTrue(isShut(door))
         let waiting = Task { try await door.write(since: 0) { XCTFail("Wrote after the wipe") } }
         await untilWaiting(1, at: door)
@@ -88,7 +88,7 @@ final class PersonalWriteDoorTests: XCTestCase {
         let door = PersonalWriteDoor { _ in await patience.wait() }
         let stuck = try await door.entry(since: 0)
         let closed = Task { try await door.close() }
-        await fulfillment(of: [patience.asked])
+        await fulfillment(of: [patience.asked], timeout: 20)
         var wrote = false
         let waiting = Task { @MainActor in try await door.write(since: 0) { wrote = true } }
         await untilWaiting(1, at: door)
@@ -128,9 +128,9 @@ final class PersonalWriteDoorTests: XCTestCase {
             }
         }
         // A wipe ahead of it would find nobody to wait for.
-        await fulfillment(of: [inside])
+        await fulfillment(of: [inside], timeout: 20)
         let closed = Task { try await door.close() }
-        await fulfillment(of: [patience.asked])
+        await fulfillment(of: [patience.asked], timeout: 20)
         go.finish()
         try await outer.value
         try await closed.value
@@ -162,7 +162,7 @@ final class PersonalWriteDoorTests: XCTestCase {
             let door = PersonalWriteDoor()
             let parent = try await door.entry(since: 0)
             let closed = Task { try await door.close() }
-            while !isShut(door) { await Task.yield() }
+            await until("the door is shut") { isShut(door) }
             async let ended: Void = Task.detached { parent.end() }.value
             async let joined = Task.detached { parent.handOn() }.value
             await ended
@@ -199,7 +199,7 @@ final class PersonalWriteDoorTests: XCTestCase {
     private static let writers: [String: [String]] = [
         "Data/WritingStore": [
             "ensureMediaFolder", "saveImage", "saveAudio", "sourceFolder", "ensureMyWriting", "saveNew", "saveKeptCopy",
-            "saveHeld", "recover", "delete", "createModule", "updateModule", "importStore", "reset", "conflicts", "resolve",
+            "saveHeld", "putBack", "recover", "delete", "createModule", "updateModule", "importStore", "reset", "conflicts", "resolve",
         ],
         "Data/NotesStore": [
             "createNotesModule", "updateNotesModule", "saveChapter", "recoverChapter", "importNotes", "reset", "conflicts",
@@ -217,7 +217,7 @@ final class PersonalWriteDoorTests: XCTestCase {
         "Data/NotesImportExportManager": ["importNotesFromMarkdownString"],
         "Utility/MarkdownConverter": ["importNotesFromMarkdown", "importDevotionalsFromMarkdown"],
         "View/DevotionalView": ["keepAsCopy", "performSave"],
-        "View/WritingFilesSheet": ["save", "saveRestored", "writeRestored", "saveAsCopy", "delete"],
+        "View/WritingFilesSheet": ["save", "saveRestored", "writeRestored", "saveAsCopy", "put", "delete"],
         "View/WritingReviewSession": ["reserveCarry", "owe", "settle", "follow"],
         "View/ModuleManagerView": ["createModule", "importMarkdownToModule"],
         "View/ToolPanelView": ["noteEditorWrote"],
@@ -236,7 +236,7 @@ final class PersonalWriteDoorTests: XCTestCase {
     /// Functions that write through core without saying when they began, and why.
     private static let insideAlready: [String: [String]] = [
         // Private, called from one that says.
-        "WritingStore": ["saveLibraryEdit", "deleteFromLibrary", "libraryConflicts"],
+        "WritingStore": ["saveLibraryEdit", "deleteFromLibrary", "noteDeletedHere", "libraryConflicts"],
         // `legacyName` is inside `makeSet`.
         "HighlightStore": ["legacyName", "importFile"],
         // Each goes in itself, or is handed the write it is part of.
@@ -410,7 +410,8 @@ final class PersonalWriteDoorTests: XCTestCase {
 
     /// What core's library writes with.
     private static let coreWriters = [
-        "savePersonalDevotional", "deletePersonalDevotional", "deleteEditableModuleWriting", "importPersonalDevotional",
+        "savePersonalDevotional", "putBackWriting", "deletePersonalDevotional", "deleteImportedWriting",
+        "deleteEditableModuleWriting", "importPersonalDevotional",
         "resolveWritingConflictKeepingBoth", "createEditableModule", "updateEditableModule", "deleteEditableModule",
         "makeInstalledModulesEditable", "saveVerseNote", "setPersonalVerseNote", "deleteVerseNote", "saveHighlightSet",
         "deleteHighlightSet", "ensureDefaultHighlightSet", "recordHighlightSetModuleID", "saveHighlightTheme",
@@ -477,7 +478,7 @@ final class PersonalWriteDoorTests: XCTestCase {
     // MARK: Helpers
 
     private func untilWaiting(_ count: Int, at door: PersonalWriteDoor) async {
-        while door.waitingCount < count { await Task.yield() }
+        await until("\(count) waiting at the door") { door.waitingCount >= count }
     }
 
     private func assertRefused(

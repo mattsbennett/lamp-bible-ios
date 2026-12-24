@@ -10,6 +10,9 @@ import SwiftUI
 /// Sheet for recording audio for devotionals
 struct AudioRecorderSheet: View {
     @Binding var isPresented: Bool
+    /// The recording is going into the writing. The host closes the sheet
+    /// once it's in.
+    var isAdding = false
     let onRecordingComplete: (URL) -> Void
 
     @StateObject private var recorder = AudioRecorder()
@@ -76,6 +79,7 @@ struct AudioRecorderSheet: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .disabled(isAdding)
                 .padding(.bottom, 20)
 
                 // Re-record button (when recording complete)
@@ -86,6 +90,7 @@ struct AudioRecorderSheet: View {
                         Label("Record Again", systemImage: "arrow.counterclockwise")
                             .font(.headline)
                     }
+                    .disabled(isAdding)
                 }
 
                 Spacer()
@@ -105,8 +110,8 @@ struct AudioRecorderSheet: View {
                     if let url = recorder.recordingURL, !recorder.isRecording {
                         Button("Use") {
                             onRecordingComplete(url)
-                            isPresented = false
                         }
+                        .disabled(isAdding)
                     }
                 }
             }

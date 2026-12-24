@@ -215,19 +215,7 @@ struct ContentView: View {
     var body: some View {
         PlanView()
             .lampToast($importToast)
-            .alert("Writing Couldn’t Be Saved", isPresented: Binding(
-                get: { unstored.next != nil }, set: { _ in }
-            ), presenting: unstored.next) { edit in
-                Button("Copy Text") {
-                    UIPasteboard.general.string = edit.markdown
-                    unstored.remove(edit)
-                }
-                Button("Discard") { unstored.remove(edit) }
-            } message: { edit in
-                Text(ModuleDatabase.shared.personalWrites.isUnfinished
-                    ? "Lamp hasn’t finished clearing this device, so your changes to “\(edit.writing.meta.title)” can’t be saved. You can still copy your text."
-                    : "“\(edit.writing.meta.title)” can no longer be edited in this module. You can still copy your text.")
-            }
+            .offersUnstored(unstored)
             // A writing put back with no writing view of it showing, which
             // would say so itself.
             .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { note in
@@ -848,6 +836,30 @@ struct ModuleImportSummary {
         let short = list.prefix(101).count > 100 ? String(list.prefix(99)) + "…" : list
         let writingLine = writing + (destination.map { ", now in \($0)" } ?? "")
         return (title, writings == 0 ? short : short + "\n" + writingLine)
+    }
+}
+
+extension View {
+    /// Words that couldn't be saved as their writing closed, to copy or let go.
+    func offersUnstored(_ unstored: WritingSaveLine.Unstored) -> some View {
+        alert("Writing Couldn’t Be Saved", isPresented: Binding(
+            get: { unstored.next != nil }, set: { _ in }
+        ), presenting: unstored.next) { edit in
+            Button("Copy Text") {
+                UIPasteboard.general.string = edit.markdown
+                unstored.remove(edit)
+            }
+            Button("Discard") { unstored.remove(edit) }
+        } message: { edit in
+            let title = edit.writing.meta.title
+            if unstored.isFailure(edit) {
+                Text("Your last changes to “\(title)” couldn’t be saved. You can still copy your text.")
+            } else if ModuleDatabase.shared.personalWrites.isUnfinished {
+                Text("Lamp hasn’t finished clearing this device, so your changes to “\(title)” can’t be saved. You can still copy your text.")
+            } else {
+                Text("“\(title)” can no longer be edited in this module. You can still copy your text.")
+            }
+        }
     }
 }
 
