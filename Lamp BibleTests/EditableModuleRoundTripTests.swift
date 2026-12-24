@@ -16,19 +16,16 @@ import XCTest
 
 final class EditableModuleRoundTripTests: XCTestCase {
     private var moduleId: String!
-    private var database: ModuleDatabase!
+    private var manager: ModuleSyncManager!
+    private var database: ModuleDatabase { manager.database }
 
     override func setUpWithError() throws {
         moduleId = "editable-round-trip-\(UUID().uuidString)"
-        database = ModuleDatabase.shared
+        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
     }
 
     override func tearDownWithError() throws {
-        try? database.deleteAllEntriesForModule(moduleId: moduleId)
-        try? database.deleteModule(id: moduleId)
-        // Item ids repeat across these tests; a deletion recorded by one must
-        // not drop the next one's import.
-        try? database.write { try $0.execute(sql: "DELETE FROM personal_sync_ledger") }
+        manager = nil
     }
 
     private func saveModule(type: ModuleType, name: String) throws {
@@ -43,9 +40,19 @@ final class EditableModuleRoundTripTests: XCTestCase {
 
     /// Publish, then take the same bytes in.
     private func publishAndPullBack(type: ModuleType) async throws {
-        var shelf = ModuleShelf(moduleID: moduleId, moduleType: type)
+        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: type)
         try shelf.publish()
         try await shelf.pull()
+    }
+
+    /// In the app's own store a hand import would go up to a synced library.
+    func testTakingInRefusesTheAppsOwnStore() async throws {
+        do {
+            try await ModuleSyncManager.shared.takeIn(Data(), id: moduleId, type: .notes)
+            XCTFail("Took a module into the app's own store")
+        } catch {
+            XCTAssertTrue(error is ModuleSyncManager.TakesInToTheAppsOwnStore, "\(error)")
+        }
     }
 
     // MARK: - Notes
@@ -104,7 +111,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         let before = try storedNotes()
         XCTAssertEqual(before.count, 3)
 
-        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .notes)
+        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .notes)
         try shelf.publish()
         try database.deleteAllEntriesForModule(moduleId: moduleId)
         XCTAssertEqual(try storedNotes(), [])
@@ -184,7 +191,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         let setId = try saveHighlightSet(lastModified: 1_788_132_249)
         let before = try storedHighlights(setId: setId)
 
-        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .highlights)
+        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .highlights)
         try shelf.publish()
         try database.deleteAllEntriesForModule(moduleId: moduleId)
         XCTAssertEqual(try storedHighlights(setId: setId), [])
@@ -210,7 +217,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
             try saveNote(id: id, verseId: 43_001_001 + offset)
         }
         let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
-        let export = { [self] in digest(try ModuleSyncManager.shared.exportNoteModuleToSQLite(module)) }
+        let export = { [self] in digest(try manager.exportNoteModuleToSQLite(module)) }
         let first = try export()
         XCTAssertEqual(try export(), first)
 
@@ -233,7 +240,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         let tied = try database.saveHighlight(HighlightEntry(setId: setId, ref: 43_003_016, sc: 0, ec: 4))
         _ = try database.saveHighlight(HighlightEntry(setId: setId, ref: 43_003_016, sc: 0, ec: 30))
         let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
-        let export = { [self] in digest(try ModuleSyncManager.shared.exportHighlightModuleToSQLite(module)) }
+        let export = { [self] in digest(try manager.exportHighlightModuleToSQLite(module)) }
         let first = try export()
         XCTAssertEqual(try export(), first)
 
@@ -257,7 +264,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
     /// publish again whatever that leaves to send.
     @discardableResult
     private func publishThenPull(_ change: () throws -> Void) async throws -> ModuleShelf {
-        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .notes)
+        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .notes)
         try shelf.publish()
         try change()
         try await shelf.pull()

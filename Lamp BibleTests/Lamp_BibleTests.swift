@@ -1390,11 +1390,8 @@ final class Lamp_BibleTests: XCTestCase {
     func testHighlightExportKeepsModuleIDSeparateFromSetID() async throws {
         let moduleID = "roundtrip-highlights-\(UUID().uuidString.lowercased())"
         let setID = UUID().uuidString
-        let database = ModuleDatabase.shared
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleID)
-            try? database.deleteModule(id: moduleID)
-        }
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
         try database.saveModule(Module(
             id: moduleID, type: .highlights, name: "Highlights",
             filePath: "\(moduleID).lamp", fileHash: nil,
@@ -1410,7 +1407,7 @@ final class Lamp_BibleTests: XCTestCase {
         ))
 
         let module = try XCTUnwrap(database.registry.getModule(id: moduleID))
-        let body = try ModuleSyncManager.shared.exportHighlightModuleToSQLite(module)
+        let body = try manager.exportHighlightModuleToSQLite(module)
         XCTAssertEqual(try LampPortableModuleInspector.inspect(
             compressedData: body, requireImportSchema: true
         ).id, moduleID)
@@ -1418,7 +1415,7 @@ final class Lamp_BibleTests: XCTestCase {
 
         try database.deleteAllEntriesForModule(moduleId: moduleID)
         try database.deleteModule(id: moduleID)
-        try await ModuleSyncManager.shared.takeIn(body, id: moduleID, type: .highlights)
+        try await manager.takeIn(body, id: moduleID, type: .highlights)
         XCTAssertEqual(try database.getHighlightSet(id: setID)?.moduleId, moduleID)
         XCTAssertEqual(try database.getHighlightCount(setId: setID), 1)
 
@@ -1437,7 +1434,7 @@ final class Lamp_BibleTests: XCTestCase {
         }
         let legacyBody = try (Data(contentsOf: legacyURL) as NSData)
             .compressed(using: .zlib) as Data
-        try await ModuleSyncManager.shared.takeIn(legacyBody, id: moduleID, type: .highlights)
+        try await manager.takeIn(legacyBody, id: moduleID, type: .highlights)
         XCTAssertEqual(try database.getHighlightSet(id: setID)?.moduleId, moduleID)
         XCTAssertEqual(try database.getHighlightCount(setId: setID), 1)
     }
@@ -1509,16 +1506,13 @@ final class Lamp_BibleTests: XCTestCase {
 
     func testFailedSQLiteCopyRollsBackInstalledModule() async throws {
         let moduleId = "sqlite-rollback-\(UUID().uuidString)"
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
         try database.saveModule(Module(
             id: moduleId, type: .dictionary, name: "Installed dictionary",
             filePath: "\(moduleId).lamp", fileHash: "installed-revision",
             isEditable: false
         ))
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleId)
-            try? database.deleteModule(id: moduleId)
-        }
         try database.write { db in
             try DictionaryEntry(
                 moduleId: moduleId, key: "G1", lemma: "installed entry"
@@ -1549,7 +1543,7 @@ final class Lamp_BibleTests: XCTestCase {
         let archive = try (Data(contentsOf: sourceURL) as NSData).compressed(using: .zlib) as Data
 
         do {
-            try await ModuleSyncManager.shared.takeIn(archive, id: moduleId, type: .dictionary)
+            try await manager.takeIn(archive, id: moduleId, type: .dictionary)
             XCTFail("A source with one entry twice must fail during the copy")
         } catch {
             // Verify the old rows and revision survived the failed copy.
@@ -1567,7 +1561,7 @@ final class Lamp_BibleTests: XCTestCase {
         }
         let repairedArchive = try (Data(contentsOf: sourceURL) as NSData)
             .compressed(using: .zlib) as Data
-        try await ModuleSyncManager.shared.takeIn(repairedArchive, id: moduleId, type: .dictionary)
+        try await manager.takeIn(repairedArchive, id: moduleId, type: .dictionary)
         let replaced = try database.read { db in
             try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
         }
@@ -1577,19 +1571,13 @@ final class Lamp_BibleTests: XCTestCase {
 
     func testFailedSQLiteMetadataSaveRollsBackCopiedRows() async throws {
         let moduleId = "sqlite-metadata-\(UUID().uuidString)"
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
         try database.saveModule(Module(
             id: moduleId, type: .dictionary, name: "Installed dictionary",
             filePath: "\(moduleId).lamp", fileHash: "installed-revision",
             isEditable: false
         ))
-        defer {
-            try? database.writeWithoutTransaction { db in
-                try db.execute(sql: "DROP TRIGGER IF EXISTS temp.reject_archive_metadata")
-            }
-            try? database.deleteAllEntriesForModule(moduleId: moduleId)
-            try? database.deleteModule(id: moduleId)
-        }
         try database.write { db in
             try DictionaryEntry(
                 moduleId: moduleId, key: "G1", lemma: "installed entry"
@@ -1629,7 +1617,7 @@ final class Lamp_BibleTests: XCTestCase {
         }
 
         do {
-            try await ModuleSyncManager.shared.takeIn(body, id: moduleId, type: .dictionary)
+            try await manager.takeIn(body, id: moduleId, type: .dictionary)
             XCTFail("A failed metadata save must roll back the copied dictionary rows")
         } catch {
             XCTAssertTrue("\(error)".contains("metadata rejected"), "\(error)")
@@ -1643,7 +1631,7 @@ final class Lamp_BibleTests: XCTestCase {
         try database.writeWithoutTransaction { db in
             try db.execute(sql: "DROP TRIGGER temp.reject_archive_metadata")
         }
-        try await ModuleSyncManager.shared.takeIn(body, id: moduleId, type: .dictionary)
+        try await manager.takeIn(body, id: moduleId, type: .dictionary)
         let replacement = try database.read { db in
             try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
         }
@@ -1653,16 +1641,13 @@ final class Lamp_BibleTests: XCTestCase {
 
     func testFailedCommentarySQLiteCopyRestoresModuleAndBook() async throws {
         let moduleId = "commentary-rollback-\(UUID().uuidString)"
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
         try database.saveModule(Module(
             id: moduleId, type: .commentary, name: "Installed commentary",
             filePath: "\(moduleId).lamp", fileHash: "installed-revision",
             isEditable: false
         ))
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleId)
-            try? database.deleteModule(id: moduleId)
-        }
         try database.write { db in
             try CommentaryBook(
                 moduleId: moduleId, bookNumber: 40, title: "Installed book"
@@ -1699,7 +1684,7 @@ final class Lamp_BibleTests: XCTestCase {
         let archive = try (Data(contentsOf: sourceURL) as NSData).compressed(using: .zlib) as Data
 
         do {
-            try await ModuleSyncManager.shared.takeIn(archive, id: moduleId, type: .commentary)
+            try await manager.takeIn(archive, id: moduleId, type: .commentary)
             XCTFail("One unit twice must stop the import")
         } catch {
             // Verify rollback below.
@@ -1715,19 +1700,14 @@ final class Lamp_BibleTests: XCTestCase {
     func testSQLiteHeaderCannotImportAnotherModulesRows() async throws {
         let selectedID = "sqlite-owner-\(UUID().uuidString)"
         let foreignID = "sqlite-foreign-\(UUID().uuidString)"
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
         for id in [selectedID, foreignID] {
             try database.saveModule(Module(
                 id: id, type: .dictionary, name: id,
                 filePath: "\(id).lamp", fileHash: "installed-revision",
                 isEditable: false
             ))
-        }
-        defer {
-            for id in [selectedID, foreignID] {
-                try? database.deleteAllEntriesForModule(moduleId: id)
-                try? database.deleteModule(id: id)
-            }
         }
         try database.write { db in
             try DictionaryEntry(
@@ -1760,7 +1740,7 @@ final class Lamp_BibleTests: XCTestCase {
         }
         let archive = try (Data(contentsOf: sourceURL) as NSData).compressed(using: .zlib) as Data
         do {
-            try await ModuleSyncManager.shared.takeIn(archive, id: selectedID, type: .dictionary)
+            try await manager.takeIn(archive, id: selectedID, type: .dictionary)
             XCTFail("Mixed module ownership must stop the import")
         } catch {
             XCTAssertTrue(error.localizedDescription.contains("another module"))
@@ -1786,7 +1766,7 @@ final class Lamp_BibleTests: XCTestCase {
         let collidingArchive = try (Data(contentsOf: sourceURL) as NSData)
             .compressed(using: .zlib) as Data
         do {
-            try await ModuleSyncManager.shared.takeIn(collidingArchive, id: selectedID, type: .dictionary)
+            try await manager.takeIn(collidingArchive, id: selectedID, type: .dictionary)
             XCTFail("A foreign primary-key collision must stop the import")
         } catch {
             // Verify both installed modules below.
@@ -1806,19 +1786,14 @@ final class Lamp_BibleTests: XCTestCase {
         let selectedID = "note-rollback-\(UUID().uuidString)"
         let foreignID = "note-foreign-\(UUID().uuidString)"
         let foreignEntryID = "foreign-note-\(UUID().uuidString)"
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
         for id in [selectedID, foreignID] {
             try database.saveModule(Module(
                 id: id, type: .notes, name: id,
                 filePath: "\(id).lamp", fileHash: "installed-revision",
                 isEditable: true
             ))
-        }
-        defer {
-            for id in [selectedID, foreignID] {
-                try? database.deleteAllEntriesForModule(moduleId: id)
-                try? database.deleteModule(id: id)
-            }
         }
         try database.saveImportedNoteEntry(NoteEntry(
             id: "\(selectedID)-old", moduleId: selectedID,
@@ -1862,7 +1837,7 @@ final class Lamp_BibleTests: XCTestCase {
         }
         let archive = try (Data(contentsOf: sourceURL) as NSData).compressed(using: .zlib) as Data
         do {
-            try await ModuleSyncManager.shared.takeIn(archive, id: selectedID, type: .notes)
+            try await manager.takeIn(archive, id: selectedID, type: .notes)
             XCTFail("A foreign note key collision must stop the import")
         } catch {
             // Check that metadata, rows, and publication marker stayed intact.
@@ -16403,22 +16378,19 @@ final class HighlightSetFileTests: XCTestCase {
     /// named `personal-highlights-<translation>` in a module of its own is
     /// left as named, not taken for the Mac's default set.
     func testASetComesBackWithItsThemesUnderItsOwnName() async throws {
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
         for setID in ["3F2A-\(UUID().uuidString)", "personal-highlights-NASB"] {
             let moduleID = "theme-seam-\(UUID().uuidString.lowercased())"
-            defer {
-                try? database.deleteAllEntriesForModule(moduleId: moduleID)
-                try? database.deleteModule(id: moduleID)
-            }
             try database.saveModule(Module(id: moduleID, type: .highlights, name: "Mine", filePath: "\(moduleID).lamp", isEditable: true))
             try database.saveHighlightSet(HighlightSet(id: setID, moduleId: moduleID, name: "Mine", translationId: "NASB"))
             try database.saveHighlight(HighlightEntry(setId: setID, ref: 43_003_016, sc: 0, ec: 3, color: HighlightColor(hex: "FFCC00")))
             try database.saveHighlightTheme(HighlightTheme(setId: setID, color: "FFCC00", style: 0, name: "Promise"))
-            let body = try ModuleSyncManager.shared.exportHighlightModuleToSQLite(XCTUnwrap(database.registry.getModule(id: moduleID)))
+            let body = try manager.exportHighlightModuleToSQLite(XCTUnwrap(database.registry.getModule(id: moduleID)))
             try database.deleteAllEntriesForModule(moduleId: moduleID)
             try database.deleteModule(id: moduleID)
 
-            try await ModuleSyncManager.shared.takeIn(body, id: moduleID, type: .highlights)
+            try await manager.takeIn(body, id: moduleID, type: .highlights)
 
             XCTAssertEqual(try database.getHighlightSets(forModule: moduleID).map(\.id), [setID])
             XCTAssertEqual(try database.getHighlightCount(setId: setID), 1)

@@ -18,7 +18,8 @@ import XCTest
 
 final class DevotionalModuleRoundTripTests: XCTestCase {
     private var moduleId: String!
-    private var database: ModuleDatabase!
+    private var manager: ModuleSyncManager!
+    private var database: ModuleDatabase { manager.database }
 
     /// A body with no blocks of its own: everything here is Markdown the editor
     /// wrote, including the shapes a block tree cannot hold.
@@ -36,7 +37,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
 
     override func setUpWithError() throws {
         moduleId = "round-trip-\(UUID().uuidString)"
-        database = ModuleDatabase.shared
+        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
         try database.saveModule(Module(
             id: moduleId,
             type: .devotional,
@@ -48,12 +49,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        try? database.deleteAllEntriesForModule(moduleId: moduleId)
-        try? database.deleteModule(id: moduleId)
-        try? database.write { try $0.execute(sql: "DELETE FROM personal_sync_ledger") }
-        try? FileManager.default.removeItem(
-            at: DevotionalMediaStorage.shared.mediaDirectory(moduleId: moduleId)
-        )
+        manager = nil
     }
 
     // MARK: - Helpers
@@ -106,7 +102,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
 
     /// Publish the module, then take the same bytes in.
     private func publishAndPullBack() async throws {
-        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .devotional)
+        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .devotional)
         try shelf.publish()
         try await shelf.pull()
     }
@@ -131,7 +127,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
         try saveEntry(contentJson: authoredBody)
         let before = try storedEntries()
 
-        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .devotional)
+        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .devotional)
         try shelf.publish()
         try database.deleteAllEntriesForModule(moduleId: moduleId)
         XCTAssertEqual(try storedEntries(), [])
@@ -212,7 +208,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
         }
         let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
         let digest = { (data: Data) in SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
-        let export = { digest(try ModuleSyncManager.shared.exportDevotionalModuleToSQLite(module)) }
+        let export = { [self] in digest(try manager.exportDevotionalModuleToSQLite(module)) }
         let first = try export()
         XCTAssertEqual(try export(), first)
 
@@ -232,7 +228,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
         let body = #"{"blocks":[{"type":"paragraph","text":"In the beginning"}]}"#
         try saveEntry(id: "gone", contentJson: body)
         try saveEntry(id: "stays", contentJson: body)
-        var shelf = ModuleShelf(moduleID: moduleId, moduleType: .devotional)
+        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .devotional)
         try shelf.publish()
 
         try database.deleteDevotionalEntry(id: "gone")
