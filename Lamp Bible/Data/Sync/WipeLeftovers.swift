@@ -11,7 +11,8 @@ import os
 
 /// The older copies of what a wipe erased: the backups Lamp made in Files as
 /// it moved each kind into the library, and on a device with the sync claim
-/// the folders the writings' files and the pictures came from.
+/// the folders the writings' files and the pictures came from. A device
+/// opened again since the claim has the old store itself too.
 ///
 /// They go once everything else has and before the wipe's record does. Until
 /// then nothing can be saved and no conversion runs, so all that is here is
@@ -193,7 +194,7 @@ struct WipeLeftovers {
     @concurrent func remove() async -> Bool {
         let found = await find()
         var stuck = Set<URL>()
-        for url in found.going {
+        func remove(_ url: URL) throws {
             do {
                 #if DEBUG
                 try Self.removing?(url)
@@ -202,8 +203,12 @@ struct WipeLeftovers {
             } catch {
                 stuck.insert(url)
                 Logger().error("Wipe leftover kept (\(PhoneLibrary.errorCase(error), privacy: .public))")
+                throw error
             }
         }
+        for url in found.going { try? remove(url) }
+        // Last, as finding the others reads it.
+        try? database.removeRetiredStore(remove)
         Logger().notice("""
             WIPE LEFTOVERS documents=\(found.documents.count) backups=\(found.backups.count) \
             notMoved=\(found.notMoved.count) stuck=\(stuck.count) databases=\(found.databases) \

@@ -364,6 +364,14 @@ class ModuleDatabase {
         return try DatabaseQueue(path: url.path, configuration: config)
     }
 
+    /// The old store's file, once nothing but `frozenRead` needs it. The
+    /// database goes first, as one left without its log can read as older
+    /// than it was.
+    func removeRetiredStore(_ remove: (URL) throws -> Void) throws {
+        guard isRetired else { return }
+        for url in [fileURL] + sidecars where FileManager.default.fileExists(atPath: url.path) { try remove(url) }
+    }
+
     func syncClaimDate() throws -> Int64? { try frozenRead(Self.syncClaimed) ?? nil }
 
     /// When sync was claimed, for a transaction to go by.

@@ -10153,7 +10153,10 @@ final class PersonalLibraryTests: XCTestCase {
                 XCTAssertTrue(recovered, label)
                 XCTAssertEqual(try queueFiles(of: store), [], label)
                 XCTAssertEqual(try Data(contentsOf: elsewhere), bytes, label)
-                let gone = try await deleted(at: other, by: store).filter { !$0.hasPrefix("Highlights/") }
+                // Recovery was another launch, and took the file this one opened.
+                let next = try await Task.detached { try ModuleDatabase(at: store.fileURL) }.value
+                try await next.phone.load()
+                let gone = try await deleted(at: other, by: next).filter { !$0.hasPrefix("Highlights/") }
                 XCTAssertEqual(gone, [], label)
             }
         }
@@ -11292,10 +11295,70 @@ final class PersonalLibraryTests: XCTestCase {
                 XCTAssertEqual(now, undone ? before : [:], label)
                 let recovered = try await rows(reopened)
                 XCTAssertEqual(recovered, undone ? held : after, label)
+                // Recovery takes the old store where it finds the wipe's
+                // record, unless something is still to move out of it.
+                let ended = [.clearedJournal, .removedSetAsides].contains(stop)
+                XCTAssertEqual(reopened.isRetired, claimed, label)
+                XCTAssertEqual(FileManager.default.fileExists(atPath: file.path), undone || ended || !claimed, label)
             }
             let deletes = await server.deleteAttempts
             XCTAssertEqual(deletes, [])
         }
+    }
+
+    /// The old store goes with the last of the older copies, while a kill
+    /// still leaves a record to finish by. One in use stays.
+    func testAWipeTakesTheRetiredStore() async throws {
+        let (live, _, pass) = try await settledNotes()
+        let file = live.fileURL
+        try await provider(live, defaults: pass.defaults).switchBackend(to: .none, migrateData: false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+
+        let (store, _) = try await relaunch(file, defaults: pass.defaults)
+        XCTAssertTrue(store.isRetired)
+        let before = try ModuleDatabase.oldStore(at: file)
+        XCTAssertEqual(before.count, 2)
+        let leftovers = WipeLeftovers(database: store, defaults: pass.defaults)
+        func wipe(_ hook: (ModuleDatabase.WipeStep) async throws -> Void) async throws {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), removingCopies: {
+                let removed = await leftovers.remove()
+                XCTAssertTrue(removed)
+            }, schedule: {}, hook: hook)
+        }
+        try await ask(store, from: Self.fixtureProvider, to: .default)
+        do {
+            try await wipe { _ in throw CancellationError() }
+            XCTFail("Wiped")
+        } catch is CancellationError {}
+        let phase = try await phase(store)
+        XCTAssertEqual(phase, .asked)
+        XCTAssertEqual(try ModuleDatabase.oldStore(at: file), before, "The wipe can still be undone")
+
+        var there: [ModuleDatabase.WipeStep] = []
+        try await wipe { if FileManager.default.fileExists(atPath: file.path) { there.append($0) } }
+        XCTAssertEqual(there, [.forgotRecords, .startedErasing, .erasedLibrary, .clearedLocalRows])
+        for suffix in ["", "-wal", "-shm"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path + suffix), suffix)
+        }
+    }
+
+    /// It is said like any older copy that stays, and keeps its log.
+    func testARetiredStoreThatWillNotGoKeepsItsLog() async throws {
+        let (live, _, pass) = try await settledNotes()
+        let file = live.fileURL
+        let (store, _) = try await relaunch(file, defaults: pass.defaults)
+        let before = try ModuleDatabase.oldStore(at: file)
+        XCTAssertEqual(before.count, 2)
+        let checks = try await provider(store, defaults: pass.defaults)
+        try await WipeLeftovers.$removing.withValue({ url in
+            if url.lastPathComponent == "usermodules.db" { throw CocoaError(.fileWriteNoPermission) }
+        }) {
+            try await checks.switchBackend(to: .none, migrateData: false)
+        }
+        XCTAssertTrue(checks.wipeLeftCopies)
+        let phase = try await phase(store)
+        XCTAssertNil(phase)
+        XCTAssertEqual(try ModuleDatabase.oldStore(at: file), before)
     }
 
     func testRecoveryFromErasingTakesWhatWasSavedSinceWithIt() async throws {
