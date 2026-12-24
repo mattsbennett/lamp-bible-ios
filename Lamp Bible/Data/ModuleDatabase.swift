@@ -114,7 +114,8 @@ struct ModuleRegistry {
     }
 
     func oldModule(id: String, excluding claims: Set<ModuleType>) throws -> Module? {
-        try database.read { try Self.oldModule(id: id, excluding: claims, in: $0) }
+        guard !database.isRetired else { return nil }
+        return try database.read { try Self.oldModule(id: id, excluding: claims, in: $0) }
     }
 
     // Replacement needs the row it is about to change in the same transaction.
@@ -135,6 +136,7 @@ struct ModuleRegistry {
                 guard let notes = notesModules(in: claims) else { throw PhoneLibrary.ReadError.notesNotLoaded }
                 return notes
             }
+            guard !database.isRetired else { return [] }
             if excluded(claims).contains(type) { return [] }
             return try database.read { try Module.filter(Column("type") == type.rawValue).fetchAll($0) }
         }
@@ -203,6 +205,7 @@ struct ModuleRegistry {
         if try database.claimedModules(in: claims).contains(where: {
             LampExactID.same($0.module.id, id)
         }) { return true }
+        guard !database.isRetired else { return false }
         return try database.read { db in
             try Module.exists(db, key: id)
         }
@@ -224,7 +227,8 @@ struct ModuleRegistry {
     // The pass gathers claimed files separately. Preflight must be able
     // to inspect the old inventory without ever opening the library.
     func oldModules(excluding claims: Set<ModuleType>, editableOnly: Bool = false) throws -> [Module] {
-        try database.read { db in
+        guard !database.isRetired else { return [] }
+        return try database.read { db in
             var query = Module.filter(!claims.map(\.rawValue).contains(Column("type")))
             if editableOnly { query = query.filter(Column("is_editable") == 1) }
             return try query.fetchAll(db)
@@ -271,7 +275,7 @@ class ModuleDatabase {
     var storeURL: URL? { isRetired ? nil : fileURL }
     /// The library held everything when this opened, so the file wasn't
     /// opened, and nothing writes, moves or remakes it. An empty store in
-    /// memory answers in its place.
+    /// memory answers in its place, made when it's first asked.
     private(set) var isRetired = false
     var documentsURL: URL { fileURL.deletingLastPathComponent() }
     let readOnly: Bool
@@ -313,7 +317,16 @@ class ModuleDatabase {
     }
     private let migrate: ((DatabaseQueue) throws -> Void)?
 
-    private var dbQueue: DatabaseQueue!
+    private var opened: DatabaseQueue?
+    /// Recursive, as making the empty store asks for it again.
+    private let opening = NSRecursiveLock()
+    private var dbQueue: DatabaseQueue {
+        get throws { try opening.withLock { try opened ?? makeEmptyStore() } }
+    }
+    #if DEBUG
+    /// Whether anything has asked the store, which a retired one is made for.
+    var isOpen: Bool { opening.withLock { opened != nil } }
+    #endif
 
     /// A row in library_claims gives the library ownership of the kind.
     /// Readers can check ownership even from inside a database operation.
@@ -622,7 +635,7 @@ class ModuleDatabase {
     }
 
     private func observeLegacyTranslationsIfNeeded() {
-        if !isClaimed(.translation) { legacyTranslations.observe(dbQueue) }
+        if !isClaimed(.translation), let opened { legacyTranslations.observe(opened) }
     }
 
     /// Diagnostics use the pass's queries on their own queue. Never create,
@@ -637,7 +650,7 @@ class ModuleDatabase {
         var config = Configuration()
         config.readonly = readOnly
         config.busyMode = .timeout(5)
-        dbQueue = try Self.openStore(at: url, config)
+        opened = try Self.openStore(at: url, config)
         try loadLibraryClaims()
     }
 
@@ -669,19 +682,41 @@ class ModuleDatabase {
         guard migrate == nil, isMarked else { return false }
         let start = DispatchTime.now().uptimeNanoseconds
         isRetired = true
-        try open(at: nil)
-        try migrateDatabase()
-        // Dated so that nothing can be older than the claim here. The date
-        // it was made is the file's (`syncClaimDate`).
-        try dbQueue.write { db in
-            for kind in ModuleType.allCases.map(\.rawValue) + ["sync"] {
-                try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES (?, 0)", arguments: [kind])
-            }
+        opened = nil
+        ownership.withLock {
+            $0 = Ownership(claims: Set(ModuleType.allCases), syncClaimed: true, moduleDeletions: $0.moduleDeletions)
         }
-        try loadLibraryClaims()
+        repairSyncMarker()
+        Task { await refreshNotesList() }
         let milliseconds = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync retired open ms=\(milliseconds)").write()
         return true
+    }
+
+    /// Building every table takes a while, and hardly anything asks a retired
+    /// store. So not as the app opens.
+    private func makeEmptyStore() throws -> DatabaseQueue {
+        precondition(isRetired)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let store = try DatabaseQueue(configuration: Self.configuration)
+        opened = store
+        do {
+            try migrateDatabase()
+            // Dated so that nothing can be older than the claim here. The
+            // date it was made is the file's (`syncClaimDate`).
+            try store.write { db in
+                for kind in ModuleType.allCases.map(\.rawValue) + ["sync"] {
+                    try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES (?, 0)", arguments: [kind])
+                }
+            }
+            try freezeSyncRecords(in: store)
+        } catch {
+            opened = nil
+            throw error
+        }
+        let milliseconds = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync retired asked ms=\(milliseconds)").write()
+        return store
     }
 
     private func setupDatabase() throws {
@@ -767,31 +802,32 @@ class ModuleDatabase {
             $0.syncClaimed = syncClaimed
             $0.resolvedRoots = nil
         }
-        // Connection-local guards also cover raw SQL, cascades and GRDB
-        // saves. Check the durable claim inside the writer's transaction,
-        // even before its commit has reached the in-memory snapshot.
-        if !readOnly {
-            // TEMP DDL needs no write lock on the main database.
-            try dbQueue.writeWithoutTransaction { db in
-                for table in ["sync_file_records", "sync_pending_manifest_changes", "sync_pending_module_publications"] {
-                    for operation in ["INSERT", "UPDATE", "DELETE"] {
-                        try db.execute(sql: """
-                            CREATE TEMP TRIGGER IF NOT EXISTS freeze_\(table)_\(operation)
-                            BEFORE \(operation) ON main.\(table)
-                            WHEN EXISTS (SELECT 1 FROM library_claims WHERE kind = 'sync')
-                            BEGIN SELECT RAISE(ABORT, 'Sync records have moved to the library'); END
-                            """)
-                    }
-                }
-            }
-        }
+        if !readOnly { try freezeSyncRecords(in: dbQueue) }
         if claims.contains(.notes), !readOnly {
             Task { await refreshNotesList() }
         }
     }
 
-    /// In memory with no `url`.
-    private func open(at url: URL?) throws {
+    /// Connection-local guards also cover raw SQL, cascades and GRDB saves.
+    /// Check the durable claim inside the writer's transaction, even before
+    /// its commit has reached the in-memory snapshot.
+    private func freezeSyncRecords(in store: DatabaseQueue) throws {
+        // TEMP DDL needs no write lock on the main database.
+        try store.writeWithoutTransaction { db in
+            for table in ["sync_file_records", "sync_pending_manifest_changes", "sync_pending_module_publications"] {
+                for operation in ["INSERT", "UPDATE", "DELETE"] {
+                    try db.execute(sql: """
+                        CREATE TEMP TRIGGER IF NOT EXISTS freeze_\(table)_\(operation)
+                        BEFORE \(operation) ON main.\(table)
+                        WHEN EXISTS (SELECT 1 FROM library_claims WHERE kind = 'sync')
+                        BEGIN SELECT RAISE(ABORT, 'Sync records have moved to the library'); END
+                        """)
+                }
+            }
+        }
+    }
+
+    private static var configuration: Configuration {
         var config = Configuration()
         // `SearchIndexRepair` writes on a second connection, in short
         // transactions. Wait one out rather than failing a write outright.
@@ -801,16 +837,16 @@ class ModuleDatabase {
         // at once however long it would wait (SQLITE_BUSY_SNAPSHOT); an
         // import's word lists, refreshed as it ends, set that up.
         config.defaultTransactionKind = .immediate
+        return config
+    }
 
+    private func open(at url: URL) throws {
         // A late commit from the old queue cannot claim the new file.
         // Open editors remember local deletions across a change of file.
         ownership.withLock { $0 = Ownership(moduleDeletions: $0.moduleDeletions) }
-        guard let url else {
-            dbQueue = try DatabaseQueue(configuration: config)
-            return
-        }
-        dbQueue = try Self.openStore(at: url, config)
-        try dbQueue.writeWithoutTransaction { db in
+        let store = try Self.openStore(at: url, Self.configuration)
+        opened = store
+        try store.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA journal_mode = WAL")
             try db.execute(sql: "PRAGMA synchronous = NORMAL")
         }
@@ -853,7 +889,7 @@ class ModuleDatabase {
 
     private func recoverCorruptedDatabase() throws {
         precondition(!readOnly)
-        try dbQueue?.close()
+        try opened?.close()
         let manager = FileManager.default
         let folder = try makeSetAsideFolder()
         // Move the database first. If we're stopped between moves the next
@@ -962,15 +998,17 @@ class ModuleDatabase {
         isRecovering = true
         defer { isRecovering = false }
 
-        try dbQueue.close()
-        let manager = FileManager.default
-        for url in sidecars + [fileURL] where manager.fileExists(atPath: url.path) {
-            try manager.removeItem(at: url)
+        // Whoever asks meanwhile gets the new one.
+        try opening.withLock {
+            try opened?.close()
+            let manager = FileManager.default
+            for url in sidecars + [fileURL] where manager.fileExists(atPath: url.path) {
+                try manager.removeItem(at: url)
+            }
+            setAsideFolder = nil
+            try openNew()
+            observeLegacyTranslationsIfNeeded()
         }
-        setAsideFolder = nil
-        try openNew()
-
-        observeLegacyTranslationsIfNeeded()
         lastCorruptionError = nil
         // Its translations went with it: forget what they covered and were
         // called, or a lookup would still find them.
@@ -2686,7 +2724,7 @@ class ModuleDatabase {
     /// Other modules whose media folders a module of this type must avoid.
     func moduleIDs(otherThan type: ModuleType, claims snapshot: Set<ModuleType>? = nil) throws -> Set<String> {
         let claims = snapshot ?? claimedKinds
-        var ids = try read { db in
+        var ids: Set<String> = isRetired ? [] : try read { db in
             var ids = Set<String>()
             for row in try Row.fetchAll(db, sql: "SELECT id, type FROM modules WHERE type != ?", arguments: [type.rawValue]) {
                 if let kind = ModuleType(rawValue: row["type"]), claims.contains(kind) { continue }
@@ -2716,6 +2754,7 @@ class ModuleDatabase {
     }
 
     func oldStoreHoldsAnotherKind(id: String, than type: ModuleType, claims: Set<ModuleType>) -> Bool {
+        guard !isRetired else { return false }
         return (try? read { db in
             if let held = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [id]),
                held != type.rawValue, ModuleType(rawValue: held).map(claims.contains) != true {
@@ -4538,10 +4577,12 @@ class ModuleDatabase {
     }
 
     func legacyBackendTransition() throws -> SyncSettings? {
-        try read(UserDatabase.pendingBackendTransition(in:))
+        guard !isRetired else { return nil }
+        return try read(UserDatabase.pendingBackendTransition(in:))
     }
 
     func clearLegacyBackendTransition() throws {
+        guard !isRetired else { return }
         try write { db in
             try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
         }
@@ -4596,6 +4637,7 @@ class ModuleDatabase {
     /// Whether a wipe leaves entries in a module the person installed. Before
     /// a kind moves into the library, what they add to one is saved among them.
     func wipeKeepsInstalledEntries() -> Bool {
+        guard !isRetired else { return false }
         do {
             return try read { db in
                 let claims = try Self.personalClaims(in: db)

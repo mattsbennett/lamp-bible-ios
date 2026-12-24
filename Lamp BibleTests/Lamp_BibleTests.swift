@@ -25343,6 +25343,8 @@ final class LibraryPassControllerTests: XCTestCase {
             XCTAssertEqual(before.isEmpty, !kept)
             let store = try await Task.detached { try ModuleDatabase(at: file) }.value
             XCTAssertTrue(store.isRetired)
+            XCTAssertEqual(store.claimedKinds, Set(ModuleType.allCases))
+            XCTAssertTrue(store.isSyncClaimed)
             try await store.phone.load()
             let f = session(store, server: LibraryServer(), suite: first.suite)
 
@@ -25356,6 +25358,7 @@ final class LibraryPassControllerTests: XCTestCase {
             try await f.run()
             let manager = ModuleSyncManager.forPass(in: store)
             await manager.initialConflictLoad?.value
+            XCTAssertFalse(store.isOpen, "Neither a launch nor a pass asks the empty store")
             try await NotesStore(database: store, manager: manager).saveChapter(
                 [.verse(3, content: "Saved")], base: [], in: NotesScope(moduleId: "notes", book: 1, chapter: 1),
                 since: store.personalWrites.count
@@ -25365,6 +25368,12 @@ final class LibraryPassControllerTests: XCTestCase {
             try await manager.importModuleFromFile(url: module, moduleType: .notes)
             let report = try await f.run()
             XCTAssertEqual(report.sent.sorted(), [notes, "Notes/study.lamp"])
+            let (leaves, others) = try await Task.detached {
+                (store.wipeKeepsInstalledEntries(), try store.moduleIDs(otherThan: .book))
+            }.value
+            XCTAssertFalse(leaves)
+            XCTAssertEqual(others, ["study"])
+            XCTAssertFalse(store.isOpen, "Nor does an import, the pass that sends it, or what a book or a wipe looks up")
             try await Task.detached { try store.forceResetDatabase() }.value
             XCTAssertEqual(ModuleDatabase.opens(of: file), [])
 
@@ -25376,6 +25385,12 @@ final class LibraryPassControllerTests: XCTestCase {
                 try store.read { try String.fetchSet($0, sql: "SELECT kind FROM library_claims") }
             }.value
             XCTAssertEqual(claims, Set(ModuleType.allCases.map(\.rawValue) + ["sync"]))
+            do {
+                try await Task.detached {
+                    try store.write { try $0.execute(sql: "INSERT INTO sync_file_records (path) VALUES ('x')") }
+                }.value
+                XCTFail("Recorded")
+            } catch { XCTAssertTrue("\(error)".contains("Sync records have moved"), "\(error)") }
         }
     }
 
@@ -25411,6 +25426,7 @@ final class LibraryPassControllerTests: XCTestCase {
                  try ["study", "ghost", "gone", "spectre"].filter { try registry.contains(id: $0) })
             }.value
             XCTAssertEqual(held, ["study"])
+            XCTAssertFalse(store.isOpen, "Lists and lookups answer without it")
             let manager = ModuleSyncManager.forPass(in: store)
             await manager.initialConflictLoad?.value
             let chapter = await NotesLoad.read(NotesScope(moduleId: "notes", book: 1, chapter: 1),
@@ -28868,6 +28884,7 @@ extension FinalConversionTests {
             let report = try await f.sync()
             XCTAssertEqual(report.deletionsSent, [], name)
             XCTAssertTrue(f.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(source)), name)
+            XCTAssertFalse(f.store.isOpen, "Recovery and the pass answer without it: \(name)")
             XCTAssertEqual(try ModuleDatabase.oldStore(at: file), ["": bytes, "-wal": Data("a log".utf8)], name)
             let held = await f.server.file(book)
             XCTAssertEqual(held?.data, copies[book], name)
