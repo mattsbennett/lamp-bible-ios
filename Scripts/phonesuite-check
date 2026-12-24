@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -340,6 +342,19 @@ class Check:
                     renewed="unit DeltaTests 0.5\n" in text and "unit AlphaTests 1.0\n" in text, kept="ui ScreenTests/testBar 50.0\n" in text)
         self.times(TIMES)
 
+        self.defaults()
+        output = self.case("a run not told how many shards", "pass", [], 0, "1 shard of ui tests", "every test passed")
+        self.expect("a passing run gives no command to run a test alone", none="To run one alone" not in output)
+        alone = "lamp-bible-ios -- Scripts/phonesuite --unit --only BetaTests/testWaits\n"
+        three = ["--unit", "--shards", "3"]
+        for mode in ("fail", "crash", "quiet-failure", "lost"):
+            shards = three if mode == "quiet-failure" else two
+            place = "unit-2" if mode == "quiet-failure" else "unit-rest"
+            output = self.case(f"the command to run a failed test alone ({mode})", mode, shards, 1, "1 test failed",
+                               f"BetaTests/testWaits (in {place})", alone)
+            self.expect("and it isn't run again", once=sum("BetaTests/testWaits" in l for l in self.lines("ran")) == 1)
+        self.case("that command", "pass", alone.split("phonesuite ")[1].split(), 0, "1 chosen unit tests ran once")
+        self.expect("runs that test and no other", alone=[l.split()[1] for l in self.lines("ran")] == ["BetaTests/testWaits"])
         self.case("a failing test", "fail", two, 1, "BetaTests/testWaits: Tests/Beta.swift:12: XCTAssertTrue failed - late",
                   "1 failed", "FAILED")
         self.expect("only the failed shard's result is kept", one=len(self.kept()) == 1)
@@ -369,6 +384,17 @@ class Check:
         self.killed("SIGKILL during the build", "build-holds", signal.SIGKILL)
         self.together()
         self.idle()
+
+    def defaults(self) -> None:
+        spec = importlib.util.spec_from_loader("runner", importlib.machinery.SourceFileLoader("runner", self.runner))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["runner"] = module  # its dataclasses look themselves up there
+        spec.loader.exec_module(module)
+        unit, ui = module.KINDS["unit"], module.KINDS["ui"]
+        there, here = os.path.expanduser("~/lamp-remote/0a1b/lamp-bible-ios"), os.path.expanduser("~/code/lamp-bible-ios")
+        self.expect("two shards by default for the unit tests on minitail, and one for all else",
+                    two_there=module.default_shards(unit, there) == 2, one_here=module.default_shards(unit, here) == 1,
+                    one_for_ui=module.default_shards(ui, there) == module.default_shards(ui, here) == 1)
 
     def killed(self, name: str, mode: str, number: signal.Signals) -> None:
         self.forget()
@@ -452,6 +478,7 @@ def main() -> int:
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda number, _: sys.exit(128 + number))
     root = os.path.realpath(tempfile.mkdtemp(prefix="phonesuite-check-"))
+    sys.dont_write_bytecode = True
     check = Check(os.path.abspath(args.runner), root)
     try:
         check.all()

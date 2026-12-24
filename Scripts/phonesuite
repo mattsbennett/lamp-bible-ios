@@ -14,10 +14,19 @@ a simulator of its own, all at once.
 
 What is split. A unit test class is never split: its tests share windows and
 alerts, which can carry over from one to the next. The UI tests are all in one
-class, and each launches the app afresh, so they are split test by test.
+class, and each launches the app afresh, so --shards splits them test by test.
 `Scripts/phonesuite-times.txt` has how long each took, only to balance the
 shards: one with no time is given a guess, and a time for one that is gone is
 ignored. The last shard names no tests, but skips what the others name.
+
+How many shards. The unit tests take two on minitail, and one elsewhere until
+that has been measured. The UI tests take one everywhere: splitting them hasn't
+been tried. --shards says otherwise. What has been measured is two runs of the
+unit tests on minitail on 24 December 2026, each with one failure and at
+slightly different commits:
+
+    one simulator   2,917 tests in 1,045 s, at a load of 130 to 350
+    two shards      2,904 tests in 588 s, at a load of 288 to 634
 
 What ran is compared with the tests compiled into the bundle. The run fails if
 one is missing or ran twice.
@@ -38,8 +47,9 @@ Nothing it starts outlives it. The build and the shards are stopped by core's
 is stopped by shutting that simulator down. `Scripts/phonesuite-check` shows
 this against stand-ins.
 
-The exit status is nonzero for any failure, and 75 if every simulator of a
-pool is in use: wait and retry.
+A failed test is named with its shard and the command that runs it alone. It is
+never run again here. The exit status is nonzero for any failure, and 75 if
+every simulator of a pool is in use: wait and retry.
 """
 from __future__ import annotations
 
@@ -161,25 +171,12 @@ def selection(shard: Shard, kind: Kind, plan: list[Shard], whole: bool) -> list[
     return [f"-only-testing:{kind.target}/{name}" for name in sorted(shard.items if whole else shard.tests)]
 
 
-def free_memory() -> float:
-    """Gigabytes free, or held for nothing in particular."""
-    text = subprocess.run(["vm_stat"], stdout=subprocess.PIPE, universal_newlines=True).stdout
-    page = int((re.search(r"page size of (\d+)", text) or [0, 16384])[1])
-    pages = sum(int(n) for name, n in re.findall(r"Pages (\w+):\s+(\d+)", text)
-                if name in ("free", "inactive", "speculative", "purgeable"))
-    return pages * page / 1e9
-
-
-def default_shards(load: float, memory: float, cores: int) -> int:
-    """One shard for every four cores and every 3 GB free, at most three.
-    Tests that wait on real editor pages fail on a machine that is far
-    behind, so a loaded one gets fewer."""
-    most = min(3, cores // 4, int(memory // 3))
-    if load > 4 * cores:
-        most = 1
-    elif load > 2 * cores:
-        most = min(most, 2)
-    return max(1, most)
+def default_shards(kind: Kind, root: str = ROOT) -> int:
+    """Two for the unit tests on minitail, whose checkouts `remotebuild` keeps
+    in ~/lamp-remote. One anywhere else, and for the UI tests, until splitting
+    them there has been tried."""
+    on_minitail = os.path.realpath(root).startswith(os.path.realpath(os.path.expanduser("~/lamp-remote")) + os.sep)
+    return 2 if kind.name == "unit" and on_minitail else 1
 
 
 # --- The tests in the build
@@ -451,6 +448,7 @@ class Run:
         self.booting: dict[str, subprocess.Popen] = {}
         self.watcher: subprocess.Popen | None = None
         self.loads: list[float] = []
+        self.failed: list[tuple[Kind, str, str]] = []  # kind, shard, test
 
     def start_watcher(self) -> None:
         held = [s.file.fileno() for group in self.simulators.values() for s in group]
@@ -628,6 +626,8 @@ class Run:
                 say(f"   {test}: {'was running when the shard was stopped' if test == ran.last else 'crashed or ran out of time'}")
             for test, failure in ran.failures[:60]:
                 say(f"   {test}: {failure}")
+            failing = {t for t, o in ran.ended.items() if o == "failed"} | {t for t, _ in ran.failures}
+            self.failed += [(kind, shard.name, test) for test in sorted(failing | ran.named | set(ran.unfinished))]
             unexplained = ({t for t, o in ran.ended.items() if o == "failed"} | ran.named) - {
                 t for t, _ in ran.failures} - set(ran.unfinished)
             for test in sorted(unexplained):
@@ -657,14 +657,14 @@ class Run:
         times = read_times()
         if args.plan:
             return self.show_plan(kinds, times)
-        load, memory, cores = os.getloadavg()[0], free_memory(), os.cpu_count() or 1
-        count = args.shards or default_shards(load, memory, cores)
-        say(f"phonesuite: load {load:.0f} on {cores} cores, {memory:.0f} GB free: {self.suite.plural(count, 'shard')}"
-            f"{' (asked)' if args.shards else ''}")
+        load, cores = os.getloadavg()[0], os.cpu_count() or 1
+        counts = {kind.name: args.shards or default_shards(kind) for kind in kinds}
+        said = " and ".join(f"{self.suite.plural(n, 'shard')} of {name} tests" for name, n in counts.items())
+        say(f"phonesuite: {said}{' (asked)' if args.shards else ''}; load {load:.0f} on {cores} cores")
         os.makedirs(POOL, exist_ok=True)
         os.makedirs(self.logs, exist_ok=True)
         for kind in kinds:
-            self.simulators[kind.name] = take(kind, count)
+            self.simulators[kind.name] = take(kind, counts[kind.name])
             if not self.simulators[kind.name]:
                 say(f"phonesuite: other runs have all {POOL_SIZE} {kind.name} simulators; wait and retry", sys.stderr)
                 return 75
@@ -709,8 +709,21 @@ class Run:
             target = targets(xctestrun)[kind.target]
             self.booted(kind, app_ids(xctestrun, target))
             passed = self.test(kind, plan, chosen, whole, xctestrun) and passed
+        self.how_to_rerun()
         say(f"\nphonesuite: {'every test passed' if passed else 'FAILED'}")
         return 0 if passed else 1
+
+    def how_to_rerun(self) -> None:
+        """Each failed test, its shard, and the command that runs it alone."""
+        if not self.failed:
+            return
+        say(f"\nphonesuite: {self.suite.plural(len(self.failed), 'test')} failed. To run one alone:")
+        for kind, shard, test in self.failed[:40]:
+            say(f"   {test} (in {shard})\n"
+                f"      ~/.claude/bin/anybuild --name <session> --root <dir> --repo lamp-bible-ios -- "
+                f"Scripts/phonesuite --{kind.name} --only {test}")
+        if len(self.failed) > 40:
+            say(f"   … and {len(self.failed) - 40} more")
 
     def xctestrun(self) -> str | None:
         found = glob.glob(os.path.join(self.data, "Build", "Products", "*.xctestrun"))
@@ -738,14 +751,13 @@ class Run:
 
     def show_plan(self, kinds: list[Kind], times: dict[str, dict[str, float]]) -> int:
         """The plan for the last build here, or for the times file's names."""
-        count = self.args.shards or default_shards(os.getloadavg()[0], free_memory(), os.cpu_count() or 1)
         xctestrun = self.xctestrun()
         for kind in kinds:
             tests = compiled_tests(xctestrun, kind) if xctestrun else set(times[kind.name])
             chosen = self.chosen(kind, tests, times[kind.name]) if xctestrun else tests
             if chosen is None:
                 return 1
-            for shard in make_plan(kind, chosen, times[kind.name], count):
+            for shard in make_plan(kind, chosen, times[kind.name], self.args.shards or default_shards(kind)):
                 say(f"{shard.name}: {shard.seconds:.0f}s, {len(shard.tests)} "
                     f"{'tests' if xctestrun or kind.by_test else 'classes'}: {' '.join(sorted(shard.items))}")
         return 0
@@ -764,11 +776,12 @@ def app_ids(xctestrun: str, target: dict) -> list[str]:
 def main() -> int:
     if sys.argv[1:] == ["--watch"]:
         return watch()
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--unit", action="store_true", help="the unit tests only")
     parser.add_argument("--ui", action="store_true", help="the UI tests only")
     parser.add_argument("--shards", type=int, choices=range(1, POOL_SIZE + 1), metavar="N",
-                        help=f"how many, up to {POOL_SIZE} (by default what the machine has room for)")
+                        help=f"how many, up to {POOL_SIZE} (unit: 2 on minitail, 1 elsewhere; UI: 1, as splitting them "
+                             "hasn't been tried)")
     parser.add_argument("--only", nargs="+", metavar="NAME", help="just these, each a Class or a Class/test")
     parser.add_argument("--plan", action="store_true", help="print what each shard would run, and run nothing")
     parser.add_argument("--stall", type=float, help="minutes a shard's log may stand still (unit 10, UI 20)")

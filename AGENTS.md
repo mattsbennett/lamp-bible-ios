@@ -66,10 +66,11 @@ the glossary, and decision records. This file adds what is specific to the phone
     Scripts/phonesuite
   ```
 
-  `--unit` or `--ui` runs one of the two. It builds once, splits the tests
-  over simulators of its own, and fails if any test in the bundle didn't run
-  exactly once. Read its exit status and its summary, which names each failure
-  by file and line; 75 means wait and retry. `Scripts/phonesuite-times.txt`
+  `--unit` or `--ui` runs one of the two. It builds once, runs the tests on
+  simulators of its own (the unit tests split over two on minitail), and
+  fails if any test in the bundle didn't run exactly once. Read its exit
+  status and its summary, which names each failure by file and line and gives
+  the command to run that test alone; 75 means wait and retry. `Scripts/phonesuite-times.txt`
   only balances the shards: a new or deleted test needs no change there.
   After changing the script, run `Scripts/phonesuite-check`, which needs no
   build. The rest of this section is about focused runs.
