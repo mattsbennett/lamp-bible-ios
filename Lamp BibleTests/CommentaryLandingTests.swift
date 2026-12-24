@@ -1237,6 +1237,48 @@ final class VerseListFocusTests: XCTestCase {
         notes.editor.run("blur()")
     }
 
+    /// Add Note on a verse whose place in the list is out of sight.
+    func testANewNoteBelowTheOnesInSightIsOpened() async throws {
+        let long = String(repeating: "Words enough to fill the panel. ", count: 20)
+        try await typing("below", others: (5...20).map { .verse($0, content: long) }) { shown, notes in
+            notes.editor.dismissKeyboard()
+            try await shown.eventually("the note to close") { seen(NoteEditorHostView.self, in: shown.window).isEmpty }
+            notes.asked = 1_001_025
+            try await editing("the new note", in: shown)
+            let editor = try XCTUnwrap(seen(NoteEditorHostView.self, in: shown.window).first)
+            XCTAssertTrue(shown.window.bounds.intersects(editor.convert(editor.bounds, to: nil)))
+            XCTAssertEqual(notes.pane.openNoteID, "v25")
+            notes.editor.dismissKeyboard()
+        }
+    }
+
+    /// The notes above it were made since the chapter was opened, none of
+    /// them loaded from the store, and the list is back at its top.
+    func testANewNoteBelowOthersJustMadeIsOpened() async throws {
+        let long = String(repeating: "Words enough to fill the panel. ", count: 20)
+        try await typing("made here", others: []) { shown, notes in
+            var last = try XCTUnwrap(seen(NoteEditorHostView.self, in: shown.window).first)
+            for verse in [5, 11, 16, 18] {
+                notes.editor.dismissKeyboard()
+                try await shown.eventually("the note above verse \(verse) to close") {
+                    seen(NoteEditorHostView.self, in: shown.window).isEmpty
+                }
+                let list = try XCTUnwrap(seen(UICollectionView.self, in: shown.window).first)
+                list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top), animated: false)
+                notes.asked = 1_001_000 + verse
+                try await editing("the new note on verse \(verse)", in: shown, after: last)
+                last = try XCTUnwrap(seen(NoteEditorHostView.self, in: shown.window).first)
+                XCTAssertTrue(shown.window.bounds.intersects(last.convert(last.bounds, to: nil)), "\(verse)")
+                XCTAssertEqual(notes.pane.openNoteID, "v\(verse)")
+                notes.editor.run("insertScriptureQuote('Genesis 1:\(verse)', '\(long)')")
+                try await shown.eventually("the words on verse \(verse)") {
+                    notes.pane.sections.contains { $0.verseStart == verse && $0.content.contains("Words enough") }
+                }
+            }
+            notes.editor.dismissKeyboard()
+        }
+    }
+
     /// The panel's editor loses the keyboard to the sheet's, however late it
     /// says so: that isn't the end of typing in the note.
     func testANoteStaysOpenAsTheKeyboardMovesToTheSheet() async throws {

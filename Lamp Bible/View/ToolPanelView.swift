@@ -1921,8 +1921,8 @@ final class NotesPane {
 
     /// The note open in the editor.
     var openNoteID: String?
-    /// A note opened from a sheet, for the list to scroll to: closed in the
-    /// list, it can be out of sight. Each is numbered, to be shown once.
+    /// A note opened from outside the list, for the list to scroll to: it can
+    /// be out of sight. Each is numbered, to be shown once.
     var noteToShow: String?
     private(set) var notesShown = 0
     /// The notes are up in a sheet of their own, over the reader.
@@ -2272,8 +2272,12 @@ final class NotesPane {
     func editInstead(_ section: NoteSection) {
         addAsked = nil
         versesAsked = nil
-        openNoteID = section.id
-        noteToShow = section.id
+        open(section.id)
+    }
+
+    func open(_ id: String) {
+        openNoteID = id
+        noteToShow = id
         notesShown += 1
     }
 
@@ -5270,7 +5274,7 @@ struct ToolPanelView: View {
 
     private func openEditor(on sectionId: String) {
         noteEditor.focusOnOpen = Self.afterLastWord
-        editingNoteSectionId = sectionId
+        notesPane.open(sectionId)
     }
 
     private func deleteNote(_ target: NoteDeletion) {
