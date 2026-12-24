@@ -3,6 +3,8 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 import UIKit
+import WebKit
+import os
 @testable import Lamp_Bible
 
 /// The row of the commentary panel the note sheet's arrow lands on: the one
@@ -816,5 +818,372 @@ final class CommentaryLandingListTests: XCTestCase {
         let folder = URL(fileURLWithPath: "/tmp/p4y-landing", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? data.write(to: folder.appendingPathComponent("\(name).png"))
+    }
+}
+
+/// The notes' and commentary's list, told of new rows by SwiftUI while one of
+/// those it shows has the focus.
+@MainActor
+final class VerseListFocusTests: XCTestCase {
+    /// Ends the tests when the main thread stops: the app going round in one
+    /// update would otherwise hold them for ever.
+    private final class Watchdog: @unchecked Sendable {
+        private let beat = OSAllocatedUnfairLock(initialState: (at: Date(), doing: ""))
+        private let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+
+        init() {
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [beat] in
+                let last = beat.withLock { $0 }
+                DispatchQueue.main.async { beat.withLock { $0.at = Date() } }
+                if Date().timeIntervalSince(last.at) > 20 { fatalError("The app froze: \(last.doing)") }
+            }
+            timer.resume()
+        }
+
+        func now(_ doing: String) { beat.withLock { $0 = (Date(), doing) } }
+        deinit { timer.cancel() }
+    }
+
+    // MARK: The rows
+
+    /// What has the focus in a row, and how it was asked to let it go.
+    private final class Field: UITextView {
+        var resigned: ((_ insideUpdate: Bool) -> Void)?
+        /// How many times it won't, as WebKit can't be made to at once.
+        var refusals = 0
+        override func resignFirstResponder() -> Bool {
+            resigned?(Thread.callStackSymbols.contains { $0.contains("updateUIViewController") })
+            refusals -= 1
+            return refusals < 0 && super.resignFirstResponder()
+        }
+    }
+
+    private struct FieldView: UIViewRepresentable {
+        let text: String
+        let resigned: (Bool) -> Void
+        func makeUIView(context: Context) -> Field { Field() }
+        func updateUIView(_ view: Field, context: Context) {
+            view.text = text
+            view.resigned = resigned
+        }
+    }
+
+    fileprivate struct Row {
+        let id: String
+        var words = ""
+        var verse: Int { 43_001_000 + Int(id.utf8.first ?? 0) }
+    }
+
+    @Observable @MainActor fileprivate final class Rows {
+        var rows: [Row] = []
+        var list = "a"
+        var landing: VerseListLanding?
+        @ObservationIgnored var landed: [Int] = []
+        @ObservationIgnored var resigned: [Bool] = []
+    }
+
+    private struct RowsList: View {
+        let rows: Rows
+        var body: some View {
+            UIKitVerseList(
+                items: rows.rows.map { (verse: $0.verse, data: $0) },
+                cellContent: { row in
+                    FieldView(text: row.id + row.words) { rows.resigned.append($0) }.frame(height: 120)
+                },
+                listId: rows.list, rowID: \.id, landing: rows.landing, onLanded: { rows.landed.append($0) },
+                syncsWithReader: false
+            )
+        }
+    }
+
+    /// The views in sight: a list keeps the cells of rows gone, hidden.
+    private func seen<V: UIView>(_ type: V.Type, in view: UIView) -> [V] {
+        view.isHidden ? [] : ((view as? V).map { [$0] } ?? []) + view.subviews.flatMap { seen(type, in: $0) }
+    }
+
+    private func fields(in view: UIView) -> [Field] { seen(Field.self, in: view) }
+
+    /// Closes a window whatever holds the focus in it: a web view left
+    /// holding it turns the next window's down.
+    private func close(_ shown: Hosted) {
+        shown.window.endEditing(true)
+        shown.close()
+    }
+
+    /// A row that goes gives the focus up after the update that takes it
+    /// away. One that stays keeps it, wherever it moves to.
+    func testARowThatGoesGivesTheFocusUpAfterTheUpdate() async throws {
+        let ways: [(name: String, keeps: Bool, change: (Rows) -> Void)] = [
+            ("removed", false, { $0.rows.remove(at: 1) }),
+            ("renamed", false, { $0.rows[1] = Row(id: "z") }),
+            ("the only one replaced", false, { $0.rows = [Row(id: "z")] }),
+            ("another list", false, { $0.list = "b" }),
+            ("another removed", true, { $0.rows.remove(at: 2) }),
+            ("one put above", true, { $0.rows.insert(Row(id: "z"), at: 0) }),
+            ("changed", true, { $0.rows[1].words = " again" })
+        ]
+        for (name, keeps, change) in ways {
+            let rows = Rows()
+            rows.rows = ["a", "b", "c"].map { Row(id: $0) }
+            let shown = Hosted(RowsList(rows: rows))
+            defer { close(shown) }
+            try await shown.eventually("the rows, \(name)") { fields(in: shown.window).contains { $0.text == "b" } }
+            let field = try XCTUnwrap(fields(in: shown.window).first { $0.text == "b" })
+            XCTAssertTrue(field.becomeFirstResponder(), name)
+            change(rows)
+            try await shown.eventually("the new rows, \(name)") {
+                fields(in: shown.window).map(\.text).sorted() == rows.rows.map { $0.id + $0.words }.sorted()
+                    && field.isFirstResponder == keeps
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(rows.resigned, keeps ? [] : [false], name)
+        }
+    }
+
+    private typealias List = UIKitVerseListController<String, AnyView>
+
+    private func rows(_ ids: [String], _ words: String, drawn: @escaping (String) -> Void = { _ in }) -> List.Rows {
+        List.Rows(
+            items: ids.enumerated().map { VerseItem(verse: 43_001_001 + $0, id: $1) }, data: ids.map { $0 + words },
+            cellContent: { data in
+                drawn(data)
+                return AnyView(FieldView(text: data) { _ in }.frame(height: 120))
+            },
+            syncsWithReader: true, verseMapping: nil
+        )
+    }
+
+    /// A list of three rows, the first with the focus.
+    private func focusedList() async throws -> (Hosted, List, Field) {
+        let controller = List()
+        let shown = Hosted(EmptyView())
+        shown.window.rootViewController = controller
+        controller.view.layoutIfNeeded()
+        controller.landingHold = 0
+        controller.update(rows(["a", "b", "c"], "1"), scrollingTo: nil, landing: nil)
+        try await shown.eventually("the rows") { fields(in: shown.window).count == 3 }
+        let field = try XCTUnwrap(fields(in: shown.window).first { $0.text == "a1" })
+        XCTAssertTrue(field.becomeFirstResponder())
+        return (shown, controller, field)
+    }
+
+    /// While the rows wait, the list is as it was; the newest of two updates
+    /// is the one shown, with its own data and the first one's landing.
+    func testTheNewestOfTheRowsWaitingAreShownAndLandedOn() async throws {
+        let (shown, controller, field) = try await focusedList()
+        defer { close(shown) }
+        let next = (1...20).map { "n\($0)" }
+        var drawn: [String] = [], landed = 0
+        controller.update(rows(next, "2") { drawn.append($0) }, scrollingTo: nil, landing: .init(rowID: "n9") { landed += 1 })
+        controller.scrollToVerse(43_001_004)
+        controller.update(rows(["n0"] + next, "3") { drawn.append($0) }, scrollingTo: nil, landing: nil)
+        XCTAssertTrue(field.isFirstResponder)
+        XCTAssertEqual(drawn, [])
+        XCTAssertEqual(controller.indexAtReadingLine(), 0)
+        XCTAssertEqual(landed, 0)
+
+        try await shown.eventually("the landing") { landed == 1 && controller.indexAtReadingLine() == 9 }
+        XCTAssertFalse(field.isFirstResponder)
+        XCTAssertFalse(drawn.isEmpty)
+        XCTAssertTrue(drawn.allSatisfy { $0.hasSuffix("3") }, "\(drawn)")
+
+        // A scroll asked for in between is to the rows on their way.
+        let last = try XCTUnwrap(fields(in: shown.window).first { $0.text == "n93" })
+        XCTAssertTrue(last.becomeFirstResponder())
+        controller.update(rows((1...20).map { "m\($0)" }, "4"), scrollingTo: 43_001_008, landing: nil)
+        controller.scrollToVerse(43_001_003)
+        try await shown.eventually("the scroll") { controller.indexAtReadingLine() == 2 }
+        XCTAssertEqual(landed, 1)
+    }
+
+    /// Asked for the next view to take the focus, SwiftUI can draw the list
+    /// again there and then. Those rows follow the ones being taken in.
+    func testRowsDrawnAsTheFocusGoesFollowThoseBeforeThem() async throws {
+        for refusals in [0, 1] {
+            let (shown, controller, field) = try await focusedList()
+            defer { close(shown) }
+            field.refusals = refusals
+            var asked = 0
+            field.resigned = { [self] _ in
+                asked += 1
+                controller.update(rows(["x\(asked)"], ""), scrollingTo: nil, landing: nil)
+            }
+            controller.update(rows(["n"], ""), scrollingTo: nil, landing: nil)
+            try await shown.eventually("the last rows") { asked == refusals + 1 && fields(in: shown.window).map(\.text) == ["x\(asked)"] }
+        }
+    }
+
+    /// A list gone before its next turn takes nothing in, and is let go of.
+    func testAListGoneWhileItsRowsWaitIsLetGo() async throws {
+        let rows = Rows()
+        rows.rows = ["a", "b"].map { Row(id: $0) }
+        weak var list: UIViewController?
+        do {
+            let shown = Hosted(RowsList(rows: rows))
+            try await shown.eventually("the rows") { fields(in: shown.window).count == 2 }
+            let field = try XCTUnwrap(fields(in: shown.window).first)
+            list = sequence(first: field as UIResponder, next: \.next).lazy.compactMap { $0 as? UIViewController }
+                .first { "\(type(of: $0))".hasPrefix("UIKitVerseListController") }
+            XCTAssertNotNil(list)
+            XCTAssertTrue(field.becomeFirstResponder())
+            rows.list = "b"
+            shown.window.layoutIfNeeded()
+            shown.close()
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while list != nil, Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertNil(list)
+    }
+
+    // MARK: A note open in its editor
+
+    private final class FixtureManager: ModuleSyncManager {
+        override func scheduleLibraryPass() async {}
+    }
+
+    /// The panel at a chapter of Genesis, with a note asked for there.
+    @Observable @MainActor fileprivate final class Notes {
+        var chapter = 1
+        var asked: Int? = 3
+        @ObservationIgnored let pane = NotesPane()
+        @ObservationIgnored let editor = NoteEditorHandle()
+        @ObservationIgnored let store: NotesStore
+        @ObservationIgnored let highlights: HighlightManager
+        init(_ store: NotesStore) { (self.store, highlights) = (store, HighlightManager(database: store.database)) }
+    }
+
+    /// The panel itself: what stands round its list decides whether an update
+    /// that takes the focus away goes round for ever. A list hosted by itself
+    /// never did.
+    private struct Panel: View {
+        @Bindable var notes: Notes
+        let tools: PhoneStudyPane
+        var body: some View {
+            ToolPanelView(
+                verseSource: PhoneVerseSource(), highlightManager: notes.highlights,
+                book: 1, chapter: notes.chapter, currentVerse: 1, readerTranslationId: "fixture-focus",
+                toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
+                requestAddNoteForVerse: $notes.asked, pane: tools,
+                notesPane: notes.pane, noteEditor: notes.editor, notesStore: notes.store
+            )
+            .environment(\.openingNotesModule, .constant("notes"))
+        }
+    }
+
+    private let chapter = NotesScope(moduleId: "notes", book: 1, chapter: 1)
+    private let next = NotesScope(moduleId: "notes", book: 1, chapter: 2)
+
+    /// Opens the note on verse 3 in its editor, types in it, and does
+    /// something that takes its row away, some times over. The words must be
+    /// in the store afterwards, once, or gone with the note.
+    private func typing(
+        _ name: String, others: [NoteSection] = [.verse(5, content: "Five")], isReported: Bool = false,
+        keepsWords: Bool = true, then change: (Hosted, Notes) async throws -> Void
+    ) async throws {
+        let translation = TipTapPagePool.shared.readerTranslation, catalog = TipTapPagePool.shared.verseCatalog
+        TipTapPagePool.shared.readerTranslation = { "fixture-focus" }
+        TipTapPagePool.shared.verseCatalog = { _ in #"{"names":{"genesis":1},"abbreviations":{"gen":1},"verses":{"1":[31,25]}}"# }
+        defer {
+            TipTapPagePool.shared.readerTranslation = translation
+            TipTapPagePool.shared.verseCatalog = catalog
+        }
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        tools.mode = .notes
+        let watchdog = Watchdog(), rounds = 10
+        for round in 1...rounds {
+            watchdog.now("\(name), round \(round) of \(rounds)")
+            TipTapPagePool.shared.forgetDocuments { [chapter] in $0.hasPrefix(chapter.editorKeyPrefix) }
+            let database = try UserModulesFixture.empty(in: self)
+            try database.saveModule(Module(id: "notes", type: .notes, name: "Study", filePath: "notes.lamp", isEditable: true))
+            try database.write { try database.recordClaim(.notes, in: $0) }
+            let manager = FixtureManager(database: database)
+            await manager.initialConflictLoad?.value
+            let store = NotesStore(database: database, manager: manager)
+            try await store.saveChapter([.verse(3, content: "Three")] + others, base: [], in: chapter)
+            try await store.saveChapter([.verse(1, content: "Next")], base: [], in: next)
+            let notes = Notes(store)
+            let shown = Hosted(Panel(notes: notes, tools: tools))
+            defer { close(shown) }
+            try await shown.eventually("the editor, \(name)") {
+                guard shown.find(NoteEditorHostView.self)?.isShowingDocument == true else { return false }
+                // The keyboard is allowed up for a second, which a busy machine can miss.
+                if shown.find(UICollectionView.self)?.focusedView == nil { shown.find(WKWebView.self)?.becomeFirstResponder() }
+                return shown.find(UICollectionView.self)?.focusedView != nil && NoteEditorFocus.shared.isEditing
+            }
+            notes.editor.run("insertScriptureQuote('Genesis 1:3', 'Just typed')")
+            if isReported {
+                try await shown.eventually("the words, \(name)") { notes.pane.sections.contains { $0.content.contains("Just typed") } }
+            }
+            try await change(shown, notes)
+            try await shown.eventually("the editor to go, \(name)") { seen(NoteEditorHostView.self, in: shown.window).isEmpty }
+            func stored() async throws -> Int {
+                notes.pane.flushNotes(store: store)
+                await notes.pane.waitForSaves()
+                return try await store.all(moduleId: "notes").filter { $0.content.contains("Just typed") }.count
+            }
+            if keepsWords {
+                try await shown.eventually("the words in the store, \(name)") { try await stored() == 1 }
+            } else {
+                try await Task.sleep(for: .milliseconds(200))
+                let count = try await stored()
+                XCTAssertEqual(count, 0, name)
+            }
+        }
+    }
+
+    private func index(of id: String, in notes: Notes) throws -> Int {
+        try XCTUnwrap(notes.pane.sections.firstIndex { $0.id == id })
+    }
+
+    func testChangingAnOpenNotesVerses() async throws {
+        try await typing("verses changed", isReported: true) { _, notes in
+            let index = try index(of: "v3", in: notes)
+            notes.pane.sections[index] = notes.pane.sections[index].changingVerses(start: 4, end: 4)
+            notes.pane.scheduleSave(store: notes.store)
+        }
+    }
+
+    func testDeletingAnOpenNote() async throws {
+        try await typing("deleted", keepsWords: false) { _, notes in
+            notes.pane.deleteSection(at: try index(of: "v3", in: notes))
+            notes.pane.scheduleSave(store: notes.store)
+        }
+    }
+
+    func testDeletingTheOnlyNoteWhileItIsOpen() async throws {
+        try await typing("only note deleted", others: [], keepsWords: false) { _, notes in
+            notes.pane.sections.removeAll { $0.id != "v3" }
+            notes.pane.deleteSection(at: 0)
+            notes.pane.scheduleSave(store: notes.store)
+            XCTAssertEqual(notes.pane.sections.map(\.id), ["general"])
+        }
+    }
+
+    func testLeavingTheChapterWhileTyping() async throws {
+        try await typing("chapter left") { shown, notes in
+            notes.chapter = 2
+            try await shown.eventually("the next chapter") { notes.pane.load.scope == next }
+        }
+    }
+
+    func testASyncedCopyReplacingAnOpenNote() async throws {
+        try await typing("synced copy", isReported: true) { _, notes in
+            notes.pane.flushNotes(store: notes.store)
+            await notes.pane.waitForSaves()
+            // The note is on verse 4 in the copy.
+            let saved = notes.pane.load.savedSections
+            let moved = saved.map { $0.id == "v3" ? $0.changingVerses(start: 4, end: 4) : $0 }
+            try await notes.store.saveChapter(moved, base: saved, in: chapter)
+            let copy = try await notes.store.readChapter(chapter, creatingMyNotes: false)
+            XCTAssertTrue(notes.pane.takeInSyncedNotes(copy, for: chapter) {})
+        }
+    }
+
+    /// The row stays, drawn again without the editor.
+    func testClosingAnOpenNote() async throws {
+        try await typing("closed") { _, notes in notes.editor.run("blur()") }
     }
 }

@@ -754,20 +754,14 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
     }
 
     func makeUIViewController(context: Context) -> UIKitVerseListController<ItemData, CellContent> {
-        let vc = UIKitVerseListController<ItemData, CellContent>()
-        vc.cellContent = cellContent
-        return vc
+        UIKitVerseListController<ItemData, CellContent>()
     }
 
     func updateUIViewController(_ uiViewController: UIKitVerseListController<ItemData, CellContent>, context: Context) {
-        uiViewController.cellContent = cellContent
         uiViewController.additionalTopOffset = additionalTopOffset
         uiViewController.topInset = topInset
         uiViewController.onToolbarCollapseChange = onToolbarCollapseChange
         uiViewController.syncToolbarCollapsed(toolbarsCollapsed)
-        // Before the list-change scroll below, which it may make nothing of.
-        uiViewController.syncsWithReader = syncsWithReader
-        uiViewController.verseMapping = verseMapping
 
         // Ensure this controller is registered for scroll sync (re-register on every update
         // in case SwiftUI recreated the view or another panel was active)
@@ -787,23 +781,26 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
             let id = key ?? "\(index)_\(item.verse)"
             return VerseItem(verse: item.verse, id: "\(listId)_\(id)", endVerse: endVerse?(item.data))
         }
-        uiViewController.updateItems(verseItems, rawData: items.map { $0.data })
-
-        // Scroll to current verse on list change
-        if listChanged {
-            let currentVerse = ScrollSyncCoordinator.shared.currentVerse
-            uiViewController.scrollToVerse(currentVerse)
-        }
-
-        // After the verse: the landing is the row asked for, which may be
-        // the second of two at that verse.
+        var asked: UIKitVerseListController<ItemData, CellContent>.Landing?
         if let landing, landing.serial != context.coordinator.landedSerial, landing.index < verseItems.count {
             context.coordinator.landedSerial = landing.serial
-            uiViewController.land(at: landing.index)
-            let onLanded = onLanded
-            DispatchQueue.main.async { onLanded?(landing.serial) }
+            asked = .init(rowID: verseItems[landing.index].id) { [onLanded] in onLanded?(landing.serial) }
         }
+        uiViewController.update(
+            .init(
+                items: verseItems, data: items.map { $0.data }, cellContent: cellContent,
+                syncsWithReader: syncsWithReader, verseMapping: verseMapping
+            ),
+            // Scroll to current verse on list change
+            scrollingTo: listChanged ? ScrollSyncCoordinator.shared.currentVerse : nil,
+            landing: asked
+        )
     }
+}
+
+extension UIView {
+    /// The first responder, where that is this view or one in it.
+    var focusedView: UIView? { isFirstResponder ? self : subviews.lazy.compactMap(\.focusedView).first }
 }
 
 /// Generic UICollectionView controller for verse-based content
@@ -970,6 +967,90 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         }
     }
 
+    /// What one update shows: the rows, and what they are drawn from,
+    /// followed and numbered by. It is taken in whole or not at all.
+    struct Rows {
+        let items: [VerseItem]
+        let data: [ItemData]
+        let cellContent: (ItemData) -> CellContent
+        let syncsWithReader: Bool
+        let verseMapping: ReaderVerseMapping?
+    }
+
+    /// A row to land on, by its id, as later rows can take its place before
+    /// the landing is made.
+    struct Landing {
+        let rowID: String
+        /// Called once it is made, a turn later.
+        let made: () -> Void
+    }
+
+    /// The newest rows not shown yet, and the verse and row to scroll to
+    /// once they are.
+    private var waiting: Rows?
+    private var waitingVerse: Int?
+    private var waitingLanding: Landing?
+
+    /// Whether the list is taking in rows now.
+    private var isShowing = false
+
+    /// Takes in what a SwiftUI update shows. A row that goes with the focus
+    /// in it, a note open in its editor or commentary words selected, makes
+    /// UIKit look for the next view to take the focus, and that asks the
+    /// SwiftUI views around the list, which are in the middle of the update:
+    /// the app could go round in there for ever. So the rows then wait for
+    /// the next turn of the main loop. Until it comes the list is wholly as
+    /// it was, and a newer update takes the place of the one waiting.
+    func update(_ rows: Rows, scrollingTo verse: Int?, landing: Landing?) {
+        waiting = rows
+        if let verse { waitingVerse = verse }
+        if let landing { waitingLanding = landing }
+        guard isShowing || losesFocus(to: rows.items) else { return showWaiting() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let rows = waiting else { return }
+            // Let go of before the rows change: asked for the next view,
+            // SwiftUI can draw this list again there and then, and it can't
+            // take rows in while it is taking in others.
+            if losesFocus(to: rows.items) { collectionView.focusedView?.resignFirstResponder() }
+            showWaiting()
+        }
+    }
+
+    private func showWaiting() {
+        guard let rows = waiting else { return }
+        waiting = nil
+        cellContent = rows.cellContent
+        // Before the scroll below, which it may make nothing of.
+        syncsWithReader = rows.syncsWithReader
+        verseMapping = rows.verseMapping
+        isShowing = true
+        updateItems(rows.items, rawData: rows.data)
+        isShowing = false
+        // Newer rows came meanwhile: the scrolls are to those.
+        guard waiting == nil else { return }
+        if let verse = waitingVerse {
+            waitingVerse = nil
+            scrollToVerse(verse)
+        }
+        // After the verse: the landing is the row asked for, which may be
+        // the second of two at that verse.
+        if let landing = waitingLanding {
+            waitingLanding = nil
+            if let index = items.firstIndex(where: { $0.id == landing.rowID }) { land(at: index) }
+            DispatchQueue.main.async { landing.made() }
+        }
+    }
+
+    /// Whether the row with the focus in it isn't among `newItems`.
+    private func losesFocus(to newItems: [VerseItem]) -> Bool {
+        let kept = Set(newItems)
+        guard items.contains(where: { !kept.contains($0) }),
+              let focused = collectionView.subviews.first(where: { $0.focusedView != nil }) else { return false }
+        guard let cell = focused as? UICollectionViewCell, let path = collectionView.indexPath(for: cell),
+              path.item < items.count else { return true }
+        return !kept.contains(items[path.item])
+    }
+
     func updateItems(_ newItems: [VerseItem], rawData: [ItemData]) {
         let oldItems = self.items
         self.items = newItems
@@ -991,6 +1072,11 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     }
 
     func scrollToVerse(_ verse: Int, animated: Bool = false) {
+        // For the rows on their way, not those they replace.
+        guard waiting == nil else {
+            waitingVerse = verse
+            return
+        }
         guard syncsWithReader else { return }
         // The reader's verse in the rows' numbering: all its counterparts,
         // or none, where it has none there.
@@ -2671,7 +2757,7 @@ struct ToolPanelView: View {
     @State private var scrollPosition: Int? = nil
     /// Last verse we reported to prevent duplicate callbacks
     @State private var lastReportedVerse: Int = 0
-    @State private var notesPane = NotesPane()
+    @State var notesPane = NotesPane()
     @State private var addNoteBlocked = false
     private var sections: [NoteSection] {
         get { notesPane.sections }
@@ -2709,7 +2795,7 @@ struct ToolPanelView: View {
     @State private var pictureInserted = false
 
     // The note editor: the section open in it, and whose notes are in memory
-    @StateObject private var noteEditor = NoteEditorHandle()
+    @StateObject var noteEditor = NoteEditorHandle()
     @State private var editingNoteSectionId: String? = nil
     private var loadedNotes: NotesScope? { notesPane.load.scope }
     private var requestedNotes: NotesScope {
@@ -2764,7 +2850,7 @@ struct ToolPanelView: View {
 
     // Module storage
     private let moduleDatabase = ModuleDatabase.shared
-    private let notesStore = NotesStore.shared
+    var notesStore = NotesStore.shared
     @ObservedObject private var moduleSyncManager = ModuleSyncManager.shared
     @NotesSelection private var notesModuleId
     private var notesModules: [(id: String, name: String)] { notesPane.modules }
