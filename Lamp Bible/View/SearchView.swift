@@ -3394,6 +3394,10 @@ struct DevotionalEntrySheet: View {
 
     private let scrollCoordinateSpaceName = "devotionalScroll"
 
+    nonisolated static func module(id: String, in database: ModuleDatabase = .shared) -> Module? {
+        try? database.registry.getModule(id: id)
+    }
+
     /// Read once, off the main actor, rather than on every render: the
     /// sheet renders again each time the match offset or scroll view lands.
     @State private var entry: DevotionalEntry?
@@ -3502,9 +3506,7 @@ struct DevotionalEntrySheet: View {
                 let (loadedEntry, loadedModule) = await Task.detached(priority: .userInitiated) {
                     (
                         try? await WritingStore.shared.writing(id: entryId, in: moduleId),
-                        try? ModuleDatabase.shared.read { db in
-                            try Module.filter(Column("id") == moduleId).fetchOne(db)
-                        }
+                        Self.module(id: moduleId)
                     )
                 }.value
                 guard !Task.isCancelled else { return }

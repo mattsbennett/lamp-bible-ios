@@ -362,6 +362,13 @@ struct LibraryConversion {
     }
 
     let database: ModuleDatabase
+    /// What isn't claimed yet is still in its file.
+    private var storeURL: URL {
+        get throws {
+            guard let url = database.storeURL else { throw Failure.unsupported }
+            return url
+        }
+    }
     let phone: PhoneLibrary
     let support: URL
     var kinds = enabledKinds
@@ -440,7 +447,7 @@ struct LibraryConversion {
             guard try move.hasPersonalRows(kind) else { continue }
             let file = library.rootURL.appendingPathComponent("UserData.sqlite")
             func stores() throws -> PersonalStage {
-                try PersonalStage(owner: LampFileIdentity(regularFileAt: database.fileURL),
+                try PersonalStage(owner: LampFileIdentity(regularFileAt: storeURL),
                                   destination: LampFileIdentity(regularFileAt: file))
             }
             let pair = try stores()
@@ -576,7 +583,7 @@ struct LibraryConversion {
         var note = try load()
         guard let pending = note.publication else { return }
         if database.isClaimed(pending.kind),
-           try LampFileIdentity(regularFileAt: database.fileURL).place == pending.owner.place {
+           try LampFileIdentity(regularFileAt: storeURL).place == pending.owner.place {
             defaults.set(pending.data, forKey: LibraryExceptions.key)
         }
         note.publication = nil
@@ -809,7 +816,7 @@ struct LibraryConversion {
         try ModuleRebuild.clearTemporaryFiles()
         let generation = database.generation
         guard var report = try LibraryConversionPreflight.read(
-            database, kind: kind, source: source, availableBytes: availableBytes(database.fileURL), forConversion: true
+            database, kind: kind, source: source, availableBytes: availableBytes(storeURL), forConversion: true
         ).first else { throw Failure.unsupported }
         progress.total = report.count
         func checkRefusal(_ id: String, path: String, record: LampSyncFileRecords.Record?) throws {
@@ -835,7 +842,7 @@ struct LibraryConversion {
 
         // A reset or set-aside can leave the only copy in the library,
         // even if the staging note survived it too.
-        let store = try LampFileIdentity(regularFileAt: database.fileURL)
+        let store = try LampFileIdentity(regularFileAt: storeURL)
         var extraIdentities: [LampExactID: LampFileIdentity] = [:]
         var extras: [LampInstalledModuleFile] = []
         func proveStaged(_ extra: LampInstalledModuleFile) throws {
@@ -904,7 +911,7 @@ struct LibraryConversion {
                     do {
                         let selection = Selection(kind: kind, id: module.id)
                         let expected = try database.read { try selection.stamp(in: $0) }
-                        let copy = try await ModuleRebuild.withDatabase(kind: kind, moduleID: module.id, from: database.fileURL) {
+                        let copy = try await ModuleRebuild.withDatabase(kind: kind, moduleID: module.id, from: storeURL) {
                             try export(selection, path: path, server: server, records: records,
                                        rebuilt: $0, expected: expected, note: &note)
                         }
@@ -1228,7 +1235,7 @@ struct LibraryConversion {
                 try await fetch(entry, kind: kind, server: server, accepted: &accepted, progress: progress)
             } else {
                 try await ModuleRebuild.withDatabase(
-                    kind: kind, moduleID: entry.id, from: database.fileURL, onCopyCheck: onRebuildCheck
+                    kind: kind, moduleID: entry.id, from: storeURL, onCopyCheck: onRebuildCheck
                 ) {
                     try hook(.beforeInstall(entry.id))
                     try Task.checkCancellation()
@@ -1573,12 +1580,12 @@ private extension LibraryConversion {
         // stores before writing the note that authorizes a later discard.
         _ = try await library.editableModules()
         let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
-        var stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: database.fileURL),
+        var stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: storeURL),
                                  destination: try LampFileIdentity(regularFileAt: userData))
         let group: LampPersonalDataKind = kind == .highlights ? .highlights : kind == .notes ? .notes : .writing
         func requireSameStores() throws {
             guard database.generation == generation,
-                  try LampFileIdentity(regularFileAt: database.fileURL).place == stage.owner.place,
+                  try LampFileIdentity(regularFileAt: storeURL).place == stage.owner.place,
                   try LampFileIdentity(regularFileAt: userData).place == stage.destination.place else { throw Failure.changed }
         }
         func discard() async throws {
@@ -2115,7 +2122,7 @@ private extension LibraryConversion {
                 }
             }
         } else {
-            try selection.copy(from: database.fileURL, to: scratch.appendingPathComponent("Rows.sqlite"), expected: stamp)
+            try selection.copy(from: storeURL, to: scratch.appendingPathComponent("Rows.sqlite"), expected: stamp)
             if selection.whole, kind == .notes || kind == .devotional {
                 guard var module = try database.read({ try Module.fetchOne($0,
                     sql: "SELECT * FROM modules WHERE id = CAST(? AS TEXT)", arguments: [Data(selection.id.utf8)]) }),
@@ -2220,7 +2227,7 @@ private extension LibraryConversion {
         }
         let data = try JSONEncoder().encode(state)
         var journal = try load(recovering: true)
-        journal.publication = try Publication(kind: kind, owner: LampFileIdentity(regularFileAt: database.fileURL), data: data)
+        journal.publication = try Publication(kind: kind, owner: LampFileIdentity(regularFileAt: storeURL), data: data)
         try save(journal)
         db.afterNextTransaction(onCommit: { _ in defaults.set(data, forKey: LibraryExceptions.key) })
     }

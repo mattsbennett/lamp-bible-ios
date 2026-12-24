@@ -65,9 +65,7 @@ struct WipeLeftovers {
         // be moved in or renamed to one of the names. Its attributes' date
         // tells of either: a rename in place leaves every other date alone.
         if database.isSyncClaimed {
-            let claimed = try? database.read {
-                try Int64.fetchOne($0, sql: "SELECT claimed_at FROM library_claims WHERE kind = 'sync'")
-            }
+            let claimed = try? database.syncClaimDate()
             for name in Self.copies(in: documents) {
                 let url = documents.appendingPathComponent(name)
                 do {
@@ -100,7 +98,7 @@ struct WipeLeftovers {
             let name = folder.lastPathComponent
             if PersonalConversionPreflight.kinds.contains(where: { LibraryConversion.isBackup(name, of: $0) }) {
                 found.backups.append(folder)
-            } else if name.hasPrefix(database.fileURL.lastPathComponent + " ") {
+            } else if name.hasPrefix(database.setAsideName) {
                 found.databases += 1
             }
         }
@@ -165,7 +163,7 @@ struct WipeLeftovers {
             return (owners, try db.tableExists("modules") ? Row.fetchAll(db, sql: ruled, arguments: [kind.rawValue]) : [])
         }) else { return nil }
         // An item saved alone has no module beside it. The registry still does.
-        let known = saved.isEmpty ? try? database.read { try Row.fetchAll($0, sql: ruled, arguments: [kind.rawValue]) } : saved
+        let known = saved.isEmpty ? try? database.frozenRead { try Row.fetchAll($0, sql: ruled, arguments: [kind.rawValue]) } : saved
         func isPersonal(_ id: LampExactID, editable: Bool) -> Bool {
             PersonalConversionPreflight.role(of: kind, id: id.string, editable: editable) != .readOnly
         }

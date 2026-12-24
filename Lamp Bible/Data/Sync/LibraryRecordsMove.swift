@@ -52,7 +52,11 @@ enum LibraryRecordsMove {
         }
         do {
             let live = database ?? .shared
-            let store = try ModuleDatabase(readOnlyAt: live.fileURL)
+            guard let file = live.storeURL else {
+                line += " retired"
+                return
+            }
+            let store = try ModuleDatabase(readOnlyAt: file)
             let root = live.phone.library.rootURL
             let claims = store.claimedKinds.map(\.rawValue).sorted()
             line += " claimed=" + (claims.isEmpty ? "none" : claims.joined(separator: ","))
@@ -82,7 +86,7 @@ enum LibraryRecordsMove {
             line += " removals=\(LampSyncRemovedModules.load(fromLibraryAt: root).removedAt.count)"
             line += " setsWithoutModuleID=\(scan.missingModuleID)"
             line += " rejectedHighlights=\(rejected.values.reduce(0) { $0 + $1.count })"
-            line += " availableBytes=" + (capacity(store.fileURL).map(String.init) ?? "unknown")
+            line += " availableBytes=" + (capacity(file).map(String.init) ?? "unknown")
         } catch {
             line += " readFailed=\(PhoneLibrary.errorCase(error))"
         }

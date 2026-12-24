@@ -235,25 +235,28 @@ struct ModuleInfo {
             let tables = try bundled.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: stored) }
             return LampModuleRecord(module: installed, storage: .bundled(database: file(at: URL(fileURLWithPath: path))), tables: tables)
         }
-        if [.dictionary, .book, .commentary].contains(module.type) {
-            let claimed = database.isClaimed(module.type)
-            let tables = switch module.type {
-            case .book: try BookReads(store: database, claimed: claimed).recordTables(id: id)
-            case .commentary: try CommentaryReads(store: database, claimed: claimed).recordTables(id: id)
-            default: try DictionaryReads(store: database, claimed: claimed).recordTables(id: id)
-            }
-            if claimed {
-                guard !tables.isEmpty, let url = database.phone.library.installedDatabaseURL(moduleID: id),
-                      let archive = try database.phone.installedModules().first(where: {
-                          $0.module.kind == module.type && LampExactID.same($0.module.id, id)
-                      }) else { return nil }
-                return LampModuleRecord(module: installed,
-                    storage: .installed(moduleFile: file(at: archive.fileURL), database: file(at: url)), tables: tables)
-            }
-            return LampModuleRecord(module: installed, storage: .shared(database: file(at: database.fileURL)), tables: tables)
+        let claimed = database.isClaimed(module.type)
+        let tables = switch module.type {
+        case .book: try BookReads(store: database, claimed: claimed).recordTables(id: id)
+        case .commentary: try CommentaryReads(store: database, claimed: claimed).recordTables(id: id)
+        case .dictionary: try DictionaryReads(store: database, claimed: claimed).recordTables(id: id)
+        // Only an installed module is a file here. A collection of the
+        // person's own has no record but its name.
+        case _ where claimed: try database.phone.read(moduleID: id, kind: module.type) {
+            try LampModuleRecord.tables(moduleDatabase: $0)
         }
-        let tables = try database.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: id) }
-        return LampModuleRecord(module: installed, storage: .shared(database: file(at: database.fileURL)), tables: tables)
+        default: try database.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: id) }
+        }
+        if claimed {
+            guard !tables.isEmpty, let url = database.phone.library.installedDatabaseURL(moduleID: id),
+                  let archive = try database.phone.installedModules().first(where: {
+                      $0.module.kind == module.type && LampExactID.same($0.module.id, id)
+                  }) else { return nil }
+            return LampModuleRecord(module: installed,
+                storage: .installed(moduleFile: file(at: archive.fileURL), database: file(at: url)), tables: tables)
+        }
+        guard let store = database.storeURL else { return nil }
+        return LampModuleRecord(module: installed, storage: .shared(database: file(at: store)), tables: tables)
     }
 
     nonisolated static func file(at url: URL) -> LampModuleRecord.File {

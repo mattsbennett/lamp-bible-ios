@@ -15,7 +15,7 @@ enum LibraryConversionPreflight {
     // Each scene finishes its own splash. Only the first starts the scan,
     // and none waits for it. Sync may already have settled some work.
     static let launchTask: Void = DispatchQueue.global(qos: .utility).async {
-        let modules = ModuleDatabase.shared.fileURL
+        guard let modules = ModuleDatabase.shared.storeURL else { return }
         let settings = UserDatabase.shared.getSyncSettings() ?? .default
         // The app has already started loading its inventory. Observe that
         // snapshot without asking the diagnostic to open the library.

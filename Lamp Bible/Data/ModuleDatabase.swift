@@ -265,8 +265,9 @@ class ModuleDatabase {
         }
     }()
 
-    /// Where the database lives, for maintenance that works on its own connection.
-    let fileURL: URL
+    private let fileURL: URL
+    /// Where the database lives, for work on a connection of its own.
+    var storeURL: URL? { fileURL }
     var documentsURL: URL { fileURL.deletingLastPathComponent() }
     let readOnly: Bool
     private(set) var setAsideFolder: URL?
@@ -323,6 +324,14 @@ class ModuleDatabase {
 
     var isSyncClaimed: Bool { ownership.withLock { $0.syncClaimed } }
 
+    /// The old store's rows, for what still needs them once sync is claimed.
+    /// They are frozen then, and never to be shown.
+    func frozenRead<T>(_ body: (Database) throws -> T) throws -> T? {
+        try read(body)
+    }
+
+    func syncClaimDate() throws -> Int64? { try frozenRead(Self.syncClaimed) ?? nil }
+
     /// When sync was claimed, for a transaction to go by.
     static func syncClaimed(in db: Database) throws -> Int64? {
         try Int64.fetchOne(db, sql: "SELECT claimed_at FROM library_claims WHERE kind = 'sync'")
@@ -354,9 +363,9 @@ class ModuleDatabase {
     private let restored = OSAllocatedUnfairLock(initialState: 0)
     var restoredClaimCount: Int { restored.withLock { $0 } }
 
-    func frozenTablesFingerprint(probe: @Sendable () -> Void = {}) throws -> Data {
+    func frozenTablesFingerprint(probe: @Sendable () -> Void = {}) throws -> Data? {
         probe()
-        return try read { db in
+        return try frozenRead { db in
             var hash = SHA256()
             for (table, order) in [
                 ("sync_file_records", "source, path"),
@@ -842,6 +851,9 @@ class ModuleDatabase {
         return parent
     }
 
+    /// What the names of the folders below start with.
+    var setAsideName: String { fileURL.lastPathComponent + " " }
+
     private func makeSetAsideFolder() throws -> URL {
         let manager = FileManager.default
         let parent = try setAsideParent()
@@ -849,7 +861,7 @@ class ModuleDatabase {
         date.locale = Locale(identifier: "en_US_POSIX")
         date.timeZone = TimeZone(secondsFromGMT: 0)
         date.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let name = "\(fileURL.lastPathComponent) \(date.string(from: Date()))"
+        let name = setAsideName + date.string(from: Date())
         var folder = parent.appendingPathComponent(name, isDirectory: true)
         var suffix = 2
         while true {
@@ -4655,7 +4667,7 @@ class ModuleDatabase {
         await removingCopies()
         try await hook(.removedCopies)
         // One that can't be read holds up no wipe.
-        let claimed = try? read(Self.syncClaimed)
+        let claimed = try? syncClaimDate()
         try Self.retryingOnce("clearedJournal") { try journal.clearPendingBackendTransition(since: claimed) }
         try await hook(.clearedJournal)
         await committed()
@@ -5565,10 +5577,11 @@ enum SearchIndexMaintenance {
         let previous = wordListTask ?? task
         wordListTask = Task.detached(priority: .utility) {
             await previous?.value
+            guard let url = ModuleDatabase.shared.storeURL else { return }
             do {
                 var config = Configuration()
                 config.busyMode = .timeout(10)
-                let queue = try DatabaseQueue(path: ModuleDatabase.shared.fileURL.path, configuration: config)
+                let queue = try DatabaseQueue(path: url.path, configuration: config)
                 defer { try? queue.close() }
                 let started = Date()
                 let kept = try SearchWordLists.refresh(queue)
@@ -5583,7 +5596,7 @@ enum SearchIndexMaintenance {
         guard task == nil else { return }
         let needsRepair = !defaults.bool(forKey: completedKey)
         task = Task.detached(priority: .utility) {
-            let url = ModuleDatabase.shared.fileURL
+            guard let url = ModuleDatabase.shared.storeURL else { return }
             do {
                 var config = Configuration()
                 config.busyMode = .timeout(10)

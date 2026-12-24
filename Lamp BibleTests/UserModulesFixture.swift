@@ -642,6 +642,11 @@ enum UserModulesFixture {
     }
 }
 
+extension ModuleDatabase {
+    /// Where a fixture's old store is kept, open or not.
+    var fileURL: URL { documentsURL.appendingPathComponent("usermodules.db") }
+}
+
 final class UserModulesFixtureTests: XCTestCase {
     func testCurrentSchemaContents() throws {
         let store = try UserModulesFixture.make(in: self)

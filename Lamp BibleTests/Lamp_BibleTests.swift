@@ -23387,6 +23387,56 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertTrue(try clean.tally().markerRepaired)
     }
 
+    // MARK: What the old store holds is never shown
+
+    /// A collection's old row keeps the name it had when writing moved.
+    func testAWritingFoundBySearchIsTitledWithItsCollectionsNameNow() async throws {
+        let f = try await fixture(), store = f.store
+        try await f.library.createEditableModule(kind: .devotional, name: "Sermons", id: "study", renamedAt: 1)
+        try await f.library.updateEditableModule(id: "study", name: "Talks", description: nil, author: nil)
+        let name = try await Task.detached {
+            try store.write {
+                try $0.execute(sql: """
+                    INSERT INTO modules (id, type, name, file_path, is_editable)
+                    VALUES ('study', 'devotional', 'Sermons', 'study.lamp', 1)
+                    """)
+            }
+            return DevotionalEntrySheet.module(id: "study", in: store)?.name
+        }.value
+        XCTAssertEqual(name, "Talks")
+    }
+
+    func testAMovedModulesRecordIsReadFromTheLibrary() async throws {
+        let f = try await fixture(), store = f.store
+        try await f.library.createEditableModule(kind: .notes, name: "Study", id: "study", renamedAt: 1)
+        let compiled = try await Task.detached {
+            try LampModuleCompiler().compile(data: Data(UserModulesFixture.plan.utf8), sourceFilename: "start.json",
+                                             destinationURL: store.documentsURL.appendingPathComponent("start.lamp")).outputURL
+        }.value
+        _ = try await f.library.install(from: compiled)
+        try await store.phone.load()
+        let (plan, notes) = try await Task.detached {
+            try store.write {
+                try $0.execute(sql: """
+                    INSERT INTO plans (id, name, author, duration, file_path)
+                    VALUES ('start', 'Old', 'Frozen', 1, 'start.lamp');
+                    INSERT INTO modules (id, type, name, author, file_path, is_editable)
+                    VALUES ('study', 'notes', 'Study', 'Frozen', 'study.lamp', 1);
+                    """)
+            }
+            func info(_ id: String, _ type: ModuleType) -> ModuleInfo {
+                ModuleInfo.read(DisplayModule(from: Module(id: id, type: type, name: "Name", filePath: "\(id).lamp")),
+                                storage: nil, database: store)
+            }
+            return (info("start", .plan), info("study", .notes))
+        }.value
+        XCTAssertEqual(plan.about.first { $0.label == "Author" }?.value, "J. Smith")
+        XCTAssertNotNil(plan.details.first { $0.label == "Module File" })
+        XCTAssertEqual(notes.details.map(\.label), ["ID"])
+        XCTAssertNil(notes.about.first { $0.label == "Author" })
+        for info in [plan, notes] { XCTAssertFalse(info.details.contains { $0.label == "Library Database" }) }
+    }
+
     func testClaimedTallyReadsFrozenTablesOffMain() async throws {
         let f = try await fixture()
         let reads = OSAllocatedUnfairLock(initialState: [Bool]())

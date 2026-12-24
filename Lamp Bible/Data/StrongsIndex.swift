@@ -50,10 +50,11 @@ extension ModuleDatabase: TranslationVerseSource {
     var verseStamp: String { "user" }
 
     func openIndexReader() throws -> DatabaseQueue {
+        guard let storeURL else { throw PhoneLibrary.ReadError.unresolved }
         var config = Configuration()
         config.readonly = true
         config.busyMode = .timeout(10)
-        return try DatabaseQueue(path: fileURL.path, configuration: config)
+        return try DatabaseQueue(path: storeURL.path, configuration: config)
     }
 }
 

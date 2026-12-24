@@ -1160,7 +1160,7 @@ extension LibrarySyncPass {
         readingQueue?()
         #endif
         let wiped = try database.userDatabase.lastWipe()
-        return try database.read { try LibraryRecordsMove.deletions(in: $0, source: source, wiped: wiped) }
+        return try database.frozenRead { try LibraryRecordsMove.deletions(in: $0, source: source, wiped: wiped) } ?? []
     }
 
     func handOverQueuedDeletions() async throws {
