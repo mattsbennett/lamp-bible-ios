@@ -2698,8 +2698,16 @@ struct DevotionalView: View {
         DevotionalSharingManager.shared.share(devotional, moduleId: moduleId)
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    /// Set by a test that must see another save do the saving.
+    static var autosaveIsHeld = false
+    #endif
+
     private func scheduleAutoSave() {
         hasUnsavedChanges = true
+        #if DEBUG && targetEnvironment(simulator)
+        if Self.autosaveIsHeld { return }
+        #endif
 
         guard !saveLine.access.isStopped else { return }
         // Don't schedule a new save if one is already pending

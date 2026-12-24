@@ -3472,20 +3472,214 @@ final class WritingStoreTests: XCTestCase {
     // MARK: The writing's own view, on a store of its own
 
     @MainActor private func openHeld(
-        _ store: WritingStore, unstored: WritingSaveLine.Unstored? = nil
+        _ store: WritingStore, unstored: WritingSaveLine.Unstored? = nil, in shown: HeldHost.Shown? = nil
     ) async throws -> (Hosted, WritingSaveLine) {
         let entry = try await store.writing(id: "abc", in: "journal")
         let held = try XCTUnwrap(entry?.toDevotional())
         let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store, since: store.database.personalWrites.count)
-        let hosted = Hosted(NavigationStack {
-            DevotionalView(devotional: held, moduleId: "journal", store: store, line: line, since: line.since)
-        }.environment(unstored ?? .init()))
+        let hosted = Hosted(HeldHost(shown: shown ?? .init(), held: held, store: store, line: line).environment(unstored ?? .init()))
         try await hosted.eventually("the page") { await hosted.pageText() == "Text of Held" }
         return (hosted, line)
     }
 
+    /// The view, in whatever phase the test says the app is, and taken away
+    /// at once, with no transition, as `isOpen` goes false.
+    private struct HeldHost: View {
+        @MainActor final class Shown: ObservableObject {
+            @Published var isOpen = true
+            @Published var phase = ScenePhase.active
+        }
+        @ObservedObject var shown: Shown
+        let held: Devotional, store: WritingStore, line: WritingSaveLine
+        var body: some View {
+            NavigationStack {
+                if shown.isOpen {
+                    DevotionalView(devotional: held, moduleId: "journal", store: store, line: line, since: line.since)
+                        .environment(\.scenePhase, shown.phase)
+                }
+            }
+        }
+    }
+
     private func text(_ store: WritingStore) async throws -> String? {
         try await store.database.phone.library.heldWriting(id: "abc")?.content
+    }
+
+    /// The writing `openHeld` opens, in the library or the tables before it,
+    /// with a `comment` its page can't show.
+    @concurrent private func heldStore(claimed: Bool, comment: String = "") async throws -> WritingStore {
+        let text = "Text of Held\(comment)"
+        guard claimed else {
+            let store = try fixture()
+            await store.manager.initialConflictLoad?.value
+            var row = DevotionalEntry(id: "abc", moduleId: "journal", title: "Held", content: "", lastModified: 42)
+            row.contentJson = text
+            try store.database.write { [row] in try row.insert($0) }
+            return store
+        }
+        let store = try await claimedStore()
+        var writing = draft("Held")
+        writing.markdownContent = text
+        _ = try await store.database.phone.library.savePersonalDevotional(
+            WritingStore.libraryWriting(writing, moduleId: "journal", moduleName: "Journal"), preserveLastModified: true)
+        return store
+    }
+
+    /// Every writing stored, as its text: a copy kept beside one is another.
+    private func texts(_ store: WritingStore) async throws -> [String] {
+        try await store.all(moduleId: "journal").map(\.contentJson)
+    }
+
+    /// Stops the page's timers, so that it reports nothing by itself,
+    /// however long the test takes.
+    @MainActor private func stopReports(_ hosted: Hosted) async throws {
+        _ = try await XCTUnwrap(hosted.find(WKWebView.self)).evaluateJavaScript("window.setTimeout = () => 1; true")
+    }
+
+    /// Returns once the view has heard of `phase`, and had the answer to
+    /// what it asked the page then.
+    @MainActor private func enter(_ phase: ScenePhase, _ shown: HeldHost.Shown, _ hosted: Hosted, _ line: WritingSaveLine) async {
+        shown.phase = phase
+        for _ in 0..<3 { _ = await hosted.pageText() }
+        await line.drained()
+    }
+
+    @MainActor private func nextSave() -> XCTestExpectation {
+        let saved = expectation(forNotification: .writingPageSaved, object: nil) { ($0.object as? LampPinnedItem.ID)?.key == LampExactID("abc") }
+        saved.assertForOverFulfill = false
+        return saved
+    }
+
+    /// The view is taken away while the page holds words it hasn't reported,
+    /// words it has that aren't saved, or both. All of them are stored, and
+    /// nothing read from the page as it goes is stored over them.
+    @MainActor func testAWritingTakenAwayKeepsEveryWord() async throws {
+        DevotionalView.autosaveIsHeld = true
+        defer { DevotionalView.autosaveIsHeld = false }
+        for claimed in [true, false] {
+            for mode in ["Visual Edit", "Markdown Edit"] {
+                for (reported, unreported) in [(" Typed.", ""), ("", " Last."), (" Typed.", " Last.")] {
+                    let name = "\(claimed), \(mode),\(reported),\(unreported)", markdown = mode == "Markdown Edit"
+                    let store = try await heldStore(claimed: claimed), shown = HeldHost.Shown()
+                    let (hosted, line) = try await openHeld(store, in: shown)
+                    defer { hosted.close() }
+                    try await startEditing(hosted, mode)
+                    try await stopReports(hosted)
+                    if !reported.isEmpty {
+                        try await type(reported, in: hosted, markdown: markdown)
+                        let bridge = try XCTUnwrap(hosted.find(WKWebView.self)?.navigationDelegate as? TipTapEditorCoordinator)
+                        let page = await hosted.pageText()
+                        bridge.onContentChanged?(try XCTUnwrap(page))
+                    }
+                    if !unreported.isEmpty { try await type(unreported, in: hosted, markdown: markdown) }
+                    let before = try await texts(store)
+                    XCTAssertEqual(before, ["Text of Held"], name)
+                    shown.isOpen = false
+                    try await hosted.eventually("the last read, \(name)") { !OpenFiles.writings.contains("abc") }
+                    await line.drained()
+                    let after = try await texts(store)
+                    XCTAssertEqual(after, ["Text of Held\(reported)\(unreported)"], name)
+                }
+            }
+        }
+    }
+
+    /// Words the page hasn't reported as the app reaches the background are
+    /// saved then, before it can be suspended.
+    @MainActor func testTheBackgroundSavesWhatThePageStillHeld() async throws {
+        // Seconds later an autosave would save them too, which a suspended
+        // app never reaches.
+        DevotionalView.autosaveIsHeld = true
+        defer { DevotionalView.autosaveIsHeld = false }
+        for claimed in [true, false] {
+            for (mode, phases) in [("Visual Edit", [ScenePhase.background]), ("Markdown Edit", [.background]),
+                                   ("Visual Edit", [.inactive, .background])] {
+                let name = "\(claimed), \(mode), \(phases)"
+                let store = try await heldStore(claimed: claimed), shown = HeldHost.Shown()
+                let (hosted, line) = try await openHeld(store, in: shown)
+                defer { hosted.close() }
+                try await startEditing(hosted, mode)
+                try await stopReports(hosted)
+                try await type(" Last.", in: hosted, markdown: mode == "Markdown Edit")
+                let before = try await texts(store)
+                XCTAssertEqual(before, ["Text of Held"], name)
+                let saved = nextSave()
+                for phase in phases { await enter(phase, shown, hosted, line) }
+                await fulfillment(of: [saved], timeout: 20)
+                let after = try await texts(store)
+                XCTAssertEqual(after, ["Text of Held Last."], name)
+            }
+        }
+    }
+
+    /// The page writes a writing its own way, without its comment. The app's
+    /// going to the background doesn't save that where nothing was typed, or
+    /// where what was typed was taken back.
+    @MainActor func testTheBackgroundSavesNothingWhereNothingWasTyped() async throws {
+        let comment = "\n\n<!-- keep this source -->"
+        for claimed in [true, false] {
+            for mode in ["Visual Edit", "Markdown Edit"] {
+                let name = "\(claimed), \(mode)", markdown = mode == "Markdown Edit"
+                let store = try await heldStore(claimed: claimed, comment: comment), shown = HeldHost.Shown()
+                let (hosted, line) = try await openHeld(store, in: shown)
+                defer { hosted.close() }
+                var saves = 0
+                let observer = NotificationCenter.default.addObserver(forName: .writingPageSaved, object: nil, queue: nil) { _ in
+                    MainActor.assumeIsolated { saves += 1 }
+                }
+                defer { NotificationCenter.default.removeObserver(observer) }
+                try await startEditing(hosted, mode)
+                try await stopReports(hosted)
+                for takenBack in [false, true] {
+                    if takenBack {
+                        try await type("q", in: hosted, markdown: markdown)
+                        try await type("q", insert: false, in: hosted, markdown: markdown)
+                    }
+                    for phase in [ScenePhase.background, .active] { await enter(phase, shown, hosted, line) }
+                    let stored = try await texts(store)
+                    XCTAssertEqual(stored, ["Text of Held\(comment)"], name)
+                }
+                // Saves take turns, so one made for either comes before this one.
+                let saved = nextSave()
+                try await type(" Typed.", in: hosted, markdown: markdown)
+                shown.phase = .background
+                await fulfillment(of: [saved], timeout: 20)
+                XCTAssertEqual(saves, 1, name)
+            }
+        }
+    }
+
+    /// Words that can't be saved, their writing deleted here, are left on
+    /// screen as the app goes to the background and returns. Nothing tries to
+    /// write them or says anything, and they're still kept as the view closes.
+    @MainActor func testTheBackgroundLeavesWordsThatCannotBeSaved() async throws {
+        for mode in ["Visual Edit", "Markdown Edit"] {
+            var store = try await claimedStore()
+            let writes = OSAllocatedUnfairLock(initialState: 0), unstored = WritingSaveLine.Unstored(), shown = HeldHost.Shown()
+            store.beforeWrite = { writes.withLock { $0 += 1 } }
+            let (hosted, line) = try await openHeld(store, unstored: unstored, in: shown)
+            defer { hosted.close() }
+            try await startEditing(hosted, mode)
+            try await deleteHere(.writing, in: store)
+            try await type(" Later.", in: hosted, markdown: mode == "Markdown Edit")
+            try await hosted.eventually("the editor to stop, \(mode)") { line.access.isStopped }
+            try await hosted.eventually("reading, \(mode)") { await hosted.pageTakesTyping() == false }
+            await line.drained()
+            let tried = writes.withLock { $0 }
+            for phase in [ScenePhase.inactive, .background, .inactive, .active] {
+                await enter(phase, shown, hosted, line)
+                let page = await hosted.pageText()
+                XCTAssertEqual(page, "Text of Held Later.", "\(mode), \(phase)")
+                XCTAssertNil(hosted.alert, "\(mode), \(phase)")
+                XCTAssertEqual(unstored.edits, [], "\(mode), \(phase)")
+                XCTAssertEqual(writes.withLock { $0 }, tried, "\(mode), \(phase)")
+            }
+            XCTAssertTrue(line.access.isStopped, mode)
+            let stored = try await store.database.phone.library.personalDevotionals()
+            XCTAssertTrue(stored.isEmpty, mode)
+            shown.isOpen = false
+            try await hosted.eventually("the words kept, \(mode)") { unstored.edits.map(\.markdown) == ["Text of Held Later."] }
+        }
     }
 
     /// Reading is chosen and the view closed while the page is too busy to
