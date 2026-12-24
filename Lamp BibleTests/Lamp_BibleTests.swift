@@ -12587,6 +12587,35 @@ final class NoteEditorPageTests: XCTestCase {
         again.detach()
     }
 
+    @Observable @MainActor fileprivate final class Changing { var text = "Before" }
+
+    private struct ChangingNote: View {
+        let note: Changing
+        let handle: NoteEditorHandle
+        var body: some View {
+            PooledNoteEditor(
+                key: "test|changing", markdown: note.text, fontSize: 16, handle: handle,
+                onContent: { _ in }, onHeight: { _ in }, onFootnote: {}
+            )
+        }
+    }
+
+    /// The editor takes its page a turn after it is made.
+    func testANoteChangedAsItsEditorOpensIsShownAsItIsNow() async throws {
+        let note = Changing()
+        let shown = Hosted(ChangingNote(note: note, handle: NoteEditorHandle()))
+        defer { shown.close() }
+        shown.window.layoutIfNeeded()
+        let view = try XCTUnwrap(shown.find(NoteEditorHostView.self))
+        XCTAssertNil(shown.find(WKWebView.self), "the editor must have no page yet")
+        note.text = "After"
+        shown.window.layoutIfNeeded()
+        await eventually("the page") { view.isShowingDocument }
+        await settle()
+        let text = try await ask("return window.editorAPI.getContent()", of: view) as? String
+        XCTAssertEqual(text, "After")
+    }
+
     @Observable @MainActor fileprivate final class Opened {
         var isNextOpen = false
         var size: CGFloat = 16

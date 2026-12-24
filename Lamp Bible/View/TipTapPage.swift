@@ -554,8 +554,8 @@ final class NoteEditorHandle: ObservableObject {
 final class NoteEditorHostView: UIView {
     fileprivate var page: TipTapPage?
     private var key = ""
-    private var lastReported = ""
-    private var media: NotePictureMap = [:]
+    fileprivate var lastReported = ""
+    fileprivate var media: NotePictureMap = [:]
     private var caret: CGRect?
     private var editorHasFocus = false
     /// The editor the focus came to last.
@@ -692,18 +692,18 @@ final class NoteEditorHostView: UIView {
     /// is deleted and the others renumbered: the editor takes it in.
     @MainActor
     func replace(with markdown: String) {
-        guard let page, markdown != lastReported else { return }
+        guard markdown != lastReported else { return }
         lastReported = markdown
-        page.load(markdown, key: key)
+        page?.load(markdown, key: key)
     }
 
     /// The note's pictures changed from outside the editor, as when one
     /// arrives by sync.
     @MainActor
     func use(media: NotePictureMap) {
-        guard let page, media != self.media else { return }
+        guard media != self.media else { return }
         self.media = media
-        page.useMedia(media)
+        page?.useMedia(media)
     }
 
     @MainActor
@@ -868,17 +868,20 @@ struct PooledNoteEditor: UIViewRepresentable {
         let view = NoteEditorHostView()
         wire(view)
         view.files = notes.map { OpenFiles.Hold(notes: $0) }
+        view.replace(with: markdown)
+        view.use(media: media)
         // A section opens as another closes, and SwiftUI makes the new editor
         // before it takes down the old: one turn later the old has given the
         // warm page back, so the new one takes it rather than starting cold.
         // It can also make one and drop it for another: that one takes neither
         // the page nor the caret's place, which are the other's.
-        DispatchQueue.main.async { [key, markdown, fontSize, media, handle] in
+        // Nor the note as it was then: an update may have brought it newer.
+        DispatchQueue.main.async { [key, fontSize, handle] in
             guard !view.isDropped else { return }
             takeHandle(view)
             let point = handle.focusOnOpen
             handle.focusOnOpen = nil
-            view.attach(key: key, markdown: markdown, fontSize: fontSize, media: media, focusAt: point, handle: handle)
+            view.attach(key: key, markdown: view.lastReported, fontSize: fontSize, media: view.media, focusAt: point, handle: handle)
         }
         return view
     }
