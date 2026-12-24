@@ -562,7 +562,15 @@ struct WritingStore {
                 return nil
             }
             let writing = try prepared(draft, moduleId: moduleId, editor: true)
-            return try await library.recoverWriting(writing, savedAt: base.map(Self.revision), reserving: reserve)
+            await beforePutBack()
+            if let recovered = try await library.recoverWriting(
+                writing, savedAt: base.map(Self.revision), reserving: reserve
+            ) { return recovered }
+            // Nothing to keep, or core knows of a deletion here that this
+            // launch doesn't. Words aren't dropped without saying so.
+            guard LampLibrary.hasAuthoredContent(writing) else { return nil }
+            await stopped(.writingDeleted)
+            throw error
         }
         if result != nil { await manager.scheduleLibraryPass() }
         return result

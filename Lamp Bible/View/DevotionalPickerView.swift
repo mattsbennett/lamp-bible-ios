@@ -1267,15 +1267,20 @@ struct DevotionalEditorSheet: View {
     @State private var moduleName: String
     @State private var openedAfter: Int
     /// What this device had ended as the sheet opened.
-    @State private var since = WritingStore.shared.database.personalWrites.count
+    @State private var since: Int
     @State private var saving = false
     @State private var saveFailure: String?
+    /// Why the module can't take the writing.
+    @State private var refusal: WritingStore.StopReason?
+    private let store: WritingStore
     let onSave: (Devotional) -> Void
 
-    init(moduleId: String, moduleName: String, onSave: @escaping (Devotional) -> Void) {
+    init(moduleId: String, moduleName: String, store: WritingStore = .shared, onSave: @escaping (Devotional) -> Void) {
+        self.store = store
+        _since = State(initialValue: store.database.personalWrites.count)
         _moduleId = State(initialValue: moduleId)
         _moduleName = State(initialValue: moduleName)
-        _openedAfter = State(initialValue: WritingStore.shared.database.moduleDeletions(moduleId).completed)
+        _openedAfter = State(initialValue: store.database.moduleDeletions(moduleId).completed)
         self.onSave = onSave
     }
 
@@ -1357,18 +1362,19 @@ struct DevotionalEditorSheet: View {
         )
 
         saving = true
+        refusal = nil
         Task {
             defer { saving = false }
             do {
                 do {
-                    try await WritingStore.shared.saveNew(devotional, moduleId: moduleId, since: since)
+                    try await store.saveNew(devotional, moduleId: moduleId, since: since)
                     onSave(devotional)
                 } catch let ended as PersonalWriteEnded {
                     throw ended
                 } catch {
-                    let saved = try await WritingStore.shared.recover(
+                    let saved = try await store.recover(
                         devotional, moduleId: moduleId, over: nil, openedAfter: openedAfter, since: since, after: error,
-                        reserving: { _ in true }
+                        stopped: { refusal = $0 }, reserving: { _ in true }
                     )
                     DevotionalView.sayRecovery(saved, moduleName: moduleName, id: saved?.writing.id ?? devotional.id)
                     if let saved, let copy = try WritingStore.entry(saved.writing).toDevotional() { onSave(copy) }
@@ -1377,7 +1383,12 @@ struct DevotionalEditorSheet: View {
             } catch PersonalWriteEnded.wiped {
                 dismiss()
             } catch {
-                saveFailure = error.localizedDescription
+                saveFailure = switch refusal {
+                case .readOnly: "“\(moduleName)” is read-only now, so it can’t take a new writing."
+                case .moduleDeleted: "“\(moduleName)” was deleted here, so it can’t take a new writing."
+                case .writingDeleted: "This writing was deleted on \(LibrarySyncPass.here)."
+                case nil: error.localizedDescription
+                }
             }
         }
     }

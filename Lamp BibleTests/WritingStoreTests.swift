@@ -676,7 +676,6 @@ final class WritingStoreTests: XCTestCase {
         let field = left.replacingOccurrences(of: "\n[^one]", with: "\n\(gone)\n[^one]")
         for blocks in [nil, Self.macBlocks] {
             let store = try await claimedStore()
-            let library = store.database.phone.library
             try await storeFromMac(field, body: blocks == nil ? "Opening words.[^one]" : Self.macBlocksText,
                                    blocks: blocks, in: store)
             let entry = try await store.writing(id: "mac", in: "journal")
@@ -693,7 +692,7 @@ final class WritingStoreTests: XCTestCase {
             XCTAssertEqual(copy.footnotes, left)
 
             let line = WritingSaveLine(moduleId: "journal", writingID: "mac", store: store)
-            try await library.deleteEditableModule(id: "journal", recordingRemoval: false)
+            try await loseJournalElsewhere(store)
             let edit = WritingSaveLine.Edit(writing: writing, markdown: text, opened: opened)
             let moved = left.replacingOccurrences(of: "[Map](lamp-media://mac/map.png)", with: "Map")
             for _ in 0..<2 {
@@ -3442,6 +3441,16 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(other?.open, .init(id: "abc", module: "journal"))
     }
 
+    /// As a deletion on another device leaves it. What was deleted here is
+    /// never recovered.
+    private func loseJournalElsewhere(_ store: WritingStore) async throws {
+        let library = store.database.phone.library
+        try await library.deleteEditableModule(id: "journal", recordingRemoval: false)
+        try await DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path).write {
+            try $0.execute(sql: "UPDATE absent_writings SET deleted_here = 0")
+        }
+    }
+
     func testLocalWritingDeletionThenModuleLossCannotRecover() async throws {
         let store = try await claimedStore()
         let library = store.database.phone.library
@@ -3480,7 +3489,7 @@ final class WritingStoreTests: XCTestCase {
         let opened = AppNavigator.OpenWriting(id: "abc", module: "journal")
         XCTAssertEqual(line.current(opened), opened)
         let library = store.database.phone.library
-        try await library.deleteEditableModule(id: "journal", recordingRemoval: false)
+        try await loseJournalElsewhere(store)
         let picture = try store.saveImage(UIGraphicsImageRenderer(size: .init(width: 2, height: 2)).image { _ in },
                                           id: "pic", writingId: "abc", moduleId: "journal")
         func edit(_ text: String) -> WritingSaveLine.Edit {
@@ -3519,7 +3528,7 @@ final class WritingStoreTests: XCTestCase {
     @MainActor func testClosingEditUsesMediaRegisteredAfterRecovery() async throws {
         let store = try await claimedStore()
         let line = WritingSaveLine(moduleId: "journal", store: store)
-        try await store.database.phone.library.deleteEditableModule(id: "journal", recordingRemoval: false)
+        try await loseJournalElsewhere(store)
         let captured = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
         _ = try await line.saveHeld(captured, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
         var live = line.followingRecovery(captured).writing
@@ -3769,7 +3778,7 @@ final class WritingStoreTests: XCTestCase {
         let store = try await claimedStore()
         let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
         XCTAssertEqual(line.openFiles.writings, ["abc"])
-        try await store.database.phone.library.deleteEditableModule(id: "journal", recordingRemoval: false)
+        try await loseJournalElsewhere(store)
         let edit = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
         _ = try await line.saveHeld(edit, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
         XCTAssertEqual(line.openFiles.writings, [try XCTUnwrap(line.recovery).writing.id])
@@ -3832,7 +3841,7 @@ final class WritingStoreTests: XCTestCase {
             } catch LampLibraryError.invalidPersonalContent {}
         }
         try await mustRefuse(nil)
-        try await library.deleteEditableModule(id: "journal", recordingRemoval: false)
+        try await loseJournalElsewhere(store)
         try await mustRefuse(42)
         do {
             try await store.saveNew(sheet, moduleId: "journal")
@@ -4147,6 +4156,99 @@ final class WritingStoreTests: XCTestCase {
             XCTFail("Recovered a locally deleted writing")
         } catch LampLibraryError.moduleNotFound {}
         XCTAssertTrue(access.message?.hasPrefix("This writing was deleted on \(LibrarySyncPass.here).") == true)
+    }
+
+    /// Deletions here that only core knows of: each meets another device's.
+    private enum DeletedHere: CaseIterable { case module, writing, duringRecovery }
+
+    private func deleteHere(_ way: DeletedHere, in store: WritingStore) async throws {
+        switch way {
+        case .module:
+            // Another device's deletion lands between the look and the delete.
+            let deletion = ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
+            do {
+                try await ModuleDeletion.$afterFindingModule.withValue({ [self] in try await loseJournalElsewhere(store) }) {
+                    try await deletion.perform(in: store.database, removed: {})
+                }
+                XCTFail("The module had gone")
+            } catch LampLibraryError.moduleNotFound("journal") {}
+        case .writing:
+            try await loseJournalElsewhere(store)
+            do {
+                try await store.delete(id: "abc", moduleId: "journal", copySavedAt: 42)
+                XCTFail("The module had gone")
+            } catch LampLibraryError.moduleNotFound("journal") {}
+        case .duringRecovery:
+            try await loseJournalElsewhere(store)
+        }
+        XCTAssertEqual(store.database.moduleDeletions("journal").completed, 0)
+        XCTAssertFalse(store.database.wasDeletedHere("abc", over: 42))
+    }
+
+    @MainActor func testASaveAfterADeletionOnlyCoreKnowsOfSaysSo() async throws {
+        for way in [DeletedHere.module, .writing] {
+            let store = try await claimedStore()
+            let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
+            try await deleteHere(way, in: store)
+            let edit = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
+            do {
+                let result = try await line.saveHeld(edit, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
+                XCTFail("The editor was told \(result), \(way)")
+            } catch LampLibraryError.moduleNotFound {}
+            XCTAssertTrue(line.access.message?.hasPrefix("This writing was deleted on \(LibrarySyncPass.here).") == true, "\(way)")
+            let mine = try await store.database.phone.library.personalDevotionals()
+            XCTAssertTrue(mine.isEmpty, "\(way)")
+        }
+    }
+
+    @MainActor func testANewWritingItsModuleCannotTakeKeepsItsSheet() async throws {
+        for readOnly in [false, true] {
+            let store = try await claimedStore()
+            let library = store.database.phone.library
+            var saved = 0
+            let hosted = Hosted(DevotionalEditorSheet(moduleId: "journal", moduleName: "Journal", store: store) { _ in saved += 1 })
+            defer { hosted.close() }
+            try await hosted.eventually("the title") { hosted.find(UITextField.self) != nil }
+            let field = try XCTUnwrap(hosted.find(UITextField.self))
+            field.text = "Dawn"
+            field.sendActions(for: .editingChanged)
+            if readOnly {
+                try await loseJournalElsewhere(store)
+                try await installWriting(store, id: "journal")
+            } else {
+                try await ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
+                    .perform(in: store.database, removed: {})
+            }
+            try await hosted.press("Create")
+            try await hosted.eventually("why") { hosted.alert != nil }
+            XCTAssertEqual(hosted.alert?.message, readOnly
+                ? "“Journal” is read-only now, so it can’t take a new writing."
+                : "“Journal” was deleted here, so it can’t take a new writing.")
+            try await hosted.choose("OK")
+            XCTAssertEqual(field.text, "Dawn")
+            XCTAssertEqual(saved, 0)
+            let mine = try await library.personalDevotionals()
+            XCTAssertFalse(mine.contains { $0.title == "Dawn" })
+        }
+    }
+
+    /// The deletion was made in an earlier launch, so only core knows of it.
+    @MainActor func testRecoveryOfAWritingCoreKnowsWasDeletedHereSaysSo() async throws {
+        let store = try await claimedStore()
+        let library = store.database.phone.library
+        try await store.saveNew(draft(), moduleId: "journal", publishing: false)
+        _ = try await library.deleteEditableModuleWriting(moduleID: "journal", id: "abc")
+        try await library.deleteEditableModule(id: "journal", recordingRemoval: false)
+        let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
+        let edit = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
+        do {
+            let result = try await line.saveHeld(edit, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
+            XCTFail("The editor was told \(result)")
+        } catch LampLibraryError.moduleNotFound {}
+        XCTAssertTrue(line.access.message?.hasPrefix("This writing was deleted on \(LibrarySyncPass.here).") == true)
+        XCTAssertTrue(line.access.isStopped)
+        let mine = try await library.personalDevotionals()
+        XCTAssertTrue(mine.isEmpty)
     }
 
     func testLibraryRecoveryGuards() async throws {

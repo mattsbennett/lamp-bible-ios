@@ -558,6 +558,7 @@ struct ModuleDeletion: Sendable {
 
     #if DEBUG
     @TaskLocal static var beforeNotesDeletion: (@Sendable () async throws -> Void)?
+    @TaskLocal static var afterFindingModule: (@Sendable () async throws -> Void)?
     #endif
 
     static func distinct(_ targets: [Self]) -> [Self] {
@@ -682,6 +683,9 @@ struct ModuleDeletion: Sendable {
                 #endif
                 if let editable = try await phone.library.editableModule(id: moduleID) {
                     guard editable.kind == type else { throw ModuleSyncError.moduleNotEditable(moduleID) }
+                    #if DEBUG
+                    try await Self.afterFindingModule?()
+                    #endif
                     do {
                         stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: queuedByCore)
                     } catch LampLibraryError.moduleNotFound(let id) {
