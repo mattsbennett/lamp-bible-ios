@@ -476,7 +476,11 @@ struct NotesStore {
 
     // An editor opened before the claim predates all local deletions.
     func deletedHere(_ scope: NotesScope, since localDeletions: Int) -> Bool {
-        claimed && !Self.isMyNotes(scope.moduleId) &&
+        Self.deletedHere(scope, since: localDeletions, in: database)
+    }
+
+    static func deletedHere(_ scope: NotesScope, since localDeletions: Int, in database: ModuleDatabase) -> Bool {
+        database.isClaimed(.notes) && !isMyNotes(scope.moduleId) &&
             database.moduleDeletions(scope.moduleId).completed != localDeletions
     }
 
@@ -496,7 +500,6 @@ struct NotesStore {
     /// - A change made between the read here and core's write is not seen.
     /// - An editor's reply that arrives after a delete, a footnote's deletion
     ///   or a move can bring back or lose the last text typed in it.
-    /// - A late edit whose save fails on a storage error is lost.
     @discardableResult
     @concurrent nonisolated func saveChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
@@ -639,7 +642,9 @@ struct NotesStore {
         } catch ModuleSyncError.moduleNotFound { /* No read-only copy either. */ }
         let deletions = database.moduleDeletions(id)
         guard deletions.pending == 0 else { throw error }
-        guard deletions.completed == (source?.localDeletions ?? 0) else { return nil }
+        // Deleted here since the draft was read: that takes it, and nothing
+        // is brought back from it. The pane keeps what was typed to copy.
+        guard deletions.completed == (source?.localDeletions ?? 0) else { throw error }
 
         let changes = ModuleDatabase.chapterChanges(
             convertSectionsToEntries(sections, in: scope, base: base), base: convertSectionsToEntries(base, in: scope),

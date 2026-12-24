@@ -245,6 +245,21 @@ final class Hosted {
     }
 }
 
+extension XCTestCase {
+    /// Keeps a picture of every window up, in the run's results.
+    @MainActor func keepShot(_ name: String, of shown: Hosted) {
+        let windows = (shown.window.windowScene?.windows ?? [shown.window]).filter { !$0.isHidden }
+            .sorted { $0.windowLevel < $1.windowLevel }
+        let image = UIGraphicsImageRenderer(bounds: shown.window.bounds).image { _ in
+            for window in windows { window.drawHierarchy(in: window.frame, afterScreenUpdates: true) }
+        }
+        let shot = XCTAttachment(image: image)
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+}
+
 /// The Files sheet as a writing's view presents it, whose ID a recovery changes.
 @MainActor
 final class ShownWriting: ObservableObject {
@@ -3514,6 +3529,59 @@ final class WritingStoreTests: XCTestCase {
         await line.drained()
     }
 
+    /// Nothing is said of one that only waits its turn.
+    @MainActor func testASaveThatFailedIsSaidUntilOneWorks() async throws {
+        let store = try await claimedStore()
+        let notSaved = "Your last changes aren’t saved yet."
+        let queue = try DatabaseQueue(path: store.database.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        func refuse(_ refused: Bool) async throws {
+            try await queue.write { db in
+                for change in ["INSERT", "UPDATE"] {
+                    try db.execute(sql: refused
+                        ? "CREATE TRIGGER refuse_\(change) BEFORE \(change) ON personal_devotionals BEGIN SELECT RAISE(ABORT, 'full'); END"
+                        : "DROP TRIGGER refuse_\(change)")
+                }
+            }
+        }
+        let (hosted, line) = try await openHeld(store)
+        defer { hosted.close() }
+        try await startEditing(hosted, "Visual Edit")
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        line.enqueue {
+            for await _ in gate {}
+            return .ended
+        }
+        try await type(" Later.", in: hosted, markdown: false)
+        // SwiftUI says nothing until it's first read.
+        _ = hosted.spoken
+        // Longer than the pause before a save, which then waits in line.
+        try await Task.sleep(for: .seconds(5))
+        XCTAssertTrue(line.isBusy)
+        XCTAssertFalse(hosted.says(notSaved), "Only waiting")
+        try await refuse(true)
+        open.finish()
+        try await hosted.eventually("the failure") { hosted.says(notSaved) }
+        let typing = await hosted.pageTakesTyping()
+        XCTAssertEqual(typing, true)
+        try await Task.sleep(for: .milliseconds(500))
+        keepShot("writing-not-saved", of: hosted)
+        // Failing again, it's still said.
+        try await hosted.tap("Try Again")
+        await line.drained()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(hosted.says(notSaved))
+        let before = try await text(store)
+        XCTAssertEqual(before, "Text of Held")
+        try await refuse(false)
+        try await hosted.tap("Try Again")
+        try await hosted.eventually("the save") { try await self.text(store) == "Text of Held Later." }
+        try await hosted.eventually("nothing said") { !hosted.says(notSaved) }
+        // The next edit waits its turn again.
+        try await type(" More.", in: hosted, markdown: false)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertFalse(hosted.says(notSaved))
+    }
+
     /// However it was deleted here, words typed since stay on screen.
     @MainActor func testWordsWhoseWritingWasDeletedHereStayOnScreen() async throws {
         for way in DeletedHere.allCases {
@@ -4078,6 +4146,70 @@ final class WritingStoreTests: XCTestCase {
             try await shown.eventually("it to close") { shown.window.rootViewController?.presentedViewController == nil }
             XCTAssertEqual(UIPasteboard.general.string?.contains("Mine") == true, way == "Copy Text", way)
         }
+    }
+
+    /// The Markdown of a file, and a new writing's details.
+    @MainActor func testCancelAsksBeforeWhatWasTypedIsDiscarded() async throws {
+        struct Host<Form: View>: View {
+            let form: () -> Form
+            @State private var isUp = true
+            var body: some View { Text("Under").sheet(isPresented: $isUp) { form() } }
+        }
+        let store = try await claimedStore(), documents = store.database.roots.documentStore
+        XCTAssertTrue(try documents.write(Data("First".utf8), writingID: "kept", name: "outline.md", replacing: nil))
+        let file = WritingFile(try XCTUnwrap(documents.documents(writingID: "kept").first))
+        let editing = try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: file, since: 0))
+        func check<Form: View>(
+            _ name: String, _ form: @escaping () -> Form, enter: (Hosted, UIView) -> Bool, reads: (Hosted, UIView) -> String?
+        ) async throws {
+            for typed in [false, true] {
+                let shown = Hosted(Host(form: form))
+                defer { shown.close() }
+                var sheet: UIView? { shown.window.rootViewController?.presentedViewController?.view }
+                try await shown.eventually("the form, \(name)") { sheet.flatMap { reads(shown, $0) } != nil }
+                if typed {
+                    XCTAssertTrue(enter(shown, try XCTUnwrap(sheet)), name)
+                    try await Task.sleep(for: .milliseconds(100))
+                    try await shown.press("Cancel", in: sheet)
+                    try await shown.eventually("the question, \(name)") { shown.alert?.title == "Discard your changes?" }
+                    XCTAssertEqual(shown.alert?.actions.count, 2)
+                    XCTAssertEqual(shown.alert?.actions.first { $0.title == "Discard Changes" }?.style, .destructive)
+                    XCTAssertEqual(shown.alert?.actions.first { $0.title == "Keep Editing" }?.style, .cancel)
+                    try await Task.sleep(for: .milliseconds(500))
+                    keepShot("discard-\(name)", of: shown)
+                    try await shown.choose("Keep Editing")
+                    try await shown.eventually("the question to go") { shown.alert == nil }
+                    XCTAssertTrue(sheet.flatMap { reads(shown, $0) }?.contains("Mine") == true, name)
+                    XCTAssertTrue(shown.window.rootViewController?.presentedViewController?.isModalInPresentation == true, name)
+                    // Asked again before SwiftUI sees the last one go, it wouldn't be.
+                    try await Task.sleep(for: .milliseconds(300))
+                    try await shown.press("Cancel", in: sheet)
+                    try await shown.choose("Discard Changes")
+                } else {
+                    try await shown.press("Cancel", in: sheet)
+                    try await Task.sleep(for: .milliseconds(100))
+                    XCTAssertNil(shown.alert, name)
+                }
+                try await shown.eventually("it to close, \(name)") { shown.window.rootViewController?.presentedViewController == nil }
+            }
+        }
+        try await check("source", {
+            WritingDocumentEditor(editing: editing, current: file, store: store, line: nil) { XCTFail("Changed") }
+        }, enter: { shown, sheet in
+            let field = shown.find(UITextView.self, in: sheet)
+            field?.becomeFirstResponder()
+            field?.insertText(" Mine")
+            return field != nil
+        }, reads: { shown, sheet in shown.find(UITextView.self, in: sheet)?.text })
+        try await check("new-writing", {
+            DevotionalEditorSheet(moduleId: "journal", moduleName: "Journal", store: store) { _ in XCTFail("Saved") }
+        }, enter: { shown, sheet in
+            let field = shown.find(UITextField.self, in: sheet)
+            field?.text = "Mine"
+            field?.sendActions(for: .editingChanged)
+            return field != nil
+        }, reads: { shown, sheet in shown.find(UITextField.self, in: sheet)?.text })
+        XCTAssertEqual(try documents.documents(writingID: "kept").map(\.data), [Data("First".utf8)])
     }
 
     /// What fills the screen over a form hides it, and it appears again.

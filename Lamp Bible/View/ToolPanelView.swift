@@ -1911,13 +1911,116 @@ final class NotesPane {
         return media[ref.id] == nil ? nil : (ref.id, media)
     }
 
-    /// Why nothing can be written here, while a wipe is unfinished.
+    /// Why nothing can be written here: a wipe is unfinished, or the module
+    /// was deleted here with words typed in it still to save.
     private(set) var stopped: String?
     var isReadOnly: Bool { load.isReadOnly || stopped != nil }
 
     func refused(_ why: PersonalWriteEnded, holdingText: Bool) {
         guard why == .unfinished else { return }
         stopped = PersonalWriteEnded.notice(holdingText: holdingText)
+    }
+
+    // MARK: Words that can't be stored
+
+    /// Words with nowhere to go that are leaving the screen, or never were on
+    /// it: to copy, or let go.
+    struct Unstored {
+        let message: String
+        let text: String
+        /// What this device had ended before they were typed.
+        let since: Int
+
+        /// Nothing is copied once a wipe has taken what they were typed in.
+        @MainActor func ask(through door: PersonalWriteDoor) {
+            TopAlert(title: "Notes Couldn’t Be Saved", message: message, buttons: [
+                ("Copy Text", .default, { if door.count == since { UIPasteboard.general.string = text } }),
+                ("Discard", .destructive, {})
+            ]).show()
+        }
+    }
+    @ObservationIgnored private var ask: ((Unstored) -> Void)?
+    /// The notes as asked about, so an editor that hands the same words back
+    /// as it closes doesn't ask again.
+    private var askedAbout = Set<LampExactID>()
+    /// Nothing shows this pane now, so words it can't store are asked about
+    /// at once.
+    private var isClosed = false
+    /// The module chosen was deleted here, and stays chosen while the pane
+    /// holds words typed in it.
+    private(set) var pickerWaits = false
+
+    /// The notes in a draft with words its base lacks.
+    private static func typed(_ draft: [NoteSection], over base: [NoteSection]) -> [NoteSection] {
+        let stored = Set(noteFingerprint(base))
+        return zip(draft, noteFingerprint(draft)).filter { $0.holdsText && !stored.contains($1) }.map { $0.0 }
+    }
+
+    private static func text(of sections: [NoteSection]) -> String {
+        sections.map { section in
+            let footnotes = (section.footnotes ?? []).map { "[^\($0.id)]: \($0.plainText)" }.joined(separator: "\n")
+            return [sections.count > 1 ? section.displayTitle : "", section.content, footnotes]
+                .filter { !$0.isEmpty }.joined(separator: "\n\n")
+        }.joined(separator: "\n\n")
+    }
+
+    /// What was typed here and can't be stored, while the pane is stopped.
+    var textToCopy: String? {
+        guard stopped != nil else { return nil }
+        let typed = Self.typed(sections, over: load.savedSections)
+        return typed.isEmpty ? nil : Self.text(of: typed)
+    }
+
+    /// The words on screen were typed in a module deleted here since.
+    private func holdsWordsOfDeleted(in database: ModuleDatabase) -> Bool {
+        guard let scope = load.scope, load.since == database.personalWrites.count,
+              NotesStore.deletedHere(scope, since: load.source?.localDeletions ?? 0, in: database) else { return false }
+        return !Self.typed(sections, over: load.savedSections).isEmpty
+    }
+
+    private func stopForDeletion() {
+        saveTask?.cancel()
+        saveTask = nil
+        hasUnsavedNotes = true
+        stopped = WritingSaveLine.Access.notice("This module was deleted here.")
+    }
+
+    private func askAbout(
+        _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, source: NotesStore.DraftSource?,
+        since: Int, store: NotesStore, after error: Error? = nil
+    ) {
+        guard since == store.database.personalWrites.count else { return }
+        let deletions = source?.localDeletions ?? 0
+        let typed = Self.typed(draft, over: base).filter { section in
+            let note = noteFingerprint([section])[0].string
+            return askedAbout.insert(LampExactID("\(scope.editorKeyPrefix)\(deletions)\u{1F}\(note)")).inserted
+        }
+        guard !typed.isEmpty else { return }
+        let module = source?.name.map { "“\($0)”" } ?? "This module"
+        let why = if store.deletedHere(scope, since: deletions) {
+            "\(module) was deleted here, so your last changes to its notes couldn’t be saved."
+        } else if error as? PersonalWriteEnded == .unfinished {
+            "Lamp hasn’t finished clearing this device, so your last changes couldn’t be saved."
+        } else {
+            "Your last changes couldn’t be saved."
+        }
+        ask?(.init(message: "\(why) You can still copy your text.", text: Self.text(of: typed), since: since))
+    }
+
+    func appeared(asking: @escaping (Unstored) -> Void) {
+        ask = asking
+        isClosed = false
+    }
+
+    /// The panel has gone. A save already waiting goes when it's due; what a
+    /// save has failed to store is tried once more, then asked about.
+    func closed(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
+        isClosed = true
+        Task {
+            await waitForSaves()
+            guard isClosed, saveTask == nil else { return }
+            flushNotes(store: store, didSave: didSave)
+        }
     }
 
     /// A wipe took the notes. What was on its way to them goes too.
@@ -1929,6 +2032,8 @@ final class NotesPane {
         deletionAsked = nil
         recovery = nil
         stopped = nil
+        pickerWaits = false
+        askedAbout = []
         sections = []
         load.clear()
     }
@@ -1950,6 +2055,15 @@ final class NotesPane {
                 return
             }
             modules = picker.rows
+            guard picker.fallback(for: selection.wrappedValue) != nil else { return pickerWaits = false }
+            if holdsWordsOfDeleted(in: moduleDatabase) {
+                // A save on its way can have stored them before the deletion.
+                await waitForSaves()
+                guard generation == notesPickerGeneration else { return }
+            }
+            pickerWaits = holdsWordsOfDeleted(in: moduleDatabase)
+                && LampExactID.same(load.scope?.moduleId, selection.wrappedValue)
+            guard !pickerWaits else { return stopForDeletion() }
             if let fallback = picker.fallback(for: selection.wrappedValue) { selection.wrappedValue = fallback }
         } catch {
             print("Failed to load notes modules: \(error)")
@@ -2097,7 +2211,10 @@ final class NotesPane {
 
     func scheduleSave(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
         // A sheet can still call back after a failed load leaves no chapter to save.
-        guard let scope = load.scope, !isReadOnly else { return }
+        guard let scope = load.scope, !isReadOnly else {
+            if isClosed { flushNotes(store: store, didSave: didSave) }
+            return
+        }
         saveTask?.cancel()
         hasUnsavedNotes = true
         // The editor can hand back its last keystrokes as the pane closes.
@@ -2153,30 +2270,30 @@ final class NotesPane {
             defer { if ticket == revision { tail = nil } }
             let source = lateEdit == nil ? load.source : heldSource
             let localDeletions = source?.localDeletions ?? 0
-            do {
-                let base: [NoteSection]
-                let draft: [NoteSection]
-                if let lateEdit {
-                    pendingEditorEdits.removeAll {
-                        $0.scope == scope && $0.section.id == lateEdit.section.id &&
-                        ($0.source?.localDeletions ?? 0) == localDeletions
-                    }
-                    guard lateEdit.section.content != lateEdit.content else { return }
-                    var edited = lateEdit.section
-                    edited.content = lateEdit.content
-                    base = [lateEdit.section]
-                    draft = [edited]
-                } else {
-                    guard scope == load.scope else { return }
-                    base = load.savedSections
-                    draft = sections
-                    // This draft also covers a failed write ahead of us.
-                    hasUnsavedNotes = false
+            let base: [NoteSection]
+            let draft: [NoteSection]
+            if let lateEdit {
+                pendingEditorEdits.removeAll {
+                    $0.scope == scope && $0.section.id == lateEdit.section.id &&
+                    ($0.source?.localDeletions ?? 0) == localDeletions
                 }
+                guard lateEdit.section.content != lateEdit.content else { return }
+                var edited = lateEdit.section
+                edited.content = lateEdit.content
+                base = [lateEdit.section]
+                draft = [edited]
+            } else {
+                guard scope == load.scope else { return }
+                base = load.savedSections
+                draft = sections
+                // This draft also covers a failed write ahead of us.
+                hasUnsavedNotes = false
+            }
+            do {
                 var kept: [Int] = []
                 do {
-                    // Use the usual deleted-module decision. While a replacement
-                    // exists recovery rethrows, leaving the draft unsaved.
+                    // The usual deleted-module decision. Recovery rethrows for
+                    // one deleted here, whether or not another has its ID now.
                     if store.deletedHere(scope, since: localDeletions) {
                         throw ModuleSyncError.moduleNotEditable(scope.moduleId)
                     }
@@ -2185,13 +2302,19 @@ final class NotesPane {
                 } catch let ended as PersonalWriteEnded {
                     throw ended
                 } catch where store.claimed {
-                    if let result = try await store.recoverChapter(
-                        draft, base: base, in: scope, source: source, after: error, since: since
-                    ) {
-                        let notice = RecoveryNotice(scope: scope, caption: result.caption(source?.name))
-                        if let current = load.scope, current == scope || notice.belongs(to: current) {
-                            recovery = notice
+                    do {
+                        if let result = try await store.recoverChapter(
+                            draft, base: base, in: scope, source: source, after: error, since: since
+                        ) {
+                            let notice = RecoveryNotice(scope: scope, caption: result.caption(source?.name))
+                            if let current = load.scope, current == scope || notice.belongs(to: current) {
+                                recovery = notice
+                            }
                         }
+                    } catch let ended as PersonalWriteEnded {
+                        throw ended
+                    } catch where store.deletedHere(scope, since: localDeletions) && Self.typed(draft, over: base).isEmpty {
+                        // The module took all there was.
                     }
                 }
                 for pane in Self.all.allObjects where pane !== self && (pane.load.scope == scope || pane.asked == scope) {
@@ -2212,13 +2335,23 @@ final class NotesPane {
             } catch PersonalWriteEnded.wiped {
                 return
             } catch {
-                if lateEdit == nil, scope == load.scope { hasUnsavedNotes = true }
                 if let ended = error as? PersonalWriteEnded { refused(ended, holdingText: true) }
-                if let lateEdit, store.claimed {
-                    let deletions = store.database.moduleDeletions(scope.moduleId)
-                    if deletions.pending > 0 || deletions.completed != localDeletions {
+                let isDeleted = store.deletedHere(scope, since: localDeletions)
+                if let lateEdit {
+                    // A deletion under way can fail, and the words be saved.
+                    if !isClosed, !isDeleted, store.claimed, store.database.moduleDeletions(scope.moduleId).pending > 0 {
                         pendingEditorEdits.append(.init(scope: scope, source: source, section: lateEdit.section,
                                                         content: lateEdit.content, since: since))
+                    } else {
+                        // Never on screen, or not since. Tried again later,
+                        // they could go over newer ones.
+                        askAbout(draft, over: base, in: scope, source: source, since: since, store: store, after: error)
+                    }
+                } else if scope == load.scope {
+                    hasUnsavedNotes = true
+                    if isDeleted { stopForDeletion() }
+                    if isClosed {
+                        askAbout(sections, over: base, in: scope, source: source, since: since, store: store, after: error)
                     }
                 }
                 print("[Notes] Failed to save notes: \(error)")
@@ -2294,7 +2427,8 @@ final class NotesPane {
             guard request == generation else { return false }
             // A write already in flight can fail after the switch was asked
             // for. Retry once, then keep the draft for the next explicit retry.
-            if hasUnsavedNotes {
+            // Words a deletion took the module from have no other try.
+            if hasUnsavedNotes, !holdsWordsOfDeleted(in: store.database) {
                 guard !retried else {
                     isLoading = false
                     return false
@@ -2309,6 +2443,10 @@ final class NotesPane {
             let door = store.database.personalWrites
             // Read before a wipe that has since committed.
             if case .success(let chapter) = result, chapter.since != door.count { continue }
+            if let leaving = load.scope, holdsWordsOfDeleted(in: store.database) {
+                askAbout(sections, over: load.savedSections, in: leaving, source: load.source, since: load.since, store: store)
+                hasUnsavedNotes = false
+            }
             isLoading = false
             stopped = door.isUnfinished ? PersonalWriteEnded.notice(holdingText: false) : nil
             load.apply(result, for: asked)
@@ -3021,6 +3159,10 @@ struct ToolPanelView: View {
                 syncedNotesWaiting = true
                 Task { await takeInSyncedNotes() }
             }
+            .onAppear {
+                notesPane.appeared { [door = notesStore.database.personalWrites] in $0.ask(through: door) }
+            }
+            .onDisappear { notesPane.closed(store: notesStore, didSave: notesDidSave) }
     }
 
     /// The Mac's reader chats, each message sent with the verse in view.
@@ -3558,13 +3700,20 @@ struct ToolPanelView: View {
             let rescue = moduleSyncManager.rescueNotice
             VStack(spacing: 0) {
                 if let caption {
-                    Text(verbatim: caption)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                        .padding(.top, hideHeader ? sharedHeaderHeight : 0)
+                    HStack {
+                        Text(verbatim: caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let text = notesPane.textToCopy {
+                            Button("Copy Text") { UIPasteboard.general.string = text }
+                                .fixedSize()
+                        }
+                    }
+                    .font(.caption)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .padding(.top, hideHeader ? sharedHeaderHeight : 0)
                 }
 
                 if let rescue {
@@ -4210,7 +4359,7 @@ struct ToolPanelView: View {
     }
 
     private func loadNotesModules() async {
-        await notesPane.loadModules(from: moduleDatabase, selection: $notesModuleId)
+        await notesPane.loadModules(from: notesStore.database, selection: $notesModuleId)
     }
 
     struct SeriesList: Sendable {
@@ -4482,7 +4631,10 @@ struct ToolPanelView: View {
         editingNoteSectionId = nil
         addNoteBlocked = false
         let asked = requestedNotes
-        guard await notesPane.loadNote(asked, store: notesStore, didSave: notesDidSave) else { return }
+        let isLoaded = await notesPane.loadNote(asked, store: notesStore, didSave: notesDidSave)
+        // The words that kept a deleted module chosen have been asked about.
+        if notesPane.pickerWaits { await loadNotesModules() }
+        guard isLoaded else { return }
         forgetPooledNotes(in: asked)
         syncedSectionDrift = 0
         openRequestedNote()

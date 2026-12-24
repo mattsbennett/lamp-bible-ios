@@ -1290,6 +1290,8 @@ struct DevotionalEditorSheet: View {
     @State private var date: Date = Date()
     @State private var category: String = "Devotional"
     @State private var tagsText: String = ""
+    @State private var discarding = false
+    private var isTyped: Bool { !(title + subtitle + author + tagsText).isEmpty }
 
     var body: some View {
         NavigationStack {
@@ -1311,11 +1313,12 @@ struct DevotionalEditorSheet: View {
             .alert("Couldn’t Save Writing", isPresented: Binding(
                 get: { saveFailure != nil }, set: { if !$0 { saveFailure = nil } }
             )) { Button("OK", role: .cancel) {} } message: { Text(saveFailure ?? "") }
+            .discardChangesAlert($discarding) { dismiss() }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        dismiss()
+                        if isTyped { discarding = true } else { dismiss() }
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1326,7 +1329,8 @@ struct DevotionalEditorSheet: View {
                 }
             }
         }
-        .staysForLinks(whileUnsaved: !(title + subtitle + author + tagsText).isEmpty)
+        .interactiveDismissDisabled(isTyped)
+        .staysForLinks(whileUnsaved: isTyped)
     }
 
     private func createDevotional() {

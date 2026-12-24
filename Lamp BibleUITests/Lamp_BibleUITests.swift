@@ -1231,6 +1231,7 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertEqual(words.value as? String, "Four rivers")
         keepScreenshot("linked-file-kept")
         study.tap("Cancel")
+        study.tap("Discard Changes")
         study.tap("Close")
         XCTAssertTrue(page("Tigris").waitForExistence(timeout: 10))
     }

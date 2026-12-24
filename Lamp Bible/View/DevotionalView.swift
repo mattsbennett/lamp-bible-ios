@@ -479,7 +479,12 @@ final class WritingSaveLine {
             case .moduleDeleted: "This module was deleted here."
             case .writingDeleted: "This writing was deleted on \(LibrarySyncPass.here)."
             }
-            stopped = "\(reason) Your changes can’t be saved. Copy your text before leaving."
+            stopped = Self.notice(reason)
+        }
+
+        /// Said over words that are only on screen.
+        static func notice(_ reason: String) -> String {
+            "\(reason) Your changes can’t be saved. Copy your text before leaving."
         }
 
         func stopUnfinished(holdingText: Bool) {
@@ -983,6 +988,8 @@ struct DevotionalView: View {
 
     // Save/Sync status
     @State private var saveState: DevotionalSaveState = .idle
+    /// The last save failed, and none has worked since.
+    @State private var saveFailed = false
     @State private var syncStatus: ModuleSyncStatus = .synced
     @State private var syncPollingTask: Task<Void, Never>?
     @State private var showingSyncStatusPopover: Bool = false
@@ -1113,7 +1120,11 @@ struct DevotionalView: View {
         mode == .read || (mode == .edit && editMode == .visual)
     }
 
+    /// Nothing is said of a save on its way, or waiting its turn.
+    private var saysNotSaved: Bool { saveFailed && hasUnsavedChanges && !saveLine.access.isStopped }
+
     private var accessNotice: String? {
+        if saysNotSaved { return "Your last changes aren’t saved yet." }
         guard store.usesLibrary || saveLine.access.failure != nil || saveLine.access.stopped != nil
         else { return nil }
         return saveLine.access.message
@@ -1124,7 +1135,10 @@ struct DevotionalView: View {
             HStack {
                 Text(message).font(.footnote)
                     .fixedSize(horizontal: false, vertical: true)
-                if saveLine.access.failure != nil && saveLine.access.stopped == nil {
+                if saysNotSaved {
+                    Button("Try Again") { Task { await saveNow() } }
+                        .fixedSize()
+                } else if saveLine.access.failure != nil && saveLine.access.stopped == nil {
                     Button("Retry") { accessAttempt += 1 }
                         .fixedSize()
                 }
@@ -1160,6 +1174,10 @@ struct DevotionalView: View {
         VStack(spacing: 0) {
             accessMessage
             linkedPage
+        }
+        .onChange(of: saveState) { _, state in
+            // Trying again leaves it said until that ends.
+            if state != .saving { saveFailed = state == .error }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showsFormattingBar {
@@ -3051,6 +3069,7 @@ struct DevotionalView: View {
                 liveMedia: { devotional.media }, recovered: { followRecovery(of: edit) },
                 keptCopy: keptCopy, previous: previous, carry: moved ? nil : carry,
                 stored: { committed in
+                    saveFailed = false
                     persistedMarkdown = edit.markdown
                     baseLastModified = max(baseLastModified ?? committed, committed)
                     devotional.meta.lastModified = max(devotional.meta.lastModified ?? committed, committed)
@@ -3259,6 +3278,7 @@ struct DevotionalView: View {
     /// what's here stays, unsaved: the next save finds the newer version
     /// too, and keeps all of it as well.
     private func keptEdits(as title: String, holding kept: WritingSaveLine.Edit) {
+        saveFailed = false
         keptEditsNotice = "This writing changed on another device or by the assistant while you edited it. Your edits were kept as “\(title)”."
         keptCopies += 1
         let unchanged = mode != .edit && kept == liveEdit

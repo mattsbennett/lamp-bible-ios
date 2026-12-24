@@ -2427,6 +2427,16 @@ private extension View {
     }
 }
 
+extension View {
+    /// Asks before a form closes over what was typed in it.
+    func discardChangesAlert(_ isPresented: Binding<Bool>, leave: @escaping () -> Void) -> some View {
+        alert("Discard your changes?", isPresented: isPresented) {
+            Button("Discard Changes", role: .destructive, action: leave)
+            Button("Keep Editing", role: .cancel) {}
+        }
+    }
+}
+
 /// What the editor sheet is opened on: a file of the writing's, or a new one.
 struct WritingDocumentEditing: Identifiable {
     let id = UUID()
@@ -2466,6 +2476,7 @@ struct WritingDocumentEditor: View {
     /// Save was asked for, and what's here still isn't stored.
     @State private var notSaved = false
     @State private var leavingUnsaved = false
+    @State private var discarding = false
 
     private var isNew: Bool { editing.document == nil }
 
@@ -2498,7 +2509,7 @@ struct WritingDocumentEditor: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        if notSaved, isEdited { leavingUnsaved = true } else { dismiss() }
+                        if !isEdited { dismiss() } else if notSaved { leavingUnsaved = true } else { discarding = true }
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -2531,12 +2542,14 @@ struct WritingDocumentEditor: View {
             }
             .leftBehindAlert($leftBehind) { Task { await keepAsCopy() } }
             .leavingUnsavedAlert($leavingUnsaved, name: editing.document?.name ?? name, text: text) { dismiss() }
+            .discardChangesAlert($discarding) { dismiss() }
         }
         .interactiveDismissDisabled(isEdited)
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
             text = ""
             changedMeanwhile = false
             leavingUnsaved = false
+            discarding = false
             dismiss()
         }
         .staysForLinks(whileUnsaved: isEdited)

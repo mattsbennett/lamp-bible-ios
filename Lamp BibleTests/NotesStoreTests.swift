@@ -2,6 +2,7 @@ import GRDB
 import LampCore
 import LampModuleKit
 import Observation
+import SwiftUI
 import UIKit
 import XCTest
 import os
@@ -1473,7 +1474,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(saved.map(\.content), ["New verse"])
 
         // A closing editor can call back after the same scope has been loaded anew.
-        let fresh = NotesPane()
+        let fresh = NotesPane(), asked = Asked(fresh)
         _ = await fresh.loadNote(installedScope, store: store)
         fresh.noteEditorWrote("Last key", section: held, in: installedScope, load: fresh.load.number,
                               source: source, store: store)
@@ -1481,7 +1482,7 @@ final class NotesStoreTests: XCTestCase {
         await fresh.waitForSaves()
         fresh.flushNotes(store: store)
         await fresh.waitForSaves()
-        XCTAssertEqual(fresh.pendingEditorEdits.map(\.content), ["Last key"])
+        XCTAssertEqual(asked.texts, ["Last key"])
         XCTAssertEqual(fresh.sections.map(\.content), ["New verse"])
         XCTAssertEqual(fresh.load.savedSections.map(\.content), ["New verse"])
         let afterEditor = try await library.verseNotes(moduleID: "class")
@@ -1552,6 +1553,7 @@ final class NotesStoreTests: XCTestCase {
     @MainActor func testLocalModuleDeletionSkipsPendingDraft() async throws {
         let (pane, fixture) = try await openStudy()
         var store = fixture
+        let asked = Asked(pane)
         let gate = FirstWrite()
         store.beforeWrite = { await gate.hold() }
         pane.save(in: installedScope, store: store)
@@ -1570,6 +1572,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertTrue(notes.isEmpty)
         XCTAssertNil(pane.recovery)
         XCTAssertFalse(pane.hasUnsavedNotes)
+        XCTAssertEqual(asked.texts, ["Draft"])
     }
 
     @MainActor func testSaveDuringFailedLocalDeletionKeepsDraft() async throws {
@@ -1621,7 +1624,262 @@ final class NotesStoreTests: XCTestCase {
         let notes = try await database.phone.library.verseNotes(moduleID: LampPersonalModule.notes.id)
         XCTAssertTrue(notes.isEmpty)
         XCTAssertNil(pane.recovery)
-        XCTAssertFalse(pane.hasUnsavedNotes)
+        XCTAssertEqual(pane.textToCopy, "Pre-claim draft")
+    }
+
+    // MARK: Words a deletion here or a failure leaves nowhere to go
+
+    @MainActor private final class Asked {
+        private(set) var texts: [String] = []
+        private(set) var messages: [String] = []
+        init(_ pane: NotesPane) {
+            pane.appeared { [unowned self] in
+                texts.append($0.text)
+                messages.append($0.message)
+            }
+        }
+
+        func wait(for count: Int, _ what: String, line: UInt = #line) async throws {
+            let deadline = Date().addingTimeInterval(10)
+            while texts.count < count, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertEqual(texts.count, count, what, line: line)
+        }
+    }
+
+    private let deletedHere = "This module was deleted here. Your changes can’t be saved. Copy your text before leaving."
+    private let studyDeleted = "“Study” was deleted here, so your last changes to its notes couldn’t be saved. You can still copy your text."
+
+    private func deleteStudy(in store: NotesStore) async throws {
+        try await ModuleDeletion(type: .notes, moduleID: "class", name: "Study").perform(in: store.database, removed: {})
+    }
+
+    /// Whether or not another module has its ID by then.
+    @MainActor func testWordsTypedInAModuleDeletedHereStayAndAreAskedAboutOnLeaving() async throws {
+        for replaced in [false, true] {
+            let (pane, store) = try await openStudy()
+            let library = store.database.phone.library, asked = Asked(pane)
+            let held = pane.load.savedSections[0], number = pane.load.number, source = pane.load.source
+            pane.sections.append(.verse(4, content: "Four[^a]", footnotes: [.init(id: "a", content: .text("Source"))]))
+            try await deleteStudy(in: store)
+            if replaced { try await library.createEditableModule(kind: .notes, name: "New", id: "class") }
+            await pane.save(in: installedScope, store: store).value
+            XCTAssertEqual(pane.sections.map(\.content), ["Draft", "Four[^a]"])
+            XCTAssertEqual(pane.stopped, deletedHere)
+            XCTAssertTrue(pane.isReadOnly)
+            let both = "v. 1\n\nDraft\n\nv. 4\n\nFour[^a]\n\n[^a]: Source"
+            XCTAssertEqual(pane.textToCopy, both)
+            pane.isMaximized = true
+            pane.isMaximized = false
+            pane.flushNotes(store: store)
+            await pane.waitForSaves()
+            XCTAssertEqual(pane.textToCopy, both, "Still there")
+            XCTAssertEqual(asked.texts, [], "Nothing has left the screen")
+
+            let left = await pane.loadNote(scope, store: store)
+            XCTAssertTrue(left)
+            XCTAssertEqual(asked.texts, [both])
+            XCTAssertEqual(asked.messages, [studyDeleted])
+            XCTAssertNil(pane.stopped)
+            XCTAssertNil(pane.textToCopy)
+            XCTAssertFalse(pane.hasUnsavedNotes)
+            // The editor hands back what it held as it closes.
+            for (words, count) in [("Draft", 1), ("Draft and more", 2)] {
+                pane.noteEditorWrote(words, section: held, in: installedScope, load: number, source: source, store: store)
+                await pane.waitForSaves()
+                XCTAssertEqual(asked.texts.count, count, words)
+            }
+            XCTAssertEqual(asked.texts.last, "Draft and more")
+            XCTAssertTrue(pane.pendingEditorEdits.isEmpty)
+            let stored = try await library.verseNotes().map(\.content)
+            XCTAssertEqual(stored, [])
+        }
+    }
+
+    /// The module that held them isn't in the picker any more.
+    @MainActor func testThePickerStaysOnADeletedModuleOnlyWhileItHoldsWords() async throws {
+        for typed in [true, false] {
+            let (pane, store) = try await openStudy()
+            let asked = Asked(pane)
+            if !typed { pane.sections = pane.load.savedSections }
+            var selected = "class"
+            let selection = Binding(get: { selected }, set: { selected = $0 })
+            try await deleteStudy(in: store)
+            // The first can find no list yet, and asks for one.
+            await pane.loadModules(from: store.database, selection: selection)
+            await pane.loadModules(from: store.database, selection: selection)
+            XCTAssertEqual(pane.modules.map(\.id), ["notes"])
+            XCTAssertEqual(selected, typed ? "class" : "notes")
+            XCTAssertEqual(pane.pickerWaits, typed)
+            XCTAssertEqual(pane.stopped, typed ? deletedHere : nil)
+            guard typed else { continue }
+            _ = await pane.loadNote(NotesScope(moduleId: "class", book: 1, chapter: 2), store: store)
+            XCTAssertEqual(asked.texts, ["Draft"])
+            await pane.loadModules(from: store.database, selection: selection)
+            XCTAssertEqual(selected, "notes")
+            XCTAssertFalse(pane.pickerWaits)
+        }
+    }
+
+    @MainActor func testClosingThePanelAsksAboutWordsOfADeletedModule() async throws {
+        for stopped in [true, false] {
+            let (pane, store) = try await openStudy()
+            let asked = Asked(pane)
+            let held = pane.sections[0], number = pane.load.number, source = pane.load.source
+            try await deleteStudy(in: store)
+            if stopped {
+                await pane.save(in: installedScope, store: store).value
+            } else {
+                pane.debounce = { try await Task.sleep(for: .milliseconds(200)) }
+                pane.scheduleSave(store: store)
+            }
+            XCTAssertEqual(asked.texts, [])
+            pane.closed(store: store)
+            try await asked.wait(for: 1, "stopped \(stopped)")
+            pane.noteEditorWrote("Draft and more", section: held, in: installedScope, load: number, source: source, store: store)
+            try await asked.wait(for: 2, "the editor's last words, stopped \(stopped)")
+            XCTAssertEqual(asked.texts, ["Draft", "Draft and more"])
+            XCTAssertEqual(asked.messages, [studyDeleted, studyDeleted])
+        }
+    }
+
+    /// Neither a note cleared, nor one only opened, nor anything a wipe took.
+    @MainActor func testADeletedModulesNotesAreNotAskedAboutWithNothingTyped() async throws {
+        for (name, change) in [
+            ("unchanged", { $0.sections = $0.load.savedSections }), ("cleared", { $0.sections = [.verse(1, content: " ")] }),
+            ("wiped", { _ in })
+        ] as [(String, (NotesPane) -> Void)] {
+            let (pane, store) = try await openStudy()
+            let asked = Asked(pane)
+            change(pane)
+            try await deleteStudy(in: store)
+            if name == "wiped" { store.database.personalWrites.commit() }
+            await pane.save(in: installedScope, store: store, since: pane.load.since).value
+            XCTAssertNil(pane.stopped, name)
+            XCTAssertNil(pane.textToCopy, name)
+            pane.closed(store: store)
+            try await Task.sleep(for: .milliseconds(200))
+            await pane.waitForSaves()
+            XCTAssertEqual(asked.texts, [], name)
+        }
+    }
+
+    /// Its note isn't on screen to be saved again from.
+    @MainActor func testALateEditThatCannotBeSavedIsAskedAbout() async throws {
+        for unfinished in [false, true] {
+            let store = try await claimedNotes()
+            let pane = NotesPane(), asked = Asked(pane)
+            _ = await pane.loadNote(NotesScope(moduleId: "notes", book: 1, chapter: 2), store: store)
+            var failing = store
+            if unfinished { store.database.personalWrites.leaveUnfinished() }
+            else { failing.beforeWrite = { throw CocoaError(.fileWriteOutOfSpace) } }
+            let held = NoteSection.verse(1, content: "")
+            await pane.save(in: scope, store: failing, lateEdit: (held, "Last key")).value
+            XCTAssertEqual(asked.texts, ["Last key"])
+            XCTAssertEqual(asked.messages, [(unfinished ? "Lamp hasn’t finished clearing this device, so your last changes" : "Your last changes")
+                + " couldn’t be saved. You can still copy your text."])
+            XCTAssertTrue(pane.pendingEditorEdits.isEmpty)
+            if unfinished { store.database.personalWrites.reopen() }
+            pane.flushNotes(store: store)
+            await pane.waitForSaves()
+            let stored = try await store.database.phone.library.verseNotes().map(\.content)
+            XCTAssertFalse(stored.contains("Last key"), "Asked about, and not saved later over newer words")
+        }
+    }
+
+    @MainActor func testClosingThePanelAsksAboutWordsThatCouldNotBeSaved() async throws {
+        let store = try await claimedNotes()
+        var failing = store
+        failing.beforeWrite = { throw CocoaError(.fileWriteOutOfSpace) }
+        let pane = try await pane(on: store), asked = Asked(pane)
+        pane.sections = [.verse(1, content: "Words")]
+        await save(pane, to: failing)
+        XCTAssertEqual(asked.texts, [], "On screen still")
+        XCTAssertNil(pane.stopped)
+        pane.closed(store: failing)
+        try await asked.wait(for: 1, "closed")
+        XCTAssertEqual(asked.texts, ["Words"])
+        XCTAssertEqual(asked.messages, ["Your last changes couldn’t be saved. You can still copy your text."])
+    }
+
+    @Observable @MainActor fileprivate final class Reader {
+        var module: String? = "class"
+        var chapter = 1
+        var isOpen = true
+        @ObservationIgnored let pane = NotesPane()
+        @ObservationIgnored let store: NotesStore
+        @ObservationIgnored let highlights: HighlightManager
+        @ObservationIgnored let tools: PhoneStudyPane
+        init(_ store: NotesStore, tools: PhoneStudyPane) {
+            (self.store, self.tools, highlights) = (store, tools, HighlightManager(database: store.database))
+        }
+    }
+
+    private struct ReaderView: View {
+        @Bindable var reader: Reader
+        var body: some View {
+            VStack {
+                if reader.isOpen {
+                    ToolPanelView(
+                        verseSource: PhoneVerseSource(), highlightManager: reader.highlights,
+                        book: 1, chapter: reader.chapter, currentVerse: 1, readerTranslationId: "fixture-focus",
+                        toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
+                        requestAddNoteForVerse: .constant(nil), pane: reader.tools,
+                        notesPane: reader.pane, notesStore: reader.store
+                    )
+                    .environment(\.openingNotesModule, $reader.module)
+                } else { Text("Closed") }
+            }
+        }
+    }
+
+    /// The panel itself, with pictures of what it shows.
+    @MainActor func testThePanelKeepsWordsOfADeletedModuleToCopy() async throws {
+        for way in ["chapter", "module", "closed", "wiped"] {
+            let suite = TemporaryDefaults()
+            defer { withExtendedLifetime(suite) {} }
+            let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+            tools.mode = .notes
+            let (_, store) = try await openStudy()
+            let reader = Reader(store, tools: tools), pane = reader.pane
+            let shown = Hosted(ReaderView(reader: reader))
+            defer { shown.close() }
+            try await shown.eventually("the notes") { pane.load.scope == installedScope }
+            pane.sections[0].content = "The words typed last"
+            pane.scheduleSave(store: store)
+            try await deleteStudy(in: store)
+            try await shown.eventually("why, \(way)") { shown.says("This module was deleted here.") }
+            XCTAssertEqual(reader.module, "class")
+            UIPasteboard.general.string = ""
+            try await shown.tap("Copy Text")
+            try await shown.eventually("the copy, \(way)") { UIPasteboard.general.string == "The words typed last" }
+            if way == "chapter" { keepShot("notes-module-deleted", of: shown) }
+            pane.isMaximized = true
+            try await shown.eventually("the sheet") { shown.window.rootViewController?.presentedViewController?.isBeingPresented == false }
+            if way == "chapter" { keepShot("notes-module-deleted-maximized", of: shown) }
+            pane.isMaximized = false
+            try await shown.eventually("the sheet to go") { shown.window.rootViewController?.presentedViewController == nil }
+            XCTAssertNil(shown.alertOverAll)
+            XCTAssertEqual(pane.textToCopy, "The words typed last")
+
+            UIPasteboard.general.string = ""
+            switch way {
+            case "chapter": reader.chapter = 2
+            case "module": reader.module = "notes"
+            default: reader.isOpen = false
+            }
+            try await shown.eventually("the question, \(way)") { shown.alertOverAll?.title == "Notes Couldn’t Be Saved" }
+            XCTAssertEqual(shown.alertOverAll?.message, studyDeleted)
+            if way == "chapter" {
+                try await Task.sleep(for: .milliseconds(500))
+                keepShot("notes-question", of: shown)
+            }
+            if reader.isOpen { try await shown.eventually("another module, \(way)") { reader.module == "notes" && pane.load.scope?.moduleId == "notes" } }
+            if way == "wiped" { store.database.personalWrites.commit() }
+            try await shown.choose("Copy Text")
+            XCTAssertEqual(UIPasteboard.general.string ?? "", way == "wiped" ? "" : "The words typed last", way)
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertNil(shown.alertOverAll, "Asked once, \(way)")
+        }
     }
 
     @MainActor func testLocalDeletionStillSkipsLateEditAfterUnrelatedError() async throws {
