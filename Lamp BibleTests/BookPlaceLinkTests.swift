@@ -355,11 +355,8 @@ final class BookPlaceLinkTests: XCTestCase {
     func testTheSectionKeysAreTheBooksSections() async throws {
         let book = "place-keys-\(UUID().uuidString.prefix(8).lowercased())"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(book, isDirectory: true)
-        defer {
-            try? FileManager.default.removeItem(at: folder)
-            try? ModuleDatabase.shared.deleteAllEntriesForModule(moduleId: book)
-            try? ModuleDatabase.shared.deleteModule(id: book)
-        }
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try UserModulesFixture.empty(in: self)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let json = folder.appendingPathComponent("book.json")
         try Data("""
@@ -372,19 +369,19 @@ final class BookPlaceLinkTests: XCTestCase {
           ]
         }
         """.utf8).write(to: json)
-        try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: json))
+        try await ModuleSyncManager(database: store).importDocument(ModuleSyncManager.readDocument(at: json))
 
-        let sections = try ModuleDatabase.shared.books.getBookSections(moduleId: book)
-        let keys = try ModuleDatabase.shared.books.getBookSectionKeys(moduleId: book)
+        let sections = try store.books.getBookSections(moduleId: book)
+        let keys = try store.books.getBookSectionKeys(moduleId: book)
         XCTAssertEqual(keys, sections.map(BookSectionKey.init))
         XCTAssertEqual(keys.map(\.sectionId).sorted(), ["one", "three", "two"])
         XCTAssertFalse(keys.contains { $0.id == $0.sectionId }, "a row ID is the module's and the section's together")
-        XCTAssertEqual(try ModuleDatabase.shared.books.getBookSectionKeys(moduleId: "no-such-book"), [])
+        XCTAssertEqual(try store.books.getBookSectionKeys(moduleId: "no-such-book"), [])
         // As a link from another book or a commentary reads it, off main.
-        let found = try await BookPlaces.readPlaceBook(moduleID: book)
+        let found = try await BookPlaces.readPlaceBook(moduleID: book, user: store)
         XCTAssertEqual(found?.title, "Keys")
         XCTAssertEqual(found?.sections, keys)
-        let missing = try await BookPlaces.readPlaceBook(moduleID: "no-such-book")
+        let missing = try await BookPlaces.readPlaceBook(moduleID: "no-such-book", user: store)
         XCTAssertNil(missing)
         // The bundle's books, where it has any, read the same way.
         for bundled in try BundledModuleDatabase.shared.getBookModules().prefix(2) {

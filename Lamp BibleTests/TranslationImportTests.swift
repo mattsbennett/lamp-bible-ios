@@ -11,19 +11,6 @@ import XCTest
 @testable import Lamp_Bible
 
 final class TranslationImportTests: XCTestCase {
-    private var abbreviation: String!
-    private var installedID: String?
-
-    override func setUpWithError() throws {
-        abbreviation = "T\(UUID().uuidString.prefix(6))"
-    }
-
-    override func tearDownWithError() throws {
-        if let installedID {
-            try? ModuleDatabase.shared.deleteTranslation(id: installedID)
-        }
-    }
-
     func testAnImportedBibleReadsLikeAnyTranslationAndAReimportReplacesIt() async throws {
         let translation = try LampTranslationImporter().read(data: Data(#"""
             \id PSA Test Psalter
@@ -35,15 +22,18 @@ final class TranslationImportTests: XCTestCase {
             \v 2 He maketh me to lie down in green pastures: \qs Selah\qs*
             """#.utf8), filename: "psalter.usfm")
 
-        let destination = try ModuleSyncManager.shared.translationImportLibrary().destination(abbreviation: abbreviation)
+        let abbreviation = "T\(UUID().uuidString.prefix(6))"
+        let store = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: store)
+        let translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let destination = try manager.translationImportLibrary().destination(abbreviation: abbreviation)
         XCTAssertNil(destination.replacedModuleID)
-        installedID = destination.moduleID
-        try await ModuleSyncManager.shared.importTranslation(
+        try await manager.importTranslation(
             translation, into: destination, name: "Test Psalter", abbreviation: abbreviation, language: "en"
         )
 
-        XCTAssertEqual(try TranslationDatabase.shared.getTranslation(id: destination.moduleID)?.name, "Test Psalter")
-        let first = try XCTUnwrap(TranslationDatabase.shared.getVerse(translationId: destination.moduleID, ref: 19_023_001))
+        XCTAssertEqual(try translations.getTranslation(id: destination.moduleID)?.name, "Test Psalter")
+        let first = try XCTUnwrap(translations.getVerse(translationId: destination.moduleID, ref: 19_023_001))
         XCTAssertEqual(first.text, "The LORD is my shepherd; I shall not want.")
         let lord = try XCTUnwrap(first.annotations?.first)
         XCTAssertEqual(lord.type, .divineName)
@@ -51,7 +41,7 @@ final class TranslationImportTests: XCTestCase {
         XCTAssertEqual(String(Array(first.text)[lord.start..<lord.end]), "LORD")
         XCTAssertEqual(first.footnoteRefs?.map(\.offset), [Array("The LORD is my shepherd;").count])
         XCTAssertEqual(first.footnotes?.map(\.plainText), ["Or pastor"])
-        let second = try XCTUnwrap(TranslationDatabase.shared.getVerse(translationId: destination.moduleID, ref: 19_023_002))
+        let second = try XCTUnwrap(translations.getVerse(translationId: destination.moduleID, ref: 19_023_002))
         XCTAssertEqual(second.annotations?.map(\.type), [.selah])
 
         // And its verses are in the search index. Asked of the index for
@@ -63,7 +53,7 @@ final class TranslationImportTests: XCTestCase {
         // Kept from a reverted change to how the index is filled on import:
         // whatever fills it, an imported translation has to be findable, and
         // nothing asserted that before.
-        let indexed = try ModuleDatabase.shared.read { db in
+        let indexed = try store.read { db in
             try Int.fetchOne(
                 db,
                 sql: """
@@ -78,7 +68,7 @@ final class TranslationImportTests: XCTestCase {
         }
         XCTAssertEqual(indexed, 1, "the imported verse is not in the search index")
 
-        let again = try ModuleSyncManager.shared.translationImportLibrary().destination(abbreviation: abbreviation)
+        let again = try manager.translationImportLibrary().destination(abbreviation: abbreviation)
         XCTAssertEqual(again.replacedModuleID, destination.moduleID)
         XCTAssertEqual(again.moduleID, destination.moduleID)
     }

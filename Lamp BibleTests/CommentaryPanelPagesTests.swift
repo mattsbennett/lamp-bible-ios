@@ -384,19 +384,18 @@ final class CommentaryPanelPagesTests: XCTestCase {
 /// units carry their stored columns, from the user's database and the
 /// bundled one.
 final class CommentaryPanelReadTests: XCTestCase {
+    private var manager: ModuleSyncManager!
+    private var store: ModuleDatabase { manager.database }
     private var installed: [String] = []
 
+    override func setUpWithError() throws {
+        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    }
+
     override func tearDown() {
-        let database = ModuleDatabase.shared
-        for id in installed {
-            try? database.deleteAllEntriesForModule(moduleId: id)
-            try? database.deleteModule(id: id)
-            try? database.write { db in
-                try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
-            }
-            CommentaryPictureFixture.remove(for: id)
-        }
+        for id in installed { CommentaryPictureFixture.removeDecoys(for: id) }
         installed = []
+        manager = nil
         super.tearDown()
     }
 
@@ -459,12 +458,8 @@ final class CommentaryPanelReadTests: XCTestCase {
                 sourceFilename: "\(id).json", destinationURL: compiled
             )
         }
-        // An import publishes to a synced library, which a fixture must not
-        // reach (found by Codex)
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
         installed.append(id)
-        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
         return seriesFull
     }
 
@@ -484,7 +479,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         for (id, series) in [("LATEV\(suffix)", false), ("LATES\(suffix)", true)] {
             let seriesFull = try await installLateVolume(id: id, series: series)
             let content = try XCTUnwrap(
-                try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(2...2)), id
+                try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(2...2)), id
             )
             XCTAssertEqual(content.book.moduleId, id)
             let page = try XCTUnwrap(content.pages.first, id)
@@ -497,9 +492,9 @@ final class CommentaryPanelReadTests: XCTestCase {
             }
 
             let range = try XCTUnwrap(
-                try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2))
+                try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2))
             )
-            try ModuleDatabase.shared.read { db in
+            try store.read { db in
                 for (chapter, page) in zip(1...2, range.pages) {
                     XCTAssertEqual(
                         page.units.map(\.unitID),
@@ -522,9 +517,10 @@ final class CommentaryPanelReadTests: XCTestCase {
     func testACancelledReadStops() async throws {
         let id = "LATEC\(UUID().uuidString.prefix(6).uppercased())"
         let seriesFull = try await installLateVolume(id: id, series: false)
+        let store = self.store
         let read = Task { () throws -> CommentaryPanelContent? in
             withUnsafeCurrentTask { $0?.cancel() }
-            return try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2))
+            return try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2))
         }
         switch await read.result {
         case .success: XCTFail("a cancelled read went on to the end")
@@ -551,7 +547,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         for (id, series) in [("LATEQ\(suffix)", false), ("LATER\(suffix)", true)] {
             let seriesFull = try await installLateVolume(id: id, series: series, pictures: true)
-            try ModuleDatabase.shared.read { db in
+            try store.read { db in
                 let book = try XCTUnwrap(try CommentaryRows.book(seriesFull: seriesFull, bookNumber: 43, in: db), id)
                 let module = LampCommentaryReader.Module(id: book.moduleId, name: book.seriesFull ?? seriesFull, abbreviation: book.seriesAbbrev)
                 func pages() throws {
@@ -600,9 +596,9 @@ final class CommentaryPanelReadTests: XCTestCase {
         for (id, series) in [("LATEB\(suffix)", false), ("LATET\(suffix)", true)] {
             let seriesFull = try await installLateVolume(id: id, series: series, blocks: true)
             let content = try XCTUnwrap(
-                try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2)), id
+                try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2)), id
             )
-            let stored = try ModuleDatabase.shared.read { db in try Self.storedColumns(module: id, in: db) }
+            let stored = try store.read { db in try Self.storedColumns(module: id, in: db) }
             let units = content.pages.flatMap(\.units)
             XCTAssertEqual(units.count, stored.count, id)
             for unit in units {
@@ -631,9 +627,9 @@ final class CommentaryPanelReadTests: XCTestCase {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         for (id, series) in [("LATEP\(suffix)", false), ("LATEU\(suffix)", true)] {
             let seriesFull = try await installLateVolume(id: id, series: series, pictures: true)
-            let plate = try CommentaryPictureFixture.keep(for: id)
+            let plate = try CommentaryPictureFixture.keep(for: id, in: store)
             let content = try XCTUnwrap(
-                try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2)), id
+                try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2)), id
             )
             let rows = try CommentaryPanelPages.rows(content, fontSize: 17)
             let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }, id).drawn
@@ -665,11 +661,11 @@ final class CommentaryPanelReadTests: XCTestCase {
     func testAPictureKeptUnderAnotherSpellingIsNotFound() async throws {
         let id = "LATEC\(UUID().uuidString.prefix(6).uppercased())"
         let seriesFull = try await installLateVolume(id: id, series: false, pictures: true)
-        let plate = try CommentaryPictureFixture.keep(for: id)
+        let plate = try CommentaryPictureFixture.keep(for: id, in: store)
         let other = plate.deletingLastPathComponent().appendingPathComponent("Plate.png")
         try FileManager.default.moveItem(at: plate, to: other)
         let content = try XCTUnwrap(
-            try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1))
+            try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1))
         )
         let after = try XCTUnwrap(try CommentaryPanelPages.rows(content, fontSize: 17).first { $0.unit.startReference == 43_001_022 }).drawn
         let named = try XCTUnwrap(after.media.byID["plate"])
@@ -691,9 +687,9 @@ final class CommentaryPanelReadTests: XCTestCase {
     func testTheCellDrawsAUnitsPictureFromTheCommentarysFolder() async throws {
         let id = "LATEW\(UUID().uuidString.prefix(6).uppercased())"
         let seriesFull = try await installLateVolume(id: id, series: false, pictures: true)
-        try CommentaryPictureFixture.keep(for: id)
+        try CommentaryPictureFixture.keep(for: id, in: store)
         let content = try XCTUnwrap(
-            try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1))
+            try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1))
         )
         let rows = try CommentaryPanelPages.rows(content, fontSize: 17)
         let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }).drawn
@@ -718,9 +714,9 @@ final class CommentaryPanelReadTests: XCTestCase {
     func testASeriesWithoutTheBookGivesNone() async throws {
         let id = "LATEN\(UUID().uuidString.prefix(6).uppercased())"
         let seriesFull = try await installLateVolume(id: id, series: false)
-        XCTAssertNotNil(try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1)))
-        XCTAssertNil(try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 1, chapters: .numbered(1...1)))
-        XCTAssertNil(try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: "No such \(id)", bookNumber: 43, chapters: .numbered(1...1)))
+        XCTAssertNotNil(try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1)))
+        XCTAssertNil(try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 1, chapters: .numbered(1...1)))
+        XCTAssertNil(try store.commentaries.commentaryPanelPages(seriesFull: "No such \(id)", bookNumber: 43, chapters: .numbered(1...1)))
     }
 
     /// Each bundled series: a chapter's units are the ones the old query
@@ -774,15 +770,14 @@ final class CommentaryPanelReadTests: XCTestCase {
 /// reach xcodebuild (as `ImportIndexMeasurementTests` does). Skipped where
 /// the modules checkout is not beside this one.
 final class CommentaryPanelTimingTests: XCTestCase {
-    private var installed: String?
+    private var manager: ModuleSyncManager!
+
+    override func setUpWithError() throws {
+        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    }
 
     override func tearDown() {
-        if let id = installed {
-            let database = ModuleDatabase.shared
-            try? database.deleteAllEntriesForModule(moduleId: id)
-            try? database.deleteModule(id: id)
-        }
-        installed = nil
+        manager = nil
         super.tearDown()
     }
 
@@ -803,12 +798,7 @@ final class CommentaryPanelTimingTests: XCTestCase {
         try Self.rename(sqlite, to: id)
         let compiled = folder.appendingPathComponent("\(id).lamp")
         try LampZlib.compress(fileAt: sqlite, to: compiled)
-        // An import publishes to a synced library, which a fixture must not
-        // reach (found by Codex)
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
-        installed = id
-        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
     }
 
     private static func rename(_ sqlite: URL, to id: String) throws {
@@ -846,12 +836,10 @@ final class CommentaryPanelTimingTests: XCTestCase {
         guard FileManager.default.fileExists(atPath: Self.source.path) else {
             throw XCTSkip("No NIC Romans at \(Self.source.path)")
         }
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
 
         let id = "NICTIME\(UUID().uuidString.prefix(6).uppercased())"
         try await installRomans(as: id)
-        let database = ModuleDatabase.shared
+        let database = manager.database
         let book = try XCTUnwrap(try database.read { db in
             try CommentaryBook.filter(Column("module_id") == id).filter(Column("book_number") == 45).fetchOne(db)
         })
@@ -926,24 +914,28 @@ enum CommentaryPictureFixture {
     /// A picture block naming the one never kept.
     static let absentImage = #"{"type":"image","mediaId":"absent"}"#
 
-    /// Keeps the plate in `id`'s commentary folder and the decoys in its
-    /// book folder; gives the plate's place.
+    /// Keeps the plate in `id`'s commentary folder beside `store`, and the
+    /// decoys in its book folder there and in the app's own, where
+    /// `ModuleMediaLookup.book` looks whatever the store; gives the plate's
+    /// place. `removeDecoys` clears the app's.
     @discardableResult
-    static func keep(for id: String) throws -> URL {
-        let folder = ModuleMediaStorage.shared.commentaryFolders(for: id, among: []).install
-        let books = ModuleMediaStorage.shared.mediaDirectory(for: id)
-        for made in [folder, books] {
+    static func keep(for id: String, in store: ModuleDatabase) throws -> URL {
+        let media = ModuleMediaStorage(database: store)
+        let folder = media.commentaryFolders(for: id, among: []).install
+        let decoys = [media.mediaDirectory(for: id), ModuleMediaStorage.shared.mediaDirectory(for: id)]
+        for made in [folder] + decoys {
             try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
         }
         let plate = folder.appendingPathComponent("plate.png")
         try png(.magenta).write(to: plate)
-        try png(.green).write(to: books.appendingPathComponent("plate.png"))
-        try png(.green).write(to: books.appendingPathComponent("absent.png"))
+        for books in decoys {
+            try png(.green).write(to: books.appendingPathComponent("plate.png"))
+            try png(.green).write(to: books.appendingPathComponent("absent.png"))
+        }
         return plate
     }
 
-    static func remove(for id: String) {
-        try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.commentaryFolders(for: id, among: []).install)
+    static func removeDecoys(for id: String) {
         try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.mediaDirectory(for: id))
     }
 
@@ -1007,28 +999,18 @@ enum CommentaryPictureFixture {
 /// English chapters its chapter covers (core-97), from a series installed
 /// here and a translation written straight to the database.
 final class CommentaryPanelCoveringTests: XCTestCase {
-    private var installedSeries: [String] = []
-    private var installedTranslations: [String] = []
+    private var manager: ModuleSyncManager!
+    private var store: ModuleDatabase { manager.database }
+    private var translations: TranslationDatabase!
+
+    override func setUpWithError() throws {
+        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+        translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+    }
 
     override func tearDown() {
-        let database = ModuleDatabase.shared
-        for id in installedSeries {
-            try? database.deleteAllEntriesForModule(moduleId: id)
-            try? database.deleteModule(id: id)
-            try? database.write { db in
-                try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
-            }
-        }
-        for id in installedTranslations {
-            try? database.write { db in
-                for table in ["translation_headings", "translation_verses", "translation_books"] {
-                    try db.execute(sql: "DELETE FROM \(table) WHERE translation_id = ?", arguments: [id])
-                }
-                try db.execute(sql: "DELETE FROM translations WHERE id = ?", arguments: [id])
-            }
-        }
-        installedSeries = []
-        installedTranslations = []
+        manager = nil
+        translations = nil
         super.tearDown()
     }
 
@@ -1036,8 +1018,7 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     /// straight to the database, not imported, as `ReaderPlacesTests` does.
     private func installTranslation(_ name: String, versification: String, id given: String? = nil) throws -> String {
         let id = given ?? "covering-\(name)-\(UUID().uuidString.prefix(8).lowercased())"
-        installedTranslations.append(id)
-        try ModuleDatabase.shared.write { db in
+        try store.write { db in
             try db.execute(
                 sql: "INSERT INTO translations (id, name, abbreviation, language, versification) VALUES (?, ?, ?, 'en', ?)",
                 arguments: [id, name, name.prefix(4).uppercased(), versification]
@@ -1087,10 +1068,6 @@ final class CommentaryPanelCoveringTests: XCTestCase {
 
     /// Installs the series, a volume per book; gives the name it is read by.
     private func installSeries() async throws -> String {
-        // An import publishes to a synced library, which a fixture must not
-        // reach, as the link tests guard (found by Codex).
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
         let id = "COVER\(UUID().uuidString.prefix(6).uppercased())"
         let seriesFull = "Covering Notes \(id)"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1120,23 +1097,22 @@ final class CommentaryPanelCoveringTests: XCTestCase {
         _ = try LampModuleCompiler().compileSeries(
             seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
         )
-        installedSeries.append(id)
-        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
         return seriesFull
     }
 
     /// What the panel asks for beside a reader of `translation` at
     /// `chapters` of `book`, as the panel builds it.
-    private static func request(
+    private func request(
         series: String, translation: String, book: Int, chapters: ClosedRange<Int>
     ) -> CommentaryPanelRequest {
-        let place = CommentaryReaderNumbering.read(translationID: translation).place(book: book, chapters: chapters)
+        let place = CommentaryReaderNumbering.read(translationID: translation, database: translations).place(book: book, chapters: chapters)
         return CommentaryPanelRequest.shown(series: series, reader: place, away: nil, fontSize: 17)
     }
 
     /// The notes the panel draws for `request`, in order.
-    private static func notes(_ request: CommentaryPanelRequest) throws -> [String] {
-        let read = try XCTUnwrap(CommentaryPanelPages.read(request, bundled: .shared, user: .shared))
+    private func notes(_ request: CommentaryPanelRequest) throws -> [String] {
+        let read = try XCTUnwrap(CommentaryPanelPages.read(request, bundled: .shared, user: store))
         XCTAssertTrue(read.coverage)
         return read.rows.map { $0.unit.commentary ?? $0.unit.title ?? "" }
     }
@@ -1148,17 +1124,17 @@ final class CommentaryPanelCoveringTests: XCTestCase {
         let series = try await installSeries()
         let lxx = try installTranslation("lxx", versification: "lxx")
 
-        let psalm50 = Self.request(series: series, translation: lxx, book: 19, chapters: 50...50)
+        let psalm50 = request(series: series, translation: lxx, book: 19, chapters: 50...50)
         XCTAssertEqual(psalm50.chapters, .covering([CommentaryChapter(book: 19, chapter: 51)]))
-        XCTAssertEqual(try Self.notes(psalm50), ["Ps 51:1", "Ps 51:6"])
+        XCTAssertEqual(try notes(psalm50), ["Ps 51:1", "Ps 51:6"])
 
-        let psalm9 = Self.request(series: series, translation: lxx, book: 19, chapters: 9...9)
+        let psalm9 = request(series: series, translation: lxx, book: 19, chapters: 9...9)
         XCTAssertEqual(psalm9.chapters, .covering([CommentaryChapter(book: 19, chapter: 9), CommentaryChapter(book: 19, chapter: 10)]))
-        XCTAssertEqual(try Self.notes(psalm9), ["Ps 9:1", "Ps 9:20-10:2", "Ps 10:5"], "a unit read on both pages is drawn once")
+        XCTAssertEqual(try notes(psalm9), ["Ps 9:1", "Ps 9:20-10:2", "Ps 10:5"], "a unit read on both pages is drawn once")
 
-        let psalm151 = Self.request(series: series, translation: lxx, book: 19, chapters: 151...151)
+        let psalm151 = request(series: series, translation: lxx, book: 19, chapters: 151...151)
         XCTAssertEqual(psalm151.chapters, .covering([]))
-        let empty = try XCTUnwrap(CommentaryPanelPages.read(psalm151, bundled: .shared, user: .shared))
+        let empty = try XCTUnwrap(CommentaryPanelPages.read(psalm151, bundled: .shared, user: store))
         XCTAssertTrue(empty.coverage, "the empty page, not \"does not include\"")
         XCTAssertTrue(empty.rows.isEmpty)
     }
@@ -1167,8 +1143,8 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     func testAHebrewReaderSeesBothEnglishChaptersOfMalachi3() async throws {
         let series = try await installSeries()
         let hebrew = try installTranslation("hebrew", versification: "org")
-        let malachi = Self.request(series: series, translation: hebrew, book: 39, chapters: 3...3)
-        XCTAssertEqual(try Self.notes(malachi), ["Mal 3:1", "Mal 4:1"])
+        let malachi = request(series: series, translation: hebrew, book: 39, chapters: 3...3)
+        XCTAssertEqual(try notes(malachi), ["Mal 3:1", "Mal 4:1"])
     }
 
     /// The Septuagint's Ezra 13 is the English Nehemiah 3 and 4: both pages
@@ -1178,12 +1154,12 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     func testAChapterCoveringAnotherBookReadsThatBooksVolume() async throws {
         let series = try await installSeries()
         let lxx = try installTranslation("lxx", versification: "lxx")
-        let ezra13 = Self.request(series: series, translation: lxx, book: 15, chapters: 13...13)
+        let ezra13 = request(series: series, translation: lxx, book: 15, chapters: 13...13)
         XCTAssertEqual(ezra13.book, 16)
-        XCTAssertEqual(try Self.notes(ezra13), ["Neh 3:1", "Neh 4:1"])
+        XCTAssertEqual(try notes(ezra13), ["Neh 3:1", "Neh 4:1"])
 
-        let reading = Self.request(series: series, translation: lxx, book: 15, chapters: 10...13)
-        XCTAssertEqual(try Self.notes(reading), ["Ezra 10:1", "Neh 3:1", "Neh 4:1"])
+        let reading = request(series: series, translation: lxx, book: 15, chapters: 10...13)
+        XCTAssertEqual(try notes(reading), ["Ezra 10:1", "Neh 3:1", "Neh 4:1"])
     }
 
     /// Earlier passages are read on every covered chapter's page: Russian
@@ -1192,9 +1168,9 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     func testANoteBetweenTwoCoveredChaptersIsShown() async throws {
         let series = try await installSeries()
         let russian = try installTranslation("russian", versification: "rso")
-        let romans = Self.request(series: series, translation: russian, book: 45, chapters: 14...14)
+        let romans = request(series: series, translation: russian, book: 45, chapters: 14...14)
         XCTAssertEqual(romans.chapters, .covering([CommentaryChapter(book: 45, chapter: 14), CommentaryChapter(book: 45, chapter: 16)]))
-        XCTAssertEqual(try Self.notes(romans), ["Rom 14:1", "Rom 15:30-16:2", "Rom 16:25"])
+        XCTAssertEqual(try notes(romans), ["Rom 14:1", "Rom 15:30-16:2", "Rom 16:25"])
     }
 
     /// The reader's numbering is kept only for an installed translation,
@@ -1203,37 +1179,37 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     /// numbering, not kept as English (found by Codex).
     func testTheReadersNumberingIsReadAgainWhenTranslationsChange() throws {
         let id = "covering-late-\(UUID().uuidString.prefix(8).lowercased())"
-        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id).place(book: 19, chapters: 50...50).shown,
+        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id, database: translations).place(book: 19, chapters: 50...50).shown,
                        [CommentaryChapter(book: 19, chapter: 50)])
         XCTAssertNil(CommentaryReaderNumbering.known(id), "a translation not yet installed was kept as English")
         _ = try installTranslation("late", versification: "lxx", id: id)
-        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id).place(book: 19, chapters: 50...50).shown,
+        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id, database: translations).place(book: 19, chapters: 50...50).shown,
                        [CommentaryChapter(book: 19, chapter: 51)])
         XCTAssertNotNil(CommentaryReaderNumbering.known(id))
-        let before = CommentaryReaderNumbering.read(translationID: id)
+        let before = CommentaryReaderNumbering.read(translationID: id, database: translations)
         XCTAssertTrue(before.isCurrent)
-        TranslationDatabase.shared.forgetCoverage()
+        translations.forgetCoverage()
         XCTAssertNil(CommentaryReaderNumbering.known(id), "a translation's change left its numbering kept")
         // A read begun before the change is stale, though its ID matches:
         // the panel drops it rather than keep it over the replacement's
         // (found by Codex).
         XCTAssertFalse(before.isCurrent, "a numbering read before a translation changed was current")
-        XCTAssertTrue(CommentaryReaderNumbering.read(translationID: id).isCurrent)
+        XCTAssertTrue(CommentaryReaderNumbering.read(translationID: id, database: translations).isCurrent)
     }
 
     /// The numbering is read with the titles the translation keeps as
     /// verse rows, which `readerVerse` asks of a title as `holds`.
     func testTheReadersNumberingKnowsTheTitlesItKeepsAsVerses() throws {
         let id = try installTranslation("titles", versification: "lxx")
-        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id).titleVerses, [])
-        try ModuleDatabase.shared.write { db in
+        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id, database: translations).titleVerses, [])
+        try store.write { db in
             try db.execute(
                 sql: "INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text) VALUES (?, 19050000, 19, 50, 0, 'For the end')",
                 arguments: [id]
             )
         }
-        TranslationDatabase.shared.forgetCoverage()
-        let numbering = CommentaryReaderNumbering.read(translationID: id)
+        translations.forgetCoverage()
+        let numbering = CommentaryReaderNumbering.read(translationID: id, database: translations)
         XCTAssertEqual(numbering.titleVerses, [19_050_000])
         XCTAssertEqual(numbering.verseMapping(book: 19, chapters: 50...50)?.titleVerses, [19_050_000])
     }
@@ -1245,16 +1221,16 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     func testAnEnglishReaderReadsAsBefore() async throws {
         let series = try await installSeries()
         let english = try installTranslation("english", versification: "standard")
-        let psalm50 = Self.request(series: series, translation: english, book: 19, chapters: 50...50)
+        let psalm50 = request(series: series, translation: english, book: 19, chapters: 50...50)
         XCTAssertEqual(psalm50, CommentaryPanelRequest(series: series, book: 19, chapters: .numbered(50...50), fontSize: 17))
-        XCTAssertEqual(try Self.notes(psalm50), ["Ps 50:1"])
-        let numbering = CommentaryReaderNumbering.read(translationID: english)
+        XCTAssertEqual(try notes(psalm50), ["Ps 50:1"])
+        let numbering = CommentaryReaderNumbering.read(translationID: english, database: translations)
         XCTAssertNil(numbering.verseMapping(book: 19, chapters: 50...50))
         XCTAssertEqual(
-            Self.request(series: series, translation: english, book: 39, chapters: 3...4).chapters, .numbered(3...4)
+            request(series: series, translation: english, book: 39, chapters: 3...4).chapters, .numbered(3...4)
         )
 
-        let hebrew = CommentaryReaderNumbering.read(translationID: try installTranslation("hebrew", versification: "org"))
+        let hebrew = CommentaryReaderNumbering.read(translationID: try installTranslation("hebrew", versification: "org"), database: translations)
         XCTAssertEqual(
             CommentaryPanelRequest.shown(series: series, reader: hebrew.place(book: 1, chapters: 1...1), away: nil, fontSize: 17).chapters,
             .numbered(1...1)

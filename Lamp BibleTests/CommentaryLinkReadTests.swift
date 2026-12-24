@@ -9,19 +9,28 @@ import UIKit
 /// The read a tap on a commentary link makes: a 2.3 volume of John installed
 /// here as itself and in a series file, read from the user's database.
 final class CommentaryLinkReadTests: XCTestCase {
+    private var manager: ModuleSyncManager!
+    private var store: ModuleDatabase { manager.database }
     private var installed: [String] = []
+    private var installedInTheApp: [String] = []
+
+    override func setUpWithError() throws {
+        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    }
 
     override func tearDown() {
+        for id in installed { CommentaryPictureFixture.removeDecoys(for: id) }
+        installed = []
+        manager = nil
         let database = ModuleDatabase.shared
-        for id in installed {
+        for id in installedInTheApp {
             try? database.deleteAllEntriesForModule(moduleId: id)
             try? database.deleteModule(id: id)
             try? database.write { db in
                 try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
             }
-            CommentaryPictureFixture.remove(for: id)
         }
-        installed = []
+        installedInTheApp = []
         super.tearDown()
     }
 
@@ -45,20 +54,14 @@ final class CommentaryLinkReadTests: XCTestCase {
         """#
     }
 
-    /// Installs the volume as itself, or in a series file of that id, whose
+    /// The volume compiled as itself, or in a series file of that id, whose
     /// units the phone names `<module>:<id>`.
-    private func install(
-        id: String, series: Bool, volume: (_ id: String, _ seriesFull: String) -> String = CommentaryLinkReadTests.volume(id:seriesFull:)
-    ) async throws {
-        // An import publishes to a synced library, which a fixture must not
-        // reach (found by Codex).
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
+    private static func compile(
+        id: String, series: Bool, volume: (_ id: String, _ seriesFull: String) -> String, in folder: URL
+    ) throws -> URL {
         let seriesFull = "Link Notes \(id)"
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
         try FileManager.default.createDirectory(at: volumes, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
         let compiled = folder.appendingPathComponent("\(id).lamp")
         if series {
             let manifest = #"""
@@ -77,8 +80,33 @@ final class CommentaryLinkReadTests: XCTestCase {
                 sourceFilename: "\(id).json", destinationURL: compiled
             )
         }
+        return compiled
+    }
+
+    /// Installs the volume in this test's store.
+    private func install(
+        id: String, series: Bool, volume: (_ id: String, _ seriesFull: String) -> String = CommentaryLinkReadTests.volume(id:seriesFull:)
+    ) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = try Self.compile(id: id, series: series, volume: volume, in: folder)
         installed.append(id)
+        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
+    }
+
+    /// Installs the volume in the app's own store, for a screen or manager
+    /// that reads no other. There a hand import goes up to a synced library,
+    /// so not where one is. `XcodeProjectSourcesTests` lists who calls it.
+    private func installInTheAppsOwnStore(_ tag: String, series: Bool) async throws -> String {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
+        let id = "\(tag)\(UUID().uuidString.prefix(6).uppercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = try Self.compile(id: id, series: series, volume: Self.volume(id:seriesFull:), in: folder)
+        installedInTheApp.append(id)
         try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        return id
     }
 
     /// Both installs, each under a fresh id.
@@ -103,8 +131,8 @@ final class CommentaryLinkReadTests: XCTestCase {
         })
     }
 
-    private static func read(_ link: LampApplicationLink) throws -> CommentaryLinkOpening? {
-        try ModuleDatabase.shared.read { db in try Self.read(link, in: db) }
+    private func read(_ link: LampApplicationLink) throws -> CommentaryLinkOpening? {
+        try store.read { db in try Self.read(link, in: db) }
     }
 
     /// Where an opening goes, as a test names it: a note by its title or
@@ -142,9 +170,9 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// its verse that a link naming none opens.
     func testALinkByDeclaredIDOpensThatUnit() async throws {
         for id in try await installBoth("LNKD") {
-            XCTAssertEqual(Self.describe(try Self.read(Self.link(id, unit: "prologue"))), "note Prologue (1) []", id)
-            XCTAssertEqual(Self.describe(try Self.read(Self.link(id))), "note In the beginning was the Word. (1) []", id)
-            guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue")) else { return XCTFail(id) }
+            XCTAssertEqual(Self.describe(try read(Self.link(id, unit: "prologue"))), "note Prologue (1) []", id)
+            XCTAssertEqual(Self.describe(try read(Self.link(id))), "note In the beginning was the Word. (1) []", id)
+            guard case .note(let note)? = try read(Self.link(id, unit: "prologue")) else { return XCTFail(id) }
             XCTAssertTrue(note.unit.unitID.hasPrefix("\(id):"), note.unit.unitID)
             XCTAssertEqual(note.book.moduleId, id)
             XCTAssertEqual(note.book.bookNumber, 43)
@@ -156,7 +184,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// index is the block's in what is drawn.
     func testAnAnchorInARowBelowLandsOnThatRow() async throws {
         for id in try await installBoth("LNKA") {
-            let opening = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"))
+            let opening = try read(Self.link(id, unit: "prologue", anchor: "sign-jars"))
             XCTAssertEqual(Self.describe(opening), "note The First Sign (2) @ 1.0 [\"Prologue\"]", id)
             guard case .note(let note)? = opening, let anchor = note.anchor else { return XCTFail(id) }
             let documents = note.drawn.parts.compactMap { part -> BookSectionDocument? in
@@ -172,11 +200,11 @@ final class CommentaryLinkReadTests: XCTestCase {
             XCTAssertEqual(children[child].id, "sign-jars", id)
 
             XCTAssertEqual(
-                Self.describe(try Self.read(Self.link(id, unit: "prologue", anchor: "pro-open"))),
+                Self.describe(try read(Self.link(id, unit: "prologue", anchor: "pro-open"))),
                 "note Prologue (1) @ 0 []", id
             )
             XCTAssertEqual(
-                Self.describe(try Self.read(Self.link(id, unit: "prologue", anchor: "nowhere"))),
+                Self.describe(try read(Self.link(id, unit: "prologue", anchor: "nowhere"))),
                 "note Prologue (1) []", id
             )
         }
@@ -188,7 +216,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// passage.
     func testAUnitFiledUnderNoChapterOpensItsNote() async throws {
         for id in try await installBoth("LNKU") {
-            try ModuleDatabase.shared.write { db in
+            try store.write { db in
                 try db.execute(
                     sql: "UPDATE commentary_units SET chapter = NULL WHERE substr(id, 1, ?) = ? AND title = 'The First Sign'",
                     arguments: [id.count + 1, "\(id):"]
@@ -196,10 +224,10 @@ final class CommentaryLinkReadTests: XCTestCase {
                 XCTAssertEqual(db.changesCount, 1, id)
             }
             XCTAssertEqual(
-                Self.describe(try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"))),
+                Self.describe(try read(Self.link(id, unit: "prologue", anchor: "sign-jars"))),
                 "note The First Sign (∅) @ 1.0 [\"Prologue\"]", id
             )
-            let opened = try await CommentaryLinkOpener.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), fontSize: 17)
+            let opened = try await CommentaryLinkOpener.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), fontSize: 17, user: store)
             XCTAssertEqual(Self.describe(opened), "note The First Sign (∅) @ 1.0 [\"Prologue\"]", id)
         }
     }
@@ -209,21 +237,21 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// numbered page.
     func testAUnitFiledUnderNoChapterIsOnThePanelsUnfiledPage() async throws {
         for id in try await installBoth("LNKP") {
-            try ModuleDatabase.shared.write { db in
+            try store.write { db in
                 try db.execute(
                     sql: "UPDATE commentary_units SET chapter = NULL WHERE substr(id, 1, ?) = ? AND title = 'The First Sign'",
                     arguments: [id.count + 1, "\(id):"]
                 )
                 XCTAssertEqual(db.changesCount, 1, id)
             }
-            guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else {
+            guard case .note(let note)? = try read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else {
                 return XCTFail(id)
             }
             XCTAssertNil(note.unit.chapterNumber, id)
             let series = try XCTUnwrap(note.book.seriesFull, id)
             func rows(_ chapters: CommentaryPanelChapters) throws -> [CommentaryPanelRow] {
                 let content = try XCTUnwrap(
-                    try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: series, bookNumber: 43, chapters: chapters), id
+                    try store.commentaries.commentaryPanelPages(seriesFull: series, bookNumber: 43, chapters: chapters), id
                 )
                 return try CommentaryPanelPages.rows(content, fontSize: 17)
             }
@@ -240,7 +268,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     @MainActor
     func testTheNoteSheetDrawsItsArrow() async throws {
         let id = try await installBoth("LNKR")[0]
-        guard case .note(let note)? = try Self.read(Self.link(id, 43_002_001)) else { return XCTFail(id) }
+        guard case .note(let note)? = try read(Self.link(id, 43_002_001)) else { return XCTFail(id) }
         let reader = bundledID("ASV")
         let start = await Task.detached { ReaderPlaces.opens(43_002_001, in: reader)?.start }.value
         XCTAssertEqual(start, 43_002_001, "the arrow's verse in \(reader)")
@@ -272,7 +300,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     @MainActor
     func testTheNotesOwnPageIsDrawnUnderTheAwayBar() async throws {
         let id = try await installBoth("LNKW")[0]
-        guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else { return XCTFail(id) }
+        guard case .note(let note)? = try read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else { return XCTFail(id) }
         let series = try XCTUnwrap(note.book.seriesFull)
         let landings = CommentaryLandings()
         landings.land(note, readerStart: 43_001_001)
@@ -282,7 +310,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         let request = CommentaryPanelRequest.shown(series: series, reader: reader, away: away, fontSize: 16)
         XCTAssertEqual(request.chapters, .numbered(2...2))
         let content = try XCTUnwrap(
-            try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: series, bookNumber: request.book, chapters: request.chapters)
+            try store.commentaries.commentaryPanelPages(seriesFull: series, bookNumber: request.book, chapters: request.chapters)
         )
         let rows = try CommentaryPanelPages.rows(content, fontSize: request.fontSize)
         let row = try XCTUnwrap(CommentaryLanding.rowToLand(pending: landing, away: away, series: series, reader: reader, now: Date()))
@@ -325,8 +353,9 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// so missed a reader leaving and coming back (found by Codex).
     @MainActor
     func testThePanelSettlesTheAwayWhileNotesShow() async throws {
-        let id = try await installBoth("LNKZ")[0]
-        guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else { return XCTFail(id) }
+        let id = try await installInTheAppsOwnStore("LNKZ", series: false)
+        let opening = try ModuleDatabase.shared.read { try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), in: $0) }
+        guard case .note(let note)? = opening else { return XCTFail(id) }
         let series = try XCTUnwrap(note.book.seriesFull)
         let defaults = UserDefaults.standard
         let kept = defaults.object(forKey: "selectedCommentarySeries")
@@ -442,7 +471,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// window it came to, at the anchor's block, and moves no reader.
     @MainActor
     func testACommentaryLinkFromOutsideOpensItsNote() async throws {
-        let id = try await installBoth("LNKX")[1]
+        let id = try await installInTheAppsOwnStore("LNKX", series: true)
         let manager = DeepLinkManager.shared
         manager.pendingCommentaryPage = nil
         manager.clearPending()
@@ -472,7 +501,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// opens nothing after it (found by Codex).
     @MainActor
     func testALaterLinkFromOutsideSupersedesACommentaryRead() async throws {
-        let id = try await installBoth("LNKY")[0]
+        let id = try await installInTheAppsOwnStore("LNKY", series: false)
         let manager = DeepLinkManager.shared
         manager.pendingCommentaryPage = nil
         manager.clearPending()
@@ -498,7 +527,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     func testAModuleNotInstalledGivesThePassageWithoutResolving() async throws {
         let id = "LNKN\(UUID().uuidString.prefix(6).uppercased())"
         let link = Self.link(id, 43_003_016, unit: "prologue", anchor: "pro-open")
-        let made = try ModuleDatabase.shared.read { db -> [String] in
+        let made = try store.read { db -> [String] in
             var opening: CommentaryLinkOpening?
             let made = try Self.statements(in: db) { opening = try Self.read(link, in: db) }
             XCTAssertEqual(Self.describe(opening), "not here")
@@ -508,7 +537,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         XCTAssertTrue(made.allSatisfy { $0.contains("commentary_books") }, "\(made)")
         XCTAssertFalse(made.contains { $0.contains("commentary_units") }, "\(made)")
 
-        let opened = try await CommentaryLinkOpener.read(link, fontSize: 17)
+        let opened = try await CommentaryLinkOpener.read(link, fontSize: 17, user: store)
         XCTAssertEqual(Self.describe(opened), "passage 43003016")
     }
 
@@ -516,7 +545,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// database, which doesn't hold it.
     func testTheOpenerReadsTheDatabaseHoldingTheModule() async throws {
         for id in try await installBoth("LNKO") {
-            let opened = try await CommentaryLinkOpener.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), fontSize: 17)
+            let opened = try await CommentaryLinkOpener.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), fontSize: 17, user: store)
             XCTAssertEqual(Self.describe(opened), "note The First Sign (2) @ 1.0 [\"Prologue\"]", id)
         }
     }
@@ -538,7 +567,7 @@ final class CommentaryLinkReadTests: XCTestCase {
                 """#
             }
             XCTAssertEqual(
-                Self.describe(try Self.read(Self.link(id, 43_001_005))), "note The note. (1) [\"Second heading\"]", id
+                Self.describe(try read(Self.link(id, 43_001_005))), "note The note. (1) [\"Second heading\"]", id
             )
         }
     }
@@ -550,21 +579,21 @@ final class CommentaryLinkReadTests: XCTestCase {
     func testFrontMatterOpensItsSectionOrIsMissing() async throws {
         for id in try await installBoth("LNKF") {
             let link = LampApplicationLink.commentaryFrontMatter(moduleID: id, book: 43, sectionID: "intro", anchor: "intro-open")
-            XCTAssertEqual(Self.describe(try Self.read(link)), "front matter \(id) 43 intro @ 0", id)
+            XCTAssertEqual(Self.describe(try read(link)), "front matter \(id) 43 intro @ 0", id)
             let top = LampApplicationLink.commentaryFrontMatter(moduleID: id, book: 43, sectionID: "intro", anchor: nil)
-            let fromTop = try await CommentaryLinkOpener.read(top, fontSize: 17)
+            let fromTop = try await CommentaryLinkOpener.read(top, fontSize: 17, user: store)
             XCTAssertEqual(Self.describe(fromTop), "front matter \(id) 43 intro", id)
 
             let absent = LampApplicationLink.commentaryFrontMatter(moduleID: id, book: 43, sectionID: "nowhere", anchor: nil)
-            XCTAssertEqual(Self.describe(try Self.read(absent)), "missing section in Link Notes \(id)", id)
-            let opened = try await CommentaryLinkOpener.read(absent, fontSize: 17)
+            XCTAssertEqual(Self.describe(try read(absent)), "missing section in Link Notes \(id)", id)
+            let opened = try await CommentaryLinkOpener.read(absent, fontSize: 17, user: store)
             XCTAssertEqual(Self.describe(opened), "missing section in Link Notes \(id)", id)
             XCTAssertEqual(opened.alert, .missingSection(in: "Link Notes \(id)"))
         }
         let elsewhere = LampApplicationLink.commentaryFrontMatter(
             moduleID: "LNKX\(UUID().uuidString.prefix(6))", book: 43, sectionID: "intro", anchor: nil
         )
-        let nowhere = try await CommentaryLinkOpener.read(elsewhere, fontSize: 17)
+        let nowhere = try await CommentaryLinkOpener.read(elsewhere, fontSize: 17, user: store)
         XCTAssertEqual(Self.describe(nowhere), "nothing")
     }
 
@@ -621,9 +650,10 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// holding the database's queue.
     func testACancelledReadThrows() async throws {
         let id = try await installBoth("LNKC")[0]
+        let store = self.store
         let read = Task { () throws -> CommentaryLinkOpening? in
             withUnsafeCurrentTask { $0?.cancel() }
-            return try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"))
+            return try store.read { try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), in: $0) }
         }
         switch await read.result {
         case .success(let opening): XCTFail("a cancelled read went on: \(Self.describe(opening))")
@@ -637,7 +667,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     func testTheReadMakesCoresStatementsAndTheBookLookup() async throws {
         for id in try await installBoth("LNKQ") {
             let link = Self.link(id, unit: "prologue", anchor: "sign-jars")
-            try ModuleDatabase.shared.read { db in
+            try store.read { db in
                 let book = try XCTUnwrap(try CommentaryBook.filter(Column("module_id") == id).fetchOne(db))
                 func core() throws {
                     guard case .unit(_, let block?)? = try LampCommentaryReader.resolve(link, in: db) else {
@@ -681,8 +711,8 @@ final class CommentaryLinkReadTests: XCTestCase {
                     with: #"{"type":"paragraph","id":"pro-open","content":{"text":"The prologue opens the Gospel."}},\#(CommentaryPictureFixture.figure("plate-figure"))"#
                 )
         }
-        let plate = try CommentaryPictureFixture.keep(for: id)
-        guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue")) else { return XCTFail("no note") }
+        let plate = try CommentaryPictureFixture.keep(for: id, in: store)
+        guard case .note(let note)? = try store.commentaries.opening(Self.link(id, unit: "prologue"), fontSize: 17) else { return XCTFail("no note") }
         XCTAssertEqual(Set(note.drawn.media.byID.keys), ["plate", "absent"])
         let found = try XCTUnwrap(note.drawn.media.lookup.url(for: try XCTUnwrap(note.drawn.media.byID["plate"]), moduleId: id))
         XCTAssertEqual(found.standardizedFileURL.path, plate.standardizedFileURL.path)

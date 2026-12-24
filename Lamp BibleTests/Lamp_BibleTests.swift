@@ -945,20 +945,19 @@ final class Lamp_BibleTests: XCTestCase {
         }
         """
         try Data(json.utf8).write(to: jsonURL)
-        defer {
-            try? ModuleDatabase.shared.deleteAllEntriesForModule(moduleId: moduleID)
-            try? ModuleDatabase.shared.deleteModule(id: moduleID)
-            try? ModuleMediaStorage.shared.deleteAllMedia(for: moduleID)
-        }
+        let store = try UserModulesFixture.empty(in: self)
+        // Pictures beside a book's JSON go in the app's own folder,
+        // whichever store takes the book.
+        defer { try? ModuleMediaStorage.shared.deleteAllMedia(for: moduleID) }
 
-        try await ModuleSyncManager.shared.importDocument(
+        try await ModuleSyncManager(database: store).importDocument(
             ModuleSyncManager.readDocument(at: jsonURL)
         )
 
-        XCTAssertEqual(try ModuleDatabase.shared.books.getBookModule(id: moduleID)?.title, "Imported Book")
-        XCTAssertEqual(try ModuleDatabase.shared.books.getBookModule(id: moduleID)?.genre, "first-principles")
-        XCTAssertEqual(try ModuleDatabase.shared.books.getBookSections(moduleId: moduleID).count, 1)
-        let mediaRef = try XCTUnwrap(try ModuleDatabase.shared.books.getBookModule(id: moduleID)?.coverMediaReference)
+        XCTAssertEqual(try store.books.getBookModule(id: moduleID)?.title, "Imported Book")
+        XCTAssertEqual(try store.books.getBookModule(id: moduleID)?.genre, "first-principles")
+        XCTAssertEqual(try store.books.getBookSections(moduleId: moduleID).count, 1)
+        let mediaRef = try XCTUnwrap(try store.books.getBookModule(id: moduleID)?.coverMediaReference)
         XCTAssertNotNil(ModuleMediaStorage.shared.getMediaURL(for: mediaRef, moduleId: moduleID))
     }
 
@@ -3226,7 +3225,18 @@ final class TranslationVerseCrossReferenceReadTests: XCTestCase {
 /// each declared column has somewhere to go here, can be empty where a module
 /// may leave it empty, and arrives.
 final class CompiledModuleLandingTests: XCTestCase {
-    private let database = ModuleDatabase.shared
+    private var manager: ModuleSyncManager!
+    private var database: ModuleDatabase { manager.database }
+    private var media: ModuleMediaStorage { ModuleMediaStorage(database: database) }
+
+    override func setUpWithError() throws {
+        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    }
+
+    override func tearDown() {
+        manager = nil
+        super.tearDown()
+    }
 
     func testEveryColumnACompiledModuleHoldsHasSomewhereToGo() throws {
         for kind in ModuleType.allCases {
@@ -3289,13 +3299,8 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// A reinstall replaces them rather than adding, a removal takes them,
     /// and a dictionary compiled before 3.1, with no such table, installs.
     func testADictionarysArticlesArrive() async throws {
-        // Found by Codex: imported with sync on, the fixtures would be
-        // published to the library.
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let suffix = UUID().uuidString.prefix(6).lowercased()
         let id = "landing-articles-\(suffix)", older = "landing-articles-older-\(suffix)"
-        defer { for each in [id, older] { remove(.dictionary, id: each) } }
         let source = #"""
             {"meta": {"schemaVersion": "3.1", "id": "\#(id)", "type": "dictionary", "name": "Articles",
                       "keyType": "headword", "language": "english"},
@@ -3374,7 +3379,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         let url = folder.appendingPathComponent("given", isDirectory: true).appendingPathComponent("\(older).lamp")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try LampZlib.compress(fileAt: sqlite, to: url)
-        try await ModuleSyncManager.shared.importModuleFromFile(url: url, moduleType: .dictionary)
+        try await manager.importModuleFromFile(url: url, moduleType: .dictionary)
         let olderEntries = try database.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM dictionary_entries WHERE module_id = ?", arguments: [older])
         }
@@ -3498,16 +3503,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let url = folder.appendingPathComponent(id).appendingPathExtension("lamp")
         _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: url)
-        try await ModuleSyncManager.shared.importModuleFromFile(url: url, moduleType: kind)
-    }
-
-    private func remove(_ kind: ModuleType, id: String) {
-        try? database.write { db in
-            for (table, key) in Self.landed(kind) {
-                try db.execute(sql: "DELETE FROM \(table) WHERE \(key) = ?", arguments: [id])
-            }
-            try db.execute(sql: "DELETE FROM modules WHERE id = ?", arguments: [id])
-        }
+        try await manager.importModuleFromFile(url: url, moduleType: kind)
     }
 
     /// Every declared kind installs from its smallest module, and fills each
@@ -3517,7 +3513,6 @@ final class CompiledModuleLandingTests: XCTestCase {
         for kind in ModuleType.allCases {
             let id = "landing-\(kind.rawValue)-\(UUID().uuidString.prefix(8).lowercased())"
             guard let source = Self.minimalSource(kind, id: id) else { continue }
-            defer { remove(kind, id: id) }
             do {
                 try await install(source, kind: kind, id: id)
             } catch {
@@ -3537,13 +3532,10 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// name a second copy) imports under the ID it holds, and is then found
     /// as installed by that ID.
     func testARenamedModuleFileImportsUnderTheIDItHolds() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let id = "landing-renamed-\(UUID().uuidString.prefix(8).lowercased())"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        defer { remove(.book, id: id) }
         let compiled = folder.appendingPathComponent(id).appendingPathExtension("lamp")
         _ = try LampModuleCompiler().compile(
             data: Data(try XCTUnwrap(Self.minimalSource(.book, id: id)).utf8),
@@ -3555,24 +3547,21 @@ final class CompiledModuleLandingTests: XCTestCase {
         let document = try await ModuleSyncManager.readDocument(at: renamed)
         XCTAssertEqual(document.id, id)
         XCTAssertEqual(document.type, .book)
-        let before = await ModuleSyncManager.shared.existingModuleName(of: document)
+        let before = await manager.existingModuleName(of: document)
         XCTAssertNil(before)
 
-        try await ModuleSyncManager.shared.importModuleFromFile(url: renamed, moduleType: .book)
+        try await manager.importModuleFromFile(url: renamed, moduleType: .book)
         XCTAssertEqual(try database.books.getBookModule(id: id)?.title, "B")
         XCTAssertNil(try database.books.getBookModule(id: "\(id) 2"))
         let again = try await ModuleSyncManager.readDocument(at: renamed)
-        let after = await ModuleSyncManager.shared.existingModuleName(of: again)
+        let after = await manager.existingModuleName(of: again)
         XCTAssertEqual(after, "B")
     }
 
     /// An installed plan is found by the ID a picked file holds, so the
     /// overwrite question is asked rather than the plan replaced unasked.
     func testAnInstalledPlanIsFoundAsInstalled() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let id = "landing-plan-\(UUID().uuidString.prefix(8).lowercased())"
-        defer { remove(.plan, id: id) }
         try await install(try XCTUnwrap(Self.minimalSource(.plan, id: id)), kind: .plan, id: id)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -3583,7 +3572,7 @@ final class CompiledModuleLandingTests: XCTestCase {
             sourceFilename: "\(id).json", destinationURL: compiled
         )
         let document = try await ModuleSyncManager.readDocument(at: compiled)
-        let name = await ModuleSyncManager.shared.existingModuleName(of: document)
+        let name = await manager.existingModuleName(of: document)
         XCTAssertEqual(name, "P")
     }
 
@@ -3642,11 +3631,8 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// A book's JSON replaced in Files after it was read, while the
     /// overwrite question is open, doesn't change which book goes in.
     func testABookJSONKeepsTheFileAsItWasRead() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let suffix = UUID().uuidString.prefix(8).lowercased()
         let first = "landing-json-a-\(suffix)", second = "landing-json-b-\(suffix)"
-        defer { remove(.book, id: first); remove(.book, id: second) }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -3655,7 +3641,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         let document = try await ModuleSyncManager.readDocument(at: json)
         try Data(try XCTUnwrap(Self.minimalSource(.book, id: second)).utf8).write(to: json)
 
-        try await ModuleSyncManager.shared.importDocument(document)
+        try await manager.importDocument(document)
         XCTAssertNotNil(try database.books.getBookModule(id: first))
         XCTAssertNil(try database.books.getBookModule(id: second))
     }
@@ -3712,37 +3698,33 @@ final class CompiledModuleLandingTests: XCTestCase {
     }
 
     /// Where the reader finds a book's picture, as it looks.
-    private static func bookPicture(_ filename: String, of id: String) -> URL? {
-        LampBookMediaFiles.url(for: filename, in: ModuleMediaStorage.shared.bookFolders(for: id))
+    private func bookPicture(_ filename: String, of id: String) -> URL? {
+        LampBookMediaFiles.url(for: filename, in: media.bookFolders(for: id))
     }
 
     /// A book carrying its pictures has them placed where the reader looks
     /// and the next sync pass gathers them, as the book's own, and the
     /// confirmation says so.
     func testABookCarryingItsPicturesPlacesThemWhereTheReaderAndThePassLook() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let id = "landing-pictures-\(UUID().uuidString.prefix(8).lowercased())"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        defer { remove(.book, id: id) }
-        defer { try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.mediaDirectory(for: id)) }
         let source = try Self.carrying(
             Self.bookNamingPictures(id: id), id: id,
             files: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: folder
         )
 
-        let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+        let report = try await manager.importDocument(ModuleSyncManager.readDocument(at: source))
 
         XCTAssertEqual(report.files.map(\.path), ["figures/one.png", "two.png"])
         XCTAssertEqual(report.files.map(\.outcome), [.placed, .placed])
-        XCTAssertEqual(try Self.bookPicture("figures/one.png", of: id).map { try Data(contentsOf: $0) }, Self.firstPicture)
-        XCTAssertEqual(try Self.bookPicture("two.png", of: id).map { try Data(contentsOf: $0) }, Self.secondPicture)
+        XCTAssertEqual(try bookPicture("figures/one.png", of: id).map { try Data(contentsOf: $0) }, Self.firstPicture)
+        XCTAssertEqual(try bookPicture("two.png", of: id).map { try Data(contentsOf: $0) }, Self.secondPicture)
         XCTAssertEqual(try database.books.getBookModule(id: id)?.title, "B")
         let gathered = LampBookMediaFiles.outgoing(
             books: [id], otherModules: try database.moduleIDs(otherThan: .book), remotePaths: [],
-            folders: ModuleMediaStorage.shared.bookFolders(for:)
+            folders: media.bookFolders(for:)
         )
         XCTAssertEqual(Set(gathered.files.map(\.remotePath)), [
             try LampSyncFolderLayout.bookMediaPath(moduleID: id, path: "figures/one.png"),
@@ -3755,17 +3737,13 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// A picture of that name already here, with other bytes, is kept, the
     /// book still goes in, and the confirmation says what wasn't added.
     func testAPictureAlreadyHereIsKeptAndTheBookStillGoesIn() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let id = "landing-kept-\(UUID().uuidString.prefix(8).lowercased())"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        defer { remove(.book, id: id) }
-        defer { try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.mediaDirectory(for: id)) }
         let theirs = Data("a picture of their own".utf8)
         let place = try XCTUnwrap(LampBookMediaFiles.installURL(
-            forFilename: "two.png", in: ModuleMediaStorage.shared.bookFolders(for: id)
+            forFilename: "two.png", in: media.bookFolders(for: id)
         ))
         try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
         try theirs.write(to: place)
@@ -3774,7 +3752,7 @@ final class CompiledModuleLandingTests: XCTestCase {
             files: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: folder
         )
 
-        let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+        let report = try await manager.importDocument(ModuleSyncManager.readDocument(at: source))
 
         XCTAssertEqual(report.files.map(\.outcome), [.placed, .leftAlone(.otherBytes)])
         XCTAssertEqual(try Data(contentsOf: place), theirs)
@@ -3791,14 +3769,10 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// A book whose rows fail to go in leaves none of the pictures it
     /// placed: they are nobody's.
     func testABookThatFailsToGoInTakesItsPicturesWithIt() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let id = "landing-failed-\(UUID().uuidString.prefix(8).lowercased())"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        defer { remove(.book, id: id) }
-        defer { try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.mediaDirectory(for: id)) }
         let source = try Self.carrying(
             Self.bookNamingPictures(id: id), id: id,
             files: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: folder,
@@ -3816,12 +3790,12 @@ final class CompiledModuleLandingTests: XCTestCase {
         let document = try await ModuleSyncManager.readDocument(at: source)
 
         do {
-            try await ModuleSyncManager.shared.importDocument(document)
+            try await manager.importDocument(document)
             XCTFail("a book with no title went in")
         } catch {}
 
-        XCTAssertNil(Self.bookPicture("figures/one.png", of: id))
-        XCTAssertNil(Self.bookPicture("two.png", of: id))
+        XCTAssertNil(bookPicture("figures/one.png", of: id))
+        XCTAssertNil(bookPicture("two.png", of: id))
         XCTAssertNil(try database.books.getBookModule(id: id))
     }
 
@@ -3834,11 +3808,11 @@ final class CompiledModuleLandingTests: XCTestCase {
             .replacingOccurrences(of: #""id": "EXR_John""#, with: #""id": "\#(id)""#)
     }
 
-    /// A commentary's own media folder here, to remove after: never the
-    /// folder all commentaries share, which an ID with none would give.
+    /// A commentary's own media folder here: never the folder all
+    /// commentaries share, which an ID with none would give.
     private func commentaryFolder(_ id: String) throws -> (folder: URL, commentaries: [String]) {
         let commentaries = try database.registry.getAllModules().filter { $0.type == .commentary }.map(\.id) + [id]
-        let folder = ModuleMediaStorage.shared.commentaryFolders(for: id, among: commentaries).install
+        let folder = media.commentaryFolders(for: id, among: commentaries).install
         try XCTSkipUnless(folder.lastPathComponent == id, "\(id) has no folder of its own here")
         return (folder, commentaries)
     }
@@ -3846,25 +3820,21 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// A commentary's picture and recording go in its own folder, where
     /// its reader looks.
     func testACommentaryCarryingItsMediaPlacesItInItsOwnFolder() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let id = "EXR_landing\(UUID().uuidString.prefix(8).lowercased())"
         let json = try Self.richCommentary(id: id)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        defer { remove(.commentary, id: id) }
-        let (mediaFolder, commentaries) = try commentaryFolder(id)
-        defer { try? FileManager.default.removeItem(at: mediaFolder) }
+        let (_, commentaries) = try commentaryFolder(id)
         let talk = Data("a recording".utf8)
         let source = try Self.carrying(
             json, id: id, files: [("prologue-map.png", Self.firstPicture), ("talk.m4a", talk)], in: folder
         )
 
-        let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+        let report = try await manager.importDocument(ModuleSyncManager.readDocument(at: source))
 
         XCTAssertEqual(report.files.map(\.outcome), [.placed, .placed])
-        let map = try XCTUnwrap(ModuleMediaStorage.shared.commentaryMediaURL(
+        let map = try XCTUnwrap(media.commentaryMediaURL(
             filename: "prologue-map.png", moduleId: id, among: commentaries
         ))
         XCTAssertEqual(try Data(contentsOf: map), Self.firstPicture)
@@ -3875,8 +3845,6 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// A dictionary's pictures go in its own folder, where its articles
     /// look, and never over another case of the same name.
     func testADictionaryCarryingItsPicturesPlacesThemInItsOwnFolder() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         // The same bytes under the other spelling: only the name refuses it.
         for (held, outcome) in [(nil, LampModuleMediaReport.Outcome.placed), ("Map.png", .leftAlone(.otherBytes))] as [(String?, LampModuleMediaReport.Outcome)] {
             let id = "words-landing\(UUID().uuidString.prefix(8).lowercased())"
@@ -3888,19 +3856,16 @@ final class CompiledModuleLandingTests: XCTestCase {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: folder) }
-            defer { remove(.dictionary, id: id) }
             let dictionaries = try database.dictionaries.dictionaryIDs() + [id]
-            let folders = ModuleMediaStorage.shared.dictionaryFolders(for: id, among: dictionaries)
-            // Only its own folder is ever removed below.
+            let folders = media.dictionaryFolders(for: id, among: dictionaries)
             guard folders.install.lastPathComponent == id else { return XCTFail("No folder of its own") }
-            defer { try? FileManager.default.removeItem(at: folders.install) }
             if let held {
                 try FileManager.default.createDirectory(at: folders.install, withIntermediateDirectories: true)
                 try Self.firstPicture.write(to: folders.install.appendingPathComponent(held))
             }
             let source = try Self.carrying(json, id: id, files: [("map.png", Self.firstPicture)], in: folder)
 
-            let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+            let report = try await manager.importDocument(ModuleSyncManager.readDocument(at: source))
 
             XCTAssertEqual(report.files.map(\.outcome), [outcome])
             XCTAssertEqual(report.skippedForKind, 0)
@@ -3917,21 +3882,17 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// another case is not added, even with the same bytes: its pass
     /// refuses the same, and its reader shows neither as the other.
     func testACommentaryPictureNamedInAnotherCaseHereIsNotAdded() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         let id = "EXR_landing\(UUID().uuidString.prefix(8).lowercased())"
         let json = try Self.richCommentary(id: id)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        defer { remove(.commentary, id: id) }
         let (mediaFolder, _) = try commentaryFolder(id)
-        defer { try? FileManager.default.removeItem(at: mediaFolder) }
         try FileManager.default.createDirectory(at: mediaFolder, withIntermediateDirectories: true)
         try Self.firstPicture.write(to: mediaFolder.appendingPathComponent("Prologue-Map.png"))
         let source = try Self.carrying(json, id: id, files: [("prologue-map.png", Self.firstPicture)], in: folder)
 
-        let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+        let report = try await manager.importDocument(ModuleSyncManager.readDocument(at: source))
 
         XCTAssertEqual(report.files.map(\.outcome), [.leftAlone(.otherBytes)])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: mediaFolder.path), ["Prologue-Map.png"])
@@ -4035,11 +3996,6 @@ final class CompiledModuleLandingTests: XCTestCase {
         let translation = "landing-departures-\(suffix)"
         let plan = "landing-source-\(suffix)"
         let dictionary = "landing-bibliography-\(suffix)"
-        defer {
-            remove(.translation, id: translation)
-            remove(.plan, id: plan)
-            remove(.dictionary, id: dictionary)
-        }
 
         try await install(#"""
             {"meta": {"schemaVersion": "1.0", "id": "\#(translation)", "type": "translation",
@@ -4157,7 +4113,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         let url = folder.appendingPathComponent("given", isDirectory: true).appendingPathComponent("\(id).lamp")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try LampZlib.compress(fileAt: sqlite, to: url)
-        try await ModuleSyncManager.shared.importModuleFromFile(url: url, moduleType: .commentary)
+        try await manager.importModuleFromFile(url: url, moduleType: .commentary)
     }
 
     /// What a 2.3 commentary adds arrives, in a series file and in a volume
@@ -4169,12 +4125,6 @@ final class CompiledModuleLandingTests: XCTestCase {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         let series = "LRS\(suffix)", volume = "landing-rich-volume-\(suffix.lowercased())"
         let older = "LRO\(suffix)"
-        defer {
-            for id in [series, volume, older] { remove(.commentary, id: id) }
-            try? database.write { db in
-                try db.execute(sql: "DELETE FROM commentary_series WHERE id IN (?, ?)", arguments: [series, older])
-            }
-        }
 
         func frontMatter(_ id: String) throws -> [Row] {
             try database.read { db in
@@ -4277,7 +4227,6 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// and none as sections. A verse's cross-references arrive as given.
     func testAHeadingsKindAndAVersesCrossReferencesArrive() async throws {
         let id = "landing-kinds-\(UUID().uuidString.prefix(8).lowercased())"
-        defer { remove(.translation, id: id) }
         try await installKindedTranslation(id: id)
 
         let stored = try database.read { db in
@@ -4290,7 +4239,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         ])
         XCTAssertEqual(stored.map(\.1), ["division", "acrostic", nil, nil, "superscription", "speaker", "note", "refrain"])
 
-        let read = try TranslationDatabase.shared.getHeadingsForChapter(translationId: id, book: 19, chapter: 119)
+        let read = try TranslationDatabase(userDb: database, index: StrongsIndex(dbQueue: nil)).getHeadingsForChapter(translationId: id, book: 19, chapter: 119)
         let kinds = Dictionary(uniqueKeysWithValues: read.map { ($0.text, $0.kind) })
         XCTAssertEqual(kinds, [
             "Book Five": .division, "Aleph": .acrostic, "Named section": .section, "Unnamed section": .section,
@@ -14476,7 +14425,11 @@ final class NewPlanTests: XCTestCase {
         XCTAssertEqual(form.restDays, [.saturday, .sunday])
     }
 
+    /// In the app's own store, the only one `ReadingPlanLibrary` reads. There
+    /// a hand import goes up to a synced library, so not where one is.
     func testAMadePlanIsInstalledAndReadLikeAnyOther() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         var form = NewPlanForm()
         form.name = "Test Plan \(UUID().uuidString.prefix(6))"
         form.tracks = [PlanFormTrack(passages: "Romans 1–8")]

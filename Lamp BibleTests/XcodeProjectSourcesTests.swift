@@ -2182,6 +2182,95 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ])
     }
 
+    /// A module taken into the app's own store goes up to the library being
+    /// synced, so a test's imports go into a store of its own
+    /// (`UserModulesFixture.empty(in:)`). The two that can't, as what they
+    /// check reads only the app's store, stand aside where sync is on.
+    func testImportsInTestsStayOutOfTheAppsOwnStore() throws {
+        let refusal = "EditableModuleRoundTripTests.swift testTakingInRefusesTheAppsOwnStore"
+        let needsTheApps = [
+            "CommentaryLinkReadTests.swift installInTheAppsOwnStore",
+            "Lamp_BibleTests.swift testAMadePlanIsInstalledAndReadLikeAnyOther",
+        ]
+        let screens = [
+            "CommentaryLinkReadTests.swift testACommentaryLinkFromOutsideOpensItsNote",
+            "CommentaryLinkReadTests.swift testALaterLinkFromOutsideSupersedesACommentaryRead",
+            "CommentaryLinkReadTests.swift testThePanelSettlesTheAwayWhileNotesShow",
+        ]
+        var imports: [String] = [], callers: [String] = []
+        for file in try swiftFiles(under: "Lamp BibleTests") + swiftFiles(under: "Lamp BibleUITests") {
+            let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            let sites = try importsIntoTheAppsOwnStore(code).map { (name: "\(file.lastPathComponent) \($0.member)", before: $0.before) }
+            imports += sites.map(\.name)
+            for site in sites where needsTheApps.contains(site.name) {
+                XCTAssertTrue(
+                    site.before.contains("ModuleSyncManager.shared.getStorage() != nil") && site.before.contains("XCTSkip"),
+                    "\(site.name) imports without looking whether sync is on"
+                )
+            }
+            callers += try members(calling: #"(?<!func )\binstallInTheAppsOwnStore\b"#, in: code).map { "\(file.lastPathComponent) \($0.member)" }
+        }
+        XCTAssertEqual(imports.sorted(), (needsTheApps + [refusal]).sorted(), "Give the import a store of its own")
+        XCTAssertEqual(callers.sorted(), screens, "Only for what reads no other store")
+    }
+
+    func testTheImportGuardCatchesOtherWaysToTheAppsOwnStore() throws {
+        func caught(_ line: String) throws -> [String] {
+            try importsIntoTheAppsOwnStore(strippingTrivia("    func testOne() async throws {\n        \(line)\n    }")).map(\.member)
+        }
+        for line in [
+            "try await ModuleSyncManager.shared.importModuleFromFile(url: url, moduleType: .book)",
+            "try await ModuleSyncManager.shared\n            .importDocument(document)",
+            "try await ModuleSyncManager /* the app's */ .shared.importLamp(snapshot, as: .book)",
+            "try await ModuleSyncManager.shared.importTranslation(plan, as: destination)",
+            "try await ModuleSyncManager.shared.takeIn(file, id: id, type: .notes)",
+            "let install = ModuleSyncManager.shared.installOffered",
+            "let manager = ModuleSyncManager.shared",
+            "let manager: ModuleSyncManager = .shared",
+            "var shelf = ModuleShelf(manager: .shared, moduleID: id, moduleType: .notes)",
+            "var shelf = ModuleShelf(manager: ModuleSyncManager.shared, moduleID: id, moduleType: .notes)",
+            "let manager = ModuleSyncManager(database: .shared)",
+            "let manager = ModuleSyncManager(database: ModuleDatabase.shared)",
+            "let manager = try ModuleSyncManager.forPass(in: .shared)",
+        ] {
+            XCTAssertEqual(try caught(line), ["testOne"], line)
+        }
+        for line in [
+            "try await ModuleSyncManager(database: store).importModuleFromFile(url: url, moduleType: .book)",
+            "let file = try ModuleSyncManager.shared.exportNoteModuleToSQLite(module)",
+            "let syncing = ModuleSyncManager.shared.getStorage() != nil",
+            "// ModuleSyncManager.shared.importDocument(document)",
+            #"XCTFail("ModuleSyncManager.shared.importDocument(document)")"#,
+        ] {
+            XCTAssertEqual(try caught(line), [], line)
+        }
+    }
+
+    /// Where a test imports with the app's own manager, holds or passes on
+    /// that manager, or makes another over the app's store.
+    private func importsIntoTheAppsOwnStore(_ code: String) throws -> [(member: String, before: String)] {
+        let shared = #"\bModuleSyncManager\s*\.\s*shared\b"#, store = #"(?:\bModuleDatabase\s*)?\.\s*shared\b"#
+        let doors = "importModuleFromFile|importDocument|importLamp|importTranslation|importBookJSONFromFile|installOffered|takeIn"
+        return try members(calling: [
+            #"\#(shared)\s*\.\s*(?:\#(doors))\b"#,
+            #"\#(shared)(?!\s*\.)"#,
+            #"\bModuleSyncManager\s*[?!]?\s*=\s*\.\s*shared\b"#,
+            #"\bmanager\s*:\s*\.\s*shared\b"#,
+            #"\bModuleSyncManager\s*(?:\.\s*init\s*)?\(\s*database\s*:\s*\#(store)"#,
+            #"\bforPass\s*\(\s*in\s*:\s*\#(store)"#,
+        ].joined(separator: "|"), in: code)
+    }
+
+    /// The function each match stands in, and that function's code before it.
+    private func members(calling pattern: String, in code: String) throws -> [(member: String, before: String)] {
+        let functions = try NSRegularExpression(pattern: #"\bfunc\s+(\w+)"#)
+        return try NSRegularExpression(pattern: pattern).matches(in: code, range: NSRange(code.startIndex..., in: code)).map { match in
+            let last = functions.matches(in: code, range: NSRange(location: 0, length: match.range.location)).last
+            guard let last, let name = Range(last.range(at: 1), in: code), let site = Range(match.range, in: code) else { return ("", "") }
+            return (String(code[name]), String(code[name.lowerBound..<site.lowerBound]))
+        }
+    }
+
     private func strippingTrivia(_ source: String, keepingStrings: Bool = false) throws -> String {
         // Match comments and strings together so a URL in a string can't
         // swallow code, or a quote in a comment start a literal.
