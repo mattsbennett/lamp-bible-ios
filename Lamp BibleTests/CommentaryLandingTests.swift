@@ -1119,17 +1119,7 @@ final class VerseListFocusTests: XCTestCase {
             let notes = Notes(store)
             let shown = Hosted(Panel(notes: notes, tools: tools))
             defer { close(shown) }
-            var steady = 0
-            try await shown.eventually("the editor, \(name)") {
-                let editor = seen(NoteEditorHostView.self, in: shown.window).first
-                // The keyboard is allowed up for a second, which a busy machine can miss.
-                if let editor, editor.isShowingDocument, editor.focusedView == nil {
-                    seen(WKWebView.self, in: editor).first?.becomeFirstResponder()
-                }
-                let isTyping = editor?.isShowingDocument == true && editor?.focusedView != nil && NoteEditorFocus.shared.isEditing
-                steady = isTyping ? steady + 1 : 0
-                return steady == 10
-            }
+            try await editing("the editor, \(name)", in: shown)
             notes.editor.run("insertScriptureQuote('Genesis 1:3', 'Just typed')")
             if isReported {
                 try await shown.eventually("the words, \(name)") { notes.pane.sections.contains { $0.content.contains("Just typed") } }
@@ -1150,6 +1140,21 @@ final class VerseListFocusTests: XCTestCase {
             }
             let all = try await store.all(moduleId: "notes")
             XCTAssertFalse(all.contains { $0.content.contains("Five") && $0.content.contains("Just typed") }, name)
+        }
+    }
+
+    /// Waits for an editor to have the focus and keep it.
+    private func editing(_ what: String, in shown: Hosted, after last: NoteEditorHostView? = nil) async throws {
+        var steady = 0
+        try await shown.eventually(what) {
+            let editor = seen(NoteEditorHostView.self, in: shown.window).first { $0 !== last }
+            // The keyboard is allowed up for a second, which a busy machine can miss.
+            if let editor, editor.isShowingDocument, editor.focusedView == nil {
+                seen(WKWebView.self, in: editor).first?.becomeFirstResponder()
+            }
+            let isTyping = editor?.isShowingDocument == true && editor?.focusedView != nil && NoteEditorFocus.shared.isEditing
+            steady = isTyping ? steady + 1 : 0
+            return steady == 10
         }
     }
 
@@ -1217,14 +1222,11 @@ final class VerseListFocusTests: XCTestCase {
         try await typing("another opened") { shown, notes in try await openAnother(shown, notes) }
     }
 
-    /// Opens the note on verse 5, and closes it once its text has the focus.
+    /// Opens the note on verse 5, and closes it once its text keeps the focus.
     private func openAnother(_ shown: Hosted, _ notes: Notes) async throws {
         let first = seen(NoteEditorHostView.self, in: shown.window).first
         notes.asked = 5
-        try await shown.eventually("the next note") {
-            let editor = seen(NoteEditorHostView.self, in: shown.window).first
-            return editor !== first && editor?.isShowingDocument == true && NoteEditorFocus.shared.isEditing
-        }
+        try await editing("the next note", in: shown, after: first)
         notes.editor.run("blur()")
     }
 

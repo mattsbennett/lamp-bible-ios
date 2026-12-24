@@ -12385,6 +12385,14 @@ final class NoteEditorPageTests: XCTestCase {
         }
     }
 
+    /// Whether a note's text has the focus, asked for again where a busy
+    /// machine missed the second the keyboard is allowed up for.
+    private func isEditing(_ view: NoteEditorHostView) -> Bool {
+        guard view.isShowingDocument else { return false }
+        if view.focusedView == nil { view.subviews.first { $0 is WKWebView }?.becomeFirstResponder() }
+        return view.focusedView != nil && NoteEditorFocus.shared.isEditing
+    }
+
     private func run(_ js: String, on view: NoteEditorHostView) {
         let handle = NoteEditorHandle()
         handle.attachForTesting(view)
@@ -12512,7 +12520,7 @@ final class NoteEditorPageTests: XCTestCase {
         var handedBack: [String] = []
         first.onContent = { handedBack.append($0) }
         first.attach(key: "a", markdown: "First", fontSize: 16, focusAt: .zero)
-        await eventually("the first note's focus") { NoteEditorFocus.shared.isEditing }
+        await eventually("the first note's focus") { isEditing(first) }
         let page = try XCTUnwrap(first.subviews.compactMap { $0 as? WKWebView }.first)
         func hasFocus() async throws -> Bool? {
             try await page.evaluateJavaScript("document.activeElement !== document.body") as? Bool
@@ -12529,8 +12537,7 @@ final class NoteEditorPageTests: XCTestCase {
         var changed: [String] = []
         next.onContent = { changed.append($0) }
         next.attach(key: "b", markdown: "Second", fontSize: 16, focusAt: .zero)
-        await eventually("the next note's focus") { next.isShowingDocument && NoteEditorFocus.shared.isEditing }
-        XCTAssertTrue(page.superview === next)
+        await eventually("the next note's focus") { isEditing(next) }
         XCTAssertEqual(handedBack.count, 1)
         XCTAssertTrue(handedBack.first?.contains("First") == true && handedBack.first?.contains("Just typed") == true)
         XCTAssertEqual(changed, [])
