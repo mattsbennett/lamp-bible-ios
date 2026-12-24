@@ -251,6 +251,8 @@ final class PersonalWriteDoorTests: XCTestCase {
         "PersonalConversionDryRun": ["stage", "join"],
         // Screenshots, in a debug build.
         "DevotionalView": ["seed", "seedReviewMarksDemo"],
+        // The screen tests' own library, in a debug build.
+        "LampBibleApp": ["install"],
     ]
 
     /// A new way to write through core has to come in by the door too.

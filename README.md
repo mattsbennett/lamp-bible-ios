@@ -10,11 +10,11 @@ This repository holds the iOS and iPadOS app: its SwiftUI screens, lifecycle, an
 - **Reader.** Book and chapter navigation, a split reader for two translations side by side, red-letter text, supplied-word italics, divine names, poetry layout, footnotes, and Read Aloud with verse follow-along.
 - **Original languages.** Strong's-tagged Greek and Hebrew texts, the Septuagint shown under the verses, lexicon lookups, and a Strong's analysis of how a word is rendered across a translation.
 - **Study tools.** A tool panel with commentaries, dictionaries, translation notes, and personal notes for the verse in view.
-- **Dictionary articles.** Open an installed dictionary in the Library to browse its articles in print order, or search their titles and text. Follow links between entries and use Back to return to your place. When an entry also has senses, tap **Senses** to see them in that dictionary.
+- **Dictionary articles.** Open an installed dictionary in the Library to browse its articles in print order, or search their titles and text. Follow links between entries, and use Back to return to the list or to the page you came from. Back goes one level at a time everywhere; hold it to choose a level or the Library. When an entry also has senses, tap **Senses** to see them in that dictionary.
 - **Search.** One search across translations, lexicons, commentaries, and your own notes and writings, with word-start matching by default, `"quoted"` exact phrases, and a leading `*` for matches inside words.
 - **Notes and highlights.** Verse-range notes written in a TipTap editor, exact text-range highlights in named sets, and reusable highlight themes.
-- **Devotionals.** Personal devotional writing with images, audio recording and playback, import, export, and sharing.
-- **Library.** Bundled translations, lexicons, commentaries, and long-form books, plus `.lamp` modules the user installs. Bibles the user already owns (USFM, OSIS, Zefania, XML, or CrossWire SWORD modules, including locked ones opened with a purchased key) can be imported as translations.
+- **Devotionals.** Personal devotional writing with images, audio recording and playback, import, export, and sharing. A link to a writing that is already open goes back to it as you left it, instead of opening it twice.
+- **Library.** One of the three places in the bottom bar, with Today and Settings; Read and Search open from the same bar. It starts with Continue, which has today's reading, what you keep there and what you opened last, and then lists every kind of content. It holds the bundled translations, lexicons, commentaries, and long-form books, plus `.lamp` modules the user installs. Bibles the user already owns (USFM, OSIS, Zefania, XML, or CrossWire SWORD modules, including locked ones opened with a purchased key) can be imported as translations.
 - **Sync.** Modules, settings, notes, highlights, devotionals, media, and slide decks sync through iCloud Drive or a WebDAV server, in the same portable layout the Mac app reads and writes.
 - **Slide decks and presentation remote.** Decks built in the Mac's Slide Studio can be viewed on the phone, and the phone can drive a presentation running on a Mac (see below).
 - **Optional AI features.** Reading plans made from a description and Apple's Writing Tools in Lamp's text. They are off until the user turns them on in Settings.
@@ -93,7 +93,7 @@ User data is stored with GRDB (SQLite). Earlier versions of the app used Realm; 
 
 ## Slide decks
 
-Decks are authored in Slide Studio on a Mac; iPhone and iPad read them. The plan screen's presentation menu opens the deck library, which lists every deck on the device and shows it full screen with swipe navigation, a slide grid, and presenter notes. Hidden slides are skipped, and slides render through the same `LampPresentationUI` canvas the Mac presents with, so a deck looks the same in the room and in your hand.
+Decks are authored in Slide Studio on a Mac; iPhone and iPad read them. Decks in the Library lists every deck on the device and shows each full screen with swipe navigation, a slide grid, and presenter notes. Hidden slides are skipped, and slides render through the same `LampPresentationUI` canvas the Mac presents with, so a deck looks the same in the room and in your hand.
 
 A widescreen slide wastes over half an upright phone screen, so the viewer takes landscape while it is open and gives the orientation back when it closes. The slide controls inset the slide rather than floating over it: in landscape a widescreen slide fills the height, so a floating bar would hide the slide's own title. iPad keeps whichever orientation it is in, since it has the room and may be sharing the screen with another app.
 

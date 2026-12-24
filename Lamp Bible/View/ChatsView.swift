@@ -41,7 +41,7 @@ struct ReaderChatList {
         guard !Task.isCancelled, pane.aiEnabled, show(chat.id) else { return }
         pane.showChat()
         if verse == nil {
-            PhoneLibraryPlaces.open(.reader, in: navigator)
+            navigator.openReader()
         } else {
             navigator.open(.passage(passage))
         }

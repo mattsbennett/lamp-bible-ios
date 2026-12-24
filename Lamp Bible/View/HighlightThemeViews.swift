@@ -94,6 +94,8 @@ struct HighlightThemeEditorSheet: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in dismiss() }
+        .staysForLinks(whileUnsaved: name != (existingTheme?.name ?? "")
+            || themeDescription != (existingTheme?.themeDescription ?? ""))
     }
 
     private func saveTheme() {
@@ -326,13 +328,14 @@ struct AddThemeSheet: View {
                     .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            .onAppear {
+            .onFirstAppear {
                 colors = HighlightColorManager.shared.getColors()
                 if let first = colors.first {
                     selectedColor = first
                 }
             }
         }
+        .staysForLinks(whileUnsaved: !(name + themeDescription).isEmpty)
     }
 }
 

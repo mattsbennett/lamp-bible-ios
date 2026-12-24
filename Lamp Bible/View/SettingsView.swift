@@ -36,7 +36,7 @@ struct SettingsControls<Actions: View>: View {
 
     var body: some View {
         HStack {
-            LampBackButton(inSettings: true).padding(.leading, window.leading)
+            LampBackButton().padding(.leading, window.leading)
             Spacer()
             actions().padding(.trailing, window.trailing)
         }

@@ -102,6 +102,16 @@ final class WritingPictures: NSObject, WKURLSchemeHandler {
     }
 }
 
+/// A web view an editor is in. After the keyboard is hidden with its own key,
+/// WebKit keeps the page first responder and turns down the next request to
+/// let go. That request is a text field's elsewhere, a sheet's over the page,
+/// say, and the tap on it would do nothing. So it is asked again.
+final class EditorWebView: WKWebView {
+    override func resignFirstResponder() -> Bool {
+        super.resignFirstResponder() || super.resignFirstResponder()
+    }
+}
+
 /// Container that holds WKWebView and can embed a SwiftUI header
 class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
     let webView: WKWebView
@@ -112,6 +122,32 @@ class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
     private var showsHeader = false
     private var headerScrolledAway = false
     var onHeaderHeightChange: ((CGFloat) -> Void)?
+    /// What the host's bar covers. SwiftUI hands a view that ignores the safe
+    /// area no insets of its own, so the host measures it outside.
+    var topInset: CGFloat = 0 {
+        didSet {
+            guard topInset != oldValue else { return }
+            if #available(iOS 26.0, *) {
+                let scroll = webView.scrollView, scrolled = scroll.contentOffset.y + oldValue
+                webView.obscuredContentInsets.top = topInset
+                scroll.contentInset.top = topInset
+                scroll.verticalScrollIndicatorInsets.top = topInset
+                scroll.contentOffset.y = scrolled - topInset
+            }
+            onTopInsetChange?(pageTop)
+            setNeedsLayout()
+        }
+    }
+    /// What the page leaves clear at its top itself. From iOS 26 the web view
+    /// is told what the bar covers: the page starts below it, and WebKit
+    /// counts nothing under it as in view when it scrolls to the caret.
+    private var pageTop: CGFloat {
+        if #available(iOS 26.0, *) { return 0 }
+        return topInset
+    }
+    /// How far the page has been scrolled from its start.
+    private var scrolled: CGFloat { webView.scrollView.contentOffset.y + webView.scrollView.contentInset.top }
+    var onTopInsetChange: ((CGFloat) -> Void)?
     /// Told when the header scrolls up out of sight and back, so the host
     /// can put the title in its bar while the header is hidden.
     var onHeaderScrolledAway: ((Bool) -> Void)?
@@ -125,7 +161,7 @@ class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
         // editor opens.
         config.writingToolsBehavior = AIFeatures.shared.writingTools
 
-        webView = WKWebView(frame: .zero, configuration: config)
+        webView = EditorWebView(frame: .zero, configuration: config)
         super.init(frame: frame)
 
         webView.isOpaque = false
@@ -150,12 +186,6 @@ class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
         webView.frame = bounds
         updateHeaderFrame()
     }
-
-    override func safeAreaInsetsDidChange() {
-        super.safeAreaInsetsDidChange()
-        setNeedsLayout()
-    }
-
 
     /// `shows` is whether the header is drawn at all: in reading, and while
     /// writing in the visual editor, where the title tops the page as it will
@@ -194,7 +224,7 @@ class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
         if showsHeader {
             headerContainerView?.isHidden = false
             if modeChanged && viewMode == .read {
-                webView.scrollView.contentOffset = .zero
+                webView.scrollView.contentOffset = CGPoint(x: 0, y: -webView.scrollView.contentInset.top)
             }
             setNeedsLayout()
         } else {
@@ -221,7 +251,6 @@ class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
               let headerView = headerHostingController?.view,
               bounds.width > 0 else { return }
 
-        let safeTop = safeAreaInsets.top
 
         headerView.setNeedsLayout()
         headerView.layoutIfNeeded()
@@ -240,17 +269,16 @@ class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
 
         headerHeight = headerSize.height + 24
         headerView.frame = CGRect(x: 20, y: 8, width: bounds.width - 40, height: headerSize.height)
-        onHeaderHeightChange?(safeTop + headerHeight)
+        onHeaderHeightChange?(pageTop + headerHeight)
         updateHeaderPosition()
     }
 
     private func updateHeaderPosition() {
         guard let container = headerContainerView, headerHeight > 0 else { return }
 
-        let scrollY = webView.scrollView.contentOffset.y
-        let safeTop = safeAreaInsets.top
-        // Header position tracks scroll - at scroll 0, header is below the safe area
-        container.frame = CGRect(x: 0, y: safeTop - scrollY, width: bounds.width, height: headerHeight)
+        let scrollY = scrolled
+        // Header position tracks scroll - at scroll 0, header is below the bar
+        container.frame = CGRect(x: 0, y: topInset - scrollY, width: bounds.width, height: headerHeight)
         // Away once the title line itself has gone under the bar.
         reportHeaderScrolledAway(scrollY > max(headerHeight - 40, 40))
     }
@@ -267,6 +295,8 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
     var moduleId: String?
     var header: Header?
     var showsHeader: Bool = false
+    var topInset: CGFloat = 0
+    var bottomInset: CGFloat = 0
     /// The page's colour in place of the editor's own: the host's ground, so
     /// the page and what shows past its ends as it's pulled further are the
     /// one colour. Taken when the editor is made.
@@ -284,6 +314,8 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         moduleId: String? = nil,
         header: Header?,
         showsHeader: Bool,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0,
         pageBackground: UIColor? = nil,
         onHeaderScrolledAway: ((Bool) -> Void)? = nil,
         onCoordinatorReady: ((TipTapEditorCoordinator) -> Void)? = nil
@@ -297,6 +329,8 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         self.moduleId = moduleId
         self.header = header
         self.showsHeader = showsHeader
+        self.topInset = topInset
+        self.bottomInset = bottomInset
         self.pageBackground = pageBackground
         self.onHeaderScrolledAway = onHeaderScrolledAway
         self.onCoordinatorReady = onCoordinatorReady
@@ -340,6 +374,11 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         container.onHeaderHeightChange = { [weak coordinator] padding in
             coordinator?.setReadPadding(top: padding)
         }
+        container.onTopInsetChange = { [weak coordinator] top in
+            coordinator?.setPageTop(top)
+        }
+        container.topInset = topInset
+        coordinator.setPageBottom(bottomInset)
 
         if let pageBackground {
             webView.configuration.userContentController.addUserScript(Self.pageBackgroundScript(pageBackground))
@@ -395,6 +434,8 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
             coordinator?.setReadPadding(top: padding)
         }
         container.onHeaderScrolledAway = onHeaderScrolledAway
+        container.topInset = topInset
+        coordinator.setPageBottom(bottomInset)
 
         connect(coordinator, in: container)
 

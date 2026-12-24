@@ -12,9 +12,9 @@ import GRDB
 extension View {
     @MainActor
     func localStudySheet(_ navigator: AppNavigator, lexicon: PhoneLexiconRoute) -> some View {
-        environment(navigator)
+        navigates(with: navigator)
             .environment(\.readerLexicon, lexicon)
-            .environment(\.leaveStudySheet, StudySheetExit { navigator.pop(to: .today) })
+            .environment(\.leaveStudySheet, StudySheetExit { navigator.popToRoot() })
     }
 }
 
@@ -191,12 +191,12 @@ struct SplitReaderView: View {
         // Keep the pin’s destinations local there so Back returns to this passage.
         .sheet(isPresented: Binding(
             get: { localStudy.currentPlace == .dictionaries || localStudy.currentPlace == .writing },
-            set: { if !$0 { localStudy.pop(to: .today) } }
+            set: { if !$0 { localStudy.popToRoot() } }
         )) {
             NavigationStack {
                 if case .writing(let writing) = localStudy.path.last {
                     DevotionalView(linked: writing.linked,
-                                   closeHost: { localStudy.pop(to: .today) })
+                                   closeHost: { localStudy.popToRoot() })
                 } else {
                     localDictionaries
                 }
@@ -206,7 +206,7 @@ struct SplitReaderView: View {
         .onChange(of: localStudy.path) {
             if case .passage(let passage) = localStudy.path.last {
                 if let verse = passage.verseID { requestScrollToVerseId = verse }
-                localStudy.pop(to: .today)
+                localStudy.popToRoot()
             }
         }
         // Ensure content/background extends behind any bottom toolbar so we don't
@@ -243,7 +243,7 @@ struct SplitReaderView: View {
     }
 
     @ViewBuilder private var localDictionaries: some View {
-        let close = { localStudy.pop(to: .today) }
+        let close = { localStudy.popToRoot() }
         if case .dictionaryEntry(let place, let selection) = localStudy.path.last {
             DictionariesView(place: place, selection: selection, close: close)
                 .id(place)

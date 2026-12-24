@@ -78,6 +78,73 @@ final class XcodeProjectSourcesTests: XCTestCase {
         check("markdownContent = saveLine.pageText(live) hasUnsavedChanges = true")
     }
 
+    /// The assistant opens in one place, after a last look that nothing is
+    /// over its writing. The page is got ready for one thing at a time: a
+    /// second beside it would be given nothing.
+    func testTheAssistantOpensOnlyOverAWritingWithNothingOverIt() throws {
+        let source = try strippingTrivia(viewSource("DevotionalView")).filter { !$0.isWhitespace }
+        func count(_ code: String) -> Int { source.components(separatedBy: code.filter { !$0.isWhitespace }).count - 1 }
+        XCTAssertEqual(count("""
+            guard assistantRequest == request, aiFeatures.isEnabled, !saveLine.access.isOver,
+                  navigator?.isUncovered(saveLine.current(openedAs)) ?? true else { return }
+            askingAssistant = AssistantOpening(
+            """), 1)
+        XCTAssertEqual(count("askingAssistant =") - count("askingAssistant = nil"), 1, "Another place opens it")
+        XCTAssertEqual(count("""
+            await pin?.value
+            await earlier?.value
+            guard assistantRequest == request, let (chosen, saving) = await prepareSavedPage(
+            """), 1)
+        XCTAssertEqual(count("await prepareSavedPage("), 2, "A pin's, and the assistant's")
+    }
+
+    /// What a form starts with is loaded once, not over what was chosen or
+    /// typed when it is seen again.
+    func testFormsAreFilledInOnce() throws {
+        for (file, form, load) in [
+            ("WritingFilesSheet", "WritingDocumentEditor", "text = editing.source?.text"),
+            ("DevotionalView", "MetadataEditorSheet", "loadValues()"),
+            ("DevotionalView", "LinkEditorSheet", "detectReference()"),
+            ("HighlightThemeViews", "AddThemeSheet", "colors = HighlightColorManager.shared.getColors()"),
+        ] {
+            let source = try strippingTrivia(viewSource(file)).filter { !$0.isWhitespace }
+            let body = try XCTUnwrap(source.components(separatedBy: "struct\(form):View{").dropFirst().first)
+                .components(separatedBy: ":View{")[0]
+            XCTAssertTrue(body.contains(".onFirstAppear{" + load.filter { !$0.isWhitespace }), form)
+        }
+    }
+
+    /// A link back to a writing closes what the writing shows over itself.
+    /// A form always counts as unsaved, or is closed too.
+    func testEverySheetOfAWritingClosesForALinkBackOrStays() throws {
+        let source = try strippingTrivia(viewSource("DevotionalView"))
+        let view = try XCTUnwrap(source.components(separatedBy: "struct DevotionalView: View {").dropFirst().first)
+            .components(separatedBy: "\nstruct ")[0]
+        let comeBack = try XCTUnwrap(view.components(separatedBy: "func comeBack(").dropFirst().first)
+            .components(separatedBy: "\n    }\n")[0]
+        let sheets = try NSRegularExpression(pattern: #"\.(?:sheet|fullScreenCover)\s*\(\s*(?:isPresented|item):\s*\$(\w+)"#)
+        let text = view as NSString
+        let found = sheets.matches(in: view, range: NSRange(location: 0, length: text.length))
+        XCTAssertGreaterThan(found.count, 10)
+        for (index, sheet) in found.enumerated() {
+            let name = text.substring(with: sheet.range(at: 1)), start = sheet.range.location
+            let end = found.dropFirst(index + 1).first?.range.location ?? text.length
+            let shown = text.substring(with: NSRange(location: start, length: end - start))
+            let closes = comeBack.contains("\(name) = false") || comeBack.contains("\(name) = nil")
+            XCTAssertTrue(closes || shown.contains(".staysForLinks()"), name)
+        }
+    }
+
+    func testAQuotationReadsNoDatabaseOnTheMainThread() throws {
+        let source = try strippingTrivia(viewSource("DevotionalView")).filter { !$0.isWhitespace }
+        let form = try XCTUnwrap(source.components(separatedBy: "structScriptureQuoteSheet:View{").dropFirst().first)
+            .components(separatedBy: ":View{")[0]
+        XCTAssertTrue(form.contains(".task{if!hasLoaded{awaitloadTranslations()}}"), "It stops as the form closes")
+        XCTAssertTrue(form.contains("Task.detached(priority:.userInitiated){((try?TranslationDatabase.shared.getAllTranslations())??[],"
+            + "UserDatabase.shared.getSettings().readerTranslation)}.valueguard!Task.isCancelledelse{return}"))
+        XCTAssertEqual(form.components(separatedBy: "UserDatabase.shared").count, 2)
+    }
+
     private func writingBypasses(_ code: String) throws -> [String] {
         let patterns = [
             #"\.\s*(?:saveDevotionalEntry|saveHeldDevotionalEntry|saveKeptCopyEntry|saveNewDevotionalEntry|deleteDevotionalEntry|getDevotionalEntry|importDevotionalEntries|getAllWritingIDs|getAllWritingTitles|noteWritingDeletedHere|recordWritingDeletion)\s*\("#,

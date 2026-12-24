@@ -22485,6 +22485,105 @@ final class ModuleImportQueueTests: XCTestCase {
         guard case .read(a, since: 7) = links.moduleImports.next() else { return XCTFail("Expected the file") }
     }
 
+    /// A link can open a sheet while the question is up.
+    func testAnAnsweredReplacementGoesAheadUnderASheet() {
+        var queue = ModuleImportQueue<Int>()
+        queue.enqueue(a, since: 0)
+        XCTAssertNil(queue.next(onlyAnswered: true))
+        guard case .read = queue.next() else { return XCTFail("Expected a read") }
+        queue.record(.duplicate("Atlas", 1))
+        XCTAssertNil(queue.next(onlyAnswered: true))
+        guard case .ask = queue.next() else { return XCTFail("Expected a question") }
+        queue.enqueue(b, since: 0)
+        XCTAssertNil(queue.next(onlyAnswered: true))
+        queue.answer(.replace)
+        guard case .replace(1, name: "Atlas") = queue.next(onlyAnswered: true) else { return XCTFail("Expected the replacement") }
+        queue.record(.replaced("Atlas", type: "Map", media: .init()))
+        XCTAssertNil(queue.next(onlyAnswered: true), "What could ask or show a preview waits")
+        guard case .read(b, _) = queue.next() else { return XCTFail("Expected the next file") }
+    }
+
+    /// The window that carries out the answer can be the covered one of two.
+    @MainActor func testAReplacementInACoveredWindowWakesTheOthers() async {
+        let links = DeepLinkManager(endedNow: { 0 })
+        var covered = false, inFront = true, done: [String] = []
+        func drain() async {
+            await links.drainImports(inFront: { inFront }, isCovered: { covered }) { action in
+                switch action {
+                case .read(let url, _):
+                    done.append("read")
+                    links.moduleImports.record(.failed(url.lastPathComponent))
+                case .replace: XCTFail("Nothing was agreed to")
+                case .ask: return false
+                case .finished:
+                    done.append("finished")
+                    return false
+                }
+                return true
+            }
+        }
+        links.handleURL(a)
+        links.handleURL(b)
+        covered = true
+        var delivered = links.moduleFileDelivery
+        await drain()
+        XCTAssertEqual(done, [], "What could ask or show something waits")
+        XCTAssertEqual(links.moduleFileDelivery, delivered, "Two covered windows mustn't wake each other for good")
+        covered = false
+        // It loses the front during the first file, however it stood at the start.
+        await links.drainImports(inFront: { inFront }, isCovered: { covered }) { _ in
+            links.moduleImports.record(.failed("first"))
+            inFront = false
+            return true
+        }
+        XCTAssertEqual(links.moduleFileDelivery, delivered + 1, "The rest has no window")
+        inFront = true
+        delivered = links.moduleFileDelivery
+        await drain()
+        XCTAssertEqual(done, ["read", "finished"])
+        XCTAssertEqual(links.moduleFileDelivery, delivered)
+    }
+
+    /// Answered under a sheet that a link opened, it is replaced at once.
+    @MainActor func testAnAnswerIsCarriedOutInACoveredWindow() async throws {
+        let links = DeepLinkManager(endedNow: { 0 })
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("places.json")
+        try Data(try XCTUnwrap(CompiledModuleLandingTests.minimalSource(.book, id: "places")).utf8).write(to: file)
+        let held = HeldModuleImport(try await ModuleSyncManager.readDocument(at: file, since: 0), accessing: false)
+        links.handleURL(file)
+        var covered = false, seen: [String] = []
+        func drain() async {
+            await links.drainImports(inFront: { true }, isCovered: { covered }) { action in
+                switch action {
+                case .read: links.moduleImports.record(.duplicate("Places", held))
+                case .ask:
+                    seen.append("ask")
+                    return false
+                case .replace(_, let name):
+                    seen.append("replace")
+                    links.moduleImports.record(.replaced(name, type: "Dictionary", media: .init()))
+                case .finished:
+                    seen.append("finished")
+                    return false
+                }
+                return true
+            }
+        }
+        await drain()
+        covered = true
+        links.answerImport(.replace)
+        let delivered = links.moduleFileDelivery
+        await drain()
+        XCTAssertEqual(seen, ["ask", "replace"])
+        XCTAssertEqual(links.moduleFileDelivery, delivered + 1, "Another window can finish it")
+        covered = false
+        await drain()
+        XCTAssertEqual(seen, ["ask", "replace", "finished"])
+    }
+
     func testKeepReleasesHeldCopiesBeforeLaterReads() {
         final class Copy {}
         var pending = ModuleImportQueue<Copy>()

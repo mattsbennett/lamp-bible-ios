@@ -154,9 +154,8 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertTrue(bar("Today").waitForExistence(timeout: 20))
         try check("Today", "launch")
         bar("Library").tap()
-        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
-        app.buttons["Close"].firstMatch.tap()
-        try check("Today", "library")
+        XCTAssertTrue(app.buttons["lamp.library.books"].waitForExistence(timeout: 10))
+        try check("Library", "library")
         try tapTitle("Settings")
         XCTAssertTrue(app.buttons["Manager"].waitForExistence(timeout: 10))
         try check("Settings", "settings")
@@ -175,9 +174,8 @@ final class Lamp_BibleUITests: XCTestCase {
         bar("Today").coordinate(withNormalizedOffset: center).press(
             forDuration: 0.15, thenDragTo: bar("Library").coordinate(withNormalizedOffset: center),
             withVelocity: 300, thenHoldForDuration: 0.2)
-        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
-        app.buttons["Close"].firstMatch.tap()
-        try check("Today", "drag")
+        XCTAssertTrue(app.buttons["lamp.library.books"].waitForExistence(timeout: 10))
+        try check("Library", "drag")
     }
 
     func testOnlyOneBarOnEachTab() {
@@ -382,7 +380,7 @@ final class Lamp_BibleUITests: XCTestCase {
         study.maryChip(1).tap()
         XCTAssertNotNil(study.hittableText("Mary was the mother of Jesus.", timeout: 8))
         study.app.buttons["lamp.header.back"].firstMatch.tap()
-        XCTAssertTrue(study.app.buttons["lamp.bar.Today"].wait(for: \.isHittable, toEqual: true, timeout: 10), "One Back returns to Today")
+        XCTAssertTrue(study.maryRow.wait(for: \.isHittable, toEqual: true, timeout: 10), "One Back returns to the list")
     }
 
     @MainActor
@@ -431,14 +429,16 @@ final class Lamp_BibleUITests: XCTestCase {
         study.scrollDownArticle()
         XCTAssertFalse(study.secondChipVisible)
 
-        // The fixture posts a dictionary change while Library covers the article.
-        study.openAndCloseLibraryAfterScrolling()
+        // The fixture posts a dictionary change as Lamp comes forward.
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(study.app.wait(for: .runningBackground, timeout: 10) || study.app.state == .runningBackgroundSuspended)
+        study.app.activate()
         XCTAssertTrue(study.maryChip(2).wait(for: \.isHittable, toEqual: true, timeout: 10),
                       "The remounted article must start at the top")
         XCTAssertTrue(study.maryChip(2).isSelected, "Restore the chosen entry after refresh")
         XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
         study.tap("lamp.header.back")
-        XCTAssertTrue(study.app.buttons["lamp.bar.Today"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+        XCTAssertTrue(study.maryRow.wait(for: \.isHittable, toEqual: true, timeout: 10))
     }
 
     @MainActor
@@ -448,8 +448,7 @@ final class Lamp_BibleUITests: XCTestCase {
         study.maryChip(2).tap()
         XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
         study.scrollDownArticle()
-        study.openAndCloseLibraryAfterScrolling()
-        XCTAssertFalse(study.secondChipVisible, "Library must preserve the article scroll position")
+        XCTAssertFalse(study.secondChipVisible)
 
         study.tapHeader("lamp.header.title")
         let allSources = study.app.buttons["All Dictionaries"].firstMatch
@@ -465,19 +464,25 @@ final class Lamp_BibleUITests: XCTestCase {
 
         study.scrollDownArticle()
         study.tapHeader("lamp.header.back")
-        XCTAssertTrue(study.app.buttons["lamp.bar.Today"].wait(for: \.isHittable, toEqual: true, timeout: 10),
-                      "Back must return to Today after scrolling")
+        XCTAssertTrue(study.maryRow.wait(for: \.isHittable, toEqual: true, timeout: 10),
+                      "Back must return to the list after scrolling")
     }
 
     @MainActor
-    func testBrowseAfterScrollingArticle() {
+    func testAnEntryOpenedFromTheReaderKeepsItsWayToTheList() {
         let study = StudyReaderUI()
-        study.openMary()
-        study.maryChip(2).tap()
-        XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
-        study.scrollDownArticle()
-        study.tapHeader("lamp.dictionary.browse")
-        XCTAssertTrue(study.maryRow.waitForExistence(timeout: 10), "A–Z must open the dictionary index")
+        study.app.launchArguments.append("-lamp-study-today")
+        study.launch()
+        study.tap("lamp.bar.Read")
+        study.tap("lamp.study.pinMenu")
+        study.tap("Open in Dictionaries")
+        let browse = study.app.buttons["lamp.dictionary.browse"].firstMatch
+        XCTAssertTrue(browse.wait(for: \.isHittable, toEqual: true, timeout: 12))
+        browse.tap()
+        XCTAssertTrue(browse.waitForNonExistence(timeout: 10), "A–Z must open the dictionary index")
+        study.tap("lamp.header.back")
+        XCTAssertTrue(study.app.buttons["lamp.study.pinMenu"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 12),
+                      "Back must return to the passage")
     }
 
     @MainActor
@@ -487,8 +492,7 @@ final class Lamp_BibleUITests: XCTestCase {
         study.maryChip(2).tap()
         XCTAssertTrue(study.maryChip(2).wait(for: \.isSelected, toEqual: true, timeout: 8))
         study.dragArticle(from: 0.005, to: 0.91)
-        XCTAssertTrue(study.app.buttons["lamp.bar.Today"].wait(for: \.isHittable, toEqual: true, timeout: 10), "Edge swipe returns to Today")
-        XCTAssertFalse(study.app.buttons["lamp.dictionary.browse"].exists)
+        XCTAssertTrue(study.maryRow.wait(for: \.isHittable, toEqual: true, timeout: 10), "Edge swipe returns to the list")
     }
 
     @MainActor
@@ -790,34 +794,645 @@ final class Lamp_BibleUITests: XCTestCase {
         assertBar(app, selected: "Settings")
     }
 
+    @MainActor func testPaneHeaderFitsAndKeepsSyncInItsMenu() {
+        let study = StudyReaderUI()
+        let app = study.app
+        study.launch()
+        let tools = app.buttons["lamp.study.tools"].firstMatch
+        XCTAssertTrue(tools.wait(for: \.isHittable, toEqual: true, timeout: 45))
+        // The pin alone is no wider than a finger. The tools have the rest.
+        let pin = app.buttons["lamp.study.pinMenu"].firstMatch
+        XCTAssertTrue(pin.exists)
+        if study.pinned.exists {
+            pin.tap()
+            study.tap("Unpin")
+            XCTAssertTrue(study.pinned.waitForNonExistence(timeout: 5))
+        }
+        XCTAssertEqual(pin.frame.width, 44, accuracy: 1)
+        XCTAssertLessThanOrEqual(pin.frame.minX - tools.frame.maxX, 2)
+        XCTAssertGreaterThan(tools.frame.width, app.frame.width * 0.35)
+        let options = app.buttons["lamp.study.options"].firstMatch
+        XCTAssertEqual(options.value as? String ?? "", "", "Sync that is off needs no attention")
+        XCTAssertFalse(app.descendants(matching: .any)["lamp.study.sync"].exists)
+        options.tap()
+        let sync = app.descendants(matching: .any)["lamp.study.sync"].firstMatch
+        XCTAssertTrue(sync.waitForExistence(timeout: 5))
+        XCTAssertTrue(sync.label.hasSuffix("Sync is off."), sync.label)
+        keepScreenshot("pane-menu")
+    }
+
+    @MainActor func testEveryPageUnderTheBarScrollsClearOfIt() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-today-plans", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        let bar = app.buttons["lamp.bar.Today"].firstMatch
+        XCTAssertTrue(bar.wait(for: \.isHittable, toEqual: true, timeout: 45))
+        XCTAssertTrue(app.buttons["Start Reading"].firstMatch.waitForExistence(timeout: 15))
+        assertEndClearsBar(app, app.staticTexts.matching(NSPredicate(format: "label ENDSWITH ' min'")), "Today")
+        study.tap("lamp.bar.Settings")
+        assertEndClearsBar(app, app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Temporarily renders the reader text'")),
+                           "Settings")
+        study.tap("lamp.bar.Library")
+        assertEndClearsBar(app, app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'lamp.library.'")), "Library")
+        study.tap("lamp.bar.Settings")
+        for page in ["Translations & Lexicons", "Module Manager"] {
+            study.tap("lamp.bar.Today")
+            study.tap("lamp.bar.Settings")
+            study.tap("lamp.bar.Settings")
+            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", page)).firstMatch
+            for _ in 0..<8 where !row.isHittable { app.swipeUp(velocity: .slow) }
+            row.tap()
+            XCTAssertTrue(app.buttons["lamp.header.back"].waitForExistence(timeout: 10))
+            assertEndClearsBar(app, app.cells, page)
+        }
+    }
+
+    @MainActor private func assertEndClearsBar(_ app: XCUIApplication, _ rows: XCUIElementQuery, _ page: String) {
+        // A lazy list makes its last row only as it nears it.
+        for _ in 0..<20 where !rows.firstMatch.exists { app.swipeUp(velocity: .fast) }
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 10), page)
+        let start = rows.allElementsBoundByIndex.last?.frame
+        var last = start
+        for _ in 0..<20 {
+            app.swipeUp(velocity: .fast)
+            let next = rows.allElementsBoundByIndex.last?.frame
+            if next == last { break }
+            last = next
+        }
+        let top = app.buttons["lamp.bar.Today"].frame.minY
+        XCTAssertLessThanOrEqual(last?.maxY ?? .infinity, top + 1, "The end of \(page) is behind the bar")
+        if last != start {
+            XCTAssertGreaterThan(last?.maxY ?? 0, top - 90, "\(page) keeps a second margin above the bar")
+        }
+        keepScreenshot("end-of-\(page)")
+    }
+
+    /// From Today, to read and to edit, and in an iPad window smaller than
+    /// the screen where the simulator has windows.
+    @MainActor func testAWritingStartsBelowItsHeaderInEveryModeAndGoesBackToItsList() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
+        let row = app.buttons["lamp.writing.item"].firstMatch
+        func open(_ window: String) {
+            XCTAssertTrue(app.buttons["lamp.bar.Today"].firstMatch.wait(for: \.isSelected, toEqual: true, timeout: 20))
+            study.chooseLibraryPlace("writing", title: nil)
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 15))
+            row.tap()
+            XCTAssertTrue(title.wait(for: \.label, toEqual: "In the garden", timeout: 15), window)
+            // The title is a button while writing.
+            let heading = app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label == 'In the garden' AND identifier == ''")).firstMatch
+            for mode in ["Read", "Visual Edit"] {
+                if mode != "Read" {
+                    // Its frame takes in Files' beside it as the capsule settles.
+                    let button = app.buttons["Mode: Read"].firstMatch
+                    XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 10))
+                    button.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+                    study.tap(mode)
+                }
+                XCTAssertTrue(app.buttons["Mode: \(mode)"].firstMatch.waitForExistence(timeout: 15), window)
+                let body = app.webViews.descendants(matching: .any)
+                    .matching(NSPredicate(format: "value CONTAINS 'God planted a garden'")).firstMatch
+                XCTAssertTrue(body.waitForExistence(timeout: 20), "\(window), \(mode)")
+                keepScreenshot("header-\(window)-\(mode)")
+                XCTAssertGreaterThanOrEqual(heading.frame.minY, title.frame.maxY, "\(window), \(mode): behind the header")
+                XCTAssertGreaterThanOrEqual(body.frame.minY, heading.frame.maxY - 8, "\(window), \(mode)")
+            }
+            study.tap("lamp.header.back")
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 10), "\(window): Back skipped the list")
+            study.tap("lamp.header.back")
+            XCTAssertTrue(title.wait(for: \.label, toEqual: "Library", timeout: 10), window)
+            study.tap("lamp.bar.Today")
+        }
+        open("screen")
+        let window = app.windows.firstMatch
+        let whole = window.frame
+        guard whole.width > 700 else { return }
+        window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 1)).withOffset(CGVector(dx: -6, dy: -6))
+            .press(forDuration: 0.3, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.75)))
+        keepScreenshot("window")
+        if window.frame.width < whole.width - 50 { open("window") }
+    }
+
+    @MainActor func testWritingStartsBelowItsHeader() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        study.tap("lamp.bar.Library")
+        study.tap("lamp.library.writing")
+        for _ in 0..<2 { // Back returns to the list.
+            let row = app.staticTexts["In the garden"].firstMatch
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 12))
+            row.tap()
+            let title = app.staticTexts["lamp.header.title"].firstMatch
+            XCTAssertTrue(title.wait(for: \.label, toEqual: "In the garden", timeout: 10))
+            let heading = app.staticTexts.matching(NSPredicate(format: "label == 'In the garden' AND identifier == ''")).firstMatch
+            let body = app.webViews.descendants(matching: .any)
+                .matching(NSPredicate(format: "value CONTAINS 'God planted a garden'")).firstMatch
+            XCTAssertTrue(body.waitForExistence(timeout: 20))
+            XCTAssertGreaterThanOrEqual(heading.frame.minY, title.frame.maxY, "The heading starts behind the header")
+            XCTAssertGreaterThanOrEqual(body.frame.minY, heading.frame.maxY - 8)
+            let files = app.buttons["Files"].firstMatch, mode = app.buttons["Mode: Read"].firstMatch
+            XCTAssertTrue(files.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            XCTAssertTrue(mode.isHittable)
+            XCTAssertEqual(files.frame.midY, mode.frame.midY, accuracy: 1)
+            XCTAssertEqual(files.frame.maxX, mode.frame.minX, accuracy: 1, "Files and the mode share one capsule")
+            XCTAssertFalse(app.toolbars.buttons["Files"].exists, "A system bar misplaces what arrives during a push")
+            study.tap("lamp.header.back")
+        }
+    }
+
+    /// A finished turn's notification opens the writing and its assistant, as
+    /// the writing slides in and as another slides away from over it.
+    @MainActor func testAFinishedTurnOpensItsWritingAndTheAssistant() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-finished-turn",
+                                "-AgentRemoteDemo", "chat", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        XCTAssertTrue(app.buttons["lamp.bar.Library"].waitForExistence(timeout: 30))
+        let ask = app.buttons["Ask the Assistant"].firstMatch
+        let chat = app.navigationBars.matching(NSPredicate(format: "identifier CONTAINS 'In the garden'")).firstMatch
+        func finishTurn() {
+            XCUIDevice.shared.press(.home)
+            app.activate()
+        }
+        func closeChat() {
+            app.navigationBars.buttons["Close"].firstMatch.tap()
+            XCTAssertTrue(chat.waitForNonExistence(timeout: 10))
+            XCTAssertTrue(ask.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        }
+        finishTurn()
+        XCTAssertTrue(chat.waitForExistence(timeout: 20), "The assistant didn't open with the writing")
+        keepScreenshot("turn-opened")
+        closeChat()
+        ask.tap()
+        XCTAssertTrue(chat.waitForExistence(timeout: 20), "Ask did nothing in a writing's sheet")
+        closeChat()
+
+        app.buttons["Files"].firstMatch.tap()
+        let file = app.buttons["Add File"].firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 15))
+        finishTurn()
+        XCTAssertTrue(chat.waitForExistence(timeout: 20), "The assistant didn't open as Files closed")
+        XCTAssertFalse(file.exists)
+        keepScreenshot("turn-over-files")
+        closeChat()
+    }
+
+    /// `typeText` types as a hardware keyboard does: the system's keyboard
+    /// goes, and its short bar comes.
+    @MainActor
+    func testAHardwareKeyboardHidesNeitherTheTextNorTheButtons() {
+        let study = StudyReaderUI()
+        let app = study.app
+        study.launch(list: true)
+        study.tapLink("In the garden")
+        let page = app.webViews.firstMatch, back = app.buttons["lamp.header.back"].firstMatch
+        /// A text field until the page is first tapped.
+        func text(_ words: String) -> XCUIElement {
+            page.descendants(matching: .any).matching(NSPredicate(
+                format: "(elementType == %d AND label CONTAINS %@) OR (elementType == %d AND value CONTAINS %@)",
+                XCUIElement.ElementType.staticText.rawValue, words, XCUIElement.ElementType.textField.rawValue, words
+            )).firstMatch
+        }
+        /// The heading stands between the bar and the text, and nothing else.
+        func isBelowTheBar(_ words: String, line: UInt = #line) {
+            let text = text(words)
+            XCTAssertTrue(text.waitForExistence(timeout: 20), words, line: line)
+            XCTAssertTrue(back.exists, line: line)
+            let gap = text.frame.minY - back.frame.maxY
+            XCTAssertTrue((1...170).contains(gap), "\(gap) from the bar to the text", line: line)
+        }
+        /// All of it fits, so a swipe leaves it where it was.
+        func staysAsItIsSwiped(line: UInt = #line) {
+            let before = text("garden in Eden").frame.minY
+            page.swipeUp()
+            XCTAssertEqual(text("garden in Eden").frame.minY, before, accuracy: 1, line: line)
+        }
+        isBelowTheBar("garden in Eden")
+        keepScreenshot("opened")
+        staysAsItIsSwiped()
+        study.tap("Mode: Read")
+        study.tap("Visual Edit")
+        let mode = app.buttons["Mode: Visual Edit"].firstMatch
+        XCTAssertTrue(mode.waitForExistence(timeout: 15))
+        isBelowTheBar("garden in Eden")
+        staysAsItIsSwiped()
+        keepScreenshot("editing")
+        page.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons["Text Style"].firstMatch.waitForExistence(timeout: 15))
+        let tip = app.buttons["Continue"].firstMatch
+        if tip.waitForExistence(timeout: 3) {
+            tip.tap()
+            XCTAssertTrue(tip.waitForNonExistence(timeout: 10))
+        }
+        page.typeText(" And the Lord God took the man and put him in it.")
+        isBelowTheBar("put him in it")
+        keepScreenshot("hardware-keyboard")
+
+        // A simulator can keep its own keyboard up, which covers the buttons.
+        // Hidden on an iPad, that leaves the short bar.
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return }
+        let hide = app.buttons["Hide keyboard"].firstMatch
+        // Its keys can still be listed when it has gone, below the screen.
+        if hide.waitForExistence(timeout: 3), app.frame.contains(hide.frame) { hide.tap() }
+        XCTAssertTrue(mode.wait(for: \.isHittable, toEqual: true, timeout: 10), "The short bar covers the buttons")
+        mode.tap()
+        XCTAssertTrue(app.buttons["Edit Metadata"].firstMatch.waitForExistence(timeout: 10))
+
+        // Markdown scrolls inside its own field, so the field ends above them.
+        study.tap("Markdown Edit")
+        let markdown = app.buttons["Mode: Markdown Edit"].firstMatch
+        XCTAssertTrue(markdown.waitForExistence(timeout: 10))
+        let field = page.textViews.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        field.tap()
+        field.typeText("\n\nTigris")
+        if hide.waitForExistence(timeout: 3), app.frame.contains(hide.frame) { hide.tap() }
+        // A whole keyboard covers them, and shortens the field by more.
+        XCTAssertTrue(markdown.wait(for: \.isHittable, toEqual: true, timeout: 10), "The short bar covers the buttons")
+        keepScreenshot("markdown-hardware-keyboard")
+        XCTAssertLessThanOrEqual(field.frame.maxY, markdown.frame.minY, "The last line is typed behind the buttons")
+
+        // Chosen with the caret in the Markdown, Visual has no caret yet.
+        markdown.tap()
+        study.tap("Visual Edit")
+        XCTAssertTrue(mode.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Text Style"].firstMatch.waitForNonExistence(timeout: 5), "The tools show with nothing being typed")
+        keepScreenshot("visual-after-markdown")
+    }
+
+    /// The garden is left while it's edited, for the rivers, whose link goes
+    /// back to it.
+    @MainActor func testALinkToAnOpenWritingGoesBackToItAsItWasLeft() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-linked-writings",
+                                "-AgentRemoteDemo", "chat", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        func page(_ text: String) -> XCUIElement {
+            app.webViews.containing(NSPredicate(format: "value CONTAINS[c] %@ OR label CONTAINS[c] %@", text, text)).firstMatch
+        }
+        func link(_ id: String) {
+            study.openFromAnotherApp("lampbible://writing/\(id)")
+        }
+        /// iOS explains sliding to type once on a new simulator, over the
+        /// bar, and takes what is typed meanwhile.
+        func dismissTip() {
+            let tip = app.buttons["Continue"].firstMatch
+            guard tip.waitForExistence(timeout: 3) else { return }
+            tip.tap()
+            XCTAssertTrue(tip.waitForNonExistence(timeout: 10))
+        }
+        /// What is typed can reach the page after the typing returns.
+        func edit(_ shown: XCUIElement, _ text: String) {
+            study.tap("Mode: Read")
+            study.tap("Visual Edit")
+            XCTAssertTrue(app.buttons["Mode: Visual Edit"].waitForExistence(timeout: 10))
+            shown.tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+            dismissTip()
+            shown.typeText(text)
+            XCTAssertTrue(page(text).waitForExistence(timeout: 10))
+        }
+        study.tap("lamp.bar.Library")
+        study.tap("lamp.library.writing")
+        let row = app.staticTexts["In the garden"].firstMatch
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        row.tap()
+        XCTAssertTrue(page("garden in Eden").waitForExistence(timeout: 20))
+        edit(page("garden in Eden"), "Tigris")
+
+        link("rivers")
+        XCTAssertTrue(app.staticTexts["Of rivers"].firstMatch.waitForExistence(timeout: 20))
+        let back = app.links["Read of the garden"].firstMatch
+        XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 20))
+        keepScreenshot("linked-over")
+        back.tap()
+        XCTAssertTrue(back.waitForNonExistence(timeout: 10), "The rivers' sheet stayed")
+        XCTAssertTrue(app.buttons["Mode: Visual Edit"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Mode: Read"].firstMatch.exists, "The garden opened again, to read")
+        XCTAssertTrue(page("Tigris").waitForExistence(timeout: 10), "The words typed there are gone")
+        keepScreenshot("linked-back")
+
+        // What is typed in the one that closes is saved as it goes.
+        link("rivers")
+        XCTAssertTrue(back.waitForExistence(timeout: 20))
+        edit(page("Read of the garden"), "Gihon")
+        link("garden")
+        XCTAssertTrue(page("Gihon").waitForNonExistence(timeout: 10))
+        XCTAssertTrue(page("Tigris").waitForExistence(timeout: 10))
+        link("rivers")
+        XCTAssertTrue(page("Gihon").waitForExistence(timeout: 20), "The closed writing lost its last words")
+
+        // Over a sheet of a writing's own too, which closes on the way back.
+        link("garden")
+        XCTAssertTrue(page("Gihon").waitForNonExistence(timeout: 10))
+        func stopTyping() {
+            dismissTip()
+            guard app.keyboards.firstMatch.exists else { return }
+            study.tap(UIDevice.current.userInterfaceIdiom == .pad ? "Hide keyboard" : "Done")
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 10))
+        }
+        /// An iPad's shortcuts bar takes every touch beside it, so the
+        /// page's buttons have to stand clear of it.
+        func press(_ button: XCUIElement) {
+            XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 15), button.debugDescription)
+            button.tap()
+        }
+        for (own, shown) in [("Files", app.buttons["Add File"]), ("Edit Metadata", app.textFields["Title"])] {
+            stopTyping()
+            if own == "Edit Metadata" { press(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Mode: '")).firstMatch) }
+            press(app.buttons[own].firstMatch)
+            XCTAssertTrue(shown.firstMatch.waitForExistence(timeout: 15), own)
+            link("rivers")
+            XCTAssertTrue(page("Gihon").waitForExistence(timeout: 20), "\(own) kept the rivers from opening")
+            keepScreenshot("linked-over-\(own)")
+            link("garden")
+            XCTAssertTrue(shown.firstMatch.waitForNonExistence(timeout: 15), "The garden is still under \(own)")
+            XCTAssertFalse(page("Gihon").exists)
+        }
+
+        // The assistant says nothing of links. One waits for it to close.
+        stopTyping()
+        press(app.buttons["Ask the Assistant"].firstMatch)
+        let close = app.buttons["Close"].firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 15))
+        link("rivers")
+        XCTAssertTrue(close.exists, "The assistant closed for the link")
+        keepScreenshot("linked-waiting")
+        XCTAssertFalse(page("Gihon").exists)
+        press(close)
+        XCTAssertTrue(page("Gihon").waitForExistence(timeout: 20), "The link was dropped")
+        link("garden")
+        XCTAssertTrue(page("Gihon").waitForNonExistence(timeout: 15))
+        XCTAssertTrue(page("Tigris").waitForExistence(timeout: 10))
+        stopTyping()
+
+        // A file being added keeps its text, in front.
+        press(app.buttons["Files"].firstMatch)
+        study.tap("Add File")
+        let name = app.textFields["File name"].firstMatch
+        XCTAssertTrue(name.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        // It can be touched before its sheet has stopped moving.
+        var place = CGRect.null
+        for _ in 0..<20 where name.frame != place {
+            place = name.frame
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        // One tap is enough, though the page under the sheets had the typing.
+        name.tap()
+        name.typeText("outline.md")
+        let words = app.textViews.firstMatch
+        words.tap()
+        words.typeText("Four rivers")
+        link("rivers")
+        XCTAssertTrue(page("Gihon").waitForExistence(timeout: 20))
+        link("garden")
+        XCTAssertTrue(page("Gihon").waitForNonExistence(timeout: 10))
+        XCTAssertTrue(name.wait(for: \.isHittable, toEqual: true, timeout: 10), "The new file closed")
+        XCTAssertEqual(name.value as? String, "outline.md")
+        XCTAssertEqual(words.value as? String, "Four rivers")
+        keepScreenshot("linked-file-kept")
+        study.tap("Cancel")
+        study.tap("Close")
+        XCTAssertTrue(page("Tigris").waitForExistence(timeout: 10))
+    }
+
+    /// An import's question stands in a window of its own.
+    @MainActor func testALinkOpensUnderAnImportsQuestion() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-import-question", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        let replace = app.buttons["Replace"].firstMatch
+        XCTAssertTrue(replace.waitForExistence(timeout: 45))
+        study.openFromAnotherApp("lampbible://writing/garden")
+        let writing = app.webViews.firstMatch
+        XCTAssertTrue(writing.waitForExistence(timeout: 20), "The question kept the writing from opening")
+        XCTAssertTrue(replace.wait(for: \.isHittable, toEqual: true, timeout: 10), "The question went")
+        keepScreenshot("link-under-question")
+        replace.tap()
+        XCTAssertTrue(replace.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(writing.exists, "The writing closed with the question")
+        XCTAssertTrue(app.buttons["Mode: Read"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        keepScreenshot("question-answered")
+        study.tap("Close")
+        XCTAssertTrue(app.staticTexts["Replaced"].waitForExistence(timeout: 10))
+    }
+
+    /// More is the reader's when the notes stand beside it.
+    @MainActor func testNotesSyncTroubleShowsInTheSideBySideBar() throws {
+        for (trouble, words) in [("conflict", "1 sync conflict"), ("unavailable", "Sync unavailable")] {
+            let study = StudyReaderUI()
+            let app = study.app
+            app.launchArguments += ["-notesPanelOrientation", "right"]
+            app.launchEnvironment["LAMP_TEST_NOTES_SYNC"] = trouble
+            study.launch(sideBySide: true)
+            let more = app.buttons["lamp.reader.options"].firstMatch
+            XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 45))
+            guard app.frame.width > 700 else { throw XCTSkip("Panes stand side by side on iPad") }
+            XCTAssertFalse(app.buttons["lamp.study.options"].exists)
+            XCTAssertEqual(more.value as? String, words)
+            more.tap()
+            let row = app.descendants(matching: .any)["lamp.study.sync"].firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            XCTAssertTrue(row.label.hasSuffix(words), row.label)
+            keepScreenshot("side-by-side-\(trouble)")
+            app.terminate()
+        }
+    }
+
+    @MainActor func testReadGoesBackToTheVerseItWasLeftAt() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-today-plans", "-lamp-word-targets", "-notesPanelVisible", "NO",
+                                "-library.showUpgradeNote", "NO"]
+        study.launch()
+        func words() -> [String: CGRect] {
+            let probe = app.descendants(matching: .any)["lamp.reader.wordFrames"].firstMatch
+            guard probe.waitForExistence(timeout: 20), let value = probe.value as? String else { return [:] }
+            return (try? JSONDecoder().decode([String: CGRect].self, from: Data(value.utf8))) ?? [:]
+        }
+        func settled() -> [String: CGRect] {
+            var last: [String: CGRect] = [:]
+            for _ in 0..<40 {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+                let next = words()
+                if !next.isEmpty && next == last { return next }
+                last = next
+            }
+            return last
+        }
+        study.tap("lamp.bar.Read")
+        let top = settled()
+        // "Beginning" is in the first verse alone.
+        XCTAssertNotNil(top["H7225"])
+        keepScreenshot("read-first")
+        for _ in 0..<2 { app.swipeUp(velocity: .slow) }
+        let left = settled()
+        XCTAssertNotEqual(Set(left.keys), Set(top.keys), "The chapter was not scrolled")
+        keepScreenshot("read-left")
+        app.swipeDown(velocity: .slow)
+        let raised = settled()
+        study.tap("lamp.header.back")
+        study.tap("lamp.bar.Read")
+        let back = settled()
+        keepScreenshot("read-back")
+        XCTAssertNil(raised["H7225"])
+        XCTAssertNil(back["H7225"], "Read opened at the chapter's top")
+        // The verse on top stands at the top again, so most of the page does.
+        let further = Set(raised.keys).subtracting(top.keys)
+        XCTAssertFalse(further.isEmpty)
+        XCTAssertGreaterThan(further.intersection(back.keys).count * 2, further.count, "Read opened elsewhere in the chapter")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Plan reading'")).firstMatch.exists)
+    }
+
+    /// A save made as the writing is left finishes only once the list, or
+    /// Library, is back.
+    @MainActor func testTheListAndContinueShowWhatLeavingAWritingSaved() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-hold-saves", "-lamp-continue-recent",
+                                "-library.showUpgradeNote", "NO"]
+        study.launch()
+        study.tap("lamp.bar.Library")
+        let card = app.buttons.matching(NSPredicate(format: "label CONTAINS 'In the garden'")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 15), "Continue has the writing")
+        study.tap("lamp.library.writing")
+        let row = app.buttons["lamp.writing.item"].firstMatch
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        row.tap()
+        let page = app.webViews.firstMatch
+        XCTAssertTrue(page.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'garden in Eden'")).firstMatch
+            .waitForExistence(timeout: 20))
+        study.tap("Mode: Read")
+        study.tap("Visual Edit")
+        XCTAssertTrue(app.buttons["Mode: Visual Edit"].waitForExistence(timeout: 10))
+        page.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        page.typeText("Tigris")
+        study.tap("lamp.header.back")
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        let typed = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] 'Tigris'")).firstMatch
+        XCTAssertFalse(typed.exists)
+        study.tap("Let Saves Finish")
+        XCTAssertTrue(typed.waitForExistence(timeout: 10), "The list still shows the text from before")
+        // The list can be moving still, and take the tap.
+        let hold = app.buttons["Hold Saves"].firstMatch
+        for _ in 0..<3 where hold.exists {
+            hold.tap()
+            _ = hold.waitForNonExistence(timeout: 5)
+        }
+        XCTAssertTrue(app.buttons["Let Saves Finish"].firstMatch.waitForExistence(timeout: 5), "Saves are not held")
+
+        // A title changed, and the writing left before it is saved.
+        row.tap()
+        study.tap("Mode: Read")
+        study.tap("Edit Metadata")
+        let title = app.textFields["Title"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        title.tap()
+        title.typeText(" Orchard")
+        study.tap("Save")
+        app.buttons["lamp.header.back"].firstMatch.press(forDuration: 1)
+        study.tap("Library")
+        XCTAssertTrue(card.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        let retitled = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Orchard'")).firstMatch
+        XCTAssertFalse(retitled.exists)
+        study.tap("Let Saves Finish")
+        XCTAssertTrue(retitled.waitForExistence(timeout: 10), "Continue still shows the title from before")
+    }
+
+    /// The bar as tall as the largest text makes it, two figures to review
+    /// in it: the page's end and the formatting tools stand clear.
+    @MainActor func testWritingsBarKeepsClearOfThePageInTheLargestText() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-marked-writing", "-ReviewMarksDemo", "YES",
+                                "-AgentRemoteDemo", "chat", "-library.showUpgradeNote", "NO",
+                                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        study.launch()
+        study.chooseLibraryPlace("writing", title: nil)
+        let row = app.buttons["lamp.writing.item"].firstMatch
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        row.tap()
+        let review = app.buttons["24 to Review"].firstMatch
+        XCTAssertTrue(review.waitForExistence(timeout: 25))
+        let ask = app.buttons["Ask the Assistant"].firstMatch
+        let page = app.webViews.firstMatch
+        let end = page.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'number 24'")).firstMatch
+        func checkBar(_ mode: String) {
+            let menu = app.buttons["Mode: \(mode)"].firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 10))
+            XCTAssertTrue(review.exists, "\(mode) keeps the count")
+            let files = app.buttons["Files"].firstMatch
+            let row = [ask, review, files, menu].map(\.frame)
+            for (left, right) in zip(row, row.dropFirst()) { XCTAssertLessThanOrEqual(left.maxX, right.minX, mode) }
+            XCTAssertLessThanOrEqual(row.last?.maxX ?? .infinity, app.frame.maxX, mode)
+            for frame in row { XCTAssertGreaterThanOrEqual(frame.width, 44, mode) }
+        }
+        func checkEnd(_ mode: String) {
+            for _ in 0..<14 { app.swipeUp(velocity: .fast) }
+            XCTAssertTrue(end.waitForExistence(timeout: 5))
+            XCTAssertLessThanOrEqual(end.frame.maxY, review.frame.minY, "\(mode) ends behind the bar")
+            keepScreenshot("writing-end-\(mode)")
+        }
+        checkBar("Read")
+        checkEnd("Read")
+        study.tap("Mode: Read")
+        study.tap("Visual Edit")
+        checkBar("Visual Edit")
+        checkEnd("Visual Edit")
+        page.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+        let bold = app.buttons["Bold"].firstMatch
+        XCTAssertTrue(bold.waitForExistence(timeout: 10))
+        let keyboard = app.keyboards.firstMatch
+        let floor = keyboard.waitForExistence(timeout: 5) ? min(keyboard.frame.minY, review.exists ? review.frame.minY : .infinity) : review.frame.minY
+        XCTAssertLessThanOrEqual(bold.frame.maxY, floor + 1, "The formatting tools stand behind the bar")
+        keepScreenshot("writing-tools")
+        app.terminate()
+    }
+
     @MainActor func testRefinementsNativeBar() {
         let study = StudyReaderUI()
         let app = study.app
         app.launchArguments += ["-lamp-study-today", "-lamp-today-plans", "-lamp-continue-fixture",
                                 "-library.showUpgradeNote", "NO"]
         study.launch()
-        let books = app.buttons["lamp.continue.books"].firstMatch
-        XCTAssertTrue(books.wait(for: \.isHittable, toEqual: true, timeout: 45))
-        XCTAssertGreaterThanOrEqual(books.frame.height, 44)
-        XCTAssertLessThanOrEqual(books.frame.height, 60)
-        XCTAssertTrue(app.staticTexts["The Bible Companion"].firstMatch.waitForExistence(timeout: 15))
+        let today = app.staticTexts["The Bible Companion"].firstMatch
+        XCTAssertTrue(today.wait(for: \.isHittable, toEqual: true, timeout: 45))
         XCTAssertFalse(app.staticTexts["Continue"].exists)
-        XCTAssertFalse(app.buttons["lamp.continue.reading"].exists)
-        XCTAssertEqual(books.value as? String, "Kept")
+        XCTAssertFalse(app.buttons["lamp.continue.books"].exists)
         assertBar(app, selected: "Today")
         keepScreenshot("refine-3-today")
         study.tap("lamp.bar.Library")
-        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
+        let title = app.staticTexts["lamp.header.title"].firstMatch
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Library", timeout: 10))
+        XCTAssertFalse(app.buttons["lamp.header.back"].exists)
         XCTAssertTrue(app.staticTexts["Continue"].waitForExistence(timeout: 10))
-        let reading = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "TODAY’S READING")).firstMatch
-        XCTAssertTrue(reading.waitForExistence(timeout: 10))
-        keepScreenshot("refine-3-library")
-        study.tap("Close")
-        XCTAssertTrue(app.navigationBars["Library"].waitForNonExistence(timeout: 10))
-        assertBar(app, selected: "Today")
+        XCTAssertTrue(app.buttons["lamp.continue.reading"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["lamp.continue.books"].firstMatch.exists)
+        for row in ["today", "reader", "search"] {
+            XCTAssertFalse(app.buttons["lamp.library.\(row)"].exists, "The bar already has \(row)")
+        }
+        assertBar(app, selected: "Library")
+        keepScreenshot("library-top")
+        let modules = app.buttons["lamp.library.modules"].firstMatch
+        modules.tap()
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 10))
+        XCTAssertFalse(app.buttons["lamp.bar.Library"].exists)
+        study.tap("lamp.header.back")
+        XCTAssertTrue(modules.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        assertBar(app, selected: "Library")
         keepBarCrop(app, after: "Library")
         study.tap("lamp.bar.Settings")
-        let title = app.staticTexts["lamp.header.title"].firstMatch
         XCTAssertTrue(title.wait(for: \.label, toEqual: "Settings", timeout: 10))
         XCTAssertFalse(app.buttons["lamp.header.back"].exists)
         assertBar(app, selected: "Settings")
@@ -857,7 +1472,7 @@ final class Lamp_BibleUITests: XCTestCase {
         back.tap()
         XCTAssertTrue(app.buttons["Manager"].wait(for: \.isHittable, toEqual: true, timeout: 10))
         study.tap("lamp.bar.Today")
-        XCTAssertTrue(books.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        XCTAssertTrue(today.wait(for: \.isHittable, toEqual: true, timeout: 10))
         assertBar(app, selected: "Today")
         for action in ["Search", "Read"] {
             study.tap("lamp.bar.\(action)")
@@ -871,14 +1486,48 @@ final class Lamp_BibleUITests: XCTestCase {
                 XCTAssertLessThan(app.buttons["Today"].firstMatch.frame.midY, library.frame.midY)
                 keepScreenshot("refine-5-back-menu")
                 library.tap()
-                XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
-                study.tap("Close")
+                XCTAssertTrue(title.wait(for: \.label, toEqual: "Library", timeout: 10))
+                assertBar(app, selected: "Library")
+                study.tap("lamp.bar.Today")
+            } else {
+                study.tap("lamp.header.back")
             }
-            study.tap("lamp.header.back")
-            XCTAssertTrue(books.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            XCTAssertTrue(today.wait(for: \.isHittable, toEqual: true, timeout: 10))
             assertBar(app, selected: "Today")
             keepBarCrop(app, after: action)
         }
+    }
+
+    @MainActor func testLibrarysTitleScrollsAwayAndItsPlaceIsHeld() {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-today-plans", "-lamp-continue-fixture", "-library.showUpgradeNote", "NO",
+                                "-UIPreferredContentSizeCategoryName", isPad ? "UICTContentSizeCategoryAccessibilityXXXL"
+                                    : "UICTContentSizeCategoryAccessibilityL"]
+        study.launch()
+        study.tap("lamp.bar.Library")
+        let title = app.staticTexts["lamp.header.title"].firstMatch
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Library", timeout: 10))
+        let add = app.buttons["lamp.library.add"].firstMatch
+        XCTAssertTrue(add.isHittable)
+        keepScreenshot("library-large-top")
+        let place = app.buttons["lamp.library.quizzes"].firstMatch
+        for _ in 0..<3 { app.swipeUp(velocity: .slow) }
+        XCTAssertFalse(title.exists && title.isHittable)
+        XCTAssertFalse(add.exists && add.isHittable)
+        let held = place.frame.midY
+        keepScreenshot("library-large-scrolled")
+        study.tap("lamp.bar.Today")
+        XCTAssertTrue(place.waitForNonExistence(timeout: 10), "The unselected tab is mounted")
+        study.tap("lamp.bar.Library")
+        XCTAssertTrue(place.waitForExistence(timeout: 10))
+        XCTAssertEqual(place.frame.midY, held, accuracy: 8, "Tab switch lost Library's scroll")
+        app.buttons["lamp.library.modules"].firstMatch.tap()
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 10))
+        study.tap("lamp.header.back")
+        XCTAssertTrue(place.waitForExistence(timeout: 10))
+        XCTAssertEqual(place.frame.midY, held, accuracy: 8, "Back lost Library's scroll")
     }
 
     @MainActor private func keepBarCrop(_ app: XCUIApplication, after action: String) {
@@ -921,7 +1570,30 @@ final class Lamp_BibleUITests: XCTestCase {
         keepScreenshot("reader-from-link")
     }
 
-    func testLibraryOpensSearch() { assertLibraryPush("search") }
+    /// One reader gives way to another at the same depth, here at a first
+    /// verse, which could be taken for a reader that has no place yet.
+    @MainActor func testAVerseLinkReplacesTheReaderThatIsOpen() {
+        let study = StudyReaderUI(), app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-word-targets", "-notesPanelVisible", "NO"]
+        study.launch()
+        /// Nicodemus is named near the top of John 3 and nowhere else here.
+        func showsNicodemus() -> Bool? {
+            let probe = app.descendants(matching: .any)["lamp.reader.wordFrames"].firstMatch
+            guard probe.exists, let value = probe.value as? String,
+                  let words = try? JSONDecoder().decode([String: CGRect].self, from: Data(value.utf8)), !words.isEmpty else { return nil }
+            return words["G3530"] != nil
+        }
+        // Another book, another chapter of the book, another verse of the chapter.
+        for (verse, chapter, top) in [(43_003_016, "John 3", false), (1_001_001, "Genesis 1", false), (43_003_001, "John 3", true),
+                                      (43_004_001, "John 4", false), (43_003_036, "John 3", false), (43_003_001, "John 3", true)] {
+            study.openFromAnotherApp("lampbible://verse/\(verse)")
+            XCTAssertTrue(readerTitle(containing: chapter, in: app).waitForExistence(timeout: 15), "\(verse)")
+            for _ in 0..<40 where showsNicodemus() != top { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
+            XCTAssertEqual(showsNicodemus(), top, "\(verse) is not the verse on screen")
+            keepScreenshot("verse-\(verse)")
+        }
+    }
+
     func testLibraryOpensBooks() { assertLibraryPush("books") }
     func testLibraryOpensWriting() { assertLibraryPush("writing") }
     func testLibraryOpensDecks() { assertLibraryPush("decks") }
@@ -938,7 +1610,14 @@ final class Lamp_BibleUITests: XCTestCase {
         row.tap()
         let heading = app.staticTexts["BROWN-DRIVER-BRIGGS HEBREW AND ENGLISH LEXICON"].firstMatch
         XCTAssertTrue(heading.wait(for: \.isHittable, toEqual: true, timeout: 10), "Show the full BDB article heading")
-        XCTAssertTrue(app.buttons["lamp.dictionary.browse"].exists)
+        XCTAssertFalse(app.buttons["lamp.dictionary.browse"].exists, "Back already leads to the list")
+        let back = app.buttons["lamp.header.back"].firstMatch
+        XCTAssertEqual(back.label, "Back to Dictionaries & Lexicons")
+        back.tap()
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 10), "Back must return to the list")
+        XCTAssertEqual(back.label, "Back to Library")
+        back.tap()
+        XCTAssertTrue(app.buttons["lamp.library.dictionaries"].wait(for: \.isHittable, toEqual: true, timeout: 10))
     }
 
     func testDictionaryPushOpensG26OverTheList() {
@@ -958,7 +1637,7 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertFalse(search.exists)
         XCTAssertTrue(app.buttons["lamp.header.back"].exists)
         XCTAssertFalse(app.buttons["Library"].exists)
-        XCTAssertTrue(app.buttons["lamp.dictionary.browse"].exists)
+        XCTAssertFalse(app.buttons["lamp.dictionary.browse"].exists, "Back already leads to the list")
     }
 
     private func choose(_ source: String, in app: XCUIApplication) {
@@ -975,23 +1654,14 @@ final class Lamp_BibleUITests: XCTestCase {
     @discardableResult
     private func assertLibraryPush(_ place: String) -> XCUIApplication {
         let app = launchOnToday()
-        let library = app.buttons["lamp.bar.Library"]
-        XCTAssertTrue(library.waitForExistence(timeout: 5))
-        library.tap()
-        let sheet = app.navigationBars["Library"]
-        XCTAssertTrue(sheet.waitForExistence(timeout: 5))
+        app.buttons["lamp.bar.Library"].tap()
         let row = app.buttons["lamp.library.\(place)"].firstMatch
-        let list = app.scrollViews.firstMatch
-        let top = app.buttons["lamp.library.today"].firstMatch
-        for _ in 0..<4 where !row.isHittable && !top.isHittable {
-            list.swipeDown(velocity: .slow)
-        }
-        for _ in 0..<5 where !row.isHittable {
-            list.swipeUp(velocity: .slow)
-        }
         XCTAssertTrue(row.waitForExistence(timeout: 10))
+        for _ in 0..<5 where !row.isHittable {
+            app.scrollViews.firstMatch.swipeUp(velocity: .slow)
+        }
         row.tap()
-        XCTAssertTrue(sheet.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["lamp.bar.Library"].waitForNonExistence(timeout: 10))
 
         let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 10))
@@ -1034,6 +1704,13 @@ struct StudyReaderUI {
     var open: XCUIElement { app.buttons["lamp.study.open"].firstMatch }
     var pinned: XCUIElement { app.buttons["lamp.study.pinned"].firstMatch }
     var back: XCUIElement { app.buttons["Back to Eden"].firstMatch }
+
+    /// `XCUIApplication.open` would launch the app again.
+    func openFromAnotherApp(_ link: String) {
+        XCUIDevice.shared.system.open(URL(string: link)!)
+        let prompt = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Open"]
+        if prompt.waitForExistence(timeout: 5) { prompt.tap() }
+    }
 
     // A maximized sheet and the pane behind it can expose the same text.
     func hittableText(_ value: String, timeout: TimeInterval = 45) -> XCUIElement? {
@@ -1240,14 +1917,6 @@ struct StudyReaderUI {
         button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
-    func openAndCloseLibraryAfterScrolling() {
-        openLibraryFromBack()
-        let library = app.navigationBars["Library"].firstMatch
-        XCTAssertTrue(library.waitForExistence(timeout: 10), "Library must open after scrolling")
-        tap("Close")
-        XCTAssertTrue(library.waitForNonExistence(timeout: 10))
-    }
-
     func scrollDownArticle() {
         let end = "She returned to the disciples with the news."
         XCTAssertNil(hittableText(end, timeout: 0))
@@ -1260,6 +1929,10 @@ struct StudyReaderUI {
     func openMary() {
         app.launchArguments += ["-lamp-study-today", "-lamp-study-ui-test", "-library.showUpgradeNote", "NO",
                                 "-dictionaries.scope", "places", "-AppleLanguages", "(en)"]
+        // Enough to scroll on an iPad too.
+        let more = UIDevice.current.userInterfaceIdiom != .pad ? "" : (1...24).map { number in
+            #"{"type":"paragraph","content":{"text":"She remembered what he had said to them on the way from Galilee. (\#(number))"}},"#
+        }.joined(separator: "\n")
         app.launchEnvironment["LAMP_TEST_DICTIONARY"] = #"""
             {"meta":{"schemaVersion":"3.1","id":"places","type":"dictionary","name":"Bible Names",
                      "keyType":"headword","language":"english"},
@@ -1281,6 +1954,7 @@ struct StudyReaderUI {
                     {"type":"paragraph","content":{"text":"Thinking he was the gardener, she asked where he had taken the body so she could carry it away."}},
                     {"type":"paragraph","content":{"text":"Jesus called her by name. She turned to him and answered in Aramaic, calling him Teacher."}},
                     {"type":"paragraph","content":{"text":"He sent her to his brothers with a message about his return to his Father and their Father, his God and their God."}},
+                    \#(more)
                     {"type":"paragraph","content":{"text":"She returned to the disciples with the news."}}]},
                 {"key":"mary3","lemma":"Mary","blocks":[{"type":"paragraph","content":{"text":"Mary of Bethany was the sister of Martha and Lazarus."}}]},
                 {"key":"mary4","lemma":"Mary","blocks":[{"type":"paragraph","content":{"text":"Mary was the mother of John Mark."}}]},
@@ -1302,17 +1976,18 @@ struct StudyReaderUI {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         }
         let name = largeText ? "Bible Names and Their Meanings in the Old and New Testaments" : "Bible Names"
+        // Listed before what the bundled dictionaries have.
         app.launchEnvironment["LAMP_TEST_DICTIONARY"] = #"""
             {"meta":{"schemaVersion":"3.1","id":"places","type":"dictionary","name":"\#(name)",
                      "keyType":"headword","language":"english","seriesAbbrev":"BN"},
              "entries":[
-                {"key":"john1","lemma":"John","blocks":[{"type":"paragraph","content":{"text":"John baptized in the Jordan."}}]},
-                {"key":"john2","lemma":"John","blocks":[{"type":"paragraph","content":{"text":"John and James were sons of Zebedee."}}]}]}
+                {"key":"john1","lemma":"A John","blocks":[{"type":"paragraph","content":{"text":"John baptized in the Jordan."}}]},
+                {"key":"john2","lemma":"A John","blocks":[{"type":"paragraph","content":{"text":"John and James were sons of Zebedee."}}]}]}
             """#
         app.launchEnvironment["LAMP_TEST_PEOPLE"] = #"""
             {"meta":{"schemaVersion":"3.1","id":"people","type":"dictionary","name":"People","seriesAbbrev":"Ppl",
                      "keyType":"headword","language":"english"},
-             "entries":[{"key":"john","lemma":"John","blocks":[
+             "entries":[{"key":"john","lemma":"A John","blocks":[
                 {"type":"paragraph","content":{"text":"John was the brother of James."}}]}]}
             """#
         app.launch()
@@ -1345,7 +2020,7 @@ struct StudyReaderUI {
         tap("Library")
     }
 
-    private func chooseLibraryPlace(_ place: String, title: String?) {
+    func chooseLibraryPlace(_ place: String, title: String?) {
         let library = app.buttons["lamp.bar.Library"].firstMatch
         if app.buttons["lamp.header.back"].firstMatch.exists {
             openLibraryFromBack()
@@ -1353,7 +2028,7 @@ struct StudyReaderUI {
             XCTAssertTrue(library.waitForExistence(timeout: 45))
             library.tap()
         }
-        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["lamp.header.title"].firstMatch.wait(for: \.label, toEqual: "Library", timeout: 10))
         let row = app.buttons["lamp.library.\(place)"].firstMatch
         for _ in 0..<5 where !row.isHittable {
             app.scrollViews.firstMatch.swipeUp(velocity: .slow)
@@ -1479,7 +2154,7 @@ struct StudyReaderUI {
         XCTAssertNotNil(hittableText("Who created the heavens?", timeout: 10))
     }
 
-    func launch(fromBook: Bool = false, ai: Bool = false, list: Bool = false) {
+    func launch(fromBook: Bool = false, ai: Bool = false, list: Bool = false, sideBySide: Bool = false) {
         if ai { app.launchArguments += ["-AgentRemoteDemo", "chat"] }
         if list { app.launchArguments.append("-lamp-open-writings") }
         app.launchArguments += ["-lamp-study-ui-test", "-AppleLanguages", "(en)", "-toolPanelScrollLinked", "NO"]
@@ -1515,7 +2190,7 @@ struct StudyReaderUI {
             XCTAssertTrue(read.waitForExistence(timeout: 15))
             read.tap()
         }
-        if !list && !app.launchArguments.contains("-lamp-study-today") { XCTAssertTrue(pinned.wait(for: \.label, toEqual: "ἀγάπη", timeout: 45)) }
+        if !list && !sideBySide && !app.launchArguments.contains("-lamp-study-today") { XCTAssertTrue(pinned.wait(for: \.label, toEqual: "ἀγάπη", timeout: 45)) }
     }
 
     func openNote(fromBook: Bool = false) {

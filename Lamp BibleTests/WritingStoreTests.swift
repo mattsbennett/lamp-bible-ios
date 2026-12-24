@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import AVFoundation
+import SwiftUI
 import UIKit
 import GRDB
 @testable import LampCore
@@ -1608,6 +1609,60 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
+    /// The text takes all the room a short writing leaves, so a tap below it
+    /// writes, and no more than that, so the page has nowhere to scroll.
+    @MainActor func testAShortWritingFillsThePageWhileEdited() async throws {
+        let (hosted, _, _) = try await hostedWriting("Opening words.")
+        defer { hosted.close() }
+        let web = try XCTUnwrap(hosted.find(WKWebView.self))
+        for mode in ["Visual Edit", "Markdown Edit", "Visual Edit"] {
+            try await startEditing(hosted, mode)
+            guard mode == "Visual Edit" else { continue }
+            try await hosted.eventually("a page that's all text") {
+                try await web.evaluateJavaScript("""
+                    (() => { const page = document.querySelector('#tiptap-editor'), text = page.querySelector('.tiptap');
+                        const room = parseFloat(getComputedStyle(page).paddingBottom);
+                        return Math.abs(page.getBoundingClientRect().bottom - room - text.getBoundingClientRect().bottom) < 1
+                            && text.getBoundingClientRect().height > 100
+                            && document.documentElement.scrollHeight <= document.documentElement.clientHeight })()
+                    """) as? Bool == true
+            }
+        }
+    }
+
+    /// The text begins as far below the bar and the title, and ends as far
+    /// above the controls, in a page loaded again.
+    @MainActor func testAPageLoadedAgainStandsWhereItDid() async throws {
+        let (hosted, _, _) = try await hostedWriting("Opening words.")
+        defer { hosted.close() }
+        let web = try XCTUnwrap(hosted.find(WKWebView.self)), scroll = web.scrollView
+        func place() async throws -> [CGFloat] {
+            let paddings = try await web.evaluateJavaScript("""
+                (() => { const style = getComputedStyle(document.querySelector('#tiptap-editor'));
+                    return [parseFloat(style.paddingTop), parseFloat(style.paddingBottom)] })()
+                """) as? [Double] ?? []
+            return paddings.map { CGFloat($0) } + [scroll.contentInset.top, scroll.contentOffset.y]
+        }
+        for mode in ["Read", "Visual Edit"] {
+            if mode != "Read" { try await startEditing(hosted, mode) }
+            // The title's height reaches the page a moment after its text.
+            var stood = try await place()
+            for _ in 0..<20 {
+                try await Task.sleep(for: .milliseconds(250))
+                let now = try await place()
+                if now == stood { break }
+                stood = now
+            }
+            XCTAssertEqual(scroll.contentOffset.y, -scroll.contentInset.top, mode)
+            XCTAssertGreaterThan(stood[0], 40, "\(mode): room for the title")
+            try await reload(hosted)
+            try await hosted.eventually("\(mode) to stand as it did: \(stood)") { try await place() == stood }
+            try await Task.sleep(for: .seconds(1))
+            let after = try await place()
+            XCTAssertEqual(after, stood, mode)
+        }
+    }
+
     /// A newer version taken in is what the page is given when it loads
     /// again; and one that comes while there's no page waits for it.
     @MainActor func testAPageLoadedAgainHasTheNewerVersionTakenIn() async throws {
@@ -2342,6 +2397,138 @@ final class WritingStoreTests: XCTestCase {
         return (web, bridge)
     }
 
+    @MainActor func testPageStartsBelowTheHostsBarAndScrollsUnderIt() async throws {
+        let container = TipTapWebViewContainer(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        var paddings: [CGFloat] = [], tops: [CGFloat] = []
+        container.onHeaderHeightChange = { paddings.append($0) }
+        container.onTopInsetChange = { tops.append($0) }
+        container.setHeader(Text("In the garden").font(.largeTitle), for: .read, shows: true)
+        container.topInset = 116
+        container.layoutIfNeeded()
+        let heading = try XCTUnwrap(container.subviews.last)
+        XCTAssertEqual(heading.frame.minY, 116, accuracy: 0.01)
+        let scroll = container.webView.scrollView
+        // The bar's height is left once: by the web view, or else by the page.
+        XCTAssertEqual(try XCTUnwrap(tops.last) + scroll.contentInset.top, 116)
+        XCTAssertEqual(
+            try XCTUnwrap(paddings.last) + scroll.contentInset.top, heading.frame.maxY,
+            accuracy: 0.01, "The text begins where the heading ends"
+        )
+        XCTAssertEqual(scroll.contentOffset.y, -scroll.contentInset.top, "It opens at its start")
+        if #available(iOS 26.0, *) {
+            XCTAssertEqual(scroll.contentInset.top, 116)
+            XCTAssertEqual(container.webView.obscuredContentInsets.top, 116, "The caret is brought clear of the bar")
+        }
+
+        scroll.contentOffset.y += 50
+        XCTAssertEqual(heading.frame.minY, 66, accuracy: 0.01)
+        container.topInset = 0 // An access notice stands between the bar and the page.
+        container.layoutIfNeeded()
+        XCTAssertEqual(heading.frame.minY, -50, accuracy: 0.01, "It stays where it was scrolled to")
+        scroll.contentOffset.y -= 50
+        XCTAssertEqual(heading.frame.minY, 0, accuracy: 0.01)
+        XCTAssertEqual(scroll.contentOffset.y, 0)
+        if #available(iOS 26.0, *) { XCTAssertEqual(container.webView.obscuredContentInsets.top, 0) }
+        XCTAssertEqual(try XCTUnwrap(paddings.last), heading.frame.maxY, accuracy: 0.01)
+
+        // Read again from elsewhere in the page, it's at its start.
+        container.topInset = 116
+        container.setHeader(Text("In the garden"), for: .edit, shows: true)
+        scroll.contentOffset.y = 300
+        container.setHeader(Text("In the garden"), for: .read, shows: true)
+        XCTAssertEqual(scroll.contentOffset.y, -scroll.contentInset.top)
+    }
+
+    @MainActor func testMarkdownAndPresentingStartBelowTheHostsBar() async throws {
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        func top(_ element: String) async throws -> Double? {
+            try await web.evaluateJavaScript(
+                "parseFloat(getComputedStyle(document.querySelector('\(element)')).paddingTop)"
+            ) as? Double
+        }
+        bridge.setMode(DevotionalViewMode.present.rawValue)
+        let presenting = try await top("#tiptap-editor"), markdown = try await top("#markdown-editor")
+        bridge.setPageTop(116)
+        let lowered = try await top("#tiptap-editor"), loweredMarkdown = try await top("#markdown-editor")
+        XCTAssertEqual(try XCTUnwrap(lowered), try XCTUnwrap(presenting) + 116)
+        XCTAssertEqual(try XCTUnwrap(loweredMarkdown), try XCTUnwrap(markdown) + 116)
+    }
+
+    @MainActor func testThePageEndsClearOfTheBarInEveryMode() async throws {
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        func bottom(_ mode: DevotionalViewMode, _ element: String) async throws -> Double? {
+            bridge.setMode(mode.rawValue)
+            return try await web.evaluateJavaScript(
+                "parseFloat(getComputedStyle(document.querySelector('\(element)')).paddingBottom)"
+            ) as? Double
+        }
+        var page = DevotionalView.PageHeight()
+        page.safeBottom = 34
+        for (controls, reading, writing) in [(48.0, 92.0, 120.0), (110, 154, 154)] {
+            page.controls = controls
+            bridge.setPageBottom(page.pageBottom)
+            let read = try await bottom(.read, "#tiptap-editor")
+            let edit = try await bottom(.edit, "#tiptap-editor")
+            let markdown = try await bottom(.edit, "#markdown-editor")
+            XCTAssertEqual(read, reading)
+            XCTAssertEqual(edit, writing)
+            XCTAssertEqual(markdown, writing)
+        }
+    }
+
+    @MainActor func testFormattingToolsStandOnTheBarAsTallAsItIs() {
+        var page = DevotionalView.PageHeight()
+        page.whole = 800
+        page.aboveKeyboard = 800
+        page.safeBottom = 34
+        page.controls = 110
+        XCTAssertEqual(page.toolsLift, 114, "The bar's own height, less its dip, and a gap")
+        page.aboveKeyboard = 460
+        XCTAssertEqual(page.toolsLift, 0, "The keyboard is taller")
+    }
+
+    /// The short bar shown with a hardware keyboard takes the touches beside
+    /// it too, so nothing of Lamp's may be level with it.
+    @MainActor func testTheBarStandsOnTheShortKeyboardBar() {
+        var page = DevotionalView.PageHeight()
+        let screen = CGRect(x: 0, y: 0, width: 820, height: 1180)
+        page.whole = 1160
+        page.safeBottom = 20
+        page.controls = 48
+        page.aboveKeyboard = 1160
+        XCTAssertEqual(page.lift, -6, "With no keyboard it dips into the margin")
+        // An iPad's own reports: the bar, then the bar again further up.
+        for frame in [CGRect(x: 0, y: 1111.5, width: 820, height: 68.5), CGRect(x: 0, y: 1040.5, width: 820, height: 66)] {
+            page.aboveKeyboard = 1111.5
+            page.keyboardIsShort = DevotionalView.PageHeight.isShort(frame, on: screen)
+            XCTAssertEqual(page.lift, 56.5)
+            XCTAssertEqual(page.toolsLift, 66, "The tools stand on the controls")
+            XCTAssertEqual(page.pageBottom, 140.5, "The text ends clear of both")
+        }
+        page.keyboardIsShort = DevotionalView.PageHeight.isShort(CGRect(x: 0, y: 1180, width: 820, height: 0), on: screen)
+        XCTAssertEqual(page.lift, -6, "Down again as it goes, whatever room the page has yet")
+        page.keyboardIsShort = DevotionalView.PageHeight.isShort(CGRect(x: 0, y: 1180, width: 820, height: 68.5), on: screen)
+        XCTAssertEqual(page.lift, -6, "It can keep its height as it goes")
+        page.keyboardIsShort = DevotionalView.PageHeight.isShort(CGRect(x: 0, y: 843, width: 820, height: 337), on: screen)
+        page.aboveKeyboard = 843
+        XCTAssertEqual(page.lift, -6, "A whole keyboard covers it")
+        page.aboveKeyboard = 1100
+        XCTAssertEqual(page.lift, -6, "And covers it where it takes little of a sheet")
+    }
+
+    /// Short of room, two figures to review are said without the mark.
+    @MainActor func testReviewCountGivesWayToTheBar() {
+        func width(_ type: DynamicTypeSize, offered: CGFloat) -> CGFloat {
+            UIHostingController(rootView: DevotionalView.ReviewCount(count: 24, someUnshown: false).dynamicTypeSize(type))
+                .sizeThatFits(in: CGSize(width: offered, height: 200)).width
+        }
+        let whole = width(.accessibility2, offered: 1000)
+        XCTAssertLessThan(width(.accessibility2, offered: whole - 1), whole - 30)
+        XCTAssertEqual(width(.large, offered: 120), width(.large, offered: 1000), "Ordinary text shows both")
+    }
+
     @MainActor func testReadingShowsWritingMarksWithoutAllowingReviewActions() async throws {
         let (web, bridge) = try await editor()
         defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
@@ -2688,6 +2875,28 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(saved?.devotional.meta.title, "Edited")
     }
 
+    /// A copy kept as a writing is left can finish after the list is back.
+    @MainActor
+    func testAKeptCopyRefreshesWhatListsWritingsUnderItsOwnID() async throws {
+        let store = try fixture()
+        let edits = draft(id: UUID().uuidString)
+        let changes = OSAllocatedUnfairLock(initialState: [LampPinnedItem.ID]())
+        let observer = NotificationCenter.default.addObserver(forName: .writingPageSaved, object: nil, queue: nil) { note in
+            XCTAssertTrue(Thread.isMainThread)
+            guard let saved = note.object as? LampPinnedItem.ID, saved.moduleID == LampExactID("journal") else { return }
+            changes.withLock { $0.append(saved) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let kept = await DevotionalView.keepAsCopy(edits, moduleId: "journal", publishing: false, store: store)
+        let first = try XCTUnwrap(kept)
+        XCTAssertNotEqual(first.id, edits.meta.id)
+        let own = draft(id: first.id).writingPin(moduleID: "journal").id
+        XCTAssertEqual(changes.withLock { $0 }, [own])
+        let again = await DevotionalView.keepAsCopy(edits, moduleId: "journal", over: first, publishing: false, store: store)
+        XCTAssertEqual(again?.id, first.id)
+        XCTAssertEqual(changes.withLock { $0 }, [own, own])
+    }
+
     func testHeldSaveOverItsBaseANewerCopyAndBothKindsOfDeletion() async throws {
         let store = try fixture()
         try insert("abc", in: store)
@@ -2999,6 +3208,48 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertFalse(shown.takesTyping(text))
     }
 
+    /// What fills the screen over a form hides it, and it appears again.
+    @MainActor func testAFormShownAgainKeepsWhatWasTyped() async throws {
+        let store = try await claimedStore()
+        XCTAssertTrue(try store.database.roots.documentStore.write(
+            Data("First".utf8), writingID: "kept", name: "outline.md", replacing: nil))
+        let file = WritingFile(try XCTUnwrap(store.database.roots.documentStore.documents(writingID: "kept").first))
+        struct Counted<Form: View>: View {
+            let form: Form
+            let appeared: () -> Void
+            var body: some View { form.onAppear(perform: appeared) }
+        }
+        func check<Field: UIView & UITextInput>(
+            _ name: String, _ form: some View, _ field: Field.Type, holding value: String, text: (Field) -> String?
+        ) async throws {
+            var appearances = 0
+            let shown = Hosted(Counted(form: form) { appearances += 1 })
+            defer { shown.close() }
+            try await shown.eventually(name) { shown.find(field).flatMap(text) == value }
+            shown.find(field)?.becomeFirstResponder()
+            shown.find(field)?.insertText(" Mine")
+            let typed = try XCTUnwrap(shown.find(field).flatMap(text))
+            XCTAssertNotEqual(typed, value, name)
+            let over = UIViewController(), first = appearances
+            over.modalPresentationStyle = .fullScreen
+            shown.window.rootViewController?.present(over, animated: false)
+            try await shown.eventually("\(name) to be hidden") { shown.find(field)?.window == nil }
+            over.dismiss(animated: false)
+            try await shown.eventually("\(name) again") { appearances > first && shown.find(field)?.window != nil }
+            // What appearing changed is drawn by the next turn of the run loop.
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            shown.window.layoutIfNeeded()
+            XCTAssertEqual(shown.find(field).flatMap(text), typed, name)
+        }
+        for (name, opened, value) in [("a new file", nil, ""), ("a file", file, "First")] {
+            let editing = try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: opened, since: 0))
+            try await check(name, WritingDocumentEditor(editing: editing, current: opened, store: store) {},
+                            UITextView.self, holding: value) { $0.text }
+        }
+        try await check("the details", MetadataEditorSheet(devotional: .constant(draft(id: "kept"))) {},
+                        UITextField.self, holding: draft(id: "kept").meta.title) { $0.text }
+    }
+
     @MainActor func testAnEditedFileCantBeTypedInWhileACopyOfItIsKept() async throws {
         let (store, manager) = await paused(try await claimedStore())
         defer { manager.paused = false }
@@ -3115,6 +3366,82 @@ final class WritingStoreTests: XCTestCase {
         try await shown.eventually("the hold to end") { !OpenFiles.writings.contains("over") }
     }
 
+    /// Files over a writing on `navigator`'s path, as a link to it finds them.
+    @MainActor func testALinkBackLeavesAFileBeingAddedOrEditedInFront() async throws {
+        let store = try await claimedStore()
+        XCTAssertTrue(try store.database.roots.documentStore.write(
+            Data("First".utf8), writingID: "over", name: "outline.md", replacing: nil))
+        let navigator = AppNavigator()
+        // Files is over the page, and each sheet is up as soon as asked for.
+        navigator.seen = { [weak navigator] marks in
+            guard let navigator else { return nil }
+            let files = marks.filter { mark in
+                (mark as? AppNavigator.CoverHost).map { $0.position.navigator === navigator } ?? (mark is AppNavigator.Form)
+            }
+            return .init(levels: [[]] + (files.isEmpty ? [] : [files]) + navigator.sheets.map { [$0.mark] })
+        }
+        let writing = LinkedWriting(devotional: draft(id: "over"), moduleId: "journal")
+        navigator.open(.writing(.init(linked: writing)))
+        let shown = Hosted(FilesOverWriting(
+            shown: ShownWriting("over"), sheet: Presented(),
+            line: WritingSaveLine(moduleId: "journal", writingID: "over", store: store), store: store
+        ).navigates(with: navigator))
+        defer { shown.close() }
+        /// Whether a link to the writing would close Files.
+        func closes() -> Bool {
+            let last = navigator.returned
+            navigator.present(.writing(LinkedWriting(devotional: draft(id: "rivers"), moduleId: "journal")))
+            XCTAssertNotNil(navigator.presented?.host, "Files closes for the link")
+            navigator.open(.writing(.init(linked: writing)))
+            XCTAssertNil(navigator.presented)
+            return navigator.returned != last
+        }
+        try await shown.eventually("the list") { shown.fileRows == 2 }
+        XCTAssertTrue(closes())
+        try shown.pickFileRow(1)
+        try await shown.eventually("the new file") { shown.find(UITextField.self) != nil }
+        XCTAssertTrue(closes(), "Nothing is typed yet")
+        shown.find(UITextField.self)?.insertText("notes.md")
+        try await shown.eventually("the name to count") { !closes() }
+        // Not kept here: the form is there for as long as its view is.
+        try await shown.press("Save", in: shown.window.rootViewController?.presentedViewController?.presentedViewController?.view)
+        try await shown.eventually("the saved file to let go") { closes() }
+
+        try await shown.openFile(1, of: 2)
+        try await shown.eventually("the page") { await shown.pageText() == "First" }
+        XCTAssertTrue(closes(), "It is only read")
+        try await shown.press("Edit")
+        try await shown.eventually("editing to count") { !closes() }
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+        try await shown.typeOnPage(1, reported: false)
+        XCTAssertFalse(closes())
+        try await shown.press("Done")
+        try await shown.eventually("the saved page to let go") { closes() }
+        let saved = try store.database.roots.documentStore.documents(writingID: "over").first { $0.name == "outline.md" }?.text
+        XCTAssertEqual(saved?.contains("[^1]"), true)
+    }
+
+    /// The reader in a full-screen book is given no window's navigator.
+    @MainActor func testARescuedWritingShowsFromABooksReader() async throws {
+        let store = try await claimedStore()
+        let window = AppNavigator.seeing(), reader = AppNavigator()
+        await RescueNoticeBanner.showWriting("abc", in: nil, orReaders: reader, store: store)?.value
+        XCTAssertEqual(reader.path.last?.writing?.id, LampExactID("abc"))
+        XCTAssertNil(reader.presented)
+        await RescueNoticeBanner.showWriting("abc", in: window, orReaders: window, store: store)?.value
+        XCTAssertEqual(window.presented?.item.writing?.id, LampExactID("abc"))
+        XCTAssertTrue(window.path.isEmpty)
+    }
+
+    func testALinkInAWritingToOneOfItsIDInAnotherModuleIsFollowed() async throws {
+        let store = try fixture()
+        try insert("abc", in: store)
+        let own = await LinkedWriting.load(id: "abc", from: { .init(id: "abc", module: "journal") }, store: store)
+        XCTAssertNil(own)
+        let other = await LinkedWriting.load(id: "abc", from: { .init(id: "abc", module: "letters") }, store: store)
+        XCTAssertEqual(other?.open, .init(id: "abc", module: "journal"))
+    }
+
     func testLocalWritingDeletionThenModuleLossCannotRecover() async throws {
         let store = try await claimedStore()
         let library = store.database.phone.library
@@ -3150,6 +3477,8 @@ final class WritingStoreTests: XCTestCase {
     @MainActor func testLibraryRecoveryFollowsOneCopyAndRewritesQueuedLinks() async throws {
         let store = try await claimedStore()
         let line = WritingSaveLine(moduleId: "journal", store: store)
+        let opened = AppNavigator.OpenWriting(id: "abc", module: "journal")
+        XCTAssertEqual(line.current(opened), opened)
         let library = store.database.phone.library
         try await library.deleteEditableModule(id: "journal", recordingRemoval: false)
         let picture = try store.saveImage(UIGraphicsImageRenderer(size: .init(width: 2, height: 2)).image { _ in },
@@ -3166,6 +3495,7 @@ final class WritingStoreTests: XCTestCase {
         let recovery = try XCTUnwrap(line.recovery)
         let id = recovery.writing.id
         XCTAssertNotEqual(id, "abc")
+        XCTAssertEqual(line.current(opened), .init(id: id, module: WritingCollection.id), "A link to it finds this editor")
         let saved = try await library.heldWriting(id: id)
         XCTAssertEqual(saved?.lastModified, recovery.writing.lastModified, "Recovery is the only write")
         let second = Int(try XCTUnwrap(saved?.lastModified).timeIntervalSince1970)

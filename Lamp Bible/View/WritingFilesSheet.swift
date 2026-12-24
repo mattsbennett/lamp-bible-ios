@@ -357,6 +357,7 @@ struct WritingFilesSheet: View {
             Task { await reload() }
         }
         .onChange(of: showsMarks) { Task { await reload() } }
+        .opensLinksOver()
         .sheet(item: $editing) { editing in
             let current = files.first { $0.id == editing.document?.name }
             WritingDocumentEditor(editing: editing, current: current, store: store) {
@@ -532,6 +533,7 @@ struct WritingDocumentPage: View {
     let fontSize: CGFloat
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.positions) private var positions
     private let store: WritingStore
     @StateObject private var review: WritingReviewSession
     @State private var text = ""
@@ -602,6 +604,12 @@ struct WritingDocumentPage: View {
         held?.isEdit(candidate, baseline: baseline, canEdit: canEdit) == true
     }
 
+    /// While it's edited the page can hold typing it has yet to report, and
+    /// what is being saved or kept can still be refused.
+    private var holdsTyping: Bool {
+        editing || leaving || saving || keeping || takingIncoming || restoreBase != nil || isEdit(text)
+    }
+
     var body: some View {
         ZStack {
             Color(uiColor: .systemBackground).ignoresSafeArea()
@@ -626,6 +634,7 @@ struct WritingDocumentPage: View {
         // nowhere to ask what to keep.
         .navigationBarBackButtonHidden(true)
         .interactiveDismissDisabled(true)
+        .notesUnsaved(holdsTyping)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button { Task { await leave() } } label: {
@@ -778,6 +787,15 @@ struct WritingDocumentPage: View {
         )
     }
 
+    /// A link to a writing opens in this window, as one in a writing does.
+    static func follow(_ url: URL, in navigator: AppNavigator?, orOpen open: (URL) -> Void) {
+        if let navigator, case .writing(let id) = LampbibleURL.parse(url) {
+            navigator.openWriting { await LinkedWriting.load(id: id) }
+        } else {
+            open(url)
+        }
+    }
+
     /// The page shows the file's marks and sends its clears and restores
     /// back, as the writing's does.
     private func connect(_ coordinator: TipTapEditorCoordinator) {
@@ -812,7 +830,7 @@ struct WritingDocumentPage: View {
         }
         coordinator.onLinkTapped = { address in
             guard let url = URL(string: address) else { return }
-            UIApplication.shared.open(url)
+            Self.follow(url, in: positions.first?.navigator) { UIApplication.shared.open($0) }
         }
         coordinator.onFootnoteTapped = { [weak coordinator] id in coordinator?.scrollToFootnote(id) }
         coordinator.onReviewMarksRejected = { [weak review] in review?.marksRejected() }
@@ -972,8 +990,6 @@ struct WritingDocumentPage: View {
     /// Saves everything typed, then goes back to the files; a save refused
     /// stays here, to say so and ask what to keep.
     private func leave() async {
-        leaving = true
-        defer { leaving = false }
         guard await stopEditingAndSave() else { return }
         dismiss()
     }
@@ -986,6 +1002,8 @@ struct WritingDocumentPage: View {
     /// the page read once more for what landed before it stopped. False
     /// where a save was refused, the page left to edit.
     private func stopEditingAndSave() async -> Bool {
+        leaving = true
+        defer { leaving = false }
         guard await saveEverything() else { return false }
         guard editing else { return true }
         editing = false
@@ -1959,7 +1977,8 @@ struct WritingDocumentEditor: View {
             changedMeanwhile = false
             dismiss()
         }
-        .onAppear { text = editing.source?.text ?? "" }
+        .staysForLinks(whileUnsaved: isEdited)
+        .onFirstAppear { text = editing.source?.text ?? "" }
         .onChange(of: current?.document.data) { _, _ in
             guard !isNew, let current, current.contents.decoded == nil else { return }
             if isEdited { changedMeanwhile = true } else { dismiss() }

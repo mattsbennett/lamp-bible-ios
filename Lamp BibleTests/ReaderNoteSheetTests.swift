@@ -338,12 +338,6 @@ final class ReaderLoadTests: XCTestCase {
                        .chapterOrRange("history", 43_003_016))
     }
 
-    func testOnlyAReturningWindowReopensAtItsVerse() {
-        XCTAssertEqual(ReaderView.keptVerse(returning: true, current: 43_003_016), 43_003_016)
-        XCTAssertNil(ReaderView.keptVerse(returning: true, current: 43_003_001), "The top of the chapter")
-        XCTAssertNil(ReaderView.keptVerse(returning: false, current: 43_003_016))
-    }
-
     /// A jump to a verse of the same chapter leaves the reader there. A
     /// scroll to anywhere else, or one overtaken, names no verse.
     func testAFinishedVerseJumpIsThePlace() {

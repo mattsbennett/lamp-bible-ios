@@ -14,6 +14,8 @@ struct DictionariesView: View {
     @State private var revision = 0
     @State private var failed = false
     @State private var title: String?
+    /// Back already leads to the list an entry was opened from.
+    @State private var listIsBeneath = false
 
     private func scope(in catalog: PhoneDictionaryCatalog) -> Scope {
         // A fresh install opens the first lexicon. All remains selectable
@@ -63,7 +65,7 @@ struct DictionariesView: View {
                     LampHeaderTitle(title ?? "Dictionaries & Lexicons")
                 }
             } actions: {
-                if place != nil {
+                if place != nil && !listIsBeneath {
                     Button { navigator.open(.dictionaries) } label: {
                         Text("A–Z").font(.headline)
                             .frame(width: 44, height: 44)
@@ -75,6 +77,7 @@ struct DictionariesView: View {
                 }
             }
         }
+        .onAppear { listIsBeneath = close == nil && navigator.path.contains(.dictionaries) }
         .task(id: revision) {
             do {
                 let result = try await PhoneDictionaryCatalog.load()

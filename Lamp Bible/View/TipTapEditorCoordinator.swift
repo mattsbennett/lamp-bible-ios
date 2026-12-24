@@ -27,6 +27,8 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     private var pendingFontSize: CGFloat?
     private var pendingPresentPadding: CGFloat?
     private var pendingReadPadding: CGFloat?
+    private var pageTop: CGFloat = 0
+    private var pageBottom: CGFloat = 0
     /// The header padding the page last took, so a host update that measures
     /// the same header again costs no script.
     private var appliedReadPadding: Int?
@@ -178,6 +180,8 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
                 pendingPresentPadding = nil
                 setPresentPadding(bottom: padding)
             }
+            setPageTop(pageTop)
+            sendPageBottom()
             if let readPadding = pendingReadPadding {
                 pendingReadPadding = nil
                 setReadPadding(top: readPadding)
@@ -606,6 +610,26 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             return
         }
         evaluateJS("window.editorAPI.setPresentPadding(\(Int(bottom)))")
+    }
+
+    /// The bar's height, for what has no heading of its own to push it down:
+    /// Markdown and presenting.
+    func setPageTop(_ top: CGFloat) {
+        pageTop = top
+        guard isReady else { return }
+        evaluateJS("document.documentElement.style.setProperty(\"--page-top\", \"\(Int(top))px\")")
+    }
+
+    /// What the host's own bar covers of the page's foot, which its text
+    /// ends clear of while reading and writing.
+    func setPageBottom(_ bottom: CGFloat) {
+        guard pageBottom != bottom else { return }
+        pageBottom = bottom
+        if isReady { sendPageBottom() }
+    }
+
+    private func sendPageBottom() {
+        evaluateJS("document.documentElement.style.setProperty(\"--page-bottom\", \"\(Int(pageBottom.rounded(.up)))px\")")
     }
 
     func setReadPadding(top: CGFloat) {

@@ -120,6 +120,14 @@ final class PhoneStudyPane {
     private(set) var lexicon: LexiconPage?
     private(set) var landing: DictionaryArticlePlace?
     private(set) var reveal = 0
+    @ObservationIgnored let notesSync = NotesSyncStatus()
+
+    /// What More's mark stands for, while the notes show.
+    var syncTrouble: NotesSyncState? {
+        guard mode == .notes, !study.isChatOpen else { return nil }
+        let state = notesSync.state
+        return state.needsAttention ? state : nil
+    }
 
     init(defaults: UserDefaults, aiEnabled: Bool) {
         self.defaults = defaults
@@ -268,7 +276,7 @@ final class PhoneStudyPane {
     func pinBesideReader(_ item: LampPinnedItem, landing: DictionaryArticlePlace? = nil, in navigator: AppNavigator) {
         apply(.pin(item), landing: landing)
         revealPanel()
-        PhoneLibraryPlaces.open(.reader, in: navigator)
+        navigator.openReader()
     }
 
     @discardableResult
@@ -334,16 +342,10 @@ struct StudyHeader: View {
             Menu {
                 Section("Reader Tools") { StudyToolChoices(pane: pane, notes: notes, commentary: commentary) }
             } label: {
-                HStack(spacing: 4) {
-                    VStack(spacing: 0) {
-                        Text("Reader Tools")
-                        if !selected { Text(toolName).font(.caption2) }
-                    }
-                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
-                }
-                .padding(.horizontal, 6)
-                .frame(maxWidth: .infinity, minHeight: 36)
-                .contentShape(Capsule())
+                StudyToolsLabel(tool: selected ? nil : toolName)
+                    .padding(.horizontal, 6)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .contentShape(Capsule())
             }
             .accessibilityLabel("Reader Tools")
             .accessibilityValue(selected ? "" : toolName)
@@ -372,18 +374,22 @@ struct StudyHeader: View {
                     .accessibilityIdentifier("lamp.study.pinMenu")
                 } else {
                     Menu { choices } label: {
-                        Label("Pin", systemImage: "pin")
-                            .frame(maxWidth: .infinity, minHeight: 36)
+                        Image(systemName: "pin")
+                            .frame(width: 44)
+                            .frame(minHeight: 36)
                             .contentShape(Capsule())
                     }
                     .accessibilityLabel("Pin")
                     .accessibilityIdentifier("lamp.study.pinMenu")
                 }
             }
-            .frame(maxWidth: .infinity)
+            // An item's name shares the width. The icon alone leaves it to the tools.
+            .frame(maxWidth: pane.study.pinned == nil ? nil : .infinity)
             .modifier(StudyHalf(selected: selected))
         }
         .lineLimit(1)
+        // Two names share one line. In larger text neither could be read.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .menuIndicator(.hidden)
         .buttonStyle(.plain)
         .padding(2)
@@ -462,6 +468,40 @@ struct StudyHeader: View {
             Button("Unpin", systemImage: "pin.slash") {
                 pane.apply(.unpin)
             }
+        }
+    }
+}
+
+/// "Reader Tools" is never cut short. A long tool name gives way first; then,
+/// in large text, the tool's name stands alone.
+struct StudyToolsLabel: View {
+    let tool: String?
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            label {
+                VStack(spacing: 0) {
+                    Text("Reader Tools")
+                    if let tool { Text(tool).font(.caption2) }
+                }
+            }
+            label {
+                VStack(spacing: 0) {
+                    Text("Reader Tools")
+                    if let tool {
+                        Text(tool).font(.caption2)
+                            .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
+                    }
+                }
+            }
+            label { Text(tool ?? "Tools").minimumScaleFactor(0.6) }
+        }
+    }
+
+    private func label(@ViewBuilder _ text: () -> some View) -> some View {
+        HStack(spacing: 4) {
+            text()
+            Image(systemName: "chevron.up.chevron.down").font(.caption2)
         }
     }
 }

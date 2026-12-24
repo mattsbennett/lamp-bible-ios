@@ -76,7 +76,7 @@ struct ContinueCard: Identifiable {
         today: ContinueCard?, keeps: [String], recent: [ContinueCard], aiEnabled: Bool
     ) -> [ContinueCard] {
         var byID = Dictionary(recent.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for group in PhoneLibraryPlaces.groups(aiEnabled: aiEnabled) where group.id != .top {
+        for group in PhoneLibraryPlaces.groups(aiEnabled: aiEnabled) {
             for place in group.places {
                 byID[place.rawValue] = ContinueCard(target: .place(place), title: place.displayName)
             }
@@ -185,7 +185,6 @@ actor ContinueDeckListing {
 }
 
 struct ContinueStrip: View {
-    let inLibrary: Bool
     let cards: [ContinueCard]
     let keeps: Set<String>
     let open: (ContinueTarget) -> Void
@@ -194,16 +193,9 @@ struct ContinueStrip: View {
 
     var body: some View {
         if !cards.isEmpty {
-            if inLibrary {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Continue").lampSectionHeader().padding(.leading, 6).accessibilityAddTraits(.isHeader)
-                    row
-                }
-            } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Continue").lampSectionHeader().padding(.leading, 6).accessibilityAddTraits(.isHeader)
                 row
-                    .padding(.vertical, 8)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Continue")
             }
         }
     }
@@ -212,45 +204,15 @@ struct ContinueStrip: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 ForEach(cards) { card in
-                    button(card)
+                    Button { open(card.target) } label: { label(card) }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("lamp.continue.\(card.id)")
                         .contextMenu {
                             if card.target.canKeep { keepButton(card.id) }
                         }
                 }
             }
         }
-    }
-
-    @ViewBuilder private func button(_ card: ContinueCard) -> some View {
-        if inLibrary {
-            Button { open(card.target) } label: { label(card) }
-        } else {
-            Button { open(card.target) } label: { pill(card) }
-                .accessibilityLabel(card.title)
-                .accessibilityValue(keeps.contains(card.id) ? "Kept" : "")
-                .accessibilityIdentifier("lamp.continue.\(card.id)")
-        }
-    }
-
-    private func pill(_ card: ContinueCard) -> some View {
-        let kept = keeps.contains(card.id)
-        return HStack(spacing: 6) {
-            Image(systemName: card.target.place.systemImage)
-                .foregroundStyle(Color.accentColor).fixedSize()
-            Text(card.title)
-                .lineLimit(1).truncationMode(.tail)
-                .frame(maxWidth: cardWidth, alignment: .leading)
-            if kept {
-                Image(systemName: "bookmark.fill").foregroundStyle(Color.accentColor).fixedSize()
-            }
-        }
-        .font(.subheadline.weight(.semibold))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(LampTheme.card, in: Capsule())
-        .frame(minWidth: 44, minHeight: 44)
-        .contentShape(Rectangle())
     }
 
     func keepButton(_ id: String) -> some View {

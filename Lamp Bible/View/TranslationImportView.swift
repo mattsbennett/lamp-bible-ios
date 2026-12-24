@@ -116,6 +116,7 @@ struct TranslationImportView: View {
                 }
             }
         }
+        .staysForLinks()
     }
 
     @ViewBuilder

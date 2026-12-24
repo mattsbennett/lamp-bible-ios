@@ -104,33 +104,30 @@ struct LampScreenHeader<Title: View, Actions: View>: View {
 struct LampBackButton: View {
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @Environment(\.dismiss) private var dismiss
-    var inSettings = false
 
     var body: some View {
         if let navigator {
             let history = LampHeaderHistory(navigator)
             Menu {
-                if inSettings {
-                    Button("Settings") { dismiss() }
-                } else {
-                    ForEach(history.steps, id: \.self) { step in
-                        Button(step.displayName) { navigator.pop(to: step) }
+                ForEach(history.steps, id: \.self) { step in
+                    Button(step.displayName) { navigator.pop(to: step) }
+                }
+                if navigator.selectedTab != .library {
+                    Divider()
+                    Button(LampLibraryPlaces.title, systemImage: LampLibraryPlaces.systemImage) {
+                        navigator.select(.library)
                     }
                 }
-                Divider()
-                Button(LampLibraryPlaces.title, systemImage: LampLibraryPlaces.systemImage,
-                       action: navigator.libraryTapped)
             } label: {
                 LampHeaderIcon("chevron.backward")
             } primaryAction: {
-                if inSettings { dismiss() }
-                else if let step = history.steps.first { navigator.pop(to: step) }
+                if let step = history.steps.first { navigator.pop(to: step) }
             }
             .menuOrder(.fixed)
             .menuStyle(.button)
             .menuIndicator(.hidden)
             .frame(width: 44, height: 44)
-            .accessibilityLabel(inSettings ? "Back to Settings" : history.backLabel)
+            .accessibilityLabel(history.backLabel)
             .accessibilityIdentifier("lamp.header.back")
             .modifier(HeaderGlass(shape: Circle()))
         } else {

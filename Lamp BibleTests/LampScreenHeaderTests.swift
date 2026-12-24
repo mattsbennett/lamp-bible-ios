@@ -56,10 +56,10 @@ final class LampScreenHeaderTests: XCTestCase {
         XCTAssertEqual(nav.currentPlace, .books)
         let menu = LampHeaderHistory(nav)
         XCTAssertEqual(menu.steps.map(\.displayName), nav.backList.map(\.displayName))
-        XCTAssertEqual(menu.steps.map(\.displayName), ["John 11", "Today"])
-        nav.pop(to: try XCTUnwrap(menu.steps.first))
+        XCTAssertEqual(menu.steps.map(\.displayName), ["Books", "John 11", "Today"])
+        nav.pop(to: menu.steps[1])
         XCTAssertEqual(nav.path, [reader])
-        XCTAssertEqual(LampHeaderHistory(nav).steps, [.today])
+        XCTAssertEqual(LampHeaderHistory(nav).steps.map(\.displayName), ["Today"])
         nav.pop(to: try XCTUnwrap(menu.steps.last))
         XCTAssertTrue(nav.path.isEmpty)
     }
@@ -125,7 +125,7 @@ final class LampScreenHeaderTests: XCTestCase {
         XCTAssertFalse(state.bibleResultsVisible)
     }
 
-    func testContinueWritingReplacesSearchWithoutCoveringTheLibrary() async {
+    func testAWritingOpenedAsAScreenKeepsSearchBeneath() async {
         let nav = AppNavigator()
         let reader = AppNavigator.Screen.passage(.init(verseID: 43_011_001))
         nav.open(reader)
@@ -136,8 +136,8 @@ final class LampScreenHeaderTests: XCTestCase {
         }.value
         XCTAssertNil(nav.presented)
         XCTAssertEqual(nav.currentPlace, .writing)
-        XCTAssertEqual(nav.path.count, 2)
+        XCTAssertEqual(nav.path.count, 3)
         nav.pop()
-        XCTAssertEqual(nav.path, [reader])
+        XCTAssertEqual(nav.path, [reader, .search])
     }
 }

@@ -193,6 +193,7 @@ struct NewPlanView: View {
         .navigationDestination(isPresented: $showsPreview) {
             PlanDraftPreview(form: $form, onAdded: onAdded)
         }
+        .staysForLinks(whileUnsaved: form.hasPassages || !words.isEmpty)
     }
 
     // MARK: Describing

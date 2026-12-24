@@ -86,7 +86,7 @@ final class CommentaryLandingTests: XCTestCase {
 
     /// A note of `series`' volume of `book`, filed under `chapter`, as the
     /// note sheet hands it to the arrow.
-    private static func note(
+    static func note(
         _ id: String = "note", series: String? = "Notes", book: Int = 43, chapter: Int?
     ) -> CommentaryLinkedNote {
         let unit = LampCommentaryUnit(

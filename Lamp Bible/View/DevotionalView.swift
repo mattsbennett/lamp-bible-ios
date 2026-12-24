@@ -157,6 +157,9 @@ final class WritingSaveLine {
         let task = Task { @MainActor in
             defer { files.end() }
             _ = await before?.value
+            #if DEBUG && targetEnvironment(simulator)
+            await StudyUITestLibrary.saves?.pass()
+            #endif
             let outcome = await save()
             self.pending -= 1
             return outcome
@@ -376,6 +379,11 @@ final class WritingSaveLine {
 
     func didRecover(_ snapshot: Int) -> Bool { recoverySnapshot == snapshot }
 
+    /// Where the writing opened as `opened` is saved now.
+    func current(_ opened: AppNavigator.OpenWriting) -> AppNavigator.OpenWriting {
+        recovery.map { .init(id: $0.writing.id, module: WritingCollection.id) } ?? opened
+    }
+
     private func reserve(_ id: String) -> Bool {
         let key = LampExactID(id)
         guard DevotionalView.openWritings[key] == nil, Self.reserved.insert(key).inserted else { return false }
@@ -593,6 +601,7 @@ struct LinkedWriting: Identifiable {
     var id: String { devotional.meta.id }
     let devotional: Devotional
     let moduleId: String
+    var open: AppNavigator.OpenWriting { .init(id: id, module: moduleId) }
     /// Opened with its assistant's chat over it, from a turn's notification.
     var opensAssistant = false
     /// Taken before the writing was read, for the view that shows it to end
@@ -612,12 +621,21 @@ struct LinkedWriting: Identifiable {
               let devotional = entry.toDevotional() else { return nil }
         return LinkedWriting(devotional: devotional, moduleId: entry.moduleId, opensAssistant: opensAssistant, files: files, since: since)
     }
+
+    /// The writing a link in another names; nil where that is the one it is
+    /// in. Another module can hold a writing of the same ID.
+    @MainActor
+    static func load(
+        id: String, from writing: @MainActor () -> AppNavigator.OpenWriting, store: WritingStore = .shared
+    ) async -> LinkedWriting? {
+        guard let linked = await load(id: id, store: store), linked.open != writing() else { return nil }
+        return linked
+    }
 }
 
 /// A linked writing in a sheet, with the navigation bar its controls live in.
 struct LinkedWritingSheet: View {
     let linked: LinkedWriting
-    var onNavigateToVerse: ((Int) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -627,7 +645,6 @@ struct LinkedWritingSheet: View {
             // that would close the sheet under them.
             DevotionalView(
                 linked: linked,
-                onNavigateToVerse: onNavigateToVerse,
                 // A verse opened through a link opens the reader under this
                 // sheet: closed first, so the reader is what's seen.
                 closeHost: { dismiss() }
@@ -663,18 +680,15 @@ struct DevotionalView: View {
 
     // Configuration
     let initialDevotional: Devotional
+    private let openedAs: AppNavigator.OpenWriting
     @State private var moduleId: String
     @State private var countedID: LampExactID?
     var onBack: (() -> Void)?
-    var onNavigateToVerse: ((Int) -> Void)?
     let initialMode: DevotionalViewMode
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @State private var pinTask: Task<Void, Never>?
     /// Said when a save put this writing back after another device deleted it.
     @State private var putBackToast: LampToast?
-    /// Asks the assistant as it opens, as a tapped turn notification does.
-    let opensAssistant: Bool
-    @State private var openedAssistant = false
 
     // State
     @State private var devotional: Devotional
@@ -690,7 +704,15 @@ struct DevotionalView: View {
     @State private var showingMetadataEditor: Bool = false
     /// Asking the writing assistant about this writing, with the words chosen
     /// in it when asked.
-    @State private var askingAssistant: AgentRemoteWriting?
+    @State private var askingAssistant: AssistantOpening?
+    /// The last time the assistant was asked for, until it opens or whoever
+    /// asked has gone elsewhere.
+    @State private var assistantRequest: UUID?
+    /// The work of the last time the assistant was asked for, which the next
+    /// waits behind.
+    @State private var assistantTask: Task<Void, Never>?
+    /// Where the assistant's sheet is, for the navigator to see whether it is up.
+    @State private var assistantMark = AppNavigator.Mark()
     /// The text was just replaced by a newer stored copy, not edited here:
     /// nothing to save.
     @State private var takingInStoredCopy = false
@@ -772,8 +794,6 @@ struct DevotionalView: View {
 
     // Preview sheet navigation (for scripture/strongs references)
     @State private var previewState: PreviewSheetState? = nil
-    /// Another writing a link in this one opened.
-    @State private var linkedWriting: LinkedWriting? = nil
     /// Reads where a commentary link in the writing goes, off main.
     @State private var commentaryLinks = CommentaryLinkOpener()
     /// The link sheet a commentary link opened: its note, or front matter.
@@ -828,20 +848,19 @@ struct DevotionalView: View {
     /// The hold the writing was read under.
     private var openingFiles: OpenFiles.Hold?
 
-    init(linked: LinkedWriting, onNavigateToVerse: ((Int) -> Void)? = nil, closeHost: (() -> Void)? = nil) {
-        self.init(devotional: linked.devotional, moduleId: linked.moduleId, onNavigateToVerse: onNavigateToVerse,
-                  opensAssistant: linked.opensAssistant, closeHost: closeHost, since: linked.since)
+    init(linked: LinkedWriting, closeHost: (() -> Void)? = nil) {
+        self.init(devotional: linked.devotional, moduleId: linked.moduleId,
+                  closeHost: closeHost, since: linked.since)
         openingFiles = linked.files
     }
 
-    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, onNavigateToVerse: ((Int) -> Void)? = nil, opensAssistant: Bool = false, closeHost: (() -> Void)? = nil, since: Int) {
+    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, closeHost: (() -> Void)? = nil, since: Int) {
         self.closeHost = closeHost
-        self.opensAssistant = opensAssistant
         self.initialDevotional = devotional
+        openedAs = .init(id: devotional.meta.id, module: moduleId)
         _moduleId = State(initialValue: moduleId)
         _saveLine = State(initialValue: WritingSaveLine(moduleId: moduleId, writingID: devotional.id, since: since))
         self.onBack = onBack
-        self.onNavigateToVerse = onNavigateToVerse
         self.initialMode = initialMode
         _devotional = State(initialValue: devotional)
         _requestedMode = State(initialValue: initialMode)
@@ -869,10 +888,16 @@ struct DevotionalView: View {
     /// The text has the caret. The formatting tools show only then, over the
     /// keyboard, as a writing app's do; the page above stays clear.
     @State private var editorFocused = false
+    @State private var pageHeight = PageHeight()
     @State private var focusLossTask: Task<Void, Never>?
 
-    private var showsFormattingBar: Bool {
-        mode == .edit && editMode == .visual && editorFocused
+    private var showsFormattingBar: Bool { isTyping && editMode == .visual }
+
+    private var isTyping: Bool { mode == .edit && editorFocused }
+
+    private func stopTyping() {
+        focusLossTask?.cancel()
+        editorFocused = false
     }
 
     /// The title is drawn at the top of the page in reading and in visual
@@ -912,15 +937,31 @@ struct DevotionalView: View {
         }) { saveLine.moduleName = name }
     }
 
+    private var linkedPage: some View {
+        tiptapWebView
+            .background {
+                LinkedSheetHost(editor: .init(
+                    opened: openedAs,
+                    current: { [saveLine, openedAs] in saveLine.current(openedAs) },
+                    assistant: assistantMark
+                ))
+            }
+            .onChange(of: navigator?.returned) { _, request in comeBack(request) }
+    }
+
     private var editorWithSheets: some View {
         VStack(spacing: 0) {
             accessMessage
-            tiptapWebView
+            linkedPage
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showsFormattingBar {
                 richTextFormattingToolbar
+                    .padding(.bottom, pageHeight.toolsLift)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if isTyping {
+                // Markdown has no tools, and its text ends above the controls.
+                Color.clear.frame(height: pageHeight.toolsLift).allowsHitTesting(false)
             }
         }
         .animation(.easeOut(duration: 0.2), value: showsFormattingBar)
@@ -938,10 +979,25 @@ struct DevotionalView: View {
             countOpen(LampExactID(devotional.id))
             unstored?.remove(liveEdit)
         }
-        .onDisappear { pinTask?.cancel() }
+        .onDisappear {
+            pinTask?.cancel()
+            assistantRequest = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in letGo() }
         .lampScreenBar { writingHeader }
-        .toolbar { toolbarContent }
+        .onGeometryChange(for: CGFloat.self, of: \.size.height) { pageHeight.aboveKeyboard = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            // The screen is the notification's: an iPad can have a second.
+            pageHeight.keyboardIsShort = PageHeight.isShort(frame, on: (note.object as? UIScreen ?? .main).bounds)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            pageHeight.keyboardIsShort = false
+        }
+        // An editor put away while it has the caret doesn't say it lost it.
+        .onChange(of: mode) { stopTyping() }
+        .onChange(of: editMode) { stopTyping() }
+        .overlay { bottomBar }
         .alert(
             "Can’t Restore Original Wording",
             isPresented: Binding(
@@ -973,8 +1029,8 @@ struct DevotionalView: View {
         }
         .sheet(item: $askingAssistant, onDismiss: {
             Task { await takeInNewerStoredCopy() }
-        }) { writing in
-            AskAssistantSheet(writing: writing)
+        }) { opening in
+            AskAssistantSheet(writing: opening.writing).background { Marker(mark: assistantMark) }
         }
         // A sync, however it ran, can bring a newer copy of this writing: the
         // assistant's change, or another device's.
@@ -998,11 +1054,6 @@ struct DevotionalView: View {
             #endif
             await reloadDocuments()
         }
-        .task {
-            guard opensAssistant, !openedAssistant, AIFeatures.shared.isEnabled else { return }
-            openedAssistant = true
-            askAssistant()
-        }
         .onReceive(NotificationCenter.default.publisher(for: .writingDocumentsDidChange)) { _ in
             Task { await reloadDocuments() }
         }
@@ -1019,37 +1070,36 @@ struct DevotionalView: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .sheet(item: $linkedWriting) { linked in
-            LinkedWritingSheet(linked: linked, onNavigateToVerse: onNavigateToVerse)
-        }
         .sheet(item: $commentaryLinkPage) { page in
-            CommentaryLinkSheet(
-                root: page,
-                translationID: UserDatabase.shared.getSettings().readerTranslation,
-                onNavigateToVerse: onNavigateToVerse ?? { verseId in
-                    // As the preview's arrow: a verse link, naming no
-                    // translation, opens the reader in its own.
-                    Self.openThroughLink(buildVerseURL(verseId: verseId, translationId: nil), closingHost: closeHost) { openURL($0) }
-                }
-            )
+            LinkedReferenceSheet { reader in
+                CommentaryLinkSheet(
+                    root: page,
+                    translationID: reader,
+                    onNavigateToVerse: { verseId in
+                        // As the preview's arrow: a verse link, naming no
+                        // translation, opens the reader in its own.
+                        Self.openThroughLink(buildVerseURL(verseId: verseId, translationId: nil), closingHost: closeHost) { openURL($0) }
+                    }
+                )
+            }
         }
         .bookPlaceAlert($commentaryPlaceAlert)
         .sheet(item: $previewState) { state in
             let itemTranslationId = state.currentItem.translationId
-            let effectiveTranslationId = itemTranslationId ?? UserDatabase.shared.getSettings().readerTranslation
-            PreviewSheet(
-                state: $previewState,
-                translationId: effectiveTranslationId,
-                onNavigateToVerse: onNavigateToVerse ?? { verseId in
-                    // Use deep link URL when callback not provided
-                    Self.openThroughLink(buildVerseURL(verseId: verseId, translationId: itemTranslationId), closingHost: closeHost) {
-                        openURL($0)
-                    }
-                },
-                // A writing's references, and a commentary's it links to,
-                // are in the English scheme unless they name a translation.
-                namedByLamp: true
-            )
+            LinkedReferenceSheet { reader in
+                PreviewSheet(
+                    state: $previewState,
+                    translationId: itemTranslationId ?? reader,
+                    onNavigateToVerse: { verseId in
+                        Self.openThroughLink(buildVerseURL(verseId: verseId, translationId: itemTranslationId), closingHost: closeHost) {
+                            openURL($0)
+                        }
+                    },
+                    // A writing's references, and a commentary's it links to,
+                    // are in the English scheme unless they name a translation.
+                    namedByLamp: true
+                )
+            }
         }
         .sheet(isPresented: $showingLinkEditor) {
             LinkEditorSheet(
@@ -1061,6 +1111,7 @@ struct DevotionalView: View {
                     showingLinkEditor = false
                 }
             )
+            .staysForLinks()
         }
         .sheet(isPresented: $showingFootnoteEditor) {
             FootnoteEditorSheet(
@@ -1071,6 +1122,7 @@ struct DevotionalView: View {
                     showingFootnoteEditor = false
                 }
             )
+            .staysForLinks()
         }
         .sheet(isPresented: $showingScriptureQuoteSheet) {
             ScriptureQuoteSheet(
@@ -1081,18 +1133,21 @@ struct DevotionalView: View {
                     showingScriptureQuoteSheet = false
                 }
             )
+            .staysForLinks()
         }
         .sheet(isPresented: $showingImagePicker) {
             ImagePickerSheet(isPresented: $showingImagePicker) { image in
                 print("[DevotionalView] Image picker callback received image: \(image.size)")
                 insertImageBlock(image)
             }
+            .staysForLinks()
         }
         .sheet(isPresented: $showingAudioRecorder) {
             AudioRecorderSheet(isPresented: $showingAudioRecorder) { audioURL in
                 print("[DevotionalView] Audio recorder callback received URL: \(audioURL)")
                 insertAudioBlock(from: audioURL)
             }
+            .staysForLinks()
         }
         .sheet(isPresented: $showingTableInsert) {
             TableInsertSheet(
@@ -1108,6 +1163,7 @@ struct DevotionalView: View {
                 }
             )
             .presentationDetents([.height(300)])
+            .staysForLinks()
         }
         .fileImporter(
             isPresented: $showingAudioFilePicker,
@@ -1379,8 +1435,7 @@ struct DevotionalView: View {
 
     private var filesButton: some View {
         Button { showingFiles = true } label: {
-            Image(systemName: "doc.on.doc")
-                .font(.body.weight(.semibold))
+            Image(systemName: "doc.on.doc").modifier(BottomControl())
         }
         .accessibilityLabel("Files")
         .accessibilityValue(documentCount == 0 ? "No other files" : "\(documentCount) other files")
@@ -1397,6 +1452,13 @@ struct DevotionalView: View {
     }
 
     private var tiptapWebView: some View {
+        // Measured out here: inside, the page has no safe area left.
+        GeometryReader { outside in
+            page(topInset: pageIgnoredEdges.contains(.top) ? outside.safeAreaInsets.top : 0)
+        }
+    }
+
+    private func page(topInset: CGFloat) -> some View {
         GeometryReader { geometry in
             TipTapEditorView(
                 markdownContent: Binding(get: { markdownContent }, set: { text in
@@ -1421,6 +1483,8 @@ struct DevotionalView: View {
                 moduleId: moduleId,
                 header: readModeHeader,
                 showsHeader: showsDocumentHeader,
+                topInset: topInset,
+                bottomInset: pageHeight.pageBottom,
                 pageBackground: Self.pageUIColor,
                 onCoordinatorReady: { coordinator in
                     tiptapCoordinator = coordinator
@@ -1497,13 +1561,13 @@ struct DevotionalView: View {
                 }
             }
         }
-        // Under the bars at both ends while reading; above the formatting
-        // tools while they show, so the caret is never kept beneath them.
+        // Under the bars at both ends while reading; above the tools and
+        // controls while typing, so the caret is never kept beneath them.
         .ignoresSafeArea(.container, edges: pageIgnoredEdges)
     }
 
     private var pageIgnoredEdges: Edge.Set {
-        var edges: Edge.Set = showsFormattingBar ? [] : [.bottom]
+        var edges: Edge.Set = isTyping ? [] : [.bottom]
         if accessNotice == nil { edges.insert(.top) }
         return edges
     }
@@ -1694,7 +1758,7 @@ struct DevotionalView: View {
         opened = .init(devotional)
         hasUnsavedChanges = false
         askingAssistant = nil
-        linkedWriting = nil
+        assistantRequest = nil
         showingFiles = false
         showingMetadataEditor = false
     }
@@ -1817,9 +1881,26 @@ struct DevotionalView: View {
         return (chosen, saving)
     }
 
+    /// One time the assistant is opened. Where the system refused the sheet,
+    /// the next is a new one to it.
+    private struct AssistantOpening: Identifiable {
+        let id = UUID()
+        let writing: AgentRemoteWriting
+    }
+
     private func askAssistant() {
-        Task { @MainActor in
-            guard let (chosen, saving) = await prepareSavedPage(includeSelection: true) else { return }
+        // One on its way goes on, and opens it.
+        guard assistantRequest == nil else { return }
+        let request = UUID(), pin = pinTask, earlier = assistantTask
+        assistantRequest = request
+        assistantTask = Task { @MainActor in
+            defer { if assistantRequest == request { assistantRequest = nil } }
+            // The page is got ready for one thing at a time: a pin, or a time
+            // since given up, finishes first.
+            await pin?.value
+            await earlier?.value
+            guard assistantRequest == request,
+                  let (chosen, saving) = await prepareSavedPage(includeSelection: true) else { return }
             var asked = AgentRemoteWriting(id: devotional.meta.id, moduleID: moduleId, title: devotional.meta.title)
             let words = chosen.trimmingCharacters(in: .whitespacesAndNewlines)
             asked.selection = words.isEmpty ? nil : words
@@ -1831,8 +1912,10 @@ struct DevotionalView: View {
             // without checking, and checks while it waits.
             asked.savedHere = saving
             asked.syncFirst = saving ? true : await asked.isWaitingToGoUp()
-            guard aiFeatures.isEnabled else { return }
-            askingAssistant = asked
+            // What the person opened over the writing meanwhile stays in front.
+            guard assistantRequest == request, aiFeatures.isEnabled, !saveLine.access.isOver,
+                  navigator?.isUncovered(saveLine.current(openedAs)) ?? true else { return }
+            askingAssistant = AssistantOpening(writing: asked)
         }
     }
 
@@ -2122,64 +2205,123 @@ struct DevotionalView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        // Bottom toolbar with single mode button (hidden in present mode).
+    /// Lamp's own bar, not a system toolbar. Editing rights, files and review
+    /// marks are known only once the page is opening, and a system bar given
+    /// more items during a push leaves the old ones where they stood.
+    @ViewBuilder
+    private var bottomBar: some View {
         if mode != .present {
-            if aiFeatures.isEnabled && writingIsEditable {
-                ToolbarItem(placement: .bottomBar) {
-                    Button(action: askAssistant) {
-                        Image(systemName: "bubble.left.and.text.bubble.right")
-                            .font(.body.weight(.semibold))
+            GeometryReader { geometry in
+                bottomControls
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height) { pageHeight.controls = $0 }
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, pageHeight.lift)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .onChange(of: geometry.size.height, initial: true) { pageHeight.whole = geometry.size.height }
+                    .onChange(of: geometry.safeAreaInsets.bottom, initial: true) {
+                        pageHeight.safeBottom = geometry.safeAreaInsets.bottom
                     }
-                    .accessibilityLabel("Ask the Assistant")
+            }
+            // The keyboard covers the bar, as it covers a system toolbar.
+            .ignoresSafeArea(.keyboard)
+        }
+    }
+
+    /// What the bottom bar and the keyboard take of the page. The formatting
+    /// tools stand on whichever is taller.
+    struct PageHeight: Equatable {
+        var whole: CGFloat = 0
+        var aboveKeyboard: CGFloat = 0
+        var safeBottom: CGFloat = 0
+        /// The bar's controls as laid out: they grow with the text size.
+        var controls: CGFloat = 0
+        /// A hardware keyboard leaves only a bar.
+        var keyboardIsShort = false
+        private var keyboard: CGFloat { max(0, whole - aboveKeyboard) }
+        /// The controls stand on a short bar, which takes every touch across
+        /// the screen, however narrow it's drawn. A whole keyboard covers them.
+        var lift: CGFloat {
+            keyboardIsShort && (1..<120).contains(keyboard) ? keyboard + 8 : BottomControl.lift(safeBottom)
+        }
+        /// Told by its height: an iPad can report the bar somewhere above the
+        /// place it's drawn in. One on its way out is below the screen.
+        static func isShort(_ keyboard: CGRect, on screen: CGRect) -> Bool {
+            (1..<120).contains(keyboard.height) && keyboard.minY < screen.maxY - 1
+        }
+        private var bar: CGFloat { controls + lift }
+        var toolsLift: CGFloat { max(0, bar + 10 - keyboard) }
+        /// What the page, which runs to the screen's foot, ends clear of.
+        var pageBottom: CGFloat { controls == 0 ? 0 : safeBottom + bar + 16 }
+    }
+
+    private var bottomControls: some View {
+        HStack(spacing: 10) {
+            if aiFeatures.isEnabled && writingIsEditable {
+                Button { askAssistant() } label: {
+                    Image(systemName: "bubble.left.and.text.bubble.right").modifier(BottomControl())
                 }
+                .accessibilityLabel("Ask the Assistant")
+                .modifier(HeaderGlass(shape: Capsule()))
             }
             if Self.showsReviewMarks(mode: mode, marksReviewable: marksReviewable) && reviewSession.count > 0 {
-                ToolbarItem(placement: .bottomBar) {
-                    reviewControl
-                }
+                reviewControl.modifier(HeaderGlass(shape: Capsule()))
             }
-            ToolbarItem(placement: .bottomBar) {
-                Spacer()
+            Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                if showsFilesButton { filesButton }
+                modeMenu
             }
-            if showsFilesButton {
-                ToolbarItem(placement: .bottomBar) {
-                    filesButton
-                }
-            }
-            ToolbarItem(placement: .bottomBar) {
-                Menu {
-                    Button(action: { withAnimation { mode = .present } }) {
-                        Label("Present", systemImage: "rectangle.expand.vertical")
-                    }
-                    Button(action: { withAnimation { mode = .read } }) {
-                        Label("Read", systemImage: "book")
-                    }
-                    if canType {
-                        Divider()
-                        Button(action: { switchToMarkdownEdit() }) {
-                            Label("Markdown Edit", systemImage: "chevron.left.forwardslash.chevron.right")
-                        }
-                        Button(action: { switchToVisualEdit() }) {
-                            Label("Visual Edit", systemImage: "pencil")
-                        }
-                        Divider()
-                        Button(action: { showingMetadataEditor = true }) {
-                            Label("Edit Metadata", systemImage: "info")
-                        }
-                    }
-                    if mode == .edit && syncIsOff {
-                        Divider()
-                        Section("Sync is off. This writing is saved on this device.") {}
-                    }
-                } label: {
-                    Image(systemName: modeIcon)
-                        .font(.body.weight(.semibold))
-                }
-                .accessibilityLabel("Mode: \(modeLabel)")
-            }
+            .modifier(HeaderGlass(shape: Capsule()))
         }
+        // Beyond this the four of them don't fit an iPhone's width.
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .contain)
+    }
+
+    struct BottomControl: ViewModifier {
+        static let size: CGFloat = 48
+        /// The bar dips into the home indicator's margin, as the system's does.
+        static func lift(_ safeBottom: CGFloat) -> CGFloat { safeBottom > 0 ? -6 : 10 }
+
+        func body(content: Content) -> some View {
+            content
+                .font(.body.weight(.semibold))
+                .imageScale(.large)
+                .frame(minWidth: Self.size, minHeight: Self.size)
+                .contentShape(Rectangle())
+        }
+    }
+
+    private var modeMenu: some View {
+        Menu {
+            Button(action: { withAnimation { mode = .present } }) {
+                Label("Present", systemImage: "rectangle.expand.vertical")
+            }
+            Button(action: { withAnimation { mode = .read } }) {
+                Label("Read", systemImage: "book")
+            }
+            if canType {
+                Divider()
+                Button(action: { switchToMarkdownEdit() }) {
+                    Label("Markdown Edit", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+                Button(action: { switchToVisualEdit() }) {
+                    Label("Visual Edit", systemImage: "pencil")
+                }
+                Divider()
+                Button(action: { showingMetadataEditor = true }) {
+                    Label("Edit Metadata", systemImage: "info")
+                }
+            }
+            if mode == .edit && syncIsOff {
+                Divider()
+                Section("Sync is off. This writing is saved on this device.") {}
+            }
+        } label: {
+            Image(systemName: modeIcon).modifier(BottomControl())
+        }
+        .accessibilityLabel("Mode: \(modeLabel)")
     }
 
     /// The page's Markdown, or nothing from a page that doesn't answer in
@@ -3055,18 +3197,42 @@ struct DevotionalView: View {
         } label: {
             // The count beside the mark: a bar's label shows its icon alone.
             // A warning in its place where some couldn't be marked.
-            HStack(spacing: 4) {
-                Image(systemName: reviewSession.unshownMarks > 0 ? "exclamationmark.triangle" : "checkmark.circle")
-                Text(reviewSession.count, format: .number)
-                    .monospacedDigit()
-            }
-            .font(.body.weight(.semibold))
+            ReviewCount(count: reviewSession.count, someUnshown: reviewSession.unshownMarks > 0)
         }
         .accessibilityLabel(
             (reviewSession.count == 1 ? "1 to Review" : "\(reviewSession.count) to Review")
                 + (reviewSession.unshownMarks > 0 ? ", some can’t be shown here" : "")
         )
         .accessibilityHint("Passages the assistant changed that you haven’t read yet")
+    }
+
+    /// In the largest text only the count, or the warning, has room beside
+    /// the bar's other controls.
+    struct ReviewCount: View {
+        let count: Int
+        let someUnshown: Bool
+
+        var body: some View {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    icon
+                    number
+                }
+                .padding(.horizontal, 12)
+                .modifier(BottomControl())
+                Group { if someUnshown { icon } else { number } }
+                    .padding(.horizontal, 12)
+                    .modifier(BottomControl())
+            }
+        }
+
+        private var icon: some View {
+            Image(systemName: someUnshown ? "exclamationmark.triangle" : "checkmark.circle")
+        }
+
+        private var number: some View {
+            Text(count, format: .number).monospacedDigit().lineLimit(1)
+        }
     }
 
     private func markAllAsReviewed() {
@@ -3217,6 +3383,8 @@ struct DevotionalView: View {
                 takeBack()
                 return nil
             }
+            let pin = copy.writingPin(moduleID: moduleId).id
+            await MainActor.run { NotificationCenter.default.post(name: .writingPageSaved, object: pin) }
             return WritingSaveLine.KeptCopy(id: id, second: stored, title: copy.meta.title)
         } catch {
             print("[DevotionalView] Failed to keep edits as a copy: \(error)")
@@ -3334,10 +3502,31 @@ struct DevotionalView: View {
     }
 
     /// Opens the writing a link names, read off the main thread; a link to
-    /// one no longer here does nothing.
+    /// one no longer here does nothing. The navigator goes back to one
+    /// that's open already, and holds the sheet of one that isn't.
     private func openLinkedWriting(id: String) {
-        guard id != devotional.meta.id else { return }
-        Task { linkedWriting = await LinkedWriting.load(id: id) }
+        navigator?.openWriting { [saveLine, openedAs] in
+            await LinkedWriting.load(id: id, from: { saveLine.current(openedAs) })
+        }
+    }
+
+    /// A link came back to this writing: what it shows over itself closes.
+    /// A form being filled in stays, with what's in it. Its assistant is asked
+    /// for by a request of its own, once nothing is over the writing.
+    private func comeBack(_ request: AppNavigator.Return?) {
+        guard let request, request.writing == saveLine.current(openedAs) else { return }
+        if request.asksAssistant {
+            if aiFeatures.isEnabled { askAssistant() }
+            return
+        }
+        commentaryLinkPage = nil
+        previewState = nil
+        showingFiles = false
+        showingMetadataEditor = false
+        fullScreenImageItem = nil
+        openDeck = nil
+        askingAssistant = nil
+        assistantRequest = nil
     }
 
     /// Handle image tap to show full screen viewer
@@ -3865,7 +4054,7 @@ struct LinkEditorSheet: View {
                     .disabled(!isValid)
                 }
             }
-            .onAppear {
+            .onFirstAppear {
                 detectReference()
             }
             .onChange(of: selectedBook) { _, _ in
@@ -4001,6 +4190,7 @@ struct ScriptureQuoteSheet: View {
     // Translation picker
     @State private var selectedTranslationId: String = ""
     @State private var availableTranslations: [TranslationModule] = []
+    @State private var hasLoaded = false
 
     // Start verse picker state
     @State private var startBook: Int = 1
@@ -4228,8 +4418,9 @@ struct ScriptureQuoteSheet: View {
                     .disabled(previewText.isEmpty || !isValidRange || isLoadingPreview)
                 }
             }
+            // Again only where it was hidden before they were read.
             .task {
-                await loadTranslations()
+                if !hasLoaded { await loadTranslations() }
             }
             .onChange(of: selectedTranslationId) { _, _ in
                 loadPreview()
@@ -4282,14 +4473,15 @@ struct ScriptureQuoteSheet: View {
 
     /// Every translation in both databases, so read off the main actor.
     private func loadTranslations() async {
-        availableTranslations = await Task.detached(priority: .userInitiated) {
-            (try? TranslationDatabase.shared.getAllTranslations()) ?? []
+        let (translations, preferred) = await Task.detached(priority: .userInitiated) {
+            ((try? TranslationDatabase.shared.getAllTranslations()) ?? [], UserDatabase.shared.getSettings().readerTranslation)
         }.value
+        guard !Task.isCancelled else { return }
+        hasLoaded = true
+        availableTranslations = translations
 
-        // Use default translation from settings
-        let settings = UserDatabase.shared.getSettings()
-        if availableTranslations.contains(where: { $0.id == settings.readerTranslation }) {
-            selectedTranslationId = settings.readerTranslation
+        if translations.contains(where: { $0.id == preferred }) {
+            selectedTranslationId = preferred
         } else if let first = availableTranslations.first {
             selectedTranslationId = first.id
         }
@@ -4385,10 +4577,25 @@ struct MetadataEditorSheet: View {
                     }
                 }
             }
-            .onAppear {
+            .onFirstAppear {
                 loadValues()
             }
         }
+        .staysForLinks(whileUnsaved: isEdited)
+    }
+
+    private var isEdited: Bool {
+        let meta = devotional.meta
+        return title != meta.title || subtitle != (meta.subtitle ?? "") || author != (meta.author ?? "")
+            || category != (meta.categoryName ?? "") || tagsText != (meta.tags?.joined(separator: ", ") ?? "")
+            || (storedDate.map { $0 != date } ?? !Calendar.current.isDateInToday(date))
+    }
+
+    private var storedDate: Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate]
+        formatter.timeZone = TimeZone.current  // Use local timezone to avoid date shifting
+        return devotional.meta.date.flatMap(formatter.date)
     }
 
     private func loadValues() {
@@ -4398,14 +4605,7 @@ struct MetadataEditorSheet: View {
         category = devotional.meta.categoryName ?? ""
         tagsText = devotional.meta.tags?.joined(separator: ", ") ?? ""
 
-        if let dateStr = devotional.meta.date {
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withFullDate]
-            formatter.timeZone = TimeZone.current  // Use local timezone to avoid date shifting
-            if let parsedDate = formatter.date(from: dateStr) {
-                date = parsedDate
-            }
-        }
+        if let storedDate { date = storedDate }
     }
 
     private func saveChanges() {

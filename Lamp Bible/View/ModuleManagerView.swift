@@ -740,8 +740,8 @@ struct ModuleManagerView: View {
     struct InitialAction {
         private var handled = false
 
-        mutating func take(_ action: Action?, isLoading: Bool, libraryIsUp: Bool) -> Action? {
-            guard let action, !handled, !isLoading, !libraryIsUp else { return nil }
+        mutating func take(_ action: Action?, isLoading: Bool) -> Action? {
+            guard let action, !handled, !isLoading else { return nil }
             handled = true
             return action
         }
@@ -873,7 +873,6 @@ struct ModuleManagerView: View {
             .task {
                 await loadModules()
             }
-            .onChange(of: navigator?.libraryIsUp) { runInitialAction() }
             // A sync that finished while the screen is open marks or clears.
             .onReceive(SyncCoordinator.shared.$missingModules.dropFirst()) { _ in
                 Task { await loadModules() }
@@ -1540,7 +1539,7 @@ struct ModuleManagerView: View {
     }
 
     private func runInitialAction() {
-        switch opening.take(initialAction, isLoading: isLoading, libraryIsUp: navigator?.libraryIsUp == true) {
+        switch opening.take(initialAction, isLoading: isLoading) {
         case .importModule: showingImportSheet = true
         case .createModule: showingCreateModule = true
         case nil: break
@@ -2862,6 +2861,7 @@ struct MarkdownImportModuleSelectorView: View {
                 }
             }
         }
+        .staysForLinks()
     }
 
     private var canImport: Bool {
@@ -3458,6 +3458,7 @@ struct CreateModuleView: View {
                 }
             }
         }
+        .staysForLinks(whileUnsaved: !(moduleName + moduleDescription).isEmpty)
     }
 
     private func loadTranslations() async {
@@ -3811,6 +3812,7 @@ struct ModuleEditSheet: View {
                 }
             }
         }
+        .staysForLinks(whileUnsaved: moduleName != module.name || moduleDescription != (module.description ?? ""))
     }
 
     private func saveModule() {

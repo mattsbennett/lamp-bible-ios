@@ -1254,25 +1254,20 @@ final class TranslationReadsTests: XCTestCase {
         let waiting = ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV")
         XCTAssertNil(SceneTranslationUpdates.update(.init(shown: ""), database: api), "No reader yet")
         XCTAssertNil(SceneTranslationUpdates.update(.init(shown: "ASV"), database: api), "Not one Lamp offers")
-        let gone = try XCTUnwrap(SceneTranslationUpdates.update(.init(shown: "KJV"), database: api))
-        XCTAssertEqual(gone.scene, waiting)
-        XCTAssertFalse(gone.hasArrived)
-        let still = try XCTUnwrap(SceneTranslationUpdates.update(waiting, database: api))
-        XCTAssertEqual(still.scene, waiting)
-        XCTAssertFalse(still.hasArrived)
+        XCTAssertEqual(SceneTranslationUpdates.update(.init(shown: "KJV"), database: api), waiting)
+        XCTAssertEqual(SceneTranslationUpdates.update(waiting, database: api), waiting)
 
         try await ModuleSyncManager(database: store)
             .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
         api.forgetCoverage()
         let come = try XCTUnwrap(SceneTranslationUpdates.update(waiting, database: api))
-        XCTAssertEqual(come.scene, .init(shown: "KJV"))
-        XCTAssertTrue(come.hasArrived)
-        XCTAssertEqual(SceneTranslationUpdates.update(come.scene, database: api)?.hasArrived, false, "Once")
+        XCTAssertEqual(come, .init(shown: "KJV"))
+        XCTAssertEqual(SceneTranslationUpdates.update(come, database: api), come)
     }
 
     /// The KJV comes while no reader is open, downloaded from Today or from
     /// Bibles, and Read then opens it.
-    func testAKJVThatComesWithTheReaderClosedOpensAtTheVerseLeft() async throws {
+    func testAKJVThatComesWithTheReaderClosedOpensInIt() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let api = TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
@@ -1282,17 +1277,14 @@ final class TranslationReadsTests: XCTestCase {
         }
         let closed = scene(.init(shown: "KJVs"))
         XCTAssertEqual(closed.shown, "BSB")
-        XCTAssertFalse(ReaderView.hasArrived(from: .init(shown: "KJVs"), to: closed), "It has gone")
-        XCTAssertFalse(ReaderView.hasArrived(from: closed, to: scene(closed)), "Still waiting")
+        XCTAssertEqual(scene(closed), closed, "Still waiting")
 
         try await ModuleSyncManager(database: store)
             .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
         api.forgetCoverage()
         let come = scene(closed)
         XCTAssertEqual(come, .init(shown: "KJV"))
-        XCTAssertTrue(ReaderView.hasArrived(from: closed, to: come))
-        XCTAssertFalse(ReaderView.hasArrived(from: closed, to: .init(shown: "ASV")), "Another chosen in its place")
-        XCTAssertFalse(ReaderView.hasArrived(from: come, to: scene(come)), "Once")
+        XCTAssertEqual(scene(come), come)
     }
 
     /// A choice kept while it isn't here is the default still, and a

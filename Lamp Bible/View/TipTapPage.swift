@@ -86,7 +86,7 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         configuration.setURLSchemeHandler(pictures, forURLScheme: WritingPictures.scheme)
         offersWritingTools = AIFeatures.shared.isEnabled
         configuration.writingToolsBehavior = offersWritingTools ? .default : .none
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView = EditorWebView(frame: .zero, configuration: configuration)
         super.init()
         controller.add(WeakMessageHandler(self), name: "tiptapBridge")
 

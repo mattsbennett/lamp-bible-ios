@@ -437,8 +437,8 @@ final class CommentaryLinkReadTests: XCTestCase {
     }
 
     /// A commentary link from outside the app, handed to the deep-link
-    /// manager as the system hands it, opens its note in the link sheet at
-    /// the root, at the anchor's block, and moves no reader.
+    /// manager as the system hands it, opens its note in a sheet of the
+    /// window it came to, at the anchor's block, and moves no reader.
     @MainActor
     func testACommentaryLinkFromOutsideOpensItsNote() async throws {
         let id = try await installBoth("LNKX")[1]
@@ -450,13 +450,17 @@ final class CommentaryLinkReadTests: XCTestCase {
             manager.clearPending()
         }
         let url = try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue&anchor=sign-jars"))
-        manager.handleURL(url, readerTranslationID: bundledID("ASV"))
+        // A window of the test's own, or the app's would take it.
+        let window = AppNavigator.seeing()
+        window.belongs(to: .init(scene: "links", isInFront: { true }, bringForward: { _ in true }))
+        manager.handleURL(url, scene: "links", readerTranslationID: bundledID("ASV"))
         let deadline = Date().addingTimeInterval(10)
-        while manager.pendingCommentaryPage == nil, Date() < deadline {
+        while manager.arrival == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(50))
         }
-        guard case .note(let page)? = manager.pendingCommentaryPage else {
-            return XCTFail("no note sheet: \(String(describing: manager.pendingCommentaryPage))")
+        manager.openArrival(in: window)
+        guard case .commentary(.note(let page))? = window.presented?.item else {
+            return XCTFail("no note sheet: \(String(describing: window.presented))")
         }
         XCTAssertEqual(Self.describe(.note(page.note)), "note The First Sign (2) @ 1.0 [\"Prologue\"]")
         XCTAssertNil(manager.pendingVerseId)
@@ -475,11 +479,16 @@ final class CommentaryLinkReadTests: XCTestCase {
             manager.pendingCommentaryPage = nil
             manager.clearPending()
         }
-        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue")))
-        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://verse/43003016")))
+        // A window that takes nothing, where the app's would take both.
+        let window = AppNavigator()
+        window.belongs(to: .init(scene: "links", isInFront: { true }, bringForward: { _ in true }))
+        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue")), scene: "links")
+        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://verse/43003016")), scene: "links")
         XCTAssertEqual(manager.pendingVerseId, 43_003_016)
         try await Task.sleep(for: .seconds(2))
         XCTAssertNil(manager.pendingCommentaryPage, "the superseded note opened")
+        XCTAssertEqual(manager.arrival?.wanted, .reader)
+        withExtendedLifetime(window) {}
     }
 
     /// A module this database doesn't hold is left to the next, with only

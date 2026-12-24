@@ -4,6 +4,7 @@
 //
 //  Created by Matthew Bennett on 2023-11-04.
 //
+import Combine
 import SwiftUI
 import UIKit
 import LampCore
@@ -32,19 +33,6 @@ private struct PassageObserver: View {
     }
 }
 
-/// Local progress and writing saves can change Continue without a notification.
-enum ContinueRefresh {
-    case todayVisibilityChanged(Bool)
-    case libraryAppeared
-
-    func update(_ revision: inout Int) {
-        switch self {
-        case .todayVisibilityChanged(true), .libraryAppeared: revision &+= 1
-        case .todayVisibilityChanged(false): break
-        }
-    }
-}
-
 /// Keep the last completed scan on screen while the foreground scan runs.
 struct BibleAppScan {
     private(set) var displayed: Set<ExternalBibleApp>?
@@ -64,6 +52,30 @@ struct BibleAppScan {
     }
 }
 
+/// A tab is unmounted while another shows. What it scrolled to waits here.
+struct HeldScroll {
+    // Track geometry without invalidating the holder on every scroll frame.
+    final class Offset { var y: CGFloat = 0 }
+    var position = ScrollPosition()
+    let offset = Offset()
+}
+
+extension View {
+    func holdsScroll(_ held: Binding<HeldScroll>) -> some View {
+        scrollPosition(held.position)
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                // At the top the content offset is minus the top inset.
+                max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+            } action: { _, y in
+                held.wrappedValue.offset.y = y
+            }
+            .onDisappear {
+                // Prepare the next mount without scrolling the live list as a drag settles.
+                held.wrappedValue.position.scrollTo(y: held.wrappedValue.offset.y)
+            }
+    }
+}
+
 struct PlanView: View {
     @State private var userSettings: UserSettings?
     @State private var editableSettings = UserSettings()
@@ -72,11 +84,10 @@ struct PlanView: View {
     @State private var showingInfoModal = false
     @State private var date = Date.now
     @State private var plansMetaData: PlansMetaData = PlansMetaData(plans: [], date: Date.now, userSettings: UserSettings())
-    @State private var todayScroll = ScrollPosition()
+    @State private var todayScroll = HeldScroll()
+    @State private var libraryScroll = HeldScroll()
     @State private var tabMount = TabMount()
-    // Track geometry without invalidating PlanView on every scroll frame.
-    private final class TodayOffset { var y: CGFloat = 0 }
-    @State private var todayOffset = TodayOffset()
+    @State private var barHeight: CGFloat = 0
     @State private var plans: [Plan] = []
     /// Inputs whose metadata was built from readable databases. Recorded only
     /// on success, so a build that raced a database opening is retried.
@@ -128,9 +139,10 @@ struct PlanView: View {
         @Bindable var navigator = navigator
         GeometryReader { geometry in
             // Mount only the selected tab so VoiceOver sees one navigation stack.
-            // Today's date and scroll position belong to PlanView across switches.
+            // Today's date and the scroll positions belong to PlanView across switches.
             ZStack {
-                if navigator.selectedTab == .today {
+                switch navigator.selectedTab {
+                case .today:
                     tabStack(.today) {
                         mainContent(geometry: geometry)
                             .frame(maxWidth: .infinity)
@@ -143,18 +155,32 @@ struct PlanView: View {
                                 )
                             }
                     }
-                } else {
+                case .library:
+                    tabStack(.library) {
+                        LibraryView(scroll: $libraryScroll, strip: strip) { action in
+                            navigator.open(.modules(action))
+                        }
+                    }
+                case .settings:
                     tabStack(.settings) {
                         SettingsView(apps: apps, userSettings: $editableSettings,
                                      planViewRefreshId: $planViewRefreshId)
                     }
                 }
             }
-            .background(WindowControlsInsetReader(insets: $window))
-            .planBottomBar(isVisible: navigator.planBarVisible) { PlanBottomBar(mount: tabMount) }
-            .simultaneousGesture(TapGesture().onEnded { navigator.resetPendingLibrary() },
-                                 isEnabled: navigator.libraryIsUp)
-            .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: false)) {
+            // Only beside the date bar: this reaches the foot of the screen,
+            // whose rounded corners would narrow the bar.
+            .background(alignment: .top) {
+                WindowControlsInsetReader(insets: $window).frame(height: LampHeaderGeometry.expandedHeight)
+            }
+            // Kept while a page is pushed over the tab, or one left at its end
+            // would come back moved. A selection's own toolbar takes its place.
+            .environment(\.planBarHeight, navigator.settingsModuleSelectionID == nil
+                ? PlanBottomBar.reservedHeight(barHeight, safeBottom: geometry.safeAreaInsets.bottom) : 0)
+            .planBottomBar(isVisible: navigator.planBarVisible, height: $barHeight) { PlanBottomBar(mount: tabMount) }
+            .alert("Couldn’t Update Continue", isPresented: Binding(
+                get: { keepError != nil }, set: { if !$0 { keepError = nil } }
+            )) {
                 Button("OK", role: .cancel) {}
             } message: { Text(keepError ?? "") }
             // A .lampdeck opened from Files, Mail, or AirDrop lands in
@@ -212,26 +238,21 @@ struct PlanView: View {
                 guard userSettings != nil else { return }
                 #if DEBUG && targetEnvironment(simulator)
                 // Recent decks live outside the temporary study library.
-                guard StudyUITestLibrary.current == nil else { return }
+                guard StudyUITestLibrary.current == nil
+                    || ProcessInfo.processInfo.arguments.contains("-lamp-continue-recent") else { return }
                 #endif
                 let loaded = await ContinueCard.recent(keeps: Set(keptIDs))
                 guard !Task.isCancelled else { return }
                 recent = loaded
             }
-            .onReceive(NotificationCenter.default.publisher(for: .bookReadingDidChange)) { _ in
-                recentRevision &+= 1
+            .onReceive(Self.continueChanges) { note in
+                // A writing's last save can finish after Library is back.
+                if note.name != .writingPageSaved || showsLibrary { recentRevision &+= 1 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .writingsDidChange)) { _ in
-                recentRevision &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
-                recentRevision &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in
-                recentRevision &+= 1
-            }
-            .onChange(of: navigator.path.isEmpty && navigator.selectedTab == .today) { _, isToday in
-                ContinueRefresh.todayVisibilityChanged(isToday).update(&recentRevision)
+            // Local progress can change Continue without a notification, and a
+            // save says nothing here while a page covers Library.
+            .onChange(of: showsLibrary) { _, isLibrary in
+                if isLibrary { recentRevision &+= 1 }
             }
             .onChange(of: navigator.presented?.id) {
                 if navigator.presented == nil { recentRevision &+= 1 }
@@ -263,33 +284,23 @@ struct PlanView: View {
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSCalendarDayChanged)) { _ in
                 date = Date()
             }
-            .fullScreenCover(item: $navigator.visibleCover, onDismiss: { recentRevision &+= 1 }) { cover in
-                switch cover {
-                case .deck(let deck): DeckViewerView(entry: deck)
-                }
-            }
-            .background {
-                let presenter = navigator.libraryPresenter
-                Color.clear
-                    .sheet(isPresented: navigator.libraryBinding(for: presenter), onDismiss: {
-                        if navigator.libraryPresenter == presenter { navigator.libraryDidDismiss() }
-                    }) {
-                        LibrarySheet(current: navigator.currentPlace, strip: strip(inLibrary: true)) { action in
-                            navigator.open(.modules(action))
-                        }
-                        .onAppear {
-                            guard navigator.libraryPresenter == presenter else { return }
-                            navigator.libraryDidAppear()
-                            ContinueRefresh.libraryAppeared.update(&recentRevision)
-                        }
-                        .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: true)) {
-                            Button("OK", role: .cancel) {}
-                        } message: { Text(keepError ?? "") }
+            .fullScreenCover(item: $navigator.cover, onDismiss: { recentRevision &+= 1 }) { cover in
+                Group {
+                    switch cover {
+                    case .deck(let deck): DeckViewerView(entry: deck)
                     }
-                    .id(presenter)
+                }
+                .positioned(in: navigator) { $0.cover = cover.id }
             }
         }
     }
+
+    private var showsLibrary: Bool { navigator.path.isEmpty && navigator.selectedTab == .library }
+
+    private static let continueChanges = Publishers.MergeMany([
+        Notification.Name.bookReadingDidChange, .writingsDidChange, .presentationDecksDidChange,
+        .libraryModulesDidChange, .writingPageSaved
+    ].map { NotificationCenter.default.publisher(for: $0) })
 
     @concurrent private nonisolated static func loadPreviews(_ request: PreviewRequest) async -> [Int: ReadingsView.PreviewVerse] {
         ReadingsView.PreviewVerse.read(request.refs, preferred: request.translation.string)
@@ -299,7 +310,13 @@ struct PlanView: View {
     private func tabStack<Root: View>(_ tab: AppNavigator.Tab, @ViewBuilder root: () -> Root) -> some View {
         NavigationStack(path: navigator.stack(for: tab)) {
             root()
-                .navigationDestination(for: AppNavigator.Screen.self, destination: destination)
+                .clearsPlanBar()
+                .navigationDestination(for: AppNavigator.Screen.self) { screen in
+                    destination(screen).positioned(in: navigator) { $0.page = screen }
+                        // Another of its kind in its place starts afresh: a
+                        // reader kept its own chapter over a link's.
+                        .id(screen)
+                }
         }
         .onAppear { tabMount.didMount(tab) }
         .id(tab)
@@ -351,10 +368,14 @@ struct PlanView: View {
             PlanPickerView()
         case .modules(let action):
             ModuleManagerView(initialAction: action)
-        case .settingsPage(.modules):
-            ModuleManagerView(inSettings: true)
-        case .settingsPage(.translations):
-            ModuleSettingsView(userSettings: editableSettings)
+        case .settingsPage(let page):
+            Group {
+                switch page {
+                case .modules: ModuleManagerView(inSettings: true)
+                case .translations: ModuleSettingsView(userSettings: editableSettings)
+                }
+            }
+            .clearsPlanBar()
         }
     }
 
@@ -435,25 +456,16 @@ struct PlanView: View {
         }
     }
 
-    // MARK: - Library and Continue
+    // MARK: - Continue
 
-    private func keepAlert(inLibrary: Bool) -> Binding<Bool> {
-        Binding(get: { keepError != nil && navigator.showingLibrary == inLibrary },
-                set: { if !$0 { keepError = nil } })
-    }
-
-    private func strip(inLibrary: Bool) -> ContinueStrip {
-        let today = inLibrary && Calendar.current.isDateInToday(date) && plansMetaData.date == date
+    private var strip: ContinueStrip {
+        let today = Calendar.current.isDateInToday(date) && plansMetaData.date == date
             ? ContinueCard.reading(in: plansMetaData.planMetaData.filter { userSettings?.isPlanSelected($0.id) == true },
                                    completed: completed) : nil
         return ContinueStrip(
-            inLibrary: inLibrary,
             cards: ContinueCard.ordered(today: today, keeps: keptIDs, recent: recent, aiEnabled: aiFeatures.isEnabled),
             keeps: Set(keptIDs),
-            open: { target in
-                if inLibrary { navigator.showingLibrary = false }
-                open(target)
-            },
+            open: open,
             setKept: { id, kept in
                 Task {
                     do {
@@ -507,7 +519,7 @@ struct PlanView: View {
     }
 
     @ViewBuilder
-    private var continueSection: some View {
+    private var libraryNote: some View {
         if showingLibraryNote || libraryNotePending {
             HStack {
                 Text("Books, Writing and Decks are now in Library.")
@@ -523,7 +535,6 @@ struct PlanView: View {
             }
             .onDisappear { showingLibraryNote = false }
         }
-        strip(inLibrary: false)
     }
 
     // MARK: - Main Content
@@ -536,7 +547,7 @@ struct PlanView: View {
                     GeometryReader { viewport in
                         ScrollView {
                             VStack(spacing: 0) {
-                                continueSection.padding(.horizontal, 16)
+                                libraryNote.padding(.horizontal, 16)
                                 emptyStateView
                             }
                             .frame(minHeight: viewport.size.height)
@@ -591,27 +602,16 @@ struct PlanView: View {
         ScrollView {
             ScrollViewReader { proxy in
                 VStack(alignment: .leading, spacing: 0) {
-                    continueSection
+                    libraryNote
                     plansHeader
                     ForEach(plans, id: \.exactID) { plan in
                         planSection(plan: plan, geometry: geometry, proxy: proxy)
                     }
-                    Spacer(minLength: 24)
                 }
                 .padding(.horizontal, 16)
             }
         }
-        .scrollPosition($todayScroll)
-        .onScrollGeometryChange(for: CGFloat.self) { geometry in
-            // At the top the content offset is minus the top inset.
-            max(0, geometry.contentOffset.y + geometry.contentInsets.top)
-        } action: { _, y in
-            todayOffset.y = y
-        }
-        .onDisappear {
-            // Prepare the next mount without scrolling the live list as a drag settles.
-            todayScroll.scrollTo(y: todayOffset.y)
-        }
+        .holdsScroll($todayScroll)
         .background(LampTheme.groupedBackground.ignoresSafeArea())
     }
 
@@ -743,8 +743,9 @@ enum PlanBarItem: Int, CaseIterable {
     var tab: AppNavigator.Tab? {
         switch self {
         case .today: .today
+        case .library: .library
         case .settings: .settings
-        case .read, .library, .search: nil
+        case .read, .search: nil
         }
     }
 
@@ -752,11 +753,11 @@ enum PlanBarItem: Int, CaseIterable {
 
     @MainActor func perform(in navigator: AppNavigator) {
         switch self {
-        case .today, .settings:
-            if let tab { navigator.select(tab) }
+        case .today: navigator.select(.today)
         case .read: navigator.open(.passage(.init()))
-        case .library: navigator.libraryTapped()
+        case .library: navigator.select(.library)
         case .search: navigator.open(.search)
+        case .settings: navigator.select(.settings)
         }
     }
 }
@@ -861,6 +862,16 @@ enum PlanBarItem: Int, CaseIterable {
 
 private struct PlanBottomBar: View {
     private static let fallbackHeight: CGFloat = 58
+    /// The system's bar covers the home indicator. The fallback floats above it.
+    static var meetsWindowEdge: Bool {
+        if #available(iOS 26, *) { true } else { false }
+    }
+
+    /// The height to keep clear above the window's own safe area.
+    static func reservedHeight(_ height: CGFloat, safeBottom: CGFloat) -> CGFloat {
+        meetsWindowEdge ? max(0, height - safeBottom) : height + 8
+    }
+
     @Environment(AppNavigator.self) private var navigator
     @Environment(\.scenePhase) private var scenePhase
     @State private var pending: AppNavigator.Tab?
@@ -875,7 +886,7 @@ private struct PlanBottomBar: View {
                         mount.schedule {
                             guard pending == next else { return }
                             pending = nil
-                            guard navigator.planBarVisible, !navigator.libraryIsUp,
+                            guard navigator.planBarVisible,
                                   navigator.cover == nil, navigator.presented == nil else { return }
                             mount.select(next, in: navigator)
                         }
@@ -957,8 +968,8 @@ private struct NativePlanBar: UIViewRepresentable {
     }
 }
 
-/// UIKit owns the glass and tracks gestures beginning on a tab. The other
-/// three targets are siblings so even touch-down never reaches the lens.
+/// UIKit owns the glass and tracks gestures beginning on a tab. Read and
+/// Search are siblings so even touch-down never reaches the lens.
 @available(iOS 26, *)
 final class PlanBarControls: UIView, UITabBarDelegate, UILargeContentViewerInteractionDelegate {
     // Keep UIKit in the compact, stacked layout even in a wide window.
@@ -1159,29 +1170,48 @@ private extension View {
         .accessibilityHidden(true)
     }
 
-    /// Both stacks scroll beneath the same bar.
-    @ViewBuilder
-    func planBottomBar<Bar: View>(isVisible: Bool, @ViewBuilder _ bar: () -> Bar) -> some View {
-        let spacing: CGFloat? = isVisible ? nil : 0
-        let animatedBar = ZStack {
-            if isVisible { bar() }
-        }
-        .animation(.smooth(duration: 0.35), value: isVisible)
-        if #available(iOS 26.0, *) {
-            // Measure the bar at the window edge, including its own safe
-            // area. Reserve exactly that height for either scroll view.
-            safeAreaInset(edge: .bottom, spacing: 0) {
-                animatedBar.background(alignment: .bottom) {
-                    if isVisible { barFade }
+    /// Every tab scrolls beneath the same bar. Each page it covers reserves
+    /// its height itself, with `clearsPlanBar`.
+    func planBottomBar<Bar: View>(
+        isVisible: Bool, height: Binding<CGFloat>, @ViewBuilder _ bar: () -> Bar
+    ) -> some View {
+        overlay(alignment: .bottom) {
+            ZStack {
+                if isVisible {
+                    bar().onGeometryChange(for: CGFloat.self, of: \.size.height) { height.wrappedValue = $0 }
                 }
             }
-            .ignoresSafeArea(.container, edges: isVisible ? .bottom : [])
-        } else {
-            safeAreaInset(edge: .bottom, spacing: spacing) { animatedBar }
+            .background(alignment: .bottom) {
+                if PlanBottomBar.meetsWindowEdge && isVisible { barFade }
+            }
+            .animation(.smooth(duration: 0.35), value: isVisible)
+            .ignoresSafeArea(.container, edges: PlanBottomBar.meetsWindowEdge ? .bottom : [])
         }
     }
 }
 
+private extension EnvironmentValues {
+    /// What the plan's bar covers above the safe area.
+    @Entry var planBarHeight: CGFloat = 0
+}
+
+private struct ClearsPlanBar: ViewModifier {
+    @Environment(\.planBarHeight) private var height
+
+    func body(content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            Color.clear.frame(height: height).allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+}
+
+private extension View {
+    /// A NavigationStack passes nothing on that is reserved around it: its
+    /// pages see the window's safe area alone. So a page the bar covers
+    /// reserves the height from inside.
+    func clearsPlanBar() -> some View { modifier(ClearsPlanBar()) }
+}
+
 #Preview {
-    PlanView().environment(AppNavigator())
+    PlanView().navigates(with: AppNavigator())
 }

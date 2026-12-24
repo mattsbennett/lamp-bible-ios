@@ -21,6 +21,13 @@ enum CommentaryLinkPage: Hashable, Identifiable {
     case frontMatter(CommentaryFrontMatterPlace)
 
     var id: Self { self }
+
+    /// Whether a link to `other` leads where this one did, each opening of a
+    /// note being a page of its own.
+    func opensSame(as other: Self) -> Bool {
+        guard case .note(let one) = self, case .note(let two) = other else { return self == other }
+        return LampExactID.same(one.note.unit.id, two.note.unit.id) && one.note.anchor == two.note.anchor
+    }
 }
 
 /// A note a link opened, as a page of the sheet. Each opening is a page of

@@ -9,26 +9,33 @@ import SwiftUI
 import LampCore
 import LampModuleKit
 
-/// A full-screen book or deck covers the scene's presenter. Host links
-/// on the visible view so opening one leaves that cover in place.
+/// A full-screen book or deck, or a form, covers the scene's presenter. Host
+/// links on the visible view so opening one leaves what covers it in place.
 struct LinkedSheetHost: View {
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
+    @Environment(\.positions) private var positions
     @State private var host = AppNavigator.CoverHost()
     var isRoot = false
+    /// The editor it's on, for a link to its writing to come back to.
+    var editor: AppNavigator.Editor?
 
     var body: some View {
         Color.clear
             .onAppear {
-                guard !isRoot else { return }
+                guard !isRoot else { navigator?.isRoot(on: host); return }
+                host.editor = editor
+                host.position = positions.last { $0.navigator === navigator } ?? AppNavigator.Position(navigator)
                 navigator?.coverAppeared(host)
             }
-            .onDisappear { if !isRoot { navigator?.coverDisappeared(host.id) } }
+            .background { Marker(mark: host) }
             .background {
                 if let navigator, let sheet = navigator.sheet(on: isRoot ? nil : host.id) {
                     // Keep the binding with its own presenter throughout dismissal.
                     Color.clear
                         .sheet(isPresented: navigator.isPresented(sheet.id)) {
                             linkedContent(sheet)
+                                .background { Marker(mark: sheet.mark) }
+                                .positioned(in: navigator) { $0.sheet = sheet.id }
                         }
                         .id(sheet.id)
                 }
@@ -48,18 +55,70 @@ struct LinkedSheetHost: View {
             LinkedReferenceSheet { reader in
                 CommentaryLinkSheet(
                     root: page, translationID: reader, readerTranslationID: reader,
-                    onNavigateToVerse: { DeepLinkManager.shared.openReader(at: $0, translationID: reader) }
+                    onNavigateToVerse: { openReader(at: $0, in: reader) }
                 )
             }
         case .article(let place):
             LinkedReferenceSheet { reader in
                 DictionaryArticleSheet(
                     root: .article(place), translationID: reader, readerTranslationID: reader,
-                    onNavigateToVerse: { DeepLinkManager.shared.openReader(at: $0, translationID: reader) }
+                    onNavigateToVerse: { openReader(at: $0, in: reader) }
                 )
             }
         }
     }
+
+    /// In this window, whichever was used last.
+    private func openReader(at verse: Int, in translationID: String) {
+        navigator?.open(ContentView.reader(verseID: verse, translationID: translationID, planMode: false))
+    }
+}
+
+struct Marker: UIViewRepresentable {
+    let mark: AppNavigator.Mark
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        mark.view = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
+}
+
+/// The window scene a view is in, once it is, and each time its window
+/// becomes the one in use.
+struct WindowSceneReader: UIViewRepresentable {
+    let found: (UIWindowScene) -> Void
+    var used: () -> Void = {}
+
+    final class Reader: UIView {
+        var found: ((UIWindowScene) -> Void)?
+        var used: (() -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
+            if let scene = window.windowScene { found?(scene) }
+            if window.isKeyWindow { used?() }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(becameKey), name: UIWindow.didBecomeKeyNotification, object: window)
+        }
+
+        @objc private func becameKey() { used?() }
+    }
+
+    func makeUIView(context: Context) -> Reader {
+        let view = Reader()
+        view.isUserInteractionEnabled = false
+        view.found = found
+        view.used = used
+        return view
+    }
+
+    func updateUIView(_ view: Reader, context: Context) {}
 }
 
 /// Use the scene's last translation. A scene without one needs the saved default.
@@ -89,7 +148,6 @@ struct LinkedReferenceSheet<Content: View>: View {
 struct SceneTranslationUpdates: ViewModifier {
     @SceneStorage("readerTranslationId") private var shown = ""
     @SceneStorage("readerWaitingTranslationId") private var waiting = ""
-    @SceneStorage("readerReturnsToVerse") private var returnsToVerse = false
     let readerIsOpen: () -> Bool
 
     func body(content: Content) -> some View {
@@ -100,21 +158,19 @@ struct SceneTranslationUpdates: ViewModifier {
 
     private func update() {
         guard !readerIsOpen(),
-              let update = Self.update(.init(shown: shown, waiting: waiting), database: .shared) else { return }
-        if update.hasArrived { returnsToVerse = true }
-        shown = update.scene.shown
-        waiting = update.scene.waiting
+              let scene = Self.update(.init(shown: shown, waiting: waiting), database: .shared) else { return }
+        shown = scene.shown
+        waiting = scene.waiting
     }
 
     /// Nil for a window that has had no reader, or whose choice isn't a
     /// module Lamp offers.
     nonisolated static func update(
         _ window: ReaderView.SceneTranslation, database: TranslationDatabase
-    ) -> (scene: ReaderView.SceneTranslation, hasArrived: Bool)? {
+    ) -> ReaderView.SceneTranslation? {
         guard !window.shown.isEmpty,
               LampOfferedModule.named(window.waiting.isEmpty ? window.shown : window.waiting) != nil else { return nil }
-        let scene = ReaderView.sceneTranslation(restored: window, preferred: "", database: database)
-        return (scene, ReaderView.hasArrived(from: window, to: scene))
+        return ReaderView.sceneTranslation(restored: window, preferred: "", database: database)
     }
 }
 
@@ -139,6 +195,18 @@ struct ContentView: View {
     @State private var dropFolderImport: PendingWritingImport?
     @State private var navigator = AppNavigator()
     @Environment(\.scenePhase) private var scenePhase
+
+    /// An iPhone's one window, asked for by a book's reader over it, is in
+    /// front already.
+    private static func bringForward(_ scene: UIWindowScene?, failed: @escaping @MainActor () -> Void) -> Bool {
+        guard let scene, scene.activationState != .unattached else { return false }
+        guard UIApplication.shared.supportsMultipleScenes else { return true }
+        UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: scene.session)) { error in
+            print("Couldn’t bring the writing’s window forward: \(error)")
+            Task { @MainActor in failed() }
+        }
+        return true
+    }
 
     static func reader(verseID: Int, translationID: String?, planMode: Bool) -> AppNavigator.Screen {
         .passage(.init(verseID: verseID, translationID: translationID.map(LampExactID.init), planMode: planMode))
@@ -197,52 +265,30 @@ struct ContentView: View {
             } message: {
                 Text(importAlertMessage ?? "")
             }
-            .onChange(of: deepLinkManager.pendingVerseId, initial: true) { _, verse in
-                guard let verse else { return }
-                navigator.open(Self.reader(
-                    verseID: verse,
-                    translationID: deepLinkManager.pendingTranslationId,
-                    planMode: deepLinkManager.pendingPlanMode
-                ))
-                deepLinkManager.clearPending()
-            }
-            .onChange(of: deepLinkManager.pendingWritingID, initial: true) { _, id in
-                guard let id else { return }
-                deepLinkManager.pendingWritingID = nil
-                navigator.openWriting(id: id)
-            }
-            .onChange(of: deepLinkManager.pendingAssistantWritingID, initial: true) { _, id in
-                guard let id else { return }
-                deepLinkManager.pendingAssistantWritingID = nil
-                navigator.openWriting(id: id, opensAssistant: true)
-            }
-            .onChange(of: deepLinkManager.pendingReaderChat, initial: true) { _, chat in
-                guard let chat else { return }
-                navigator.present(.readerChat(chat)) { [deepLinkManager] in
-                    if deepLinkManager.pendingReaderChat == chat { deepLinkManager.pendingReaderChat = nil }
-                }
-            }
-            .onChange(of: deepLinkManager.pendingCommentaryPage, initial: true) { _, page in
-                guard let page else { return }
-                navigator.present(.commentary(page)) { [deepLinkManager] in
-                    if deepLinkManager.pendingCommentaryPage == page { deepLinkManager.pendingCommentaryPage = nil }
-                }
-            }
-            .onChange(of: deepLinkManager.pendingArticle, initial: true) { _, place in
-                guard let place else { return }
-                navigator.present(.article(place)) { [deepLinkManager] in
-                    if deepLinkManager.pendingArticle == place { deepLinkManager.pendingArticle = nil }
-                }
-            }
+            .onChange(of: deepLinkManager.arrival, initial: true) { deepLinkManager.openArrival(in: navigator) }
             .bookPlaceAlert($deepLinkManager.pendingCommentaryAlert)
-            .background { LinkedSheetHost(isRoot: true) }
-            .environment(navigator)
+            .background {
+                WindowSceneReader { scene in
+                    navigator.belongs(to: .init(
+                        scene: scene.session.persistentIdentifier,
+                        isInFront: { [weak scene] in scene?.activationState == .foregroundActive },
+                        bringForward: { [weak scene] failed in Self.bringForward(scene, failed: failed) }
+                    ))
+                    // A link can come before its window.
+                    DispatchQueue.main.async { deepLinkManager.openArrival(in: navigator) }
+                } used: {
+                    navigator.windowIsInUse()
+                }
+            }
+            .navigates(with: navigator)
             .modifier(SceneTranslationUpdates { [navigator] in
                 navigator.path.contains { if case .passage = $0 { true } else { false } }
             })
             .task { await offerDropFolderImport() }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
+                navigator.keepLooking()
+                deepLinkManager.openArrival(in: navigator)
                 Task { await offerDropFolderImport() }
                 Task { await drainImports() }
             }
@@ -293,7 +339,7 @@ struct ContentView: View {
     // MARK: - Files opened from outside Lamp
 
     private var anotherPresentation: Bool {
-        showingImportAlert || dropFolderImport != nil || navigator.libraryIsUp || OfferedModuleQuestion.shared.prompt != nil
+        showingImportAlert || dropFolderImport != nil || OfferedModuleQuestion.shared.prompt != nil
             || navigator.cover != nil || navigator.presented != nil
             || deepLinkManager.pendingReaderChat != nil || deepLinkManager.pendingCommentaryPage != nil
             || deepLinkManager.pendingCommentaryAlert != nil || deepLinkManager.pendingArticle != nil
@@ -302,7 +348,11 @@ struct ContentView: View {
     /// Only the scene in front takes files, so a question or preview never
     /// opens in a window out of sight; another drains when it comes forward.
     private func drainImports() async {
-        while scenePhase == .active, !anotherPresentation, let action = deepLinkManager.moduleImports.next() {
+        guard scenePhase == .active else { return }
+        await deepLinkManager.drainImports(
+            // Asked anew after each file: the phase is as it was when this began.
+            inFront: { navigator.isInFront }, isCovered: { anotherPresentation }
+        ) { action in
             switch action {
             case .read(let url, let since):
                 let result = await readImport(url, since: since)
@@ -318,13 +368,14 @@ struct ContentView: View {
                 }
             case .ask(let question):
                 askToReplace(question)
-                return
+                return false
             case .finished(let summary):
                 deepLinkManager.moduleImportsFinished.send()
                 announceImport(summary)
                 await offerDropFolderImport()
-                return
+                return false
             }
+            return true
         }
     }
 
@@ -660,7 +711,8 @@ struct ModuleImportQueue<Held> {
 
     /// Claim before awaiting anything. A question covers exactly the
     /// duplicates named when it opened, even if more files arrive.
-    mutating func next() -> Action? {
+    /// `onlyAnswered`: just the replacements already agreed to.
+    mutating func next(onlyAnswered: Bool = false) -> Action? {
         guard inFlight == nil, writing == nil, asking == 0, !files.isEmpty else { return nil }
         if approved > 0 {
             approved -= 1
@@ -668,6 +720,7 @@ struct ModuleImportQueue<Held> {
             inFlight = duplicate.url
             return .replace(duplicate.file, name: duplicate.name)
         }
+        guard !onlyAnswered else { return nil }
         if let member = members.popFirst() {
             inFlight = member
             return .read(member, since: since)

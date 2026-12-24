@@ -1232,17 +1232,181 @@ struct CommentaryFrontMatterEntry {
     }
 }
 
-/// The notes status button: glass like its neighbours when it reports sync,
-/// plain text when it only says sync is off.
-private struct StatusButtonStyle: ViewModifier {
-    let isPlain: Bool
+/// How the notes stand with sync, as the pane's More menu says it.
+struct NotesSyncState: Equatable {
+    let text: String
+    let symbol: String
+    let color: Color
+    /// A failure or a conflict. More carries a mark for these alone.
+    var needsAttention = false
+
+    static func conflicts(_ count: Int) -> Self {
+        Self(text: "\(count) sync conflict\(count == 1 ? "" : "s")",
+             symbol: "exclamationmark.triangle.fill", color: .orange, needsAttention: true)
+    }
+
+    /// `failed`: the last sync recorded an error, whatever the server says
+    /// it holds. No status is one not answered yet.
+    @MainActor
+    init(_ status: ModuleSyncStatus?, backend: SyncBackend, conflicts: Int, failed: Bool = false) {
+        if conflicts > 0 {
+            self = .conflicts(conflicts)
+        } else if backend == .none {
+            // Sync is off by choice. The notes are safe on the device.
+            self.init(text: "Saved on this \(UIDevice.current.kindName). Sync is off.",
+                      symbol: UIDevice.current.kindSymbol, color: .secondary)
+        } else if failed && status != .notAvailable {
+            self.init(text: "The last sync failed", symbol: "exclamationmark.icloud.fill", color: .red, needsAttention: true)
+        } else {
+            switch status {
+            case nil:
+                self.init(text: "Checking sync…", symbol: "icloud", color: .secondary)
+            case .synced:
+                self.init(text: "Synced to \(backend.displayName)", symbol: "checkmark.icloud.fill", color: .green)
+            case .syncing:
+                self.init(text: "Syncing…", symbol: "arrow.triangle.2.circlepath.icloud", color: .secondary)
+            case .notSynced:
+                self.init(text: "Waiting to sync", symbol: "exclamationmark.icloud", color: .orange)
+            case .notAvailable:
+                self.init(text: "Sync unavailable", symbol: "xmark.icloud", color: .red, needsAttention: true)
+            }
+        }
+    }
+
+    private init(text: String, symbol: String, color: Color, needsAttention: Bool = false) {
+        self.text = text
+        self.symbol = symbol
+        self.color = color
+        self.needsAttention = needsAttention
+    }
+}
+
+/// How the notes shown stand with sync, for whichever bar holds the pane's
+/// More: its own, or the reader's when the two stand side by side.
+@MainActor @Observable
+final class NotesSyncStatus {
+    /// The status asked for, and where from. An answer about another module
+    /// or library is not taken.
+    private struct Place: Equatable {
+        var module: LampExactID
+        var source: String?
+    }
+
+    private var place = Place(module: LampExactID(""))
+    private var status: ModuleSyncStatus?
+    private var backend = SyncBackend.none
+    private var conflicts = 0
+    private var failed = false
+    private var asked = 0
+    private var answered = 0
+
+    var state: NotesSyncState {
+        #if DEBUG && targetEnvironment(simulator)
+        if let state = StudyUITestLibrary.current?.notesSync { return state }
+        #endif
+        return NotesSyncState(status, backend: backend, conflicts: conflicts, failed: failed)
+    }
+
+    func show(_ module: String) {
+        guard place.module != LampExactID(module) else { return }
+        place = Place(module: LampExactID(module))
+        status = nil
+    }
+
+    func use(_ next: SyncBackend) {
+        guard next != backend else { return }
+        backend = next
+        status = nil
+        failed = false
+    }
+
+    func count(_ next: Int) {
+        if next != conflicts { conflicts = next }
+    }
+
+    /// A sync running says nothing yet of the last one's failure, nor does
+    /// one turned away because another was running.
+    func follow(_ sync: SyncState) {
+        let next: Bool
+        switch sync {
+        case .idle: next = false
+        case .syncing, .error(.alreadyRunning), .error(.backendTransitionInProgress): return
+        case .error: next = true
+        }
+        if next != failed { failed = next }
+    }
+
+    func check(
+        storage: @MainActor () -> ModuleStorage? = { SyncCoordinator.shared.activeStorage },
+        source: @MainActor (ModuleStorage) -> String? = { librarySource(for: $0) }
+    ) async {
+        guard !place.module.string.isEmpty else { return }
+        let server = storage()
+        let current = Place(module: place.module, source: server.flatMap(source))
+        if place != current {
+            place = current
+            status = nil
+        }
+        asked += 1
+        let ask = asked
+        let answer = await server?.getSyncStatus(type: .notes, fileName: "\(current.module.string).lamp") ?? .notAvailable
+        guard place == current, storage().flatMap(source) == current.source, ask > answered else { return }
+        answered = ask
+        if status != answer { status = answer }
+    }
+}
+
+/// Keeps `pane`'s sync status to the module shown and to what sync records.
+private struct FollowsNotesSync: ViewModifier {
+    let status: NotesSyncStatus
+    let module: String
 
     func body(content: Content) -> some View {
-        if isPlain {
-            content.buttonStyle(.plain)
-        } else {
-            content.modifier(ConditionalGlassButtonStyle())
+        content
+            .onChange(of: module, initial: true) { status.show(module) }
+            .onReceive(SyncCoordinator.shared.$syncState) { status.follow($0) }
+            .onReceive(SyncCoordinator.shared.$settings) { status.use($0.backend) }
+            .onReceive(ModuleSyncManager.shared.$pendingConflicts) { status.count($0.count) }
+    }
+}
+
+/// More's line on the notes' sync.
+struct NotesSyncRow: View {
+    let status: NotesSyncStatus
+
+    var body: some View {
+        let state = status.state
+        Label {
+            Text(state.text).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: state.symbol).foregroundStyle(state.color)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("lamp.study.sync")
+        .task { await status.check() }
+    }
+}
+
+/// The mark More carries while the notes' sync needs attention, said too.
+struct SyncTroubleMark: ViewModifier {
+    let trouble: NotesSyncState?
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityValue(trouble?.text ?? "")
+            .overlay(alignment: .topTrailing) {
+                if let trouble {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.caption2.weight(.bold))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, trouble.color)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
     }
 }
 
@@ -1372,8 +1536,9 @@ struct RescueNoticeBanner: View {
     let notice: LampRescueNotice
     let manager: ModuleSyncManager
     var show: ((Int) -> Void)?
-    @State private var opening = false
-    @State private var rescuedWriting: LinkedWriting?
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
+    /// The reader's own, in a full-screen book.
+    @Environment(\.studyNavigator) private var studyNavigator
     @State private var bookNames: [Int: String] = [:]
 
     var message: String {
@@ -1404,6 +1569,14 @@ struct RescueNoticeBanner: View {
         return message
     }
 
+    /// The reader's own navigator shows only the pages of its path.
+    @discardableResult
+    static func showWriting(
+        _ id: String, in window: AppNavigator?, orReaders reader: AppNavigator?, store: WritingStore = .shared
+    ) -> Task<Void, Never>? {
+        (window ?? reader)?.openWriting(asScreen: window == nil) { await LinkedWriting.load(id: id, store: store) }
+    }
+
     private func label(_ reference: Int) -> String {
         let book = reference / 1_000_000
         let name = bookNames[book] ?? "Book \(book)"
@@ -1429,15 +1602,7 @@ struct RescueNoticeBanner: View {
             }
             HStack(spacing: 20) {
                 if let first = notice.writingIDs.first {
-                    Button("Show") { opening = true }
-                        .task(id: opening) {
-                            guard opening else { return }
-                            let linked = await LinkedWriting.load(id: first)
-                            guard !Task.isCancelled else { return }
-                            opening = false
-                            rescuedWriting = linked
-                        }
-                        .sheet(item: $rescuedWriting) { LinkedWritingSheet(linked: $0) }
+                    Button("Show") { Self.showWriting(first, in: navigator, orReaders: studyNavigator) }
                 } else if let show, let first = notice.noteReferences.first {
                     if notice.noteReferences.count == 1 {
                         Button("Show") { show(first) }
@@ -2583,7 +2748,6 @@ struct ToolPanelView: View {
     private var toolTextKey: String { "\(toolFontSize)_\(toolTypeface)_\(toolLineSpacing)" }
 
     // Sync status
-    @State private var syncStatus: ModuleSyncStatus = .synced
     @State private var syncCheckTask: Task<Void, Never>?
 
     // UIKit scroll target (verse to scroll to)
@@ -2913,8 +3077,6 @@ struct ToolPanelView: View {
                                 commentary: commentarySeries)
 
                 if panelMode == .notes {
-                    notesStatusIndicator
-
                     // Add/Edit note button (always visible)
                     notesHeaderButton
                 }
@@ -2931,6 +3093,7 @@ struct ToolPanelView: View {
                 .accessibilityIdentifier("lamp.study.options")
                 .buttonBorderShape(.circle)
                 .modifier(ConditionalGlassButtonStyle())
+                .modifier(SyncTroubleMark(trouble: pane.syncTrouble))
                 .popover(isPresented: $showingOptionsMenu) {
                     ViewThatFits(in: .vertical) {
                         panelOptionsMenu
@@ -3047,6 +3210,7 @@ struct ToolPanelView: View {
 
     private var panelBody: some View {
         panelWithSheets
+        .modifier(FollowsNotesSync(status: pane.notesSync, module: notesModuleId))
         .task { await loadNote() }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
             notesPane.forget()
@@ -3188,49 +3352,6 @@ struct ToolPanelView: View {
         }
     }
 
-    @State private var showingStatusPopover: Bool = false
-    @State private var showingMaximizedStatusPopover: Bool = false
-
-    @ViewBuilder
-    private var notesStatusIndicator: some View {
-        Button {
-            showingStatusPopover = true
-        } label: {
-            // Sync status icon
-            if isLocalOnly {
-                // Sync is off by choice: notes are safe on the device, which
-                // is no error, so it isn't drawn as one. Named in words, as
-                // Settings names it; a phone symbol alone was unclear.
-                Label("Local Only", systemImage: UIDevice.current.kindSymbol)
-                    .labelStyle(.titleAndIcon)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Notes saved on this \(UIDevice.current.kindName), sync is off")
-            } else {
-            switch syncStatus {
-            case .synced:
-                Image(systemName: "checkmark.icloud.fill")
-                    .foregroundStyle(.green)
-            case .syncing:
-                Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                    .foregroundStyle(.secondary)
-            case .notSynced:
-                Image(systemName: "exclamationmark.icloud")
-                    .foregroundStyle(.orange)
-            case .notAvailable:
-                Image(systemName: "xmark.icloud")
-                    .foregroundStyle(.red)
-            }
-            }
-        }
-        // Sync off is a status, not an action: plain text, not a glass button
-        // beside the real ones. A tap still explains it.
-        .modifier(StatusButtonStyle(isPlain: isLocalOnly))
-        .popover(isPresented: $showingStatusPopover) {
-            statusPopoverContent
-        }
-    }
-
     /// Adding a note. Notes are written where they are shown; this is for
     /// one that isn't there yet.
     @ViewBuilder
@@ -3264,83 +3385,14 @@ struct ToolPanelView: View {
         .modifier(ConditionalGlassButtonStyle())
     }
 
-    /// Sync is set to Local Only.
-    private var isLocalOnly: Bool {
-        SyncCoordinator.shared.settings.backend == .none
-    }
-
-    @ViewBuilder
-    private var statusPopoverContent: some View {
-        HStack {
-            let backendName = SyncCoordinator.shared.settings.backend.displayName
-            if isLocalOnly {
-                Image(systemName: UIDevice.current.kindSymbol)
-                    .foregroundStyle(.secondary)
-                Text("Saved on this \(UIDevice.current.kindName). Sync is off.")
-            } else {
-            switch syncStatus {
-            case .synced:
-                Image(systemName: "checkmark.icloud.fill")
-                    .foregroundStyle(.green)
-                Text("Synced to \(backendName)")
-            case .syncing:
-                Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                    .foregroundStyle(.secondary)
-                Text("Syncing...")
-            case .notSynced:
-                Image(systemName: "exclamationmark.icloud")
-                    .foregroundStyle(.orange)
-                Text("Waiting to sync")
-            case .notAvailable:
-                Image(systemName: "xmark.icloud")
-                    .foregroundStyle(.red)
-                Text("Sync unavailable")
-            }
-            }
-        }
-        .padding()
-        .presentationCompactAdaptation(.popover)
-    }
-
     private var maximizedNotesSheet: some View {
         NavigationStack {
             notesContent(maximized: true)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .principal) {
-                        HStack(spacing: 12) {
-                            Text("\(bookName) \(chapter)")
-                                .font(.headline)
-
-                            Button {
-                                showingMaximizedStatusPopover = true
-                            } label: {
-                                // Sync status icon
-                                if isLocalOnly {
-                                    Image(systemName: UIDevice.current.kindSymbol)
-                                        .foregroundStyle(.secondary)
-                                        .accessibilityLabel("Saved on This \(UIDevice.current.kindName)")
-                                } else {
-                                switch syncStatus {
-                                case .synced:
-                                    Image(systemName: "checkmark.icloud.fill")
-                                        .foregroundStyle(.green)
-                                case .syncing:
-                                    Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                                        .foregroundStyle(.secondary)
-                                case .notSynced:
-                                    Image(systemName: "exclamationmark.icloud")
-                                        .foregroundStyle(.orange)
-                                case .notAvailable:
-                                    Image(systemName: "xmark.icloud")
-                                        .foregroundStyle(.red)
-                                }
-                                }
-                            }
-                            .popover(isPresented: $showingMaximizedStatusPopover) {
-                                statusPopoverContent
-                            }
-                        }
+                        Text("\(bookName) \(chapter)")
+                            .font(.headline)
                     }
                     ToolbarItem(placement: .cancellationAction) {
                         Button {
@@ -3427,7 +3479,7 @@ struct ToolPanelView: View {
                         HStack {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundColor(.orange)
-                            Text("\(moduleSyncManager.pendingConflicts.count) sync conflict\(moduleSyncManager.pendingConflicts.count == 1 ? "" : "s")")
+                            Text(NotesSyncState.conflicts(moduleSyncManager.pendingConflicts.count).text)
                                 .fontWeight(.medium)
                             Spacer()
                             Text("Resolve")
@@ -4402,12 +4454,8 @@ struct ToolPanelView: View {
     }
 
     private func checkSyncStatus() async {
-        let fileName = "\(notesModuleId).lamp"
-        if let storage = SyncCoordinator.shared.activeStorage {
-            syncStatus = await storage.getSyncStatus(type: .notes, fileName: fileName)
-        } else {
-            syncStatus = .notAvailable
-        }
+        pane.notesSync.show(notesModuleId)
+        await pane.notesSync.check()
     }
 
     private func scheduleSave() {
@@ -4780,8 +4828,12 @@ struct ToolPanelView: View {
                 }
                 Divider()
 
-                // Maximize (notes mode only)
+                // The notes' sync, and Maximize (notes mode only)
                 if panelMode == .notes {
+                    NotesSyncRow(status: pane.notesSync)
+
+                    Divider()
+
                     Button {
                         showingOptionsMenu = false
                         isMaximized = true
@@ -5151,6 +5203,7 @@ struct ToolPanelView: View {
                 }
             }
         }
+        .staysForLinks()
         .presentationDetents([.medium])
     }
 

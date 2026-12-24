@@ -41,10 +41,24 @@ class DeepLinkManager: ObservableObject {
     @Published private(set) var moduleFileDelivery = 0
     let moduleImportsFinished = PassthroughSubject<Void, Never>()
     @Published var pendingDeckImportURL: URL? = nil
-    /// A writing a lampbible://writing link asked for.
-    @Published var pendingWritingID: String? = nil
-    /// A writing whose assistant a tapped turn notification asked for.
-    @Published var pendingAssistantWritingID: String? = nil
+    /// What a link or notification asked for last, and the scene it came to,
+    /// nil where none is named. One window takes it.
+    struct Arrival: Equatable {
+        enum Wanted: Equatable {
+            case reader, writing(id: String, opensAssistant: Bool), readerChat, commentary, article
+        }
+
+        let wanted: Wanted
+        let scene: String?
+        private let request = UUID()
+
+        init(_ wanted: Wanted, scene: String?) {
+            self.wanted = wanted
+            self.scene = scene
+        }
+    }
+
+    @Published private(set) var arrival: Arrival?
     /// A reader chat a tapped turn notification asked for, shown in a sheet
     /// over whatever screen Lamp is on.
     @Published var pendingReaderChat: PendingReaderChat? = nil
@@ -79,13 +93,14 @@ class DeepLinkManager: ObservableObject {
     /// Where a tapped notification of a finished turn leads: a writing's
     /// assistant, over the writing; or a reader chat, in a sheet. Nothing,
     /// with the AI features turned off since.
-    func show(_ route: AgentTurnRoute) {
+    func show(_ route: AgentTurnRoute, scene: String?) {
         guard AIFeatures.shared.isEnabled else { return }
         switch route {
         case .writing(let id):
-            pendingAssistantWritingID = id
+            arrive(.writing(id: id, opensAssistant: true), scene: scene)
         case .readerChat(let id):
             AgentRemoteClient.shared.show(chatID: id)
+            arrive(.readerChat, scene: scene)
             pendingReaderChat = PendingReaderChat(id: id)
         }
     }
@@ -96,6 +111,53 @@ class DeepLinkManager: ObservableObject {
     /// which opens the database.
     init(endedNow: @escaping () -> Int = { ModuleDatabase.shared.personalWrites.count }) {
         self.endedNow = endedNow
+    }
+
+    /// One that no window has taken yet gives way.
+    private func arrive(_ wanted: Arrival.Wanted, scene: String?) {
+        switch arrival?.wanted {
+        case .reader: clearPending()
+        case .readerChat: pendingReaderChat = nil
+        case .commentary: pendingCommentaryPage = nil
+        case .article: pendingArticle = nil
+        case .writing, nil: break
+        }
+        arrival = Arrival(wanted, scene: scene)
+    }
+
+    /// Opens what has arrived, if it's for `navigator`'s window. The navigator
+    /// has it from then on: left pending here, it would keep every other
+    /// window from taking files once that one closed.
+    func openArrival(in navigator: AppNavigator) {
+        switch takeArrival(for: navigator) {
+        case .reader:
+            guard let verse = pendingVerseId else { return }
+            navigator.openFromOutside(ContentView.reader(verseID: verse, translationID: pendingTranslationId, planMode: pendingPlanMode))
+            clearPending()
+        case .writing(let id, let opensAssistant):
+            navigator.openWriting(id: id, opensAssistant: opensAssistant)
+        case .readerChat:
+            guard let chat = pendingReaderChat else { return }
+            pendingReaderChat = nil
+            navigator.present(.readerChat(chat))
+        case .commentary:
+            guard let page = pendingCommentaryPage else { return }
+            pendingCommentaryPage = nil
+            navigator.present(.commentary(page))
+        case .article:
+            guard let place = pendingArticle else { return }
+            pendingArticle = nil
+            navigator.present(.article(place))
+        case nil:
+            break
+        }
+    }
+
+    /// What has arrived, if it's for `navigator`'s window.
+    func takeArrival(for navigator: AppNavigator) -> Arrival.Wanted? {
+        guard let arrival, navigator.claims(linkTo: arrival.scene) else { return nil }
+        self.arrival = nil
+        return arrival.wanted
     }
 
     static func linkedTranslation(_ id: String, in database: TranslationDatabase) -> String? {
@@ -122,12 +184,28 @@ class DeepLinkManager: ObservableObject {
         moduleFileDelivery += 1
     }
 
+    /// Works through the files in a window that is in front, until
+    /// `carryOut` says to stop. A replacement that has been answered shows
+    /// nothing, so it goes ahead though a link has covered the window since.
+    func drainImports(
+        inFront: () -> Bool, isCovered: () -> Bool,
+        carryOut: (ModuleImportQueue<HeldModuleImport>.Action) async -> Bool
+    ) async {
+        var acted = false
+        while inFront(), let action = moduleImports.next(onlyAnswered: isCovered()) {
+            acted = true
+            guard await carryOut(action) else { return }
+        }
+        // Another window can be free to go on.
+        if acted, !moduleImports.isIdle, !inFront() || isCovered() { moduleFileDelivery += 1 }
+    }
+
     /// Hands on what was opened during the splash, `apart` seconds apart,
     /// since some screens hold only one pending link. What this device has
     /// ended is asked once for them all: a wipe before the last has its turn
     /// refuses that one too.
     func handOver(
-        _ held: [(url: URL, reservation: Int?)], apart: Double = 0.6,
+        _ held: [(url: URL, reservation: Int?)], apart: Double = 0.6, scene: @escaping @autoclosure () -> String? = nil,
         readerTranslationID: @escaping @autoclosure () -> String? = nil
     ) {
         guard !held.isEmpty else { return }
@@ -135,7 +213,8 @@ class DeepLinkManager: ObservableObject {
         for (index, held) in held.enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 + apart * Double(index)) {
                 self.handleURL(
-                    held.url, readerTranslationID: readerTranslationID(), launchFile: held.reservation.map { ($0, since) }
+                    held.url, scene: scene(), readerTranslationID: readerTranslationID(),
+                    launchFile: held.reservation.map { ($0, since) }
                 )
             }
         }
@@ -143,7 +222,10 @@ class DeepLinkManager: ObservableObject {
 
     /// `readerTranslationID`: the translation a reader opened from here
     /// shows, the scene's last reader's; nil for the reader's default.
-    func handleURL(_ url: URL, readerTranslationID: String? = nil, launchFile: (place: Int, since: Int)? = nil) {
+    /// `scene`: the one the system gave the link to.
+    func handleURL(
+        _ url: URL, scene: String? = nil, readerTranslationID: String? = nil, launchFile: (place: Int, since: Int)? = nil
+    ) {
         // Whatever this link opens, a commentary link still being read
         // before it opens nothing after it (found by Codex).
         cancelCommentaryRead()
@@ -165,6 +247,7 @@ class DeepLinkManager: ObservableObject {
         }
 
         if let link = LampApplicationLink(url: url), let place = DictionaryArticlePlace(link) {
+            arrive(.article, scene: scene)
             pendingArticle = place
             return
         }
@@ -174,7 +257,7 @@ class DeepLinkManager: ObservableObject {
         if let link = Self.commentaryLink(in: url) {
             let translation = readerTranslationID.flatMap { $0.isEmpty ? nil : $0 }
                 ?? UserDatabase.shared.getSettings().readerTranslation
-            openCommentary(link, readerTranslationID: translation)
+            openCommentary(link, scene: scene, readerTranslationID: translation)
             return
         }
 
@@ -187,13 +270,14 @@ class DeepLinkManager: ObservableObject {
         case .verse(let verseId, _, let translationId):
             let availableTranslationId = translationId.flatMap { Self.linkedTranslation($0, in: .shared) }
             print("DeepLinkManager: Navigating to verse \(verseId), translation: \(availableTranslationId ?? "default")")
-            openReader(at: verseId, translationID: availableTranslationId)
+            openReader(at: verseId, translationID: availableTranslationId, scene: scene)
         case .reading(let verseId, let endVerseId, let openExternal):
             if openExternal {
                 print("DeepLinkManager: Opening reading in external app sv=\(verseId)")
-                openInExternalApp(sv: verseId, ev: endVerseId ?? verseId)
+                openInExternalApp(sv: verseId, ev: endVerseId ?? verseId, scene: scene)
             } else {
                 print("DeepLinkManager: Opening reading at verse \(verseId) in plan mode")
+                arrive(.reader, scene: scene)
                 pendingVerseId = verseId
                 pendingTranslationId = nil
                 pendingPlanMode = true
@@ -201,7 +285,7 @@ class DeepLinkManager: ObservableObject {
         case .strongs(let key):
             print("DeepLinkManager: Strongs link \(key) not yet supported for deep linking")
         case .writing(let id):
-            pendingWritingID = id
+            arrive(.writing(id: id, opensAssistant: false), scene: scene)
         case .external(let externalUrl):
             print("DeepLinkManager: External URL not handled: \(externalUrl)")
         }
@@ -216,7 +300,8 @@ class DeepLinkManager: ObservableObject {
 
     /// Opens a reader at `verse`, in `translationID` (nil: the reader's
     /// default), as a verse link does.
-    func openReader(at verse: Int, translationID: String?) {
+    func openReader(at verse: Int, translationID: String?, scene: String? = nil) {
+        arrive(.reader, scene: scene)
         pendingVerseId = verse
         pendingTranslationId = translationID
         pendingPlanMode = false
@@ -230,7 +315,7 @@ class DeepLinkManager: ObservableObject {
 
     /// Reads where a commentary link from outside goes, off the main actor,
     /// and opens it, unless another link came meanwhile.
-    private func openCommentary(_ link: LampApplicationLink, readerTranslationID: String) {
+    private func openCommentary(_ link: LampApplicationLink, scene: String?, readerTranslationID: String) {
         commentaryRequest += 1
         let request = commentaryRequest
         commentaryTask?.cancel()
@@ -242,12 +327,13 @@ class DeepLinkManager: ObservableObject {
             switch route {
             case .opening(let opening):
                 if let page = opening.page {
+                    arrive(.commentary, scene: scene)
                     pendingCommentaryPage = page
                 } else if let alert = opening.alert {
                     pendingCommentaryAlert = alert
                 }
             case .reader(let verse, let translationID):
-                openReader(at: verse, translationID: translationID)
+                openReader(at: verse, translationID: translationID, scene: scene)
             case .nowhere:
                 break
             }
@@ -282,7 +368,7 @@ class DeepLinkManager: ObservableObject {
         pendingDeckImportURL = nil
     }
 
-    private func openInExternalApp(sv: Int, ev: Int) {
+    private func openInExternalApp(sv: Int, ev: Int, scene: String?) {
         let settings = UserDatabase.shared.getSettings()
         guard let appName = settings.planExternalBible,
               appName != "None",
@@ -291,6 +377,7 @@ class DeepLinkManager: ObservableObject {
               let url = app.getFullUrl(sv: sv, ev: ev) else {
             // Fall back to opening in Lamp Bible plan mode, as for an app
             // chosen once and removed since
+            arrive(.reader, scene: scene)
             pendingVerseId = sv
             pendingPlanMode = true
             return
@@ -395,6 +482,7 @@ private struct ContentBootstrapView: View {
     /// The translation this scene's reader last showed, which a reader a
     /// link opens shows.
     @SceneStorage("readerTranslationId") private var sceneReaderTranslationID: String = ""
+    @State private var scene: String?
 
     var body: some View {
         ZStack {
@@ -411,7 +499,7 @@ private struct ContentBootstrapView: View {
                         heldURLs = []
                         // A turn later, so the content's own observers are in
                         // place to hear what the links set.
-                        DeepLinkManager.shared.handOver(urls, readerTranslationID: sceneReaderTranslationID)
+                        DeepLinkManager.shared.handOver(urls, scene: scene, readerTranslationID: sceneReaderTranslationID)
                     }
             } else {
                 LampSplashView()
@@ -420,9 +508,14 @@ private struct ContentBootstrapView: View {
                     .zIndex(1)
             }
         }
+        .background {
+            WindowSceneReader { found in
+                DispatchQueue.main.async { scene = found.session.persistentIdentifier }
+            }
+        }
         .onOpenURL { url in
             if isReady {
-                DeepLinkManager.shared.handleURL(url, readerTranslationID: sceneReaderTranslationID)
+                DeepLinkManager.shared.handleURL(url, scene: scene, readerTranslationID: sceneReaderTranslationID)
             } else {
                 heldURLs.append((url, DeepLinkManager.shared.reserveLaunchFile(url)))
             }
@@ -798,6 +891,32 @@ struct StudyUITestLibrary {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     let dictionary: String
     let book: String?
+    /// Says this of the notes' sync, which the fixture never runs.
+    @MainActor let notesSync: NotesSyncState? = switch ProcessInfo.processInfo.environment["LAMP_TEST_NOTES_SYNC"] {
+    case "conflict": .conflicts(1)
+    case "unavailable": NotesSyncState(.notAvailable, backend: .webdav, conflicts: 0)
+    default: nil
+    }
+
+    /// Holds writings' saves until the test lets them finish.
+    @MainActor static let saves = ProcessInfo.processInfo.arguments.contains("-lamp-hold-saves") ? SaveGate() : nil
+
+    @MainActor @Observable final class SaveGate {
+        private(set) var isHeld = true
+        @ObservationIgnored private var waiting: [CheckedContinuation<Void, Never>] = []
+
+        func pass() async {
+            guard isHeld else { return }
+            await withCheckedContinuation { waiting.append($0) }
+        }
+
+        func toggle() {
+            isHeld.toggle()
+            guard !isHeld else { return }
+            for save in waiting { save.resume() }
+            waiting = []
+        }
+    }
 
     var chatSummaries: [LampAgentRemoteChatSummary] {
         var first = LampAgentRemoteChatSummary(
@@ -939,9 +1058,25 @@ struct StudyUITestLibrary {
         let writings = WritingStore.shared
         let since = store.personalWrites.count
         try await writings.ensureMyWriting(since: since)
-        let writing = Devotional(meta: DevotionalMeta(title: "In the garden"),
-                                 markdownContent: "God planted a garden in Eden.")
+        // A page longer than the screen, with a count of two figures to review.
+        let marked = ProcessInfo.processInfo.arguments.contains("-lamp-marked-writing")
+        let paragraphs = { (word: String) -> String in
+            (1...24).map { "A \(word) flowed from Eden to water the garden, and its branch was number \($0)." }.joined(separator: "\n\n")
+        }
+        let writing = Devotional(meta: DevotionalMeta(id: "garden", title: "In the garden"),
+                                 markdownContent: marked ? paragraphs("river") : "God planted a garden in Eden.")
         try await writings.saveNew(writing, moduleId: WritingCollection.id, publishing: false, since: since)
+        if ProcessInfo.processInfo.arguments.contains("-lamp-linked-writings") {
+            try await writings.saveNew(
+                Devotional(meta: DevotionalMeta(id: "rivers", title: "Of rivers"),
+                           markdownContent: "[Read of the garden](lampbible://writing/garden)"),
+                moduleId: WritingCollection.id, publishing: false, since: since
+            )
+        }
+        if marked {
+            try LibrarySyncPass.reviewStore.save(LampWritingReview(writingID: writing.id)
+                .markingAssistantChange(from: paragraphs("stream"), to: paragraphs("river")))
+        }
 
         let marks = ProcessInfo.processInfo.environment["LAMP_TEST_MARKS"]
         if marks == "empty" { return }
@@ -967,11 +1102,13 @@ struct StudyUITestLibrary {
 
 private struct StudyUITestReader: View {
     let fixture: StudyUITestLibrary
+    @Environment(\.scenePhase) private var scenePhase
     @State private var date = Date.now
     @State private var navigator = AppNavigator()
     @State private var ready = false
     @State private var showingBook = false
     @State private var failure: String?
+    @State private var importAnswer: String?
 
     var body: some View {
         ZStack {
@@ -979,8 +1116,12 @@ private struct StudyUITestReader: View {
                 Text(failure)
             } else if ready && ProcessInfo.processInfo.arguments.contains("-lamp-study-today") {
                 PlanView()
-                    .onChange(of: navigator.showingLibrary) {
-                        guard navigator.showingLibrary, case .dictionaryEntry = navigator.path.last,
+                    .onChange(of: scenePhase) {
+                        // As tapping a finished turn's notification comes in.
+                        if scenePhase == .active, ProcessInfo.processInfo.arguments.contains("-lamp-finished-turn") {
+                            navigator.openWriting(id: "garden", opensAssistant: true)
+                        }
+                        guard scenePhase == .active, case .dictionaryEntry = navigator.path.last,
                               ProcessInfo.processInfo.arguments.contains("-lamp-refresh-dictionary") else { return }
                         NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
                                                         userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.dictionary])])
@@ -1003,9 +1144,31 @@ private struct StudyUITestReader: View {
                 ProgressView()
             }
         }
+        .overlay(alignment: .top) {
+            if let importAnswer { Text(importAnswer).font(.caption2) }
+        }
+        .overlay(alignment: .leading) {
+            if let saves = StudyUITestLibrary.saves {
+                Button { saves.toggle() } label: {
+                    Text(saves.isHeld ? "Let Saves Finish" : "Hold Saves")
+                        .font(.caption2)
+                        .frame(width: 60, height: 60)
+                        .contentShape(.rect)
+                }
+            }
+        }
         .fullScreenCover(isPresented: $showingBook) { BookModuleView(moduleId: "guide") }
-        .environment(navigator)
+        .navigates(with: navigator)
         .defaultAppStorage(StudyUITestLibrary.preferences)
+        .onOpenURL { url in
+            switch LampbibleURL.parse(url) {
+            case .verse(let verse, _, let translation):
+                navigator.openFromOutside(ContentView.reader(verseID: verse, translationID: translation, planMode: false))
+            case .writing(let id):
+                navigator.openWriting(id: id)
+            default: break
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
             try? FileManager.default.removeItem(at: fixture.root)
         }
@@ -1020,6 +1183,11 @@ private struct StudyUITestReader: View {
                     StudyUITestLibrary.preferences.set(false, forKey: "notesPanelVisible")
                 } else {
                     pane.mode = .notes
+                }
+                if ProcessInfo.processInfo.arguments.contains("-lamp-import-question") {
+                    TopAlert(title: "Replace “Places”?", message: "It's already installed.", buttons: [
+                        ("Replace", .default, { importAnswer = "Replaced" }), ("Keep Current", .cancel, {})
+                    ]).show()
                 }
                 if ProcessInfo.processInfo.arguments.contains("-lamp-study-today") {
                     ready = true

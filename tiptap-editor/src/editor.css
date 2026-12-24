@@ -85,6 +85,9 @@ body.light {
   box-sizing: border-box;
 }
 
+/* The height the host's bar leaves, which 100vh doesn't allow for. */
+html, body { height: 100%; }
+
 body {
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
   font-size: var(--font-size);
@@ -96,15 +99,17 @@ body {
 
 /* TipTap editor container */
 #tiptap-editor {
-  min-height: 100vh;
-  padding: 16px 20px 120px 20px;
-  /* Add safe area padding for scrolling behind nav bar */
-  padding-top: calc(16px + env(safe-area-inset-top));
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  padding: 16px 20px max(120px, var(--page-bottom, 0px)) 20px;
+  /* The page scrolls behind the host's bar, and starts below it. */
+  padding-top: calc(16px + var(--page-top, 0px));
 }
 
 /* While writing, the host lays its title header over the top of the page */
 body.mode-edit #tiptap-editor {
-  padding-top: var(--edit-top-padding, calc(16px + env(safe-area-inset-top)));
+  padding-top: var(--edit-top-padding, calc(16px + var(--page-top, 0px)));
 }
 
 /* The writing is set in the reading serif (New York), as scripture is in
@@ -112,7 +117,8 @@ body.mode-edit #tiptap-editor {
    the sans it replaces, to match its colour on the page. */
 .tiptap {
   outline: none;
-  min-height: calc(100vh - 136px);
+  /* All the room there is, so a tap below the text writes at its end. */
+  flex: 1 0 auto;
   caret-color: var(--accent-color);
   font-family: ui-serif, 'New York', 'Iowan Old Style', Georgia, serif;
   font-size: 1.05em;
@@ -372,11 +378,7 @@ body.dark .tiptap table tr:nth-child(even) td {
 
 /* Present mode */
 body.mode-present #tiptap-editor {
-  padding: calc(48px + env(safe-area-inset-top)) 32px var(--present-bottom-padding) 32px;
-}
-
-body.mode-present .tiptap {
-  min-height: auto;
+  padding: calc(48px + var(--page-top, 0px)) 32px var(--present-bottom-padding) 32px;
 }
 
 body.mode-present .tiptap a {
@@ -436,11 +438,7 @@ body.mode-present .tiptap {
 
 /* Read mode - top space for native header */
 body.mode-read #tiptap-editor {
-  padding: var(--read-top-padding, 200px) 20px 60px 20px;
-}
-
-body.mode-read .tiptap {
-  min-height: auto;
+  padding: var(--read-top-padding, 200px) 20px max(60px, var(--page-bottom, 0px)) 20px;
 }
 
 /* Both non-edit modes: hide placeholder */
@@ -452,10 +450,10 @@ body.mode-present .tiptap p.is-editor-empty:first-child::before {
 /* Markdown textarea */
 #markdown-editor {
   width: 100%;
-  min-height: 100vh;
+  min-height: 100%;
   padding: 16px 20px;
-  padding-top: calc(16px + env(safe-area-inset-top));
-  padding-bottom: 120px;
+  padding-top: calc(16px + var(--page-top, 0px));
+  padding-bottom: max(120px, var(--page-bottom, 0px));
   font-family: 'SF Mono', Menlo, Consolas, monospace;
   font-size: var(--font-size);
   color: var(--text-color);

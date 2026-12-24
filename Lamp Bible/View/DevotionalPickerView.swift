@@ -24,6 +24,9 @@ struct DevotionalPickerView: View {
     // State
     @State private var openError: String?
     @State private var opening: Task<Void, Never>?
+    @State private var isShown = false
+    /// A writing was saved while another screen covered the list.
+    @State private var savedWhileHidden = false
     @State private var selectedModuleId: String = ""
     @State private var devotionals: [Devotional] = []
     @State private var searchText: String = ""
@@ -261,7 +264,10 @@ struct DevotionalPickerView: View {
                 }
             }
         }
-        .onDisappear { opening?.cancel() }
+        .onDisappear {
+            isShown = false
+            opening?.cancel()
+        }
         .onChange(of: selectedModuleId) { opening?.cancel() }
         .sheet(isPresented: $showingNewDevotional) {
             DevotionalEditorSheet(moduleId: selectedModuleId, moduleName: Self.displayName(of: selectedModule)) { _ in
@@ -291,6 +297,13 @@ struct DevotionalPickerView: View {
         .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
             Task { await reloadWritingIDsWithSlides() }
         }
+        // A save made here says so to nothing else, and one made as a writing
+        // is left can finish after this list is back. Under a writing being
+        // edited the list waits: its saves come every few seconds.
+        .onReceive(NotificationCenter.default.publisher(for: .writingPageSaved)) { _ in
+            if isShown { loadDevotionals() } else { savedWhileHidden = true }
+        }
+        .onAppear { isShown = true }
         // A sync, however it ran, can bring writings changed on another
         // device: a new title, category or tag shows without a relaunch.
         .onReceive(NotificationCenter.default.publisher(for: .writingsDidChange)) { _ in
@@ -355,9 +368,11 @@ struct DevotionalPickerView: View {
             }
         }
         .task {
-            // Only load if we haven't loaded yet or module changed
+            // Only load if we haven't loaded yet, a writing was saved, or
+            // the module changed
             let targetModuleId = selectedModuleId.isEmpty ? initialModuleId : selectedModuleId
-            if !LampExactID.same(lastLoadedModuleId, targetModuleId) || devotionals.isEmpty {
+            if !LampExactID.same(lastLoadedModuleId, targetModuleId) || devotionals.isEmpty || savedWhileHidden {
+                savedWhileHidden = false
                 loadDevotionals()
             }
         }
@@ -1051,6 +1066,8 @@ struct DevotionalListRow: View {
                     .accessibilityHidden(true)
             }
         }
+        // The blank part of the card opens it too.
+        .contentShape(Rectangle())
     }
 
     private var details: some View {
@@ -1304,6 +1321,7 @@ struct DevotionalEditorSheet: View {
                 }
             }
         }
+        .staysForLinks(whileUnsaved: !(title + subtitle + author + tagsText).isEmpty)
     }
 
     private func createDevotional() {

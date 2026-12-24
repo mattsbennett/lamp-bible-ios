@@ -191,7 +191,8 @@ final class AgentTurnNotificationDelegate: NSObject, UNUserNotificationCenterDel
                         // Once the library is open: a tap that launches Lamp
                         // arrives under the splash, and the route reads the
                         // settings.
-                        LibraryOpening.route { DeepLinkManager.shared.show(route) }
+                        let scene = response.targetScene?.session.persistentIdentifier
+                        LibraryOpening.route { DeepLinkManager.shared.show(route, scene: scene) }
                     }
                 }
                 completionHandler()

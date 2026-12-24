@@ -77,12 +77,18 @@ the glossary, and decision records. This file adds what is specific to the phone
   <udid>`), not after each run. On 2026-12-09 the full suite took 316 s on
   a new simulator, 211 s on one shut down after its last run, and 91 s on
   one kept booted.
-- Run simulator tests through `anybuild --here`, under this Mac's build
-  lock: the simulator is this Mac's, and minitail has no device by its id.
-  Sign them ad hoc, or the app traps at launch in `CKContainer`:
+- Erase a simulator that has run screen tests before unit tests on it
+  (`xcrun simctl erase <udid>`, on minitail for one it made). They launch the
+  app normally and leave a converted library behind, and unit tests then fail
+  in their hundreds at `UserModulesFixture.swift:30`.
+- Run simulator tests through `anybuild`. Minitail takes them on a simulator
+  of its own, of the same model as the id you pass, and copies a
+  `-resultBundlePath` back. Add `--here` for a timing or a test that writes
+  captures to this Mac. Sign them ad hoc, or the app traps at launch in
+  `CKContainer`:
 
   ```
-  ~/.claude/bin/anybuild --here --name <session> --root <worktree set> --repo lamp-bible-ios -- \
+  ~/.claude/bin/anybuild --name <session> --root <worktree set> --repo lamp-bible-ios -- \
     xcodebuild test -project "Lamp Bible.xcodeproj" -scheme "Lamp Bible" \
     -destination "id=<simulator>" -derivedDataPath <derived data> \
     -only-testing:"Lamp BibleTests/<Class>" -parallel-testing-enabled NO \

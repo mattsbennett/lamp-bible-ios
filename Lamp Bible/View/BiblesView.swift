@@ -51,7 +51,7 @@ struct PhoneBibles {
         guard let choice = choices[id] else { return }
         if case .passage = navigator.path.first {
             navigator.pendingBible = choice
-            PhoneLibraryPlaces.open(.reader, in: navigator)
+            navigator.openReader()
             return
         }
         let book = verse / 1_000_000

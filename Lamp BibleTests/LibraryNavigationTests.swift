@@ -689,81 +689,38 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testLibraryClosesBeforeOpeningAnItem() {
-        let navigator = AppNavigator()
-        navigator.showingLibrary = true
-        navigator.libraryDidAppear()
-        navigator.present(.importedDecks)
-        XCTAssertFalse(navigator.showingLibrary)
-        XCTAssertTrue(navigator.libraryIsUp)
-        XCTAssertNil(navigator.sheet())
-        navigator.libraryDidDismiss()
-        XCTAssertFalse(navigator.libraryIsUp)
-        XCTAssertNotNil(navigator.sheet())
+    func testWhatArrivesOverLibraryOpensOnceAndBackLeadsToLibrary() throws {
+        for item in [AppNavigator.Item.importedDecks, .readerChat(.init(id: "chat"))] {
+            let navigator = AppNavigator.seeing()
+            navigator.select(.library)
+            navigator.present(item)
+            let link = try XCTUnwrap(navigator.sheet())
+            XCTAssertTrue(navigator.isPresented(link.id).wrappedValue)
+            XCTAssertEqual(navigator.backList.map(\.displayName), ["Library"])
+            navigator.pop()
+            XCTAssertNil(navigator.sheet())
+            XCTAssertEqual(navigator.selectedTab, .library)
+            XCTAssertTrue(navigator.planBarVisible)
+        }
+        let navigator = AppNavigator.seeing()
+        navigator.select(.library)
+        navigator.openCover(.deck(.init(deck: .starter(), origin: .imported, modifiedAt: nil)))
+        XCTAssertNotNil(navigator.cover)
+        navigator.open(ContentView.reader(verseID: 43_011_035, translationID: nil, planMode: false))
+        XCTAssertNil(navigator.cover)
+        XCTAssertEqual(navigator.backList.map(\.displayName), ["Library"])
+        navigator.pop()
+        XCTAssertEqual(navigator.selectedTab, .library)
+        XCTAssertTrue(navigator.path.isEmpty)
     }
 
     @MainActor
-    func testLinkBeforeLibraryAppearsWaitsThroughDismissal() throws {
-        let navigator = AppNavigator()
-        navigator.libraryTapped()
-        navigator.present(.importedDecks)
-        let link = try XCTUnwrap(navigator.presented)
-        XCTAssertTrue(navigator.libraryIsUp)
-        XCTAssertNil(navigator.sheet())
-        XCTAssertFalse(navigator.isPresented(link.id).wrappedValue)
-        navigator.libraryDidAppear()
-        XCTAssertFalse(navigator.showingLibrary)
-        XCTAssertTrue(navigator.libraryIsUp)
-        XCTAssertNil(navigator.sheet())
-        navigator.libraryDidDismiss()
-        XCTAssertEqual(navigator.sheet()?.id, link.id)
-    }
-
-    @MainActor
-    func testTodayTapRetiresOnlyAPendingLibraryRequest() {
-        let nav = AppNavigator()
-        nav.libraryTapped()
-        let refused = nav.libraryPresenter
-        let old = nav.libraryBinding(for: refused)
-        XCTAssertTrue(old.wrappedValue)
-        nav.resetPendingLibrary()
-        XCTAssertFalse(nav.libraryIsUp)
-        XCTAssertNotEqual(nav.libraryPresenter, refused)
-        nav.libraryTapped()
-        XCTAssertFalse(old.wrappedValue)
-        old.wrappedValue = false
-        XCTAssertTrue(nav.showingLibrary)
-        nav.libraryDidAppear()
-        nav.resetPendingLibrary()
-        XCTAssertTrue(nav.showingLibrary)
-    }
-
-    @MainActor
-    func testSecondLibraryTapResetsARefusedRequest() {
-        let navigator = AppNavigator()
-        navigator.libraryTapped()
-        XCTAssertTrue(navigator.showingLibrary)
-        navigator.libraryTapped()
-        XCTAssertFalse(navigator.libraryIsUp)
-        navigator.libraryTapped()
-        XCTAssertTrue(navigator.showingLibrary)
-        navigator.libraryDidAppear()
-        let deck = PresentationDeckEntry(deck: .starter(), origin: .imported, modifiedAt: nil)
-        navigator.openCover(.deck(deck))
-        XCTAssertNil(navigator.visibleCover)
-        navigator.libraryDidDismiss()
-        XCTAssertNotNil(navigator.visibleCover)
-    }
-
-    @MainActor
-    func testModuleActionWaitsForLoadAndLibraryDismissalInEitherOrder() {
+    func testModuleActionWaitsForTheLoadAndRunsOnce() {
         for action in [ModuleManagerView.Action.importModule, .createModule] {
-            for loadsFirst in [true, false] {
-                var opening = ModuleManagerView.InitialAction()
-                XCTAssertNil(opening.take(action, isLoading: !loadsFirst, libraryIsUp: loadsFirst))
-                XCTAssertEqual(opening.take(action, isLoading: false, libraryIsUp: false), action)
-                XCTAssertNil(opening.take(action, isLoading: false, libraryIsUp: false))
-            }
+            var opening = ModuleManagerView.InitialAction()
+            XCTAssertNil(opening.take(action, isLoading: true))
+            XCTAssertEqual(opening.take(action, isLoading: false), action)
+            XCTAssertNil(opening.take(action, isLoading: false))
         }
     }
 
@@ -803,28 +760,26 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testSheetOffersExactlyTheLandedPlacesAndOpensThem() {
-        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .bibles, .commentaries, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .chats, .writing, .decks, .modules]
+    func testLibraryOffersExactlyTheLandedPlacesAndOpensThem() {
+        let landed: Set<LampLibraryPlace> = [.bibles, .commentaries, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .chats, .writing, .decks, .modules]
         for ai in [false, true] {
             XCTAssertEqual(PhoneLibraryPlaces.groups(aiEnabled: ai), LampLibraryPlaces.groups(available: landed, aiEnabled: ai))
         }
         let navigator = AppNavigator(aiEnabled: { true })
-        PhoneLibraryPlaces.open(.reader, in: navigator)
+        navigator.openReader()
         guard case .passage = navigator.path.first else { return XCTFail("Reader did not open") }
         let reader = navigator.path
         let screens: [(LampLibraryPlace, AppNavigator.Screen)] = [
-            (.bibles, .bibles), (.commentaries, .commentaries), (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.search, .search), (.writing, .writings),
+            (.bibles, .bibles), (.commentaries, .commentaries), (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.writing, .writings),
             (.notesAndHighlights, .notesAndHighlights), (.chats, .chats), (.quizzes, .quizzes), (.decks, .decks), (.modules, .modules(nil))
         ]
         for (place, screen) in screens {
             PhoneLibraryPlaces.open(place, in: navigator)
             XCTAssertEqual(navigator.path, reader + [screen])
             XCTAssertEqual(navigator.currentPlace, place)
+            navigator.openReader()
+            XCTAssertEqual(navigator.path, reader)
         }
-        PhoneLibraryPlaces.open(.reader, in: navigator)
-        XCTAssertEqual(navigator.path, reader)
-        PhoneLibraryPlaces.open(.today, in: navigator)
-        XCTAssertTrue(navigator.path.isEmpty)
     }
 }
 
@@ -1164,7 +1119,7 @@ final class PhoneCommentaryOpenTests: XCTestCase {
                                          commentary: .init(books: [1, 2], series: series, frontMatterBooks: [2]))
         let shelf = LampCommentaryShelf([module])
         let row = try XCTUnwrap(shelf.sections.first?.rows.first)
-        let navigator = AppNavigator()
+        let navigator = AppNavigator.seeing()
         let reading = AppNavigator.Passage(verseID: verse - 1, planMode: true, planID: LampExactID("plan"))
         if readerOpen { navigator.open(.passage(reading)) }
         navigator.open(.commentaries)

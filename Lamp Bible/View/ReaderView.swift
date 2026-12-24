@@ -2148,12 +2148,6 @@ struct ReaderView: View {
         return scene
     }
 
-    /// Whether the translation `waiting` was for has come. The reader that
-    /// next opens in it goes to the verse it was left at.
-    nonisolated static func hasArrived(from waiting: SceneTranslation, to scene: SceneTranslation) -> Bool {
-        !waiting.waiting.isEmpty && scene.waiting.isEmpty && LampTranslationID.sameTranslation(waiting.waiting, scene.shown)
-    }
-
     /// What an open reader shows once the translation it waits for has come,
     /// or the one it shows has gone. No passage while it is still opening.
     struct SceneReplacement {
@@ -2215,9 +2209,6 @@ struct ReaderView: View {
     @SceneStorage("readerTranslationId") private var translationId: String = ""  // GRDB translation ID (session)
     /// What this window goes back to once it is downloaded (`SceneTranslation`).
     @SceneStorage("readerWaitingTranslationId") private var waitingTranslationId: String = ""
-    /// That came with no passage on screen: the next one opens at the verse
-    /// the reader was left at. Cleared once it, or any other, has opened.
-    @SceneStorage("readerReturnsToVerse") private var returnsToVerse = false
     @State private var translationAbbreviation: String = ""  // For display
     @State private var translationName: String = ""  // For display
     /// A book the last load found the translation lacks — a link from a
@@ -3097,7 +3088,6 @@ struct ReaderView: View {
                 finishPlanReading(scrollToEnd: scrollToEnd, verse: verse)
             case .inPlace(let verse):
                 if case .planReading = fetch { uncoveredBookIsPlanReading = true } else { uncoveredBookIsPlanReading = false }
-                if fetch.takesIn(currentVerseId) { returnsToVerse = false }
                 loadState.pendingScrollVerseId = verse.flatMap { fetch.takesIn($0) ? $0 : nil }
                 isLoading = true
             case .refresh:
@@ -3216,7 +3206,6 @@ struct ReaderView: View {
 
         isLoading = true
         isHistoryNavigation = false
-        returnsToVerse = false
     }
 
     /// The book before this one that the translation has, if any. Steps
@@ -4359,7 +4348,6 @@ struct ReaderView: View {
                                        refreshing: loadState.reloadNavigation.isRefresh)
                 } else {
                     // Still opening, with no place yet: it opens in this one.
-                    returnsToVerse = true
                     translationAbbreviation = arrived.abbreviation
                     translationName = arrived.name
                     translationId = arrived.id
@@ -4422,9 +4410,6 @@ struct ReaderView: View {
                 userSettings = settings
                 translationId = id
                 waitingTranslationId = scene.waiting
-                if Self.hasArrived(from: restored, to: scene) || Self.hasArrived(from: opening, to: scene) {
-                    returnsToVerse = true
-                }
                 translationAbbreviation = translation?.abbreviation ?? id
                 translationName = translation?.name ?? id
             } else {
@@ -4534,23 +4519,15 @@ struct ReaderView: View {
             } else if toolbarMode == .plan && !plansWithReadings.isEmpty {
                 // Start in plan mode with first reading
                 loadPlanReading(at: 0)
-            } else if let verse = Self.keptVerse(
-                returning: returnsToVerse || !waitingTranslationId.isEmpty, current: currentVerseId
-            ) {
+            } else if currentVerseId % 1000 > 1 {
+                // Read goes back to the verse this scene was last on.
                 animateScroll = false
-                loadVerses(loadingCase: LOADING_HISTORY, targetVerseId: verse)
+                loadVerses(loadingCase: LOADING_HISTORY, targetVerseId: currentVerseId)
             } else {
                 loadVerses(loadingCase: LOADING_CURRENT)
                 // Always scroll to top since headers are now part of ChapterTextView
                 initialScrollItem = "top"
             }
-    }
-
-    /// The verse a window reopens at while it waits for a translation, and
-    /// when that has come: where the reader left off. Any other window
-    /// reopens at the top of its chapter.
-    nonisolated static func keptVerse(returning: Bool, current: Int) -> Int? {
-        returning && current % 1_000 > 1 ? current : nil
     }
 
     /// Where to go for a verse the passage doesn't have: the last before it in
@@ -4752,7 +4729,6 @@ struct ReaderView: View {
         }
 
         isLoading = true
-        returnsToVerse = false
         loadQuizForCurrentReading()
     }
 

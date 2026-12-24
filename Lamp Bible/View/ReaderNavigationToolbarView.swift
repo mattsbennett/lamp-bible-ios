@@ -135,7 +135,9 @@ struct ReaderNavigationToolbarView: View {
             }
             Button { showingOptionsMenu = true } label: { LampHeaderIcon("ellipsis") }
                 .accessibilityLabel("More")
+                .accessibilityIdentifier("lamp.reader.options")
                 .modifier(HeaderGlass(shape: Circle()))
+                .modifier(SyncTroubleMark(trouble: isHorizontalSplit ? pane.syncTrouble : nil))
                 .popover(isPresented: $showingOptionsMenu) {
                     optionsMenuContent
                         .environment(\.colorScheme, colorScheme)
@@ -322,6 +324,13 @@ struct ReaderNavigationToolbarView: View {
             }
             .background(LampTheme.menuCard, in: RoundedRectangle(cornerRadius: LampTheme.Radius.card))
             .padding(.top, 6)
+
+            // Beside the reader the notes have no More of their own.
+            if isHorizontalSplit && pane.mode == .notes && !pane.study.isChatOpen {
+                NotesSyncRow(status: pane.notesSync)
+                    .background(LampTheme.menuCard, in: RoundedRectangle(cornerRadius: LampTheme.Radius.card))
+                    .padding(.top, 6)
+            }
 
             // Showing the tools and hiding the toolbars on the first page,
             // one tap away: behind View Options they were hard to find.

@@ -70,7 +70,7 @@ struct PhoneCommentaries {
             }
             pane.showCommentary(self)
             if case .passage = navigator.path.first, book == current, replacement == nil {
-                PhoneLibraryPlaces.open(.reader, in: navigator)
+                navigator.openReader()
             } else {
                 let target = book == current ? verse : book * 1_000_000 + 1_001
                 navigator.open(.passage(.init(verseID: target, translationID: replacement.map(LampExactID.init))))

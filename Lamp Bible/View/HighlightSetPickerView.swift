@@ -238,6 +238,7 @@ struct NewHighlightSetSheet: View {
                 }
             }
         }
+        .staysForLinks(whileUnsaved: !(name + description).isEmpty)
     }
 
     private func createSet() async {

@@ -1,8 +1,80 @@
+import SwiftUI
 import XCTest
 import UIKit
 import LampCore
 import LampModuleKit
 @testable import Lamp_Bible
+
+/// What UIKit would show for a navigator, all of it up as soon as it's asked
+/// for: its root, its cover, each sheet, and what the views show themselves.
+@MainActor
+final class ScriptedLevels {
+    /// Sheets and covers of the views' own, each over the sheet it's in.
+    var own: [() -> AppNavigator.CoverHost?] = []
+    /// What is over everything and says nothing of itself, as an alert.
+    var isCovered = false
+    var isMoving = false
+    /// Hosts whose views have gone.
+    var gone: [AppNavigator.CoverHost] = []
+    /// The writings' views whose assistant is up, each over its view.
+    var asking: [AppNavigator.CoverHost] = []
+    /// The sheets that UIKit doesn't show.
+    var missing: (AppNavigator.Presentation) -> Bool = { _ in false }
+    private(set) var looks = 0
+    fileprivate var forms: [(form: () -> AppNavigator.Form?, position: AppNavigator.Position)] = []
+
+    fileprivate func seen(_ marks: [AppNavigator.Mark], in nav: AppNavigator) -> AppNavigator.Seen {
+        looks += 1
+        let own = own.compactMap { $0() }
+        let hosts = marks.compactMap { $0 as? AppNavigator.CoverHost }.filter { host in
+            host.position.navigator === nav && !(own + gone).contains { $0 === host }
+        }
+        func over(_ sheet: UUID?) -> [[AppNavigator.Mark]] {
+            own.filter { $0.position.sheet == sheet }.map { [$0] }
+        }
+        func forms(in sheet: UUID?) -> [AppNavigator.Mark] {
+            self.forms.filter { $0.position.sheet == sheet }.compactMap { $0.form() }
+        }
+        /// A form is in the view's own sheet where there is one.
+        func levels(_ first: [AppNavigator.Mark], _ sheet: UUID?) -> [[AppNavigator.Mark]] {
+            var levels = [first] + over(sheet)
+            levels[levels.count - 1] += forms(in: sheet)
+            return levels + asking.filter { $0.position.sheet == sheet }.map { host in marks.filter { $0 === host.editor?.assistant } }
+        }
+        var all: [[AppNavigator.Mark]] = [hosts.filter { host in
+            host.position.sheet == nil && host.position.cover == nil
+                && (host.position.page == nil || host.position.page == nav.path.last)
+        }]
+        if let cover = nav.cover { all.append(hosts.filter { $0.position.cover == cover.id && $0.position.sheet == nil }) }
+        let root = all.removeLast()
+        all += levels(root, nil)
+        for sheet in nav.sheets where !missing(sheet) {
+            all += levels([sheet.mark] + hosts.filter { $0.position.sheet == sheet.id }, sheet.id)
+        }
+        if isCovered { all.append([]) }
+        return AppNavigator.Seen(levels: all, isMoving: isMoving)
+    }
+}
+
+extension AppNavigator {
+    /// One that sees what `levels` shows, and looks only when told to.
+    static func seeing(_ levels: ScriptedLevels? = nil) -> AppNavigator {
+        let levels = levels ?? ScriptedLevels(), nav = AppNavigator(), (turns, _) = AsyncStream<Void>.makeStream()
+        nav.seen = { [weak nav] marks in nav.map { levels.seen(marks, in: $0) } }
+        nav.pause = { for await _ in turns {} }
+        return nav
+    }
+
+    func belongs(_ bringForward: @escaping BringForward) {
+        belongs(to: .init(scene: UUID().uuidString, isInFront: { true }, bringForward: bringForward))
+    }
+
+    /// Looks again, and waits for a writing it then reads.
+    func looksAgain(_ times: Int = 1) async {
+        for _ in 0..<times { settle() }
+        await writingLoad?.value
+    }
+}
 
 @MainActor
 final class AppNavigatorTests: XCTestCase {
@@ -112,8 +184,9 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertTrue(window.picture.superview === window)
         mount.refresh()
         XCTAssertNil(window.picture.superview)
-        mount.select(.today, in: navigator)
+        mount.select(.library, in: navigator)
         XCTAssertTrue(window.picture.superview === window)
+        XCTAssertEqual(navigator.selectedTab, .library)
         controls.removeFromSuperview()
         XCTAssertNil(window.picture.superview)
     }
@@ -149,16 +222,14 @@ final class AppNavigatorTests: XCTestCase {
     }
 
     func testPlanBarActionsNeverBecomeTabs() {
-        XCTAssertEqual(PlanBarItem.allCases.map(\.tab), [.today, nil, nil, nil, .settings])
+        XCTAssertEqual(PlanBarItem.allCases.map(\.tab), [.today, nil, .library, nil, .settings])
         XCTAssertEqual(PlanBarItem.allCases.map(\.identifier),
                        ["lamp.bar.Today", "lamp.bar.Read", "lamp.bar.Library", "lamp.bar.Search", "lamp.bar.Settings"])
-        for tab in [PlanBarItem.today, .settings] {
+        for tab in [PlanBarItem.today, .library, .settings] {
             let nav = AppNavigator()
             tab.perform(in: nav)
-            PlanBarItem.library.perform(in: nav)
-            XCTAssertTrue(nav.showingLibrary)
             XCTAssertEqual(nav.selectedTab, tab.tab)
-            nav.libraryDidDismiss()
+            XCTAssertTrue(nav.planBarVisible)
             PlanBarItem.read.perform(in: nav)
             XCTAssertEqual(nav.currentPlace, .reader)
             XCTAssertEqual(nav.selectedTab, tab.tab)
@@ -184,7 +255,7 @@ final class AppNavigatorTests: XCTestCase {
         delegate.largeContentViewerInteraction?(viewer, didEndOn: nil, at: .zero)
         delegate.largeContentViewerInteraction?(viewer, didEndOn: UIButton(), at: .zero)
         XCTAssertTrue(fired.isEmpty)
-        for tab in [PlanBarItem.today, .settings] {
+        for tab in [PlanBarItem.today, .library, .settings] {
             controls.select(try XCTUnwrap(tab.tab))
             for (item, button) in zip(PlanBarItem.allCases, buttons) {
                 XCTAssertEqual(button.accessibilityIdentifier, item.identifier)
@@ -232,15 +303,19 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertTrue(settings.wrappedValue.isEmpty)
 
         settings.wrappedValue.append(.settingsPage(.translations))
-        nav.select(.today)
-        nav.open(.passage(.init()))
-        nav.select(.today)
-        XCTAssertTrue(nav.stack(for: .today).wrappedValue.isEmpty)
+        for tab in [AppNavigator.Tab.today, .library] {
+            nav.select(tab)
+            nav.open(.passage(.init()))
+            XCTAssertFalse(nav.planBarVisible)
+            nav.select(tab)
+            XCTAssertTrue(nav.stack(for: tab).wrappedValue.isEmpty)
+            XCTAssertTrue(nav.planBarVisible)
+        }
         XCTAssertEqual(settings.wrappedValue, [.settingsPage(.translations)])
     }
 
     func testSettingsModuleSelectionEndsWhenItsPageIsLeft() {
-        let nav = AppNavigator()
+        let nav = AppNavigator.seeing()
         let settings = nav.stack(for: .settings)
         nav.select(.settings)
         settings.wrappedValue = [.settingsPage(.modules)]
@@ -282,41 +357,39 @@ final class AppNavigatorTests: XCTestCase {
 
         selectModules()
         nav.openCover(.deck(.init(deck: .starter(), origin: .imported, modifiedAt: nil)))
-        nav.visibleCover = nil
+        nav.cover = nil
         checkReturn()
 
-        selectModules()
-        nav.libraryTapped()
-        nav.libraryDidAppear()
-        nav.showingLibrary = false
-        nav.libraryDidDismiss()
-        checkReturn()
-
-        selectModules()
-        nav.select(.today)
-        checkReturn()
-        nav.select(.settings)
-        XCTAssertEqual(settings.wrappedValue, [.settingsPage(.modules)])
-        checkReturn()
+        for tab in [AppNavigator.Tab.today, .library] {
+            selectModules()
+            nav.select(tab)
+            checkReturn()
+            nav.select(.settings)
+            XCTAssertEqual(settings.wrappedValue, [.settingsPage(.modules)])
+            checkReturn()
+        }
     }
 
-    func testLibraryModulesReusesSettingsModuleManager() {
+    func testLibraryAndSettingsNeverShowTwoModuleManagers() {
         let nav = AppNavigator()
         nav.select(.settings)
         let settings = nav.stack(for: .settings)
+        let library = nav.stack(for: .library)
         settings.wrappedValue.append(.settingsPage(.modules))
-        nav.libraryTapped()
-        nav.libraryDidAppear()
+        nav.select(.library)
         PhoneLibraryPlaces.open(.modules, in: nav)
-        XCTAssertFalse(nav.showingLibrary)
-        XCTAssertEqual(settings.wrappedValue, [.settingsPage(.modules)], "Only one Module Manager")
-        nav.libraryDidDismiss()
+        PhoneLibraryPlaces.open(.modules, in: nav) // A second tap during the push
+        XCTAssertEqual(library.wrappedValue, [.modules(nil)])
+        nav.pop()
+        XCTAssertEqual(nav.selectedTab, .library)
+        XCTAssertTrue(library.wrappedValue.isEmpty)
 
         nav.open(.modules(.importModule))
-        XCTAssertEqual(nav.path, [.modules(.importModule)])
-        nav.select(.today)
         PhoneLibraryPlaces.open(.modules, in: nav)
-        XCTAssertEqual(nav.path, [.modules(nil)])
+        XCTAssertEqual(library.wrappedValue, [.modules(nil)])
+        nav.select(.settings)
+        XCTAssertTrue(library.wrappedValue.isEmpty)
+        XCTAssertEqual(settings.wrappedValue, [.settingsPage(.modules)])
     }
 
     func testBackReturnsToTheSelectedTabAndItsSettingsPage() {
@@ -334,8 +407,8 @@ final class AppNavigatorTests: XCTestCase {
             nav.open(screen)
             XCTAssertTrue(today.wrappedValue.isEmpty)
             XCTAssertEqual(settings.wrappedValue, [.settingsPage(.translations), screen])
-            XCTAssertEqual(nav.backList.map(\.displayName), ["Settings"])
-            nav.pop(to: .settings)
+            XCTAssertEqual(nav.backList.map(\.displayName), ["Translations & Lexicons", "Settings"])
+            nav.pop()
             XCTAssertEqual(nav.selectedTab, .settings)
             XCTAssertEqual(settings.wrappedValue, [.settingsPage(.translations)])
         }
@@ -343,36 +416,42 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertTrue(settings.wrappedValue.isEmpty)
         nav.open(.passage(.init()))
         nav.open(.search)
-        PhoneLibraryPlaces.open(.today, in: nav)
+        nav.select(.today)
         XCTAssertEqual(nav.selectedTab, .today)
         XCTAssertTrue(nav.path.isEmpty)
     }
 
-    func testContinueRefreshesWhenTodayReturnsOrLibraryAppears() {
-        var revision = 0
-        ContinueRefresh.todayVisibilityChanged(false).update(&revision)
-        XCTAssertEqual(revision, 0)
-        ContinueRefresh.libraryAppeared.update(&revision)
-        XCTAssertEqual(revision, 1)
-        ContinueRefresh.todayVisibilityChanged(true).update(&revision)
-        XCTAssertEqual(revision, 2)
-    }
-
     /// Two windows, each with a writing open in its own way.
-    func testAWipeClosesTheWritingsInEveryWindow() {
+    func testAWipeClosesTheWritingsInEveryWindow() async throws {
         let linked = LinkedWriting(devotional: Devotional(meta: .init(id: "a", title: "Dawn")), moduleId: "test")
-        let first = AppNavigator(), second = AppNavigator()
+        let first = AppNavigator.seeing(), second = AppNavigator.seeing()
         first.open(.writing(.init(linked: linked)))
         second.open(.settingsPage(.modules))
-        var closed = 0
-        second.present(.writing(linked)) { closed += 1 }
+        second.present(.writing(linked))
         XCTAssertNotNil(second.presented)
         let settings = second.path
+        // One read before the wipe, waiting for an alert to close.
+        let levels = ScriptedLevels(), third = AppNavigator.seeing(levels)
+        levels.isCovered = true
+        third.open(.writing(.init(linked: linked)))
+        // One read before it that another window was to show.
+        let fourth = AppNavigator.seeing(), other = AppNavigator.seeing(), b = self.linked("b")
+        var failed: (@MainActor () -> Void)?
+        other.belongs { failed = $0; return true }
+        await other.openWriting { b }.value
+        await fourth.openWriting { b }.value
+        let fails = try XCTUnwrap(failed)
         NotificationCenter.default.post(name: .personalDataWiped, object: nil)
         XCTAssertFalse(first.path.contains { if case .writing = $0 { true } else { false } })
         XCTAssertNil(second.presented)
-        XCTAssertEqual(closed, 1)
         XCTAssertEqual(second.path, settings, "Settings, where it was asked for")
+        levels.isCovered = false
+        XCTAssertFalse(third.settle())
+        // One still held would be read here before it opened.
+        await third.writingLoad?.value
+        XCTAssertTrue(third.path.isEmpty, "It would open what the wipe took")
+        fails()
+        XCTAssertNil(fourth.presented, "The other window failed after the wipe")
     }
 
     func testContinueKeepsTheCurrentWritingOnlyForTheSameExactID() {
@@ -384,10 +463,7 @@ final class AppNavigatorTests: XCTestCase {
         let nav = AppNavigator()
         let original = writing("é")
         nav.open(original)
-        nav.libraryTapped()
-        nav.libraryDidAppear()
         nav.open(writing("é"))
-        XCTAssertFalse(nav.showingLibrary)
         XCTAssertEqual(nav.path, [original])
 
         let other = writing("e\u{301}")
@@ -395,17 +471,1391 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertEqual(nav.path, [other])
     }
 
-    func testOpeningReplacesTheItemWithOrWithoutAReader() {
-        let nav = AppNavigator()
-        nav.open(.books)
-        nav.open(.writings)
-        XCTAssertEqual(nav.path, [.writings])
+    private func linked(_ id: String, in module: String = "m") -> LinkedWriting {
+        LinkedWriting(devotional: Devotional(meta: .init(id: id, title: id, created: 1, lastModified: 1)), moduleId: module)
+    }
 
+    /// The same writing, opened for its assistant as a notification does.
+    private func asking(_ writing: LinkedWriting) -> LinkedWriting {
+        var writing = writing
+        writing.opensAssistant = true
+        return writing
+    }
+
+    /// Something a writing's view shows over itself, which a link back closes.
+    private func showOver(_ host: AppNavigator.CoverHost, in nav: AppNavigator, _ levels: ScriptedLevels) -> AppNavigator.CoverHost {
+        let over = AppNavigator.CoverHost()
+        over.position = host.position
+        nav.coverAppeared(over)
+        levels.own = [{ [weak over] in over }]
+        return over
+    }
+
+    /// A writing's own view, in the sheet the navigator shows last or on its path.
+    @discardableResult
+    private func show(_ writing: LinkedWriting, in nav: AppNavigator) -> AppNavigator.CoverHost {
+        let host = AppNavigator.CoverHost()
+        host.editor = .init(opened: writing.open) { writing.open }
+        host.position = .init(nav)
+        host.position.sheet = nav.presented?.id
+        if nav.presented == nil { host.position.page = nav.path.last }
+        nav.coverAppeared(host)
+        return host
+    }
+
+    private static let deck = AppNavigator.Cover.deck(.init(deck: .starter(), origin: .imported, modifiedAt: nil))
+
+    /// The deck's own view, on the cover.
+    private func showDeck(in nav: AppNavigator) -> AppNavigator.CoverHost {
+        nav.openCover(Self.deck)
+        let host = AppNavigator.CoverHost()
+        host.position = .init(nav)
+        host.position.cover = Self.deck.id
+        nav.coverAppeared(host)
+        return host
+    }
+
+    func testALinkBackToAWritingClosesTheSheetsOverIt() async throws {
+        let a = linked("a"), b = linked("b"), c = linked("c")
+        for asScreen in [true, false] {
+            let nav = AppNavigator.seeing()
+            await nav.openWriting(asScreen: asScreen) { a }.value
+            let path = nav.path, first = nav.presented?.id
+            XCTAssertEqual(path.isEmpty, !asScreen)
+            let hostA = show(a, in: nav)
+            await nav.openWriting { b }.value
+            let second = try XCTUnwrap(nav.presented)
+            XCTAssertEqual(second.host, hostA.id, "A's own view holds B's sheet")
+            var hosts = [hostA, show(b, in: nav)]
+            await nav.openWriting { a }.value
+            XCTAssertEqual(nav.presented?.id, first, "A shows as it was left")
+            XCTAssertEqual(nav.path, path)
+            XCTAssertEqual(nav.returned?.writing, a.open)
+
+            // A chain of three: C goes back to B, and then to A.
+            await nav.openWriting { b }.value
+            let again = try XCTUnwrap(nav.presented)
+            XCTAssertNotEqual(again.id, second.id)
+            hosts.append(show(b, in: nav))
+            await nav.openWriting { c }.value
+            hosts.append(show(c, in: nav))
+            XCTAssertNotEqual(nav.presented?.id, again.id)
+            await nav.openWriting { b }.value
+            XCTAssertEqual(nav.presented?.id, again.id)
+            await nav.openWriting { c }.value
+            hosts.append(show(c, in: nav))
+            await nav.openWriting { a }.value
+            XCTAssertEqual(nav.presented?.id, first)
+            XCTAssertEqual(nav.path, path)
+            withExtendedLifetime(hosts) {}
+        }
+    }
+
+    func testALinkToTheWritingShowingOpensNothing() async throws {
+        let nav = AppNavigator.seeing(), a = linked("a")
+        await nav.openWriting { a }.value
+        let sheet = try XCTUnwrap(nav.presented)
+        let host = show(a, in: nav)
+        await nav.openWriting { a }.value
+        XCTAssertEqual(nav.presented?.id, sheet.id)
+        XCTAssertNil(nav.sheet(on: host.id))
+        let first = nav.returned
+        XCTAssertNotNil(first)
+        await nav.openWriting { a }.value
+        XCTAssertNotEqual(nav.returned, first, "Each link is told to the view, which may show a sheet of its own")
+
+        // Its article's link back to it closes the article.
+        nav.present(.article(.init(moduleID: "d", key: "a")))
+        await nav.openWriting { a }.value
+        XCTAssertEqual(nav.presented?.id, sheet.id)
+    }
+
+    func testWritingsOfOneIDInTwoModulesStayApart() async throws {
+        let nav = AppNavigator.seeing()
+        let mine = linked("é", in: "mine"), other = linked("é", in: "other"), spelled = linked("e\u{301}", in: "mine")
+        await nav.openWriting { mine }.value
+        let first = try XCTUnwrap(nav.presented)
+        let hosts = [show(mine, in: nav)]
+        for different in [other, spelled] {
+            await nav.openWriting { different }.value
+            XCTAssertNotEqual(nav.presented?.id, first.id)
+            let host = show(different, in: nav)
+            await nav.openWriting { mine }.value
+            XCTAssertEqual(nav.presented?.id, first.id)
+            withExtendedLifetime(host) {}
+        }
+        withExtendedLifetime(hosts) {}
+    }
+
+    /// Its view may be covered as the recovery comes, and draw nothing.
+    func testAWritingRecoveredWhileOpenIsKnownByWhereItIsNow() async throws {
+        let a = linked("a"), kept = linked("r", in: "writing"), b = linked("b")
+        for asScreen in [true, false] {
+            let nav = AppNavigator.seeing()
+            var now = a.open
+            await nav.openWriting(asScreen: asScreen) { a }.value
+            let page = show(a, in: nav)
+            page.editor = .init(opened: a.open) { now }
+            let path = nav.path, sheet = nav.presented?.id
+            now = kept.open
+            // Under a page of another place, or under another's sheet.
+            if asScreen { nav.open(.search) } else { await nav.openWriting { b }.value }
+            await nav.openWriting { kept }.value
+            XCTAssertEqual(nav.path, path)
+            XCTAssertEqual(nav.presented?.id, sheet)
+            XCTAssertEqual(nav.returned?.writing, kept.open)
+
+            // Another made since under the first id is not the one open.
+            await nav.openWriting { a }.value
+            XCTAssertNotEqual(nav.presented?.id, sheet)
+            XCTAssertEqual(nav.presented?.item.writing, a.open)
+        }
+    }
+
+    func testAWritingOnThePathIsGoneBackTo() async {
         let reader = AppNavigator.Screen.passage(.init(verseID: 43_011_001))
-        nav.open(reader)
-        nav.open(.decks)
-        nav.stack.append(.books)
-        XCTAssertEqual(nav.path, [reader, .books])
+        let a = linked("a")
+        let writing = AppNavigator.Screen.writing(.init(linked: a))
+        for over in [[], [AppNavigator.Screen.book(LampExactID("b"))], [.dictionaries, .search]] {
+            let nav = AppNavigator.seeing()
+            for screen in [reader, writing] { nav.open(screen) }
+            let host = show(a, in: nav)
+            for screen in over { nav.open(screen) }
+            nav.present(.importedDecks)
+            await nav.openWriting { a }.value
+            XCTAssertNil(nav.presented)
+            XCTAssertEqual(nav.path, [reader, writing])
+        }
+        let nav = AppNavigator.seeing()
+        for screen in [reader, writing] { nav.open(screen) }
+        let host = show(a, in: nav)
+        let deck = showDeck(in: nav)
+        await nav.openWriting { a }.value
+        XCTAssertNil(nav.cover)
+        XCTAssertEqual(nav.path, [reader, writing])
+        withExtendedLifetime((host, deck)) {}
+    }
+
+    /// A closed sheet, or a page gone back from, is on screen until it has
+    /// slid away. What it showed is not open.
+    func testAWritingBeingClosedIsNotOneThatIsOpen() async throws {
+        let nav = AppNavigator.seeing()
+        let a = linked("a"), b = linked("b"), c = linked("c")
+        nav.open(.writing(.init(linked: a)))
+        let hostA = show(a, in: nav)
+        await nav.openWriting { b }.value
+        let closing = try XCTUnwrap(nav.presented)
+        let hostB = show(b, in: nav)
+        await nav.openWriting { a }.value
+        XCTAssertNil(nav.presented)
+        await nav.openWriting { c }.value
+        XCTAssertEqual(nav.presented?.host, hostA.id, "Not on the sheet that is going")
+        nav.pop()
+        await nav.openWriting { b }.value
+        let opened = try XCTUnwrap(nav.presented, "B is opened anew")
+        XCTAssertNotEqual(opened.id, closing.id)
+        nav.coverRemoved(hostB.id)
+        XCTAssertEqual(nav.presented?.id, opened.id)
+
+        nav.pop()
+        nav.pop()
+        XCTAssertTrue(nav.path.isEmpty)
+        nav.open(.writing(.init(linked: a)))
+        XCTAssertEqual(nav.path.last?.writing, a.open)
+    }
+
+    func testAWritingOpenInAnotherWindowIsShownThere() async throws {
+        let here = AppNavigator.seeing(), there = AppNavigator.seeing()
+        let a = linked("a")
+        var brought = 0, canBring = true
+        here.belongs { _ in XCTFail("This window is in front already"); return false }
+        there.belongs { _ in if canBring { brought += 1 }; return canBring }
+        there.open(.writing(.init(linked: a)))
+        there.present(.importedDecks)
+        let path = there.path
+        await here.openWriting { a }.value
+        XCTAssertNil(here.presented)
+        XCTAssertEqual(brought, 1)
+        XCTAssertNil(there.presented)
+        XCTAssertEqual(there.path, path)
+        XCTAssertEqual(there.returned?.writing, a.open)
+
+        // Where the system can't, it opens here.
+        canBring = false
+        await here.openWriting { a }.value
+        XCTAssertEqual(here.presented?.item.writing, a.open)
+    }
+
+    private func note(
+        _ form: AppNavigator.Form, isUnsaved: Bool, at position: AppNavigator.Position, in nav: AppNavigator, _ levels: ScriptedLevels
+    ) {
+        levels.forms.removeAll { $0.form() === form }
+        levels.forms.append(({ [weak form] in form }, position))
+        nav.note(form, isUnsaved: isUnsaved, at: position)
+    }
+
+    /// The writing being gone back to stays under a form that would lose its
+    /// typing: one it shows itself, or one in a sheet or page over it.
+    func testALinkBackStopsAtAFormWithSomethingUnsaved() async throws {
+        let a = linked("a"), b = linked("b")
+        for asScreen in [true, false] {
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()
+            await nav.openWriting(asScreen: asScreen) { a }.value
+            let path = nav.path, first = nav.presented?.id
+            let hostA = show(a, in: nav)
+            note(form, isUnsaved: true, at: hostA.position, in: nav, levels)
+            await nav.openWriting { b }.value
+            let hostB = show(b, in: nav)
+            await nav.openWriting { b }.value
+            let wentToB = nav.returned
+            XCTAssertEqual(wentToB?.writing, b.open, "The form is under it")
+            await nav.openWriting { a }.value
+            XCTAssertEqual(nav.presented?.id, first, "What is over the form closes")
+            XCTAssertEqual(nav.returned, wentToB, "The writing was told to close it")
+            note(form, isUnsaved: false, at: hostA.position, in: nav, levels)
+            await nav.openWriting { a }.value
+            XCTAssertEqual(nav.returned?.writing, a.open)
+
+            // The same where the link opened over the form itself.
+            let over = AppNavigator.CoverHost()
+            over.position = hostA.position
+            nav.coverAppeared(over)
+            levels.own = [{ [weak over] in over }]
+            for isUnsaved in [true, false] {
+                note(form, isUnsaved: isUnsaved, at: over.position, in: nav, levels)
+                let last = nav.returned
+                await nav.openWriting { b }.value
+                XCTAssertEqual(nav.presented?.host, over.id)
+                await nav.openWriting { a }.value
+                XCTAssertEqual(nav.presented?.id, first)
+                XCTAssertEqual(nav.returned == last, isUnsaved)
+            }
+            nav.coverRemoved(over.id)
+            levels.own = []
+
+            await nav.openWriting { b }.value
+            let between = try XCTUnwrap(nav.presented)
+            hostB.position.sheet = between.id
+            nav.coverAppeared(hostB)
+            note(form, isUnsaved: true, at: hostB.position, in: nav, levels)
+            nav.present(.article(.init(moduleID: "d", key: "a")))
+            for writing in [a, b, a] {
+                await nav.openWriting { writing }.value
+                XCTAssertEqual(nav.presented?.id, between.id)
+                XCTAssertEqual(nav.returned?.writing, a.open)
+            }
+            XCTAssertEqual(nav.path, path)
+            note(form, isUnsaved: false, at: hostB.position, in: nav, levels)
+            await nav.openWriting { a }.value
+            XCTAssertEqual(nav.presented?.id, first)
+        }
+
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+        nav.open(.writing(.init(linked: a)))
+        let host = show(a, in: nav)
+        nav.open(.plans)
+        var form: AppNavigator.Form? = .init()
+        var position = AppNavigator.Position(nav)
+        position.page = .plans
+        note(form!, isUnsaved: true, at: position, in: nav, levels)
+        let path = nav.path
+        await nav.openWriting { a }.value
+        XCTAssertEqual(nav.path, path)
+        form = nil
+        await nav.openWriting { a }.value
+        XCTAssertEqual(nav.path, Array(path.prefix(1)), "The form has gone")
+        withExtendedLifetime(host) {}
+    }
+
+    func testAnUnsavedFormInAnotherWindowStaysThere() async throws {
+        let here = AppNavigator.seeing(), there = AppNavigator.seeing(), form = AppNavigator.Form()
+        let a = linked("a")
+        var brought = 0
+        there.belongs { _ in brought += 1; return true }
+        there.open(.writing(.init(linked: a)))
+        let host = show(a, in: there)
+        there.note(form, isUnsaved: true, at: host.position)
+        for asScreen in [true, false] {
+            await here.openWriting(asScreen: asScreen) { a }.value
+            XCTAssertNil(there.returned)
+            XCTAssertNil(here.presented)
+            XCTAssertTrue(here.path.isEmpty, "A second copy opened")
+        }
+        XCTAssertEqual(brought, 2)
+    }
+
+    /// Continue and a pin open a writing as a page, and look for it as links do.
+    func testAWritingOpenedAsAPageIsShownInTheWindowThatHasIt() async throws {
+        let here = AppNavigator.seeing(), there = AppNavigator.seeing()
+        let a = linked("a")
+        there.belongs { _ in true }
+        await there.openWriting { a }.value
+        await here.openWriting(asScreen: true) { a }.value
+        XCTAssertTrue(here.path.isEmpty)
+        XCTAssertEqual(there.returned?.writing, a.open)
+        await here.openWriting(asScreen: true) { self.linked("b") }.value
+        XCTAssertEqual(here.path.last?.writing, linked("b").open)
+    }
+
+    func testALinkOpensHereWhenTheOtherWindowFailsToComeForward() async throws {
+        let a = linked("a")
+        for asScreen in [true, false] {
+            for movedOn in [false, true] {
+                let here = AppNavigator.seeing(), there = AppNavigator.seeing()
+                var failed: (@MainActor () -> Void)?
+                there.belongs { failed = $0; return true }
+                await there.openWriting { a }.value
+                await here.openWriting(asScreen: asScreen) { a }.value
+                XCTAssertNil(here.presented)
+                XCTAssertTrue(here.path.isEmpty)
+                if movedOn { here.select(.library) }
+                try XCTUnwrap(failed)()
+                XCTAssertEqual(here.presented?.item.writing, movedOn || asScreen ? nil : a.open)
+                XCTAssertEqual(here.path.last?.writing, movedOn || !asScreen ? nil : a.open)
+            }
+        }
+    }
+
+    /// The sheet or cover a writing was asked for from, dismissed before it
+    /// comes: neither a slow load nor a window that fails opens it then.
+    func testDismissingWhereALinkWasFollowedEndsIt() async throws {
+        enum From: CaseIterable { case sheet, hostlessSheet, cover, ownCover }
+        let a = linked("a"), b = linked("b")
+        for from in From.allCases {
+            for isElsewhere in [false, true] {
+                for dismisses in [false, true] {
+                    let levels = ScriptedLevels(), here = AppNavigator.seeing(levels), there = AppNavigator.seeing()
+                    var failed: (@MainActor () -> Void)?
+                    if isElsewhere {
+                        there.belongs { failed = $0; return true }
+                        await there.openWriting { b }.value
+                    }
+                    var host: AppNavigator.CoverHost?
+                    switch from {
+                    case .sheet:
+                        await here.openWriting { a }.value
+                        host = show(a, in: here)
+                    case .hostlessSheet:
+                        here.present(.article(.init(moduleID: "d", key: "a")))
+                    case .cover:
+                        host = showDeck(in: here)
+                    case .ownCover:
+                        let cover = AppNavigator.CoverHost()
+                        cover.position = .init(here)
+                        here.coverAppeared(cover)
+                        levels.own = [{ [weak cover] in cover }]
+                        host = cover
+                    }
+                    let sheet = here.presented?.id
+                    let (loaded, load) = AsyncStream<Void>.makeStream()
+                    let task = here.openWriting {
+                        for await _ in loaded { break }
+                        return b
+                    }
+                    func dismiss() {
+                        guard dismisses else { return }
+                        if let sheet { here.isPresented(sheet).wrappedValue = false }
+                        here.cover = nil
+                        host = nil
+                    }
+                    if !isElsewhere { dismiss() }
+                    load.yield()
+                    await task.value
+                    if isElsewhere {
+                        XCTAssertNotEqual(here.presented?.item.writing, b.open)
+                        dismiss()
+                        try XCTUnwrap(failed)()
+                    }
+                    XCTAssertEqual(here.presented?.item.writing == b.open, !dismisses, "\(from), elsewhere: \(isElsewhere)")
+                    withExtendedLifetime(host) {}
+                }
+            }
+        }
+    }
+
+    /// A sheet can say it was dismissed late, once a newer link is on its way.
+    func testAnOlderSheetsDismissalDoesNotEndALink() async throws {
+        final class Leaving: UIViewController { override var isBeingDismissed: Bool { true } }
+        let a = linked("a"), b = linked("b")
+        for isReplaced in [true, false] {
+            let nav = AppNavigator.seeing(), leaving = Leaving()
+            await nav.openWriting { a }.value
+            let old = try XCTUnwrap(nav.presented?.id), host = show(a, in: nav)
+            // A newer sheet took its place, or it is only sliding away yet.
+            if isReplaced { nav.present(.importedDecks) } else {
+                nav.presented?.mark.view = leaving.view
+                host.view = leaving.view
+            }
+            let (loaded, load) = AsyncStream<Void>.makeStream()
+            let task = nav.openWriting {
+                for await _ in loaded { break }
+                return b
+            }
+            nav.isPresented(old).wrappedValue = false
+            load.yield()
+            await task.value
+            XCTAssertEqual(nav.presented?.item.writing, b.open)
+            withExtendedLifetime((host, leaving)) {}
+        }
+    }
+
+    /// A page, cover or sheet going away can still be on screen.
+    func testALinkNeverOpensOnWhatIsClosing() async throws {
+        let a = linked("a"), b = linked("b")
+        let nav = AppNavigator.seeing()
+        nav.open(.writings)
+        nav.open(.writing(.init(linked: a)))
+        let page = show(a, in: nav)
+        page.position.page = nav.path.last
+        await nav.openWriting { b }.value
+        XCTAssertEqual(nav.presented?.host, page.id)
+        nav.pop()
+        nav.pop()
+        XCTAssertEqual(nav.path, [.writings])
+        await nav.openWriting { b }.value
+        XCTAssertNotNil(nav.presented)
+        XCTAssertNil(nav.presented?.host, "On the page gone back from")
+
+        let cover = showDeck(in: nav)
+        nav.present(.importedDecks)
+        XCTAssertEqual(nav.presented?.host, cover.id)
+        nav.select(.library)
+        nav.present(.importedDecks)
+        XCTAssertNil(nav.presented?.host, "On the deck that is closing")
+    }
+
+    /// A cover a view shows itself, which the navigator is not told of.
+    func testALinkNeverOpensOnACoverItsOwnViewIsClosing() async throws {
+        final class Cover: ObservableObject { @Published var isUp = true }
+        struct Page: View {
+            @ObservedObject var cover: Cover
+            var body: some View {
+                Text("Page").fullScreenCover(isPresented: $cover.isUp) { Text("Cover").background { LinkedSheetHost() } }
+            }
+        }
+        let nav = AppNavigator(), cover = Cover()
+        let shown = Hosted(Page(cover: cover).navigates(with: nav))
+        defer { shown.close() }
+        func up() -> UIViewController? { shown.window.rootViewController?.presentedViewController }
+        try await shown.eventually("the cover") { up().map { !$0.isBeingPresented } == true }
+        nav.present(.importedDecks)
+        XCTAssertNotNil(nav.presented?.host, "On the cover")
+        nav.pop()
+        let closing = try XCTUnwrap(up())
+        cover.isUp = false
+        try await shown.eventually("the cover to start closing") { closing.isBeingDismissed }
+        nav.present(.importedDecks)
+        XCTAssertNil(nav.presented)
+        try await shown.eventually("the decks, once it has closed") { nav.presented != nil && up().map { $0 !== closing } == true }
+        XCTAssertNil(nav.presented?.host, "On the page under it")
+    }
+
+    /// A root with a sheet, and a sheet over that, each marked.
+    private struct Levels: View {
+        final class Shown: ObservableObject {
+            @Published var sheet = false
+            @Published var over = false
+            @Published var alert = false
+            @Published var asked = false
+            let root = AppNavigator.Mark(), first = AppNavigator.Mark(), second = AppNavigator.Mark(), late = AppNavigator.Mark()
+        }
+
+        private struct Typed: View {
+            @State private var text = ""
+            var body: some View { TextField("Words", text: $text) }
+        }
+
+        @ObservedObject var shown: Shown
+
+        var body: some View {
+            Color.clear
+                .background { Marker(mark: shown.root) }
+                .sheet(isPresented: $shown.sheet) {
+                    Typed()
+                        .background { Marker(mark: shown.first) }
+                        .alert("Alert", isPresented: $shown.alert) { Button("OK") {} }
+                        .background {
+                            Color.clear.sheet(isPresented: $shown.over) { Color.clear.background { Marker(mark: shown.second) } }
+                        }
+                }
+                .background {
+                    Color.clear.sheet(isPresented: $shown.asked) { Color.clear.background { Marker(mark: shown.late) } }
+                }
+        }
+    }
+
+    /// The marks on each level, by their place in `marks`, once nothing slides.
+    private func levels(from root: AppNavigator.Mark, _ marks: [AppNavigator.Mark]) -> [[Int]]? {
+        guard let seen = AppNavigator.Seen(from: root, marks: marks), !seen.isMoving else { return nil }
+        return seen.levels.map { level in level.compactMap { mark in marks.firstIndex { $0 === mark } } }
+    }
+
+    func testUIKitSaysWhatIsInFront() async throws {
+        let shown = Levels.Shown(), hosted = Hosted(Levels(shown: shown))
+        defer { hosted.close() }
+        let marks = [shown.root, shown.first, shown.second]
+        try await hosted.eventually("the root") { self.levels(from: shown.root, marks) == [[0]] }
+        shown.sheet = true
+        try await hosted.eventually("the sheet to slide in") { AppNavigator.Seen(from: shown.root, marks: marks)?.isMoving == true }
+        try await hosted.eventually("the sheet") { self.levels(from: shown.root, marks) == [[0], [1]] }
+        shown.over = true
+        try await hosted.eventually("the sheet over it") { self.levels(from: shown.root, marks) == [[0], [1], [2]] }
+        XCTAssertEqual(levels(from: shown.first, marks), [[1], [2]], "From a sheet up")
+        shown.over = false
+        try await hosted.eventually("one sheet") { self.levels(from: shown.root, marks) == [[0], [1]] }
+        shown.alert = true
+        try await hosted.eventually("the alert") { self.levels(from: shown.root, marks) == [[0], [1], []] }
+        shown.alert = false
+        try await hosted.eventually("the alert's answer") { self.levels(from: shown.root, marks) == [[0], [1]] }
+        hosted.close()
+        XCTAssertNil(AppNavigator.Seen(from: AppNavigator.Mark(), marks: marks))
+    }
+
+    func testAPageUnderAnotherIsOnNoLevel() async throws {
+        final class Path: ObservableObject { @Published var pages: [Int] = [] }
+        struct Pages: View {
+            @ObservedObject var path: Path
+            let list: AppNavigator.Mark, page: AppNavigator.Mark
+            var body: some View {
+                NavigationStack(path: $path.pages) {
+                    Color.clear.background { Marker(mark: list) }
+                        .navigationDestination(for: Int.self) { _ in Color.clear.background { Marker(mark: page) } }
+                }
+            }
+        }
+        let path = Path(), root = AppNavigator.Mark(), list = AppNavigator.Mark(), page = AppNavigator.Mark()
+        let hosted = Hosted(Pages(path: path, list: list, page: page).background { Marker(mark: root) })
+        defer { hosted.close() }
+        try await hosted.eventually("the list") { self.levels(from: root, [list, page]) == [[0]] }
+        path.pages = [1]
+        try await hosted.eventually("the page over it") { self.levels(from: root, [list, page]) == [[1]] }
+    }
+
+    func testASearchFieldInUseIsNotALevel() async throws {
+        final class Sheet: ObservableObject { @Published var isUp = false }
+        struct Searched: View {
+            @ObservedObject var sheet: Sheet
+            let root: AppNavigator.Mark, over: AppNavigator.Mark
+            @State private var text = ""
+            var body: some View {
+                NavigationStack {
+                    List { Text("Row") }.background { Marker(mark: root) }
+                        .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always))
+                        .sheet(isPresented: $sheet.isUp) { Color.clear.background { Marker(mark: over) } }
+                }
+            }
+        }
+        let root = AppNavigator.Mark(), over = AppNavigator.Mark(), sheet = Sheet()
+        let hosted = Hosted(Searched(sheet: sheet, root: root, over: over))
+        defer { hosted.close() }
+        try await hosted.eventually("the field") { hosted.find(UISearchTextField.self) != nil }
+        hosted.find(UISearchTextField.self)?.becomeFirstResponder()
+        func search(in controller: UIViewController?) -> UISearchController? {
+            guard let controller else { return nil }
+            return controller.presentedViewController as? UISearchController
+                ?? controller.children.lazy.compactMap(search).first
+        }
+        try await hosted.eventually("the search") { search(in: hosted.window.rootViewController) != nil }
+        try await hosted.eventually("the root") { self.levels(from: root, [root, over]) == [[0]] }
+        sheet.isUp = true
+        try await hosted.eventually("a sheet over the search") { self.levels(from: root, [root, over]) == [[0], [1]] }
+    }
+
+    /// What iOS does when a level under a sheet is asked for another: it
+    /// closes the one in front, and puts it back, empty, once the other goes.
+    func testASheetAskedOfACoveredLevelClosesTheOneInFront() async throws {
+        let shown = Levels.Shown(), hosted = Hosted(Levels(shown: shown))
+        defer { hosted.close() }
+        let marks = [shown.root, shown.first, shown.late]
+        func field() -> UITextField? { hosted.find(UITextField.self, in: hosted.window.rootViewController?.presentedViewController?.view) }
+        shown.sheet = true
+        try await hosted.eventually("the sheet") { self.levels(from: shown.root, marks) == [[0], [1]] && field() != nil }
+        field()?.insertText("Typed")
+        shown.asked = true
+        try await hosted.eventually("the other in its place") { self.levels(from: shown.root, marks) == [[0], [2]] }
+        XCTAssertTrue(shown.sheet, "Its view isn't told")
+        shown.asked = false
+        try await hosted.eventually("the first again") { self.levels(from: shown.root, marks) == [[0], [1]] && field() != nil }
+        XCTAssertEqual(field()?.text, "")
+    }
+
+    /// An alert, menu or picker, or a sheet that says nothing of links.
+    func testALinkWaitsForWhatItCantOpenOver() async throws {
+        let a = linked("a"), b = linked("b")
+        for asScreen in [true, false] {
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+            nav.present(.readerChat(.init(id: "chat")))
+            let chat = nav.presented?.id
+            levels.isCovered = true
+            var loads = 0
+            await nav.openWriting(asScreen: asScreen) { loads += 1; return a }.value
+            await nav.looksAgain(3)
+            XCTAssertEqual(nav.presented?.id, chat, "Nothing closes for it")
+            XCTAssertTrue(nav.path.isEmpty)
+            XCTAssertEqual(loads, 1, "It is read again only once it can open")
+            levels.isCovered = false
+            levels.isMoving = true
+            await nav.looksAgain()
+            XCTAssertEqual(nav.presented?.id, chat, "The alert is still sliding away")
+            levels.isMoving = false
+            await nav.looksAgain()
+            XCTAssertEqual(loads, 2, "What was read then can be old")
+            XCTAssertEqual(asScreen ? nav.path.last?.writing : nav.presented?.item.writing, a.open)
+            XCTAssertFalse(nav.settle(), "It looks again with nothing to wait for")
+        }
+
+        // A newer link, or going anywhere, ends it.
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+        for goesOn in [{ nav.select(.library) }, { nav.pop() }, { nav.present(.importedDecks) }] {
+            levels.isCovered = true
+            nav.present(.readerChat(.init(id: "chat")))
+            XCTAssertNil(nav.presented)
+            goesOn()
+            levels.isCovered = false
+            await nav.looksAgain()
+            if case .readerChat = nav.presented?.item { XCTFail("The chat still opened") }
+            nav.select(.today)
+        }
+        levels.isCovered = true
+        await nav.openWriting { a }.value
+        await nav.openWriting { b }.value
+        levels.isCovered = false
+        await nav.looksAgain()
+        XCTAssertEqual(nav.sheets.map(\.item.writing), [b.open])
+    }
+
+    /// What was in front as a link was tapped is closed while the link waits.
+    /// One from outside comes from nothing on screen.
+    func testOnlyALinkFromOutsideOutlivesWhatWasInFront() async throws {
+        for isTapped in [true, false] {
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), a = linked("a")
+            nav.present(.article(.init(moduleID: "d", key: "a")))
+            let article = try XCTUnwrap(nav.presented)
+            levels.isCovered = true
+            await nav.openWriting(fromOutside: !isTapped) { a }.value
+            nav.isPresented(article.id).wrappedValue = false
+            levels.isCovered = false
+            await nav.looksAgain()
+            XCTAssertEqual(nav.presented?.item.writing, isTapped ? nil : a.open)
+        }
+    }
+
+    /// The system can refuse a sheet, and nothing says so.
+    func testASheetThatNeverCameUpIsAskedForAgain() async throws {
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), a = linked("a")
+        levels.missing = { _ in true }
+        nav.present(.readerChat(.init(id: "chat")))
+        let refused = try XCTUnwrap(nav.presented?.id)
+        levels.isMoving = true
+        nav.settle()
+        nav.settle()
+        XCTAssertEqual(nav.presented?.id, refused, "It is sliding in")
+        levels.isMoving = false
+        XCTAssertTrue(nav.settle())
+        XCTAssertEqual(nav.presented?.id, refused, "One look is not enough")
+        nav.settle()
+        XCTAssertNotEqual(nav.presented?.id, refused)
+        levels.missing = { _ in false }
+        nav.settle()
+        XCTAssertFalse(nav.settle())
+        guard case .readerChat = nav.presented?.item else { return XCTFail("The chat was dropped") }
+        nav.pop()
+
+        // Another link to it meanwhile is not one to a writing that is open.
+        levels.missing = { _ in true }
+        await nav.openWriting { a }.value
+        await nav.openWriting { a }.value
+        XCTAssertNil(nav.returned)
+        nav.settle()
+        nav.settle()
+        levels.missing = { _ in false }
+        await nav.looksAgain()
+        XCTAssertEqual(nav.sheets.map(\.item.writing), [a.open])
+
+        // One that was up, and went without a word, is not asked for again.
+        nav.settle()
+        levels.missing = { _ in true }
+        nav.settle()
+        nav.settle()
+        XCTAssertTrue(nav.sheets.isEmpty)
+        XCTAssertFalse(nav.settle())
+    }
+
+    func testGoingBackWaitsForASheetThatSaysNothing() async throws {
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+        let a = linked("a"), b = linked("b")
+        for asScreen in [true, false] {
+            await nav.openWriting(asScreen: asScreen) { a }.value
+            let hostA = show(a, in: nav)
+            await nav.openWriting { b }.value
+            let over = nav.presented?.id, last = nav.returned
+            levels.isCovered = true
+            await nav.openWriting { a }.value
+            await nav.looksAgain()
+            XCTAssertEqual(nav.presented?.id, over)
+            XCTAssertEqual(nav.returned, last)
+            levels.isCovered = false
+            await nav.looksAgain()
+            XCTAssertNotEqual(nav.presented?.id, over)
+            XCTAssertEqual(nav.returned?.writing, a.open)
+            nav.select(.library)
+            withExtendedLifetime(hostA) {}
+        }
+    }
+
+    /// A turn's notification, tapped with the assistant it's for in front.
+    func testAWritingsOwnAssistantIsNotWaitedFor() async throws {
+        final class Leaving: UIViewController { override var isBeingDismissed: Bool { true } }
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), leaving = Leaving()
+        let a = linked("a"), b = linked("b")
+        await nav.openWriting { a }.value
+        let host = show(a, in: nav)
+        levels.asking = [host]
+        await nav.openWriting { self.asking(a) }.value
+        XCTAssertFalse(nav.settle(), "It would open again once closed")
+        XCTAssertNil(nav.returned)
+
+        // The system refused it, so it is on no level, and another writing is
+        // over this one.
+        levels.asking = []
+        await nav.openWriting { b }.value
+        let hostB = show(b, in: nav)
+        await nav.openWriting { self.asking(a) }.value
+        XCTAssertEqual(nav.presented?.item.writing, a.open, "It stayed under the other")
+        nav.settle()
+        XCTAssertEqual(nav.returned?.asksAssistant, true)
+
+        // It is sliding away.
+        levels.asking = [host]
+        host.editor?.assistant.view = leaving.view
+        let last = nav.returned
+        await nav.openWriting { self.asking(a) }.value
+        XCTAssertTrue(nav.settle(), "It closes, and nothing opens it again")
+        XCTAssertEqual(nav.returned, last)
+        levels.asking = []
+        host.editor?.assistant.view = nil
+        await nav.looksAgain()
+        nav.settle()
+        XCTAssertNotEqual(nav.returned, last)
+        XCTAssertEqual(nav.returned?.asksAssistant, true)
+        withExtendedLifetime((hostB, leaving)) {}
+    }
+
+    /// A form's view can still be sliding away after what it held was given up.
+    func testAFormOnItsWayOutDoesNotStopALink() async throws {
+        final class Leaving: UIViewController { override var isBeingDismissed: Bool { true } }
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), leaving = Leaving()
+        let a = linked("a"), form = AppNavigator.Form()
+        await nav.openWriting { a }.value
+        let host = show(a, in: nav)
+        note(form, isUnsaved: true, at: host.position, in: nav, levels)
+        await nav.openWriting { a }.value
+        XCTAssertNil(nav.returned)
+        form.view = leaving.view
+        await nav.openWriting { a }.value
+        XCTAssertEqual(nav.returned?.writing, a.open)
+        withExtendedLifetime(leaving) {}
+    }
+
+    /// The Writing list opens one straight away.
+    func testTheListShowsAWritingWhereItIsOpen() async throws {
+        let here = AppNavigator.seeing(), there = AppNavigator.seeing(), a = linked("a")
+        var brought = 0
+        there.belongs { _ in brought += 1; return true }
+        await there.openWriting { a }.value
+        here.open(.writings)
+        here.open(.writing(.init(linked: a)))
+        XCTAssertEqual(here.path, [.writings], "A second copy opened")
+        XCTAssertEqual(brought, 1)
+        XCTAssertEqual(there.returned?.writing, a.open)
+    }
+
+    /// The other window holds the link while something is over the writing,
+    /// and lets it go if it can't come forward.
+    func testALinkIsHeldInTheWindowThatHasTheWriting() async throws {
+        let a = linked("a")
+        for fails in [false, true] {
+            let levels = ScriptedLevels(), here = AppNavigator.seeing(), there = AppNavigator.seeing(levels)
+            var failed: (@MainActor () -> Void)?
+            there.belongs { failed = $0; return true }
+            await there.openWriting { a }.value
+            levels.isCovered = true
+            await here.openWriting { a }.value
+            XCTAssertNil(there.returned)
+            if fails { try XCTUnwrap(failed)() }
+            levels.isCovered = false
+            await there.looksAgain()
+            XCTAssertEqual(there.returned?.writing, fails ? nil : a.open)
+            XCTAssertEqual(here.presented?.item.writing, fails ? a.open : nil)
+        }
+
+        // A notification goes back to the writing there at once, and waits
+        // there to ask its assistant.
+        for fails in [false, true] {
+            let levels = ScriptedLevels(), here = AppNavigator.seeing(), there = AppNavigator.seeing(levels)
+            var failed: (@MainActor () -> Void)?
+            there.belongs { failed = $0; return true }
+            await there.openWriting { a }.value
+            let host = show(a, in: there), over = showOver(host, in: there, levels)
+            await here.openWriting(fromOutside: true) { self.asking(a) }.value
+            XCTAssertEqual(there.returned?.asksAssistant, false)
+            if fails { try XCTUnwrap(failed)() }
+            levels.own = []
+            there.settle()
+            XCTAssertEqual(there.returned?.asksAssistant, !fails, "Asked in the window that has it, unless that failed")
+            XCTAssertEqual(here.presented?.item.writing, fails ? a.open : nil)
+            let copy = fails ? show(a, in: here) : nil
+            here.settle()
+            XCTAssertEqual(here.returned?.asksAssistant, fails ? true : nil)
+            withExtendedLifetime((host, over, copy)) {}
+        }
+    }
+
+    /// Every window hears of a link. One opens it.
+    func testOneWindowTakesALink() {
+        let first = AppNavigator(), second = AppNavigator(), manager = DeepLinkManager.shared
+        var inFront: [ObjectIdentifier] = []
+        for (window, scene) in [(first, "first"), (second, "second")] {
+            let id = ObjectIdentifier(window)
+            window.belongs(to: .init(scene: scene, isInFront: { inFront.contains(id) }, bringForward: { _ in true }))
+        }
+        /// Which take it, asked in either order.
+        func takers(_ arrive: () -> Void) -> [String] {
+            [[first, second], [second, first]].flatMap { windows in
+                arrive()
+                return windows.filter { manager.takeArrival(for: $0) != nil }.map { $0 === first ? "first" : "second" }
+            }
+        }
+        func link(_ scene: String?) -> () -> Void {
+            { manager.handleURL(URL(string: "lampbible://writing/a")!, scene: scene) }
+        }
+        XCTAssertEqual(takers(link("first")), ["first", "first"], "Its own window, in front or not")
+        XCTAssertEqual(takers(link("second")), ["second", "second"])
+        XCTAssertEqual(takers(link(nil)), [], "Neither is in front")
+        inFront = [ObjectIdentifier(second)]
+        second.windowIsInUse()
+        XCTAssertNotNil(manager.arrival)
+        XCTAssertNil(manager.takeArrival(for: first))
+        XCTAssertEqual(manager.takeArrival(for: second), .writing(id: "a", opensAssistant: false), "It waits for one that is")
+        XCTAssertEqual(takers(link("closed since")), ["second", "second"])
+        inFront.append(ObjectIdentifier(first))
+        first.windowIsInUse()
+        XCTAssertEqual(takers(link(nil)), ["first", "first"])
+        second.windowIsInUse()
+        XCTAssertEqual(takers(link(nil)), ["second", "second"], "The one used last")
+        XCTAssertEqual(takers { manager.openReader(at: 1_001_001, translationID: nil) }, ["second", "second"])
+        manager.clearPending()
+    }
+
+    /// The Mac's chat of a finished turn, in the window the tap went to.
+    func testANotificationKeepsItsScene() {
+        /// The demos turn the AI features on, whatever the setting.
+        func demo(_ name: String?) {
+            UserDefaults.standard.set(name, forKey: "AgentRemoteDemo")
+            NotificationCenter.default.post(name: .userDatabaseDidChange, object: nil)
+        }
+        demo("chat")
+        defer { demo(nil) }
+        XCTAssertTrue(AIFeatures.shared.isEnabled)
+        DeepLinkManager.shared.show(.writing("a"), scene: "second")
+        XCTAssertEqual(DeepLinkManager.shared.arrival?.scene, "second")
+        XCTAssertEqual(DeepLinkManager.shared.arrival?.wanted, .writing(id: "a", opensAssistant: true))
+        let nav = AppNavigator()
+        nav.belongs(to: .init(scene: "second", isInFront: { false }, bringForward: { _ in true }))
+        XCTAssertNotNil(DeepLinkManager.shared.takeArrival(for: nav))
+    }
+
+    func testWhatIsInFrontAlreadyStaysAsItIs() {
+        let nav = AppNavigator.seeing()
+        nav.present(.readerChat(.init(id: "a")))
+        nav.settle()
+        let chat = nav.presented?.id
+        nav.present(.readerChat(.init(id: "a")))
+        XCTAssertEqual(nav.presented?.id, chat, "What is typed there would go")
+        nav.present(.readerChat(.init(id: "b")))
+        XCTAssertNotEqual(nav.presented?.id, chat)
+        XCTAssertEqual(nav.sheets.count, 1)
+    }
+
+    /// Each opening of a note is a page of its own, though it's the same note.
+    func testANoteInFrontAlreadyStaysAsItIs() {
+        func link(_ id: String) -> AppNavigator.Item {
+            .commentary(.note(CommentaryNotePage(CommentaryLandingTests.note(id, chapter: 3))))
+        }
+        let nav = AppNavigator.seeing()
+        nav.present(link("a"))
+        nav.settle()
+        let note = nav.presented?.id
+        nav.present(link("a"))
+        XCTAssertEqual(nav.presented?.id, note, "Where the reader got to in it would go")
+        nav.present(link("b"))
+        XCTAssertNotEqual(nav.presented?.id, note)
+    }
+
+    /// A window that closes never says its sheet did, and files wait while
+    /// anything is pending.
+    func testALinkIsNotPendingOnceAWindowHasIt() throws {
+        let manager = DeepLinkManager.shared, levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+        nav.belongs(to: .init(scene: "first", isInFront: { true }, bringForward: { _ in true }))
+        levels.isCovered = true
+        manager.handleURL(try XCTUnwrap(LampApplicationLink.dictionaryEntry(moduleID: "d", key: "a", anchor: nil).placeURL), scene: "first")
+        XCTAssertNotNil(manager.pendingArticle)
+        manager.openArrival(in: nav)
+        XCTAssertNil(manager.pendingArticle)
+        XCTAssertNil(nav.presented, "The navigator holds it")
+        levels.isCovered = false
+        nav.settle()
+        guard case .article = nav.presented?.item else { return XCTFail("The article was dropped") }
+    }
+
+    /// It looks only for a window someone can see, and again as it comes back.
+    func testAWindowOutOfSightDoesNotKeepLooking() async throws {
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+        var isInFront = false
+        nav.belongs(to: .init(scene: "first", isInFront: { isInFront }, bringForward: { _ in true }))
+        let looked = expectation(description: "It looks again")
+        looked.assertForOverFulfill = false
+        var looksOutOfSight = 0
+        nav.pause = {
+            if isInFront { looked.fulfill() } else { looksOutOfSight += 1 }
+            // Either way the looking ends here, so a wrong look can't go on for ever.
+            levels.isCovered = false
+        }
+        levels.isCovered = true
+        nav.present(.importedDecks)
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(looksOutOfSight, 0)
+        isInFront = true
+        nav.keepLooking()
+        await fulfillment(of: [looked], timeout: 20)
+        for _ in 0..<100 where nav.presented == nil { await Task.yield() }
+        XCTAssertNotNil(nav.presented)
+        nav.pause = {}
+        nav.settle()
+
+        // The same while an assistant is waited for.
+        let a = linked("a")
+        await nav.openWriting { a }.value
+        let host = show(a, in: nav)
+        for _ in 0..<100 { await Task.yield() }
+        isInFront = false
+        nav.pause = { if !isInFront { looksOutOfSight += 1 } }
+        await nav.openWriting(fromOutside: true) { self.asking(a) }.value
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(looksOutOfSight, 0)
+        XCTAssertEqual(nav.returned?.asksAssistant, false)
+        isInFront = true
+        nav.keepLooking()
+        for _ in 0..<100 where nav.returned?.asksAssistant == false { await Task.yield() }
+        XCTAssertEqual(nav.returned?.asksAssistant, true)
+        withExtendedLifetime(host) {}
+    }
+
+    /// Nothing keeps the navigator of a window closed while it waits.
+    func testAClosedWindowsWaitEndsWithIt() async throws {
+        let a = linked("a"), levels = ScriptedLevels()
+        weak var closed: AppNavigator?
+        do {
+            let nav = AppNavigator.seeing(levels)
+            await nav.openWriting { a }.value
+            await nav.openWriting(fromOutside: true) { self.asking(a) }.value
+            XCTAssertTrue(nav.settle(), "It isn't waited for")
+            closed = nav
+        }
+        for _ in 0..<100 where closed != nil { await Task.yield() }
+        XCTAssertNil(closed)
+    }
+
+    /// The assistant comes up only once the writing is up, with nothing over it.
+    func testAnAssistantIsAskedOnceItsWritingIsUp() async throws {
+        let a = linked("a")
+        for asScreen in [false, true] {
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+            await nav.openWriting(asScreen: asScreen) { self.asking(a) }.value
+            XCTAssertNil(nav.returned, "Its sheet has only been asked for")
+            for _ in 0..<3 { XCTAssertTrue(nav.settle()) }
+            XCTAssertNil(nav.returned, "Its view isn't up yet")
+            levels.isMoving = true
+            let host = show(a, in: nav)
+            for _ in 0..<3 { XCTAssertTrue(nav.settle()) }
+            XCTAssertNil(nav.returned, "It is sliding in")
+            levels.isMoving = false
+            XCTAssertFalse(nav.settle())
+            let asked = nav.returned
+            XCTAssertEqual(asked?.writing, a.open)
+            XCTAssertEqual(asked?.asksAssistant, true)
+            nav.settle()
+            XCTAssertEqual(nav.returned, asked, "It is asked once")
+            withExtendedLifetime(host) {}
+        }
+    }
+
+    /// Two sheets of the writing's own close one after the other, with a still
+    /// look before each has begun to slide.
+    func testGoingBackForAnAssistantWaitsForWhatItClosed() async throws {
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), a = linked("a")
+        await nav.openWriting { a }.value
+        let host = show(a, in: nav)
+        var over: AppNavigator.CoverHost? = showOver(host, in: nav, levels)
+        await nav.openWriting { self.asking(a) }.value
+        let back = nav.returned
+        XCTAssertEqual(back?.asksAssistant, false, "The view closes its own sheets first")
+        for isMoving in [false, true, false, true] {
+            levels.isMoving = isMoving
+            XCTAssertTrue(nav.settle())
+            XCTAssertEqual(nav.returned, back)
+        }
+        withExtendedLifetime(over) {}
+        over = nil
+        levels.isMoving = false
+        XCTAssertFalse(nav.settle())
+        XCTAssertEqual(nav.returned?.asksAssistant, true)
+        withExtendedLifetime(host) {}
+    }
+
+    /// The assistant doesn't come up later, over whatever the person went on to.
+    func testAnAssistantIsNotAskedOnceThePersonHasMovedOn() async throws {
+        let a = linked("a"), b = linked("b")
+        let elsewhere: [(String, @MainActor (AppNavigator) async -> Void)] = [
+            ("another tab", { $0.select(.library) }),
+            ("a deck", { $0.openCover(Self.deck) }),
+            ("a page", { $0.open(.search) }),
+            ("another writing", { await $0.openWriting { b }.value }),
+            ("a plain link to it", { await $0.openWriting { a }.value }),
+        ]
+        for (way, goes) in elsewhere {
+            let nav = AppNavigator.seeing()
+            await nav.openWriting { a }.value
+            let sheet = nav.presented?.id
+            var hosts = [show(a, in: nav)]
+            await nav.openWriting { self.asking(a) }.value
+            await goes(nav)
+            // Then back to the writing, by a link that asks for nothing.
+            nav.cover = nil
+            await nav.openWriting { a }.value
+            XCTAssertEqual(nav.presented?.item.writing, a.open, way)
+            if nav.presented?.id != sheet { hosts.append(show(a, in: nav)) }
+            await nav.looksAgain(3)
+            XCTAssertNotEqual(nav.returned?.asksAssistant, true, way)
+            withExtendedLifetime(hosts) {}
+        }
+
+        // A sheet or menu of the writing's own, still there at a second look.
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+        await nav.openWriting { a }.value
+        let host = show(a, in: nav)
+        await nav.openWriting { self.asking(a) }.value
+        var back = nav.returned
+        levels.isCovered = true
+        XCTAssertTrue(nav.settle())
+        XCTAssertFalse(nav.settle(), "It would be asked for once that closes")
+        levels.isCovered = false
+        await nav.looksAgain(3)
+        XCTAssertEqual(nav.returned, back, "The writing was told to close it, or asked")
+
+        // The writing's sheet swiped down.
+        await nav.openWriting { self.asking(a) }.value
+        back = nav.returned
+        nav.isPresented(try XCTUnwrap(nav.presented?.id)).wrappedValue = false
+        XCTAssertFalse(nav.settle(), "It waits for a writing that has closed")
+        XCTAssertEqual(nav.returned, back)
+
+        // A form with something unsaved keeps the front, and is saved later.
+        await nav.openWriting { a }.value
+        let form = AppNavigator.Form(), again = show(a, in: nav)
+        note(form, isUnsaved: true, at: again.position, in: nav, levels)
+        await nav.openWriting { self.asking(a) }.value
+        note(form, isUnsaved: false, at: again.position, in: nav, levels)
+        await nav.looksAgain(3)
+        XCTAssertEqual(nav.returned, back)
+        withExtendedLifetime(host) {}
+    }
+
+    /// What the writing's own view asks as it is about to show its assistant.
+    func testAWritingsViewMayShowASheetOnlyWithNothingOverIt() async throws {
+        final class Leaving: UIViewController { override var isBeingDismissed: Bool { true } }
+        let a = linked("a"), leaving = Leaving()
+        for asScreen in [false, true] {
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+            await nav.openWriting(asScreen: asScreen) { a }.value
+            XCTAssertFalse(nav.isUncovered(a.open), "Its view isn't up")
+            let host = show(a, in: nav)
+            XCTAssertTrue(nav.isUncovered(a.open))
+            levels.isCovered = true
+            XCTAssertFalse(nav.isUncovered(a.open), "Something is over it")
+            levels.isCovered = false
+            levels.isMoving = true
+            XCTAssertFalse(nav.isUncovered(a.open), "Something is sliding")
+            levels.isMoving = false
+            XCTAssertTrue(nav.isUncovered(a.open))
+            host.view = leaving.view
+            XCTAssertFalse(nav.isUncovered(a.open), "Its view is closing")
+            host.view = nil
+
+            // UIKit shows the writing alone until it has caught up.
+            let marks = [host] + nav.sheets.map(\.mark)
+            nav.seen = { _ in .init(levels: [marks]) }
+            XCTAssertTrue(nav.isUncovered(a.open))
+            if asScreen {
+                nav.cover = Self.deck
+                XCTAssertFalse(nav.isUncovered(a.open), "A deck is on its way")
+                nav.cover = nil
+                nav.open(.search)
+            } else {
+                nav.present(.importedDecks)
+            }
+            XCTAssertFalse(nav.isUncovered(a.open), "Another is on its way")
+            nav.pop()
+            XCTAssertTrue(nav.isUncovered(a.open))
+            nav.pop()
+            XCTAssertFalse(nav.isUncovered(a.open), "It has been closed")
+        }
+    }
+
+    /// A sheet that takes another's place can be refused as that one closes.
+    func testAWritingRefusedInPlaceOfAnotherSheetIsAskedForAgain() async throws {
+        let a = linked("a")
+        for writing in [a, asking(a)] {
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
+            nav.present(.article(.init(moduleID: "d", key: "a")))
+            nav.settle()
+            levels.missing = { $0.item.writing != nil }
+            await nav.openWriting { writing }.value
+            nav.settle()
+            nav.settle()
+            XCTAssertNil(nav.presented, "It was refused")
+            levels.missing = { _ in false }
+            await nav.looksAgain()
+            XCTAssertEqual(nav.presented?.item.writing, a.open)
+            let host = show(a, in: nav)
+            nav.settle()
+            XCTAssertEqual(nav.returned?.asksAssistant, writing.opensAssistant ? true : nil)
+            nav.select(.today)
+            withExtendedLifetime(host) {}
+        }
+    }
+
+    func testAFilesLinkToAWritingStaysInItsWindow() throws {
+        let nav = AppNavigator()
+        var opened: [URL] = []
+        let writing = try XCTUnwrap(URL(string: "lampbible://writing/a")), page = try XCTUnwrap(URL(string: "https://example.org"))
+        for url in [writing, page] { WritingDocumentPage.follow(url, in: nav) { opened.append($0) } }
+        XCTAssertEqual(opened, [page])
+        XCTAssertNotNil(nav.writingLoad)
+        WritingDocumentPage.follow(writing, in: nil) { opened.append($0) }
+        XCTAssertEqual(opened, [page, writing])
+        nav.select(.today)
+    }
+
+    /// A page of the path is under a sheet of its own, with typing in it.
+    func testAPageDoesNotOpenUnderSomethingUnsaved() async throws {
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()
+        let a = linked("a"), b = linked("b")
+        await nav.openWriting { a }.value
+        let host = show(a, in: nav)
+        note(form, isUnsaved: true, at: host.position, in: nav, levels)
+        await nav.openWriting(asScreen: true) { b }.value
+        XCTAssertEqual(nav.presented?.item.writing, a.open)
+        note(form, isUnsaved: false, at: host.position, in: nav, levels)
+        await nav.looksAgain()
+        XCTAssertNil(nav.presented)
+        XCTAssertEqual(nav.path.last?.writing, b.open)
+    }
+
+    /// A passage takes the place of the reader, and of a form over it.
+    func testAVerseLinkWaitsForSomethingUnsaved() async throws {
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()
+        let first = AppNavigator.Screen.passage(.init(verseID: 43_003_016)), next = AppNavigator.Screen.passage(.init(verseID: 1_001_001))
+        nav.openFromOutside(first)
+        XCTAssertEqual(nav.path, [first])
+        var position = AppNavigator.Position(nav)
+        position.page = first
+        note(form, isUnsaved: true, at: position, in: nav, levels)
+        nav.openFromOutside(next)
+        await nav.looksAgain()
+        XCTAssertEqual(nav.path, [first], "The form went with its reader")
+        note(form, isUnsaved: false, at: position, in: nav, levels)
+        await nav.looksAgain()
+        XCTAssertEqual(nav.path, [next])
+
+        // One half pulled down can still stay.
+        levels.isMoving = true
+        nav.openFromOutside(first)
+        await nav.looksAgain()
+        XCTAssertEqual(nav.path, [next], "The form went while it was being pulled")
+        levels.isMoving = false
+        await nav.looksAgain()
+        XCTAssertEqual(nav.path, [first])
+
+        // Going elsewhere meanwhile gives it up, a page of Settings too.
+        position.page = first
+        for goElsewhere in [{ nav.select(.library) }, { nav.stack(for: .settings).wrappedValue = [.settingsPage(.modules)] }] {
+            nav.select(.settings)
+            note(form, isUnsaved: true, at: AppNavigator.Position(nav), in: nav, levels)
+            nav.openFromOutside(next)
+            goElsewhere()
+            note(form, isUnsaved: false, at: AppNavigator.Position(nav), in: nav, levels)
+            await nav.looksAgain()
+            XCTAssertTrue(nav.path.isEmpty)
+        }
+    }
+
+    /// Something of a view's own over a page, which says it survives links.
+    private struct Page: View {
+        final class Shown: ObservableObject {
+            @Published var sheet = false
+            @Published var alert = false
+        }
+
+        private struct Form: View {
+            @State private var text = ""
+            var body: some View { TextField("Words", text: $text).opensLinksOver() }
+        }
+
+        @ObservedObject var shown: Shown
+        var says = true
+
+        var body: some View {
+            Text("Page")
+                .alert("Alert", isPresented: $shown.alert) { Button("OK") {} }
+                .sheet(isPresented: $shown.sheet) {
+                    if says { Form() } else { Text("Sheet") }
+                }
+        }
+    }
+
+    func testALinkOpensOverASheetAndLeavesWhatIsTypedInIt() async throws {
+        let nav = AppNavigator(), page = Page.Shown(), shown = Hosted(Page(shown: page).navigates(with: nav))
+        defer { shown.close() }
+        func up(_ count: Int) -> Bool { nav.look()?.isMoving == false && nav.look()?.levels.count == count }
+        func field() -> UITextField? { shown.find(UITextField.self, in: shown.window.rootViewController?.presentedViewController?.view) }
+        page.sheet = true
+        try await shown.eventually("the sheet") { up(2) && field() != nil }
+        field()?.insertText("Typed")
+        nav.present(.importedDecks)
+        try await shown.eventually("the link") { up(3) }
+        XCTAssertFalse(nav.settle())
+        nav.pop()
+        try await shown.eventually("the sheet again") { up(2) }
+        XCTAssertEqual(field()?.text, "Typed")
+    }
+
+    func testALinkOpensOnceAnAlertOrASheetThatSaysNothingHasGone() async throws {
+        for isAlert in [true, false] {
+            let nav = AppNavigator(), page = Page.Shown()
+            let shown = Hosted(Page(shown: page, says: false).navigates(with: nav))
+            defer { shown.close() }
+            func up(_ count: Int) -> Bool { nav.look()?.isMoving == false && nav.look()?.levels.count == count }
+            try await shown.eventually("the page") { up(1) }
+            if isAlert { page.alert = true } else { page.sheet = true }
+            try await shown.eventually("what is over it") { up(2) }
+            var looks = 0
+            let pause = nav.pause
+            nav.pause = { looks += 1; await pause() }
+            nav.present(.importedDecks)
+            try await shown.eventually("a few looks") { looks > 3 }
+            XCTAssertNil(nav.presented)
+            XCTAssertTrue(up(2), "It closed for the link")
+            if isAlert { page.alert = false } else { page.sheet = false }
+            try await shown.eventually("the link") { nav.presented != nil && up(2) }
+        }
+    }
+
+    /// A host that shows nothing, as one the system refused.
+    func testASheetTheSystemRefusedOpensWhereItCan() async throws {
+        let nav = AppNavigator(), page = Page.Shown(), host = AppNavigator.CoverHost()
+        host.position = .init(nav)
+        let shown = Hosted(Page(shown: page).background { Marker(mark: host) }.navigates(with: nav))
+        defer { shown.close() }
+        try await shown.eventually("the page") { nav.look()?.levels.count == 1 }
+        nav.coverAppeared(host)
+        nav.present(.importedDecks)
+        let refused = nav.presented
+        XCTAssertEqual(refused?.host, host.id)
+        try await shown.eventually("another try") { nav.presented?.id != refused?.id }
+        nav.coverRemoved(host.id)
+        try await shown.eventually("the link") { nav.presented != nil && nav.look()?.levels.count == 2 }
+        XCTAssertNil(nav.presented?.host)
+    }
+
+    /// What is open, what opens over it, and the steps Back then offers.
+    func testBackGoesOneLevelAtATimeOnEveryRoute() {
+        let reader = AppNavigator.Screen.passage(.init(verseID: 43_011_001))
+        let next = AppNavigator.Screen.passage(.init(verseID: 1_001_001))
+        let book = AppNavigator.Screen.book(LampExactID("a")), other = AppNavigator.Screen.book(LampExactID("b"))
+        let entry = AppNavigator.Screen.dictionaryEntry(.init(moduleID: "d", key: "a"))
+        let link = AppNavigator.Screen.dictionaryEntry(.init(moduleID: "d", key: "b"))
+        let piece = Devotional(meta: .init(id: "w", title: "On grace", created: 1, lastModified: 1))
+        let writing = AppNavigator.Screen.writing(.init(linked: LinkedWriting(devotional: piece, moduleId: "m")))
+        let list = "Dictionaries & Lexicons"
+        let routes: [(name: String, opened: [AppNavigator.Screen], path: [AppNavigator.Screen], back: [String])] = [
+            ("A place", [.books], [.books], ["Library"]),
+            ("A book from the list", [.books, book], [.books, book], ["Books", "Library"]),
+            ("A book from Continue", [book], [book], ["Library"]),
+            ("A writing from the list", [.writings, writing], [.writings, writing], ["Writing", "Library"]),
+            ("An entry from the list", [.dictionaries, entry], [.dictionaries, entry], [list, "Library"]),
+            ("An entry's link to another", [.dictionaries, entry, link], [.dictionaries, link], [list, "Library"]),
+            ("An entry's link to a book", [.dictionaries, entry, book], [.dictionaries, entry, book], ["Entry", list, "Library"]),
+            ("A book after another", [.books, book, other], [.books, other], ["Books", "Library"]),
+            ("A book's link to an entry, and its link to another book", [.books, book, entry, other], [.books, other],
+             ["Books", "Library"]),
+            ("The list again", [.books, book, .books], [.books], ["Library"]),
+            ("Decks from Writing", [.writings, .decks], [.writings, .decks], ["Writing", "Library"]),
+            ("A book from Search", [.search, book], [.search, book], ["Search", "Library"]),
+            ("A book from Modules", [.modules(nil), book], [.modules(nil), book], ["Modules", "Library"]),
+            ("A passage", [.books, book, reader], [reader], ["Library"]),
+            ("Another passage", [reader, .dictionaries, entry, next], [next], ["Library"]),
+            ("A place over the reader", [reader, .dictionaries], [reader, .dictionaries], ["John 11", "Library"]),
+            ("An entry over the reader", [reader, .dictionaries, entry], [reader, .dictionaries, entry],
+             [list, "John 11", "Library"]),
+            ("A–Z from an entry over the reader", [reader, entry, .dictionaries], [reader, .dictionaries],
+             ["John 11", "Library"]),
+            ("A pinned writing over the reader", [reader, writing], [reader, writing], ["John 11", "Library"])
+        ]
+        for route in routes {
+            let nav = AppNavigator()
+            nav.select(.library)
+            for (index, screen) in route.opened.enumerated() {
+                // A value link writes the path itself. Both must agree.
+                if index.isMultiple(of: 2) { nav.stack.append(screen) } else { nav.open(screen) }
+            }
+            XCTAssertEqual(nav.path, route.path, route.name)
+            XCTAssertEqual(nav.backList.map(\.displayName), route.back, route.name)
+            for depth in route.path.indices.reversed() {
+                nav.pop()
+                XCTAssertEqual(nav.path, Array(route.path.prefix(depth)), route.name)
+            }
+            XCTAssertEqual(nav.selectedTab, .library)
+            XCTAssertTrue(nav.backList.isEmpty, route.name)
+        }
+    }
+
+    func testEveryStepOfTheBackMenuLeadsWhereItSays() {
+        let entry = AppNavigator.Screen.dictionaryEntry(.init(moduleID: "d", key: "a"))
+        let whole: [AppNavigator.Screen] = [.passage(.init(verseID: 43_011_001)), .dictionaries, entry]
+        for steps in 0..<3 {
+            let nav = AppNavigator()
+            for screen in whole { nav.open(screen) }
+            nav.pop(to: nav.backList[steps])
+            XCTAssertEqual(nav.path, Array(whole.prefix(2 - steps)))
+        }
+    }
+
+    func testSettingsPageIsAStepLikeAnyOther() {
+        let nav = AppNavigator()
+        nav.select(.settings)
+        let settings = nav.stack(for: .settings)
+        settings.wrappedValue.append(.settingsPage(.modules))
+        XCTAssertEqual(nav.backList.map(\.displayName), ["Settings"])
+        let book = AppNavigator.Screen.book(LampExactID("a"))
+        nav.open(book)
+        XCTAssertEqual(nav.backList.map(\.displayName), ["Modules", "Settings"])
+        nav.pop(to: nav.backList[0])
+        XCTAssertEqual(settings.wrappedValue, [.settingsPage(.modules)])
+        nav.open(book)
+        nav.pop(to: nav.backList[1])
+        XCTAssertTrue(settings.wrappedValue.isEmpty)
+        XCTAssertEqual(nav.selectedTab, .settings)
     }
 
     func testOpeningAPassageReplacesTheWholePath() {
@@ -416,7 +1866,7 @@ final class AppNavigatorTests: XCTestCase {
         nav.open(.books)
         nav.open(next)
         XCTAssertEqual(nav.path, [next])
-        nav.pop(to: .today)
+        nav.popToRoot()
         nav.open(.books)
         XCTAssertEqual(nav.path, [.books])
         nav.open(next)
@@ -458,13 +1908,13 @@ final class AppNavigatorTests: XCTestCase {
         let reader = AppNavigator.Screen.passage(.init(verseID: 43_011_001))
         for screen in [AppNavigator.Screen.search, .books, .modules(nil)] {
             for path in [[screen], [reader, screen]] {
-                let nav = AppNavigator()
+                let nav = AppNavigator.seeing()
                 for step in path { nav.open(step) }
                 for item in [AppNavigator.Item.readerChat(.init(id: "chat")), .importedDecks] {
                     nav.present(item)
                     XCTAssertNotNil(nav.sheet())
                     XCTAssertEqual(nav.path, path)
-                    XCTAssertEqual(nav.backList.map(\.displayName), path.count == 1 ? ["Today"] : ["John 11", "Today"])
+                    XCTAssertEqual(nav.backList.map(\.displayName), [screen.place!.displayName] + (path.count == 1 ? ["Today"] : ["John 11", "Today"]))
                     nav.pop()
                     XCTAssertNil(nav.presented)
                     XCTAssertEqual(nav.path, path)
@@ -474,55 +1924,57 @@ final class AppNavigatorTests: XCTestCase {
     }
 
     func testSheetLeavesTheContinueDeckOpen() {
-        let nav = AppNavigator()
-        let deck = PresentationDeckEntry(deck: .starter(), origin: .imported, modifiedAt: nil)
-        nav.openCover(.deck(deck))
+        let nav = AppNavigator.seeing()
+        let deck = showDeck(in: nav)
         nav.present(.importedDecks)
-        XCTAssertNotNil(nav.sheet())
+        XCTAssertNotNil(nav.sheet(on: deck.id))
         nav.pop()
-        guard case .deck(let entry) = nav.visibleCover else { return XCTFail("Deck was closed") }
-        XCTAssertEqual(entry.id, deck.id)
+        XCTAssertEqual(nav.cover?.id, Self.deck.id, "Deck was closed")
         nav.pop()
-        XCTAssertNil(nav.visibleCover)
+        XCTAssertNil(nav.cover)
     }
 
     func testChatOverAnImportedDeckLeavesItsLibraryMounted() throws {
-        let nav = AppNavigator()
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
         nav.present(.importedDecks)
         let library = try XCTUnwrap(nav.sheet())
         let deck = AppNavigator.CoverHost()
+        deck.position = .init(nav)
+        deck.position.sheet = library.id
         nav.coverAppeared(deck)
+        levels.own = [{ deck }]
         nav.present(.readerChat(.init(id: "chat")))
         let chat = try XCTUnwrap(nav.sheet(on: deck.id))
         XCTAssertEqual(nav.sheet()?.id, library.id)
         XCTAssertTrue(nav.isPresented(library.id).wrappedValue)
-        // A compact-height sheet can cover the deck itself.
-        nav.coverDisappeared(deck.id)
         nav.present(.readerChat(.init(id: "second")))
         let second = try XCTUnwrap(nav.sheet(on: deck.id))
         XCTAssertNotEqual(second.id, chat.id)
         nav.isPresented(second.id).wrappedValue = false
         XCTAssertEqual(nav.presented?.id, library.id)
-        nav.coverAppeared(deck)
-        nav.coverDisappeared(deck.id)
+        levels.own = []
+        levels.gone = [deck]
         nav.present(.readerChat(.init(id: "next")))
         XCTAssertNil(nav.sheet(on: deck.id))
         XCTAssertNotEqual(try XCTUnwrap(nav.sheet()).id, library.id)
     }
 
     func testRemovingACoverDropsItsSheetAndRoutesTheNextLinkToTheScene() throws {
-        let nav = AppNavigator()
+        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
         nav.present(.importedDecks)
         let root = try XCTUnwrap(nav.sheet())
         let deck = AppNavigator.CoverHost()
+        deck.position = .init(nav)
+        deck.position.sheet = root.id
         nav.coverAppeared(deck)
-        var closed = 0
-        nav.present(.readerChat(.init(id: "chat"))) { closed += 1 }
-        nav.coverDisappeared(deck.id)
+        levels.own = [{ deck }]
+        nav.present(.readerChat(.init(id: "chat")))
         XCTAssertNotNil(nav.sheet(on: deck.id))
+        XCTAssertFalse(nav.settle(), "It is up")
         nav.coverRemoved(deck.id)
         nav.coverRemoved(deck.id)
-        XCTAssertEqual(closed, 1)
+        levels.own = []
+        levels.gone = [deck]
         XCTAssertEqual(nav.presented?.id, root.id)
         nav.present(.readerChat(.init(id: "next")))
         XCTAssertNil(nav.sheet(on: deck.id))
@@ -531,41 +1983,39 @@ final class AppNavigatorTests: XCTestCase {
 
     func testLinkBetweenHostDeinitAndRemovalGoesToTheNextLivePresenter() throws {
         for hasUnderlyingCover in [false, true] {
-            let nav = AppNavigator()
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
             let underlying = AppNavigator.CoverHost()
+            underlying.position = .init(nav)
             if hasUnderlyingCover { nav.coverAppeared(underlying) }
             nav.present(.importedDecks)
             var deck: AppNavigator.CoverHost? = .init()
             let id = try XCTUnwrap(deck?.id)
+            deck?.position = .init(nav)
+            deck?.position.sheet = nav.presented?.id
             nav.coverAppeared(try XCTUnwrap(deck))
-            var closed: [String] = []
-            nav.present(.readerChat(.init(id: "old"))) { closed.append("old") }
-            nav.coverDisappeared(id)
+            levels.own = [{ [weak deck] in deck }] + (hasUnderlyingCover ? [{ underlying }] : [])
+            nav.present(.readerChat(.init(id: "old")))
             weak let released = deck
             deck = nil
             XCTAssertNil(released)
 
             // Still in the same main actor turn, ahead of deinit's Task.
-            nav.present(.readerChat(.init(id: "new"))) { closed.append("new") }
+            nav.present(.readerChat(.init(id: "new")))
             let link = try XCTUnwrap(nav.presented)
             nav.coverRemoved(id)
-            XCTAssertEqual(closed, ["old"])
             XCTAssertNil(nav.sheet(on: id))
             XCTAssertEqual(nav.sheet(on: hasUnderlyingCover ? underlying.id : nil)?.id, link.id)
             nav.pop()
-            XCTAssertEqual(closed, ["old", "new"])
             XCTAssertNil(nav.presented)
         }
     }
 
     func testLateDismissalNamesOnlyItsOwnSheet() throws {
-        let nav = AppNavigator()
-        var closed: [String] = []
-        nav.present(.readerChat(.init(id: "first"))) { closed.append("first") }
+        let nav = AppNavigator.seeing()
+        nav.present(.readerChat(.init(id: "first")))
         let first = try XCTUnwrap(nav.sheet())
-        nav.present(.readerChat(.init(id: "second"))) { closed.append("second") }
+        nav.present(.readerChat(.init(id: "second")))
         let second = try XCTUnwrap(nav.sheet())
-        XCTAssertEqual(closed, ["first"])
         // SwiftUI can write back after drawing the replacement.
         XCTAssertFalse(nav.isPresented(first.id).wrappedValue)
         nav.isPresented(first.id).wrappedValue = false
@@ -573,7 +2023,6 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertTrue(nav.isPresented(second.id).wrappedValue)
         nav.isPresented(second.id).wrappedValue = false
         XCTAssertNil(nav.presented)
-        XCTAssertEqual(closed, ["first", "second"])
 
         nav.present(.importedDecks)
         nav.open(.search)
@@ -590,7 +2039,7 @@ final class AppNavigatorTests: XCTestCase {
 
         nav.open(.books)
         let menu = nav.openWriting { nil }
-        nav.pop(to: .today)
+        nav.popToRoot()
         XCTAssertTrue(menu.isCancelled)
 
         nav.open(.books)
@@ -608,7 +2057,7 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertEqual(step.displayName, "John 11")
         nav.updatePassage(at: 43_012_001)
         XCTAssertEqual(nav.backList.first?.displayName, "John 12")
-        XCTAssertEqual(Set([step, .passage("John 12"), .today]).count, 2)
+        XCTAssertEqual(Set([step] + nav.backList).count, 2)
         nav.pop(to: step)
         XCTAssertEqual(nav.path, [reader])
     }
@@ -624,7 +2073,7 @@ final class AppNavigatorTests: XCTestCase {
     }
 
     func testPopAndBackMenuKeepTheOriginalReaderOrReturnHome() {
-        let nav = AppNavigator()
+        let nav = AppNavigator.seeing()
         let reader = AppNavigator.Screen.passage(.init(
             verseID: 43_011_001, planMode: true, planID: LampExactID("plan")
         ))
@@ -633,11 +2082,11 @@ final class AppNavigatorTests: XCTestCase {
         nav.pop()
         XCTAssertEqual(nav.path, [reader])
         nav.present(.importedDecks)
-        nav.pop(to: .passage("John 11"))
+        nav.pop(to: nav.backList[0])
         XCTAssertNil(nav.presented)
         XCTAssertEqual(nav.path, [reader])
         nav.open(.search)
-        nav.pop(to: .today)
+        nav.popToRoot()
         XCTAssertTrue(nav.path.isEmpty)
         nav.open(.search)
         nav.stack = []

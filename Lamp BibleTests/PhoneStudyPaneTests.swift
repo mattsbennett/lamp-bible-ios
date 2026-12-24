@@ -30,6 +30,114 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertEqual(greek.menuTitle(in: [source]), "ἀγάπη — Strong's Greek")
     }
 
+    func testNotesSyncStateSaysEachStateAndMarksOnlyTrouble() {
+        let device = UIDevice.current.kindName
+        let table: [(ModuleSyncStatus, SyncBackend, Int, String, Bool)] = [
+            (.synced, .icloudDrive, 0, "Synced to iCloud Drive", false),
+            (.synced, .webdav, 0, "Synced to WebDAV", false),
+            (.syncing, .webdav, 0, "Syncing…", false),
+            (.notSynced, .webdav, 0, "Waiting to sync", false),
+            (.notAvailable, .webdav, 0, "Sync unavailable", true),
+            (.notAvailable, .none, 0, "Saved on this \(device). Sync is off.", false),
+            (.synced, .webdav, 1, "1 sync conflict", true),
+            (.syncing, .webdav, 2, "2 sync conflicts", true)
+        ]
+        let failed = NotesSyncState(.notAvailable, backend: .none, conflicts: 0, failed: true)
+        XCTAssertFalse(failed.needsAttention, "Sync that is off has no failure to mend")
+        for (status, backend, conflicts, text, trouble) in table {
+            let state = NotesSyncState(status, backend: backend, conflicts: conflicts)
+            XCTAssertEqual(state.text, text)
+            XCTAssertEqual(state.needsAttention, trouble, text)
+        }
+    }
+
+    private struct Server: ModuleStorage {
+        let answer: @Sendable (String) async -> ModuleSyncStatus
+        func isAvailable() async -> Bool { true }
+        func directoryURL(for type: ModuleType) -> URL? { nil }
+        func getSyncStatus(type: ModuleType, fileName: String) async -> ModuleSyncStatus { await answer(fileName) }
+        func readFile(path: String) async throws -> Data { throw ModuleStorageError.fileNotFound(path) }
+    }
+
+    /// The server still holds the file from before, so it alone would say synced.
+    func testAFailedUploadIsSaidOverTheServersOwnAnswer() async {
+        let notes = NotesSyncStatus()
+        notes.show("notes")
+        notes.use(.webdav)
+        XCTAssertEqual(notes.state.text, "Checking sync…")
+        XCTAssertFalse(notes.state.needsAttention)
+        await notes.check(storage: { Server { _ in .synced } }, source: { _ in "nas" })
+        XCTAssertEqual(notes.state.text, "Synced to WebDAV")
+        notes.follow(.error(.incomplete))
+        XCTAssertEqual(notes.state.text, "The last sync failed")
+        XCTAssertTrue(notes.state.needsAttention)
+        // Another pass running hasn't succeeded yet, and one turned away
+        // because it is running says nothing.
+        notes.follow(.syncing(progress: nil))
+        notes.follow(.error(.alreadyRunning))
+        XCTAssertTrue(notes.state.needsAttention)
+        notes.count(2)
+        XCTAssertEqual(notes.state.text, "2 sync conflicts")
+        notes.count(0)
+        notes.follow(.idle)
+        XCTAssertEqual(notes.state.text, "Synced to WebDAV")
+        notes.follow(.error(.alreadyRunning))
+        XCTAssertFalse(notes.state.needsAttention)
+    }
+
+    func testAnAnswerForAnotherModuleOrServerIsNotTaken() async {
+        let gate = AsyncStream<Void>.makeStream()
+        let asked = AsyncStream<Void>.makeStream()
+        let notes = NotesSyncStatus()
+        notes.use(.webdav)
+        notes.show("first")
+        let slow = Server { _ in
+            asked.continuation.finish()
+            for await _ in gate.stream {}
+            return .notAvailable
+        }
+        let late = Task { await notes.check(storage: { slow }, source: { _ in "nas" }) }
+        for await _ in asked.stream {}
+        notes.show("second")
+        XCTAssertEqual(notes.state.text, "Checking sync…", "The first module's status is not the second's")
+        await notes.check(storage: { Server { $0 == "second.lamp" ? .synced : .notAvailable } }, source: { _ in "nas" })
+        gate.continuation.finish()
+        await late.value
+        XCTAssertEqual(notes.state.text, "Synced to WebDAV")
+
+        // Asked of one server, answered once another is in use.
+        var server = "nas"
+        let moved = AsyncStream<Void>.makeStream(), reached = AsyncStream<Void>.makeStream()
+        let old = Server { _ in
+            reached.continuation.finish()
+            for await _ in moved.stream {}
+            return .notAvailable
+        }
+        let earlier = Task { await notes.check(storage: { old }, source: { _ in server }) }
+        for await _ in reached.stream {}
+        server = "office"
+        moved.continuation.finish()
+        await earlier.value
+        XCTAssertEqual(notes.state.text, "Synced to WebDAV")
+        XCTAssertFalse(notes.state.needsAttention)
+    }
+
+    func testReaderToolsIsNeverCutShort() {
+        func size(_ tool: String?, width: CGFloat, type: DynamicTypeSize = .large) -> CGSize {
+            let label = StudyToolsLabel(tool: tool).font(.subheadline).lineLimit(1).dynamicTypeSize(type)
+            return UIHostingController(rootView: label).sizeThatFits(in: CGSize(width: width, height: 200))
+        }
+        let whole = size("Notes", width: 600)
+        XCTAssertEqual(size("Notes", width: whole.width + 1), whole)
+        // A long commentary's name gives way. "Reader Tools" keeps its line.
+        let long = size("The Pulpit Commentary on the Whole Bible", width: whole.width + 1)
+        XCTAssertLessThanOrEqual(long.width, whole.width + 1)
+        XCTAssertEqual(long.height, whole.height, accuracy: 0.5)
+        // In the largest text only the tool's name is left.
+        let largest = size("Notes", width: whole.width + 1, type: .accessibility5)
+        XCTAssertLessThan(largest.height, size("Notes", width: 900, type: .accessibility5).height)
+    }
+
     func testPeekExitsBeforeLocalDictionariesPresents() async {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
         let local = AppNavigator()
@@ -435,7 +543,7 @@ final class PhoneStudyPaneTests: XCTestCase {
 
     func testPeekPinReturnsToTheSameReaderAndRevealsReplacement() {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
-        let nav = AppNavigator()
+        let nav = AppNavigator.seeing()
         let reader = AppNavigator.Screen.passage(.init(verseID: 43_011_001, planMode: true))
         nav.open(reader)
         pane.apply(.pin(village))
@@ -452,18 +560,18 @@ final class PhoneStudyPaneTests: XCTestCase {
         pane.perform(.pin, item: greek, place: greek.articlePlace, in: nav)
         XCTAssertEqual(nav.path, [reader])
         XCTAssertEqual(pane.study.showing, .pinned(greek))
-        nav.pop(to: .today)
+        nav.popToRoot()
         nav.open(.dictionaryEntry(village.articlePlace))
         pane.perform(.pin, item: village, place: village.articlePlace, in: nav)
         XCTAssertEqual(nav.currentPlace, .reader)
-        XCTAssertEqual(nav.backList, [.today])
+        XCTAssertEqual(nav.backList.map(\.displayName), ["Today"])
     }
 
     func testPeekOpenPreservesThePaneAndTheArticleAnchor() throws {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
         pane.apply(.pin(person))
         let before = pane.study
-        let nav = AppNavigator()
+        let nav = AppNavigator.seeing()
         let reader = AppNavigator.Screen.passage(.init())
         nav.open(reader)
         let link = try XCTUnwrap(DictionaryArticlePlace(.dictionaryEntry(moduleID: "places", key: "v", anchor: "map")))

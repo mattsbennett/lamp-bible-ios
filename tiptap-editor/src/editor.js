@@ -2738,7 +2738,7 @@ window.editorAPI = {
     currentMarkdown = markdownTextarea.value
     editor.commands.setContent(resolveForEditor(currentMarkdown), { emitUpdate: false })
     markdownTextarea.style.display = 'none'
-    document.getElementById('tiptap-editor').style.display = 'block'
+    document.getElementById('tiptap-editor').style.display = '' // As the stylesheet has it.
   },
 
   switchToMarkdown() {
@@ -2771,7 +2771,7 @@ window.editorAPI = {
       // Force richtext display in non-edit modes and sync currentMode
       currentMode = 'richtext'
       markdownTextarea.style.display = 'none'
-      document.getElementById('tiptap-editor').style.display = 'block'
+      document.getElementById('tiptap-editor').style.display = '' // As the stylesheet has it.
     }
   },
 
