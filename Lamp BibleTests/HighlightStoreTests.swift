@@ -1,6 +1,6 @@
 import Foundation
 import GRDB
-import LampCore
+@testable import LampCore
 import SwiftUI
 import LampModuleKit
 import XCTest
@@ -849,7 +849,7 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(saved.map(\.key), [key])
     }
 
-    @concurrent private func installTrigger(_ sql: String, in library: LampLibrary) async throws {
+    @concurrent private func execute(_ sql: String, in library: LampLibrary) async throws {
         let queue = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
         try await queue.write { try $0.execute(sql: sql) }
         try queue.close()
@@ -866,7 +866,7 @@ final class HighlightStoreTests: XCTestCase {
                 setID: "blank", reference: 1001001, startOffset: 1, endOffset: 4, color: "ABCDEF"
             ))
             let before = try await library.personalDeletionLedger()
-            try await installTrigger("""
+            try await execute("""
                 CREATE TRIGGER refuse_move BEFORE \(operation) ON highlights
                 BEGIN SELECT RAISE(ABORT, 'refused move'); END
                 """, in: library)
@@ -919,7 +919,7 @@ final class HighlightStoreTests: XCTestCase {
         let original = try await library.saveVerseHighlight(inExistingSet: key)
         try await library.saveVerseHighlight(inExistingSet: key)
         // The ledger upserts, so counting final rows alone would miss a second write.
-        try await installTrigger("""
+        try await execute("""
             CREATE TRIGGER refuse_repeat BEFORE UPDATE OF deleted_at ON personal_sync_ledger
             WHEN OLD.kind = 'highlight' AND OLD.deleted_at IS NOT NULL
             BEGIN SELECT RAISE(ABORT, 'repeat deletion'); END
@@ -1844,6 +1844,123 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(c.activeSetId, own.id)
         XCTAssertEqual(a.activeSetId, made.id)
         XCTAssertTrue(a.availableSets.contains { $0.id == own.id })
+    }
+
+    /// Made in Module Manager with the reader closed, a set is the one shown
+    /// next in its translation. The one remembered for when the app opens
+    /// again gives way to it only if it is of the same translation, or if
+    /// that was the translation last read.
+    func testASetMadeWithNoReaderOpenIsShownNextInItsTranslation() async throws {
+        let key = "highlight_active_set_id"
+        // What was read, if anything has been, and what is remembered.
+        for (read, remembered, made, takesItsPlace) in [
+            ("DEMO", "b", "DEMO", true), ("DEMO", "b", "OTHER", false), ("DEMO", "o", "DEMO", true),
+            (nil, "b", "DEMO", true), (nil, "b", "OTHER", false), (nil, nil, "OTHER", true),
+        ] as [(String?, String?, String, Bool)] {
+            let label = "read=\(read ?? "-") remembered=\(remembered ?? "-") made=\(made)"
+            let kept = TemporaryDefaults(), database = try withAnotherTranslation()
+            // The first of its translation, shown where none was chosen.
+            try database.saveModule(Module(id: "n", type: .highlights, name: "n", filePath: "n.lamp", isEditable: true))
+            try database.saveHighlightSet(HighlightSet(id: "n", moduleId: "n", name: "n", translationId: "OTHER"))
+            kept.defaults.set(remembered, forKey: key)
+            let writes = HighlightWrites(database: database, preferences: kept.defaults)
+            func shown(in translation: String, _ writes: HighlightWrites) async -> String? {
+                let reader = HighlightManager(writes: writes)
+                await reader.loadHighlights(forChapters: [first], translation: translation)
+                return reader.activeSetId
+            }
+            weak var closed: HighlightManager?
+            if let read {
+                let reader = HighlightManager(writes: writes)
+                await reader.loadHighlights(forChapters: [first], translation: read)
+                closed = reader
+            }
+            XCTAssertNil(closed, label)
+
+            let set = try await writes.makeSet(name: "z", translationId: made, since: writes.since)
+            XCTAssertEqual(kept.defaults.string(forKey: key), takesItsPlace ? set.id : remembered, label)
+            let next = await shown(in: made, writes)
+            XCTAssertEqual(next, set.id, label)
+            // The other translation's is as it was, chosen in an earlier launch
+            // or not.
+            let other = await shown(in: made == "DEMO" ? "OTHER" : "DEMO", writes)
+            XCTAssertEqual(other, made == "DEMO" ? (remembered == "o" ? "o" : "n") : remembered ?? "a", label)
+            let relaunched = HighlightWrites(database: database, preferences: kept.defaults)
+            let again = await shown(in: takesItsPlace ? made : "DEMO", relaunched)
+            XCTAssertEqual(again, takesItsPlace ? set.id : "b", label)
+        }
+    }
+
+    /// A set made in an open reader takes the remembered one's place too, and
+    /// leaves it the choice in its own translation.
+    func testASetMadeInAReaderLeavesAnotherTranslationsChoice() async throws {
+        let kept = TemporaryDefaults(), database = try withAnotherTranslation()
+        kept.defaults.set("b", forKey: "highlight_active_set_id")
+        let reader = HighlightManager(database: database, preferences: kept.defaults)
+        await reader.loadHighlights(forChapters: [first], translation: "OTHER")
+        let made = try await reader.createHighlightSet(name: "z")
+        XCTAssertEqual(reader.activeSetId, made.id)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertEqual(reader.activeSetId, "b")
+    }
+
+    /// The set made for a translation nobody was reading, which a sync then
+    /// merges into another. That one is shown, whether or not an older phone
+    /// sends the merged set back in its own right.
+    func testASetMadeWithNoReaderOpenIsFollowedIntoTheOneItMergesInto() async throws {
+        for returns in [false, true] {
+            let kept = TemporaryDefaults(), store = try await oneSet([], claimed: true)
+            kept.defaults.set("a", forKey: "highlight_active_set_id")
+            let library = store.phone.library
+            for id in ["first", "survivor"] {
+                try await library.saveHighlightSet(.init(id: id, name: id, translationID: "OTHER"))
+            }
+            let writes = HighlightWrites(database: store, preferences: kept.defaults)
+            let made = try await writes.makeSet(name: "z", translationId: "OTHER", since: writes.since)
+            XCTAssertEqual(writes.rememberedSetId, "a", "Another translation's, so it can't stand in for the choice")
+            let merged = try await library.foldHighlightSet(made.id, into: "survivor")
+            await writes.applyFolds([try XCTUnwrap(merged)], defaults: kept.defaults)
+            if returns {
+                // As the file's merge writes it. An edit here can't bring it back.
+                try await execute("""
+                    INSERT INTO highlight_sets (id, name, translation_id, created, last_modified)
+                    VALUES ('\(made.id)', 'z', 'OTHER', 1, 1)
+                    """, in: library)
+                await writes.externalChange()
+            }
+
+            let reader = HighlightManager(writes: writes)
+            await reader.loadHighlights(forChapters: [first], translation: "OTHER")
+            XCTAssertEqual(reader.availableSets.count, returns ? 3 : 2)
+            XCTAssertNotEqual(reader.availableSets.first?.id, "survivor")
+            XCTAssertEqual(reader.activeSetId, "survivor", "returns=\(returns)")
+        }
+    }
+
+    /// The set made is given up in turn for one chosen, or when it is deleted.
+    func testASetMadeWithNoReaderOpenGivesWayToALaterChoice() async throws {
+        let database = try withAnotherTranslation()
+        let writes = HighlightWrites(database: database)
+        func open() async -> HighlightManager {
+            let reader = HighlightManager(writes: writes)
+            await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+            return reader
+        }
+        _ = try await writes.makeSet(name: "z", translationId: "DEMO", since: writes.since)
+        var reader: HighlightManager! = await open()
+        reader.selectSet("b")
+        for translation in ["OTHER", "DEMO"] {
+            await reader.loadHighlights(forChapters: [first], translation: translation)
+        }
+        XCTAssertEqual(reader.activeSetId, "b")
+        reader = nil
+        let chosen = await open().activeSetId
+        XCTAssertEqual(chosen, "b")
+
+        let deleted = try await writes.makeSet(name: "y", translationId: "DEMO", since: writes.since)
+        try await writes.deleteSet(id: deleted.id, since: writes.since)
+        let left = await open().activeSetId
+        XCTAssertEqual(left, "a")
     }
 
     func testHidingIsKeptAndRedrawsEveryReaderAndShowingReadsAFailedLoadAgain() async throws {

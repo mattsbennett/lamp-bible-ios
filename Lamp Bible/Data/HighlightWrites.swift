@@ -43,6 +43,12 @@ final class HighlightWrites: ObservableObject {
     /// The set last chosen or made, which a reader opens on where it belongs
     /// to its translation. What a reader shows is not a choice.
     private(set) var rememberedSetId: String?
+    /// The set last chosen or made in each translation since the app opened,
+    /// for a reader that comes to it. One made for a translation nobody was
+    /// reading is only here: `rememberedSetId` stays with the one being read.
+    private var chosenSetIds: [LampExactID: String] = [:]
+    /// The translation a reader last came to, open still or not.
+    private var lastRead: LampExactID?
 
     // MARK: The line
 
@@ -161,6 +167,7 @@ final class HighlightWrites: ObservableObject {
         for item in syncWorkItems.values { item.cancel() }
         syncWorkItems = [:]
         firstSetIDs = [:]
+        chosenSetIds = [:]
         retired = [:]
         writeFailure = nil
         remember(nil)
@@ -188,9 +195,19 @@ final class HighlightWrites: ObservableObject {
 
     /// Only for a set chosen or made, or one a fold, a deletion or a wipe
     /// took. A set shown for want of another isn't a choice.
-    func remember(_ setId: String?) {
+    func remember(_ setId: String?, in translationId: String? = nil) {
         rememberedSetId = setId
         preferences?.set(setId, forKey: "highlight_active_set_id")
+        if let translationId { chosenSetIds[Self.translationKey(translationId)] = setId }
+    }
+
+    /// It may have been deleted since.
+    func chosenSetId(in translationId: String) -> String? {
+        chosenSetIds[Self.translationKey(translationId)]
+    }
+
+    func beganReading(_ translationId: String) {
+        lastRead = Self.translationKey(translationId)
     }
 
     // MARK: - Sync
@@ -270,6 +287,9 @@ final class HighlightWrites: ObservableObject {
             for (key, id) in firstSetIDs where LampExactID.same(id, fold.from) {
                 firstSetIDs[key] = fold.into
             }
+            for (key, id) in chosenSetIds where LampExactID.same(id, fold.from) {
+                chosenSetIds[key] = fold.into
+            }
             send(.folded(from: fold.from, into: fold.into))
         }
         // An in-flight snapshot can still contain the retired set.
@@ -343,12 +363,15 @@ final class HighlightWrites: ObservableObject {
     /// a dictionary with this ID. Only publish the choice back on main.
     ///
     /// The set is shown by the reader asking, or, made outside any, by every
-    /// reader in its translation.
+    /// reader in its translation. With none open there, it is what the next
+    /// one shows.
     func makeSet(
         name: String? = nil, description: String? = nil, translationId: String,
         forFirstHighlight: Bool = false, since count: Int, asking reader: HighlightManager? = nil
     ) async throws -> HighlightSet {
+        let key = Self.translationKey(translationId)
         let before = readers.map { (reader: $0, set: $0.activeSetId) }
+        let chosenBefore = chosenSetIds[key], rememberedBefore = rememberedSetId
         var set = try await store.makeSet(
             name: name, description: description, translationId: translationId, forFirstHighlight: forFirstHighlight,
             since: count
@@ -356,6 +379,16 @@ final class HighlightWrites: ObservableObject {
         #if DEBUG
         try await afterMakingSet?()
         #endif
+        // Whether the set remembered is one of another translation's, and
+        // which. One that can't be read is taken to be.
+        var remembersAnothers = false, anothers: LampExactID?
+        if let rememberedBefore {
+            do {
+                let its = try await store.set(id: live(rememberedBefore)).map { Self.translationKey($0.translationId) }
+                remembersAnothers = its != nil && its != key
+                if remembersAnothers { anothers = its }
+            } catch { remembersAnothers = true }
+        }
         // The first-set lookup may have returned an existing set just
         // as it folded. Publish the survivor, including its name and path.
         // An existing one can have marks and themes, from a sync no reader
@@ -374,9 +407,12 @@ final class HighlightWrites: ObservableObject {
         }
         // A wipe can take the set between its save and this turn.
         try store.database.personalWrites.check(since: count)
-        let key = Self.translationKey(translationId)
         localGeneration &+= 1
         if forFirstHighlight || firstSetIDs[key] == nil { firstSetIDs[key] = set.id }
+
+        // One remembered from an earlier launch is still the choice in its own
+        // translation, once this one is remembered instead.
+        if let anothers, chosenSetIds[anothers] == nil { chosenSetIds[anothers] = rememberedBefore.map(live) }
 
         let askers = firstSets[key]?.askers ?? []
         for member in readers {
@@ -389,6 +425,16 @@ final class HighlightWrites: ObservableObject {
                 selecting = .ifNone
             }
             member.receive(.madeSet(set, empty: empty, selecting: selecting))
+        }
+        // Nobody is there to show it. A choice made as it was saved stands.
+        // The set remembered gives way to it only if it is of the same
+        // translation, or if that was the one last read.
+        if !readers.contains(where: { $0.currentTranslationId.map(Self.translationKey) == key }),
+           LampExactID.same(chosenSetIds[key], chosenBefore.map(live)) {
+            chosenSetIds[key] = set.id
+            if lastRead == key || !remembersAnothers, LampExactID.same(rememberedSetId, rememberedBefore.map(live)) {
+                remember(set.id)
+            }
         }
         if !empty { await readAgain() }
 

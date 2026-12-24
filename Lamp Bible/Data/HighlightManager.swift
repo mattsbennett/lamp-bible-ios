@@ -140,7 +140,7 @@ class HighlightManager: ObservableObject {
             guard LampExactID.same(activeSetId, id) else { return }
             activeSetId = setToOpen
             showActiveSet()
-            if writes.rememberedSetId == nil { writes.remember(activeSetId) }
+            if writes.rememberedSetId == nil { writes.remember(activeSetId, in: currentTranslationId) }
         case .folded(let from, let into):
             if LampExactID.same(activeSetId, from) { activeSetId = into }
         case .stale:
@@ -179,14 +179,15 @@ class HighlightManager: ObservableObject {
         activeSetId = set.id
         showActiveSet()
         if case .ifNone = selecting { return }
-        writes.remember(set.id)
+        writes.remember(set.id, in: set.translationId)
     }
 
-    /// The set last chosen, where it is one of this translation's, or else
-    /// the first.
+    /// The set last chosen in this translation, or else the first.
     private var setToOpen: String? {
-        let remembered = availableSets.first { LampExactID.same($0.id, writes.rememberedSetId) }
-        return (remembered ?? availableSets.first)?.id
+        let chosen = [currentTranslationId.flatMap(writes.chosenSetId), writes.rememberedSetId].compactMap { id in
+            availableSets.first { LampExactID.same($0.id, id) }
+        }
+        return (chosen.first ?? availableSets.first)?.id
     }
 
     // MARK: - Public API
@@ -200,6 +201,7 @@ class HighlightManager: ObservableObject {
         if let currentTranslationId, HighlightWrites.translationKey(currentTranslationId) != HighlightWrites.translationKey(id) {
             activeSetId = nil
         }
+        writes.beganReading(id)
         loadFailed = false
         currentTranslationId = id
         availableSets = []
@@ -684,7 +686,7 @@ class HighlightManager: ObservableObject {
         writes.choseSet()
         activeSetId = setId
         showActiveSet()
-        writes.remember(setId)
+        writes.remember(setId, in: currentTranslationId)
     }
 }
 
