@@ -528,6 +528,36 @@ final class Lamp_BibleUITests: XCTestCase {
         study.openListedNote()
     }
 
+    /// The chapter's one note deleted, its notes are ready for the next.
+    @MainActor
+    func testDeletingAChaptersOnlyNoteLeavesRoomForAnother() {
+        let study = StudyReaderUI()
+        let app = study.app
+        study.openMarks()
+        study.filterNotes()
+        study.openListedNote()
+        study.tap("lamp.note.options.v1")
+        let delete = app.buttons.matching(NSPredicate(format: "label == 'Delete Note'"))
+        XCTAssertTrue(delete.firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        delete.firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Delete this note?"].firstMatch.waitForExistence(timeout: 10))
+        let isAsked = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            delete.allElementsBoundByIndex.contains(where: \.isHittable)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter().wait(for: [isAsked], timeout: 10), .completed, "Nothing confirms the deletion")
+        delete.allElementsBoundByIndex.last(where: \.isHittable)?.tap()
+        let blank = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label BEGINSWITH 'Add a note on this chapter'")).firstMatch
+        let isReady = blank.wait(for: \.isHittable, toEqual: true, timeout: 10)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "only-note-deleted"
+        shot.lifetime = .keepAlways
+        add(shot)
+        XCTAssertTrue(isReady, "Nothing to write in once the only note is deleted")
+        blank.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 15), "The chapter note does not open")
+    }
+
     @MainActor
     func testLibraryOpensInstalledQuiz() {
         let study = StudyReaderUI()

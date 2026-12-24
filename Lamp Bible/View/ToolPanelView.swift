@@ -1878,11 +1878,15 @@ final class NotesPane {
     }
 
     /// Deletes a verse note; the chapter note is emptied, as it is always
-    /// there. A warm editor page can still hold its text, and gives none back.
+    /// there. The last note leaves an empty chapter note, as a load shows a
+    /// chapter with none. A warm editor page can still hold a deleted note's
+    /// text, and gives none back.
     func deleteSection(at index: Int) {
         if let scope = load.scope { TipTapPagePool.shared.discardDocument(scope.editorKey(sections[index].id)) }
         guard sections[index].isGeneral else {
-            sections.remove(at: index)
+            var kept = sections
+            kept.remove(at: index)
+            sections = kept.isEmpty ? [.general(content: "")] : kept
             return
         }
         sections[index].content = ""

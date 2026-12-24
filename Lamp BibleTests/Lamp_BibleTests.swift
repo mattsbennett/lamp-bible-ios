@@ -12973,11 +12973,32 @@ final class NoteEditorPageTests: XCTestCase {
                 XCTAssertEqual(first, [])
                 if !closing { view.detach() }
                 await settle()
-                XCTAssertEqual(pane.sections.map(\.content), section.isGeneral ? [""] : [], section.id)
+                XCTAssertEqual(pane.sections.map(\.content), [""], section.id)
                 let rows = try await saved(pane, store)
                 XCTAssertEqual(rows, [], "\(section.id), closing: \(closing)")
             }
         }
+    }
+
+    /// The pane waits on a chapter with nothing to show, so deleting its only
+    /// note leaves what a load of the chapter then shows.
+    func testDeletingTheOnlyNoteLeavesAnEmptyChapterNote() async throws {
+        let (pane, store) = try await pane([.verse(3, content: "Old")])
+        pane.deleteSection(at: 0)
+        let left = pane.sections
+        XCTAssertEqual(left.map(\.id), [NoteSection.general(content: "").id])
+        XCTAssertEqual(left.map(\.content), [""])
+        let rows = try await saved(pane, store)
+        XCTAssertEqual(rows, [])
+        XCTAssertFalse(pane.hasEditsNotYetStored)
+        let loaded = await pane.loadNote(chapter, store: store)
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(pane.sections.map(\.id), left.map(\.id))
+        XCTAssertEqual(pane.sections.map(\.content), left.map(\.content))
+        // A chapter that keeps another note gains nothing.
+        let (two, _) = try await self.pane([.verse(3, content: "Three"), .verse(5, content: "Five")])
+        two.deleteSection(at: 0)
+        XCTAssertEqual(two.sections.map(\.content), ["Five"])
     }
 
     /// A note as the pane's list draws it, open in its editor.
