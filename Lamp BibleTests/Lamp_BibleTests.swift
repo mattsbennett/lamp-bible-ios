@@ -16769,6 +16769,22 @@ final class NoteEditorPageTests: XCTestCase {
         again.detach()
     }
 
+    /// Opened again as it was closed, a note is as tall as its text, though
+    /// nothing about the page has changed.
+    func testANoteOpenedAgainOnItsPageReportsItsHeight() async throws {
+        var heights: [CGFloat] = []
+        for round in 1...4 {
+            let view = host()
+            heights = []
+            view.onHeight = { heights.append($0) }
+            view.attach(key: "test|again", markdown: "One\nTwo\nThree", fontSize: 16, focusAt: .zero)
+            await eventually("the note, round \(round)") { isEditing(view) }
+            await eventually("its height, round \(round)") { (heights.last ?? 0) > 60 }
+            view.detach()
+            view.removeFromSuperview()
+        }
+    }
+
     // MARK: Notes another app wrote its own way
 
     /// Markdown the editor writes back otherwise, as the Mac may store it.

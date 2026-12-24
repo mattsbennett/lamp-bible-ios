@@ -207,6 +207,13 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         }
     }
 
+    /// How tall the text is as it is laid out now.
+    func height(_ done: @escaping (CGFloat) -> Void) {
+        run("""
+            Math.ceil(document.getElementById('tiptap-editor').getBoundingClientRect().bottom + window.scrollY)
+            """) { if let height = $0 as? Double { done(CGFloat(height)) } }
+    }
+
     /// The document's Markdown, from what the editor reported of an edit.
     func text(reported written: String) -> String? { loaded.text(for: written) }
 
@@ -646,6 +653,9 @@ final class NoteEditorHostView: UIView {
             page.content { [weak self] text in
                 if let text, text != markdown { self?.report(text) }
             }
+            // The page tells its height only as it changes, and this editor
+            // hasn't been told.
+            page.height { [weak self] in self?.onHeight?($0) }
             focus(at: point)
         } else {
             page.webView.alpha = 0
