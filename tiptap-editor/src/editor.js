@@ -2830,6 +2830,12 @@ window.editorAPI = {
     // waiting on one to raise the keyboard would wait.
     if (editor.view.hasFocus()) editor.view.dom.blur()
     const found = editor.view.posAtCoords({ left: x, top: y - window.scrollY })
+    // The editor puts its selection in the page only as it changes. Left where
+    // it already is, the page's own caret, at the start once it is focused,
+    // could stand instead: so it comes from somewhere else.
+    const { doc, tr } = editor.state
+    const end = Selection.atEnd(doc)
+    editor.view.dispatch(tr.setSelection(!found || found.pos === end.head ? Selection.atStart(doc) : end))
     if (found) {
       editor.chain().focus().setTextSelection(found.pos).run()
     } else {

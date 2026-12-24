@@ -16785,6 +16785,30 @@ final class NoteEditorPageTests: XCTestCase {
         }
     }
 
+    /// Closed and tapped again on the word the caret was left in, whatever
+    /// typeface it is drawn in by then: the caret goes there, not to the start.
+    func testATapWhereTheCaretWasPutsItThere() async throws {
+        for round in 1...16 {
+            let face = round / 2 % 2 == 0 ? "serif" : "sansSerif"
+            TipTapPagePool.shared.toolText = { LampToolText(size: 18, typeface: face, lineSpacing: 7) }
+            let view = host()
+            view.attach(
+                key: "test|caret", markdown: "Oscar papa quebec romeo.", fontSize: 18, focusAt: CGPoint(x: 175, y: 24)
+            )
+            await eventually("the note, round \(round)") { isEditing(view) }
+            try await Task.sleep(for: .milliseconds(200))
+            let before = try await ask("""
+                const caret = getSelection();
+                return caret.anchorNode.textContent.slice(0, caret.anchorOffset);
+                """, of: view) as? String
+            XCTAssertEqual(before?.hasPrefix("Oscar papa "), true, "round \(round): \(before ?? "")")
+            run("blur()", on: view)
+            try await Task.sleep(for: .milliseconds(100))
+            view.detach()
+            view.removeFromSuperview()
+        }
+    }
+
     // MARK: Notes another app wrote its own way
 
     /// Markdown the editor writes back otherwise, as the Mac may store it.
