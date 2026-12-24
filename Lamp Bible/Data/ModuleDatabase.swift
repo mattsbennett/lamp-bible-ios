@@ -380,6 +380,27 @@ class ModuleDatabase {
         }
     }
 
+    /// Copies all of the person's of one kind from the retired store to a
+    /// file of its own, each row as it is there. Nil with nothing to copy,
+    /// as when a wipe since the kind's claim asked for it all to go.
+    func copyRetiredRows(
+        of kind: ModuleType, wiped: Int64?, to copy: URL
+    ) throws -> ConversionInventory.Selection.Stamp? {
+        let selection = ConversionInventory.Selection.everything(of: kind)
+        let read = try frozenRead { db -> ConversionInventory.Selection.Stamp? in
+            if let wiped, try Int.fetchOne(db, sql: """
+                SELECT 1 FROM library_claims
+                WHERE kind = ? AND typeof(claimed_at) = 'integer' AND claimed_at > 0 AND claimed_at <= ?
+                """, arguments: [kind.rawValue, wiped]) != nil { return nil }
+            return try selection.stamp(in: db)
+        }
+        // No answer isn't an empty one.
+        guard isRetired, let read else { throw CocoaError(.fileReadCorruptFile) }
+        guard let stamp = read, stamp.counts.values.contains(where: { $0 > 0 }) else { return nil }
+        try selection.copy(from: fileURL, to: copy, expected: stamp)
+        return stamp
+    }
+
     #if DEBUG
     /// For a test to count who opens a store's file.
     static let storeOpens = OSAllocatedUnfairLock(initialState: [(path: String, readOnly: Bool)]())
@@ -396,17 +417,18 @@ class ModuleDatabase {
     /// database goes first, as one left without its log can read as older
     /// than it was.
     func removeRetiredStore(_ remove: (URL) throws -> Void) throws {
-        guard isRetired else { return }
+        guard isRetired, retiredStore != .partlyAside else { return }
         for url in [fileURL] + sidecars where FileManager.default.fileExists(atPath: url.path) { try remove(url) }
     }
 
-    enum RetiredStore: Equatable { case whole, sidecars }
+    enum RetiredStore: Equatable { case whole, sidecars, partlyAside }
 
     /// What there is of the old store's file, once retired. Its log can be
     /// left alone where a kill came after the database went.
     var retiredStore: RetiredStore? {
         let files = FileManager.default
         guard isRetired else { return nil }
+        if files.fileExists(atPath: gatheringPlace.path) { return .partlyAside }
         if files.fileExists(atPath: fileURL.path) { return .whole }
         return sidecars.contains { files.fileExists(atPath: $0.path) } ? .sidecars : nil
     }
@@ -428,15 +450,31 @@ class ModuleDatabase {
             where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB { return false }
     }
 
-    /// For one that can't be read, which may still hold something. Its log
-    /// goes first: one left alone is taken for what a removal left.
+    /// For one that can't be read, which may still hold something. Its files
+    /// gather under a hidden name until all are there, so a log is never left
+    /// to be taken for what a removal left. Finishes one cut short.
     func setAsideRetiredStore() throws {
         guard isRetired else { return }
-        _ = try moveStoreAside(sidecars + [fileURL])
+        _ = try setAsideParent()
+        let manager = FileManager.default, place = gatheringPlace
+        try manager.createDirectory(at: place, withIntermediateDirectories: true)
+        for url in [fileURL] + sidecars where manager.fileExists(atPath: url.path) {
+            #if DEBUG
+            try Self.settingStoreAside?(url)
+            #endif
+            try manager.moveItem(at: url, to: place.appendingPathComponent(url.lastPathComponent))
+        }
+        #if DEBUG
+        try Self.settingStoreAside?(place)
+        #endif
+        _ = try newSetAsideFolder { try manager.moveItem(at: place, to: $0) }
     }
 
+    static let gatheringName = ".lamp-setting-aside"
+    private var gatheringPlace: URL { setAsidePlace.appendingPathComponent(Self.gatheringName, isDirectory: true) }
+
     #if DEBUG
-    /// For a test to know which file moves next.
+    /// For a test to know what moves next.
     @TaskLocal static var settingStoreAside: (@Sendable (URL) throws -> Void)?
     #endif
 
@@ -946,24 +984,14 @@ class ModuleDatabase {
     private func recoverCorruptedDatabase() throws {
         precondition(!readOnly)
         try opened?.close()
+        let manager = FileManager.default
+        let folder = try newSetAsideFolder { try manager.createDirectory(at: $0, withIntermediateDirectories: false) }
         // Move the database first. If we're stopped between moves the next
         // launch sets aside the orphan log. A database left without its log
         // could open without the person's latest writes.
-        let folder = try moveStoreAside([fileURL] + sidecars)
-        setAsideFolder = folder
-        print("[ModuleDatabase] Set aside database at \(folder.path)")
-        try openNew()
-    }
-
-    private func moveStoreAside(_ urls: [URL]) throws -> URL {
-        let manager = FileManager.default
-        let folder = try makeSetAsideFolder()
         var moved: [URL] = []
         do {
-            for url in urls where manager.fileExists(atPath: url.path) {
-                #if DEBUG
-                try Self.settingStoreAside?(url)
-                #endif
+            for url in [fileURL] + sidecars where manager.fileExists(atPath: url.path) {
                 try manager.moveItem(at: url, to: folder.appendingPathComponent(url.lastPathComponent))
                 moved.append(url)
             }
@@ -974,7 +1002,9 @@ class ModuleDatabase {
             }
             throw error
         }
-        return folder
+        setAsideFolder = folder
+        print("[ModuleDatabase] Set aside database at \(folder.path)")
+        try openNew()
     }
 
     /// With the file gone. A new one would claim nothing, so if the library
@@ -1010,8 +1040,8 @@ class ModuleDatabase {
     /// What the names of the folders below start with.
     var setAsideName: String { fileURL.lastPathComponent + " " }
 
-    private func makeSetAsideFolder() throws -> URL {
-        let manager = FileManager.default
+    /// Makes one under the first name that is free.
+    private func newSetAsideFolder(_ make: (URL) throws -> Void) throws -> URL {
         let parent = try setAsideParent()
         let date = DateFormatter()
         date.locale = Locale(identifier: "en_US_POSIX")
@@ -1022,7 +1052,7 @@ class ModuleDatabase {
         var suffix = 2
         while true {
             do {
-                try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+                try make(folder)
                 return folder
             } catch CocoaError.fileWriteFileExists {
                 folder = parent.appendingPathComponent("\(name) \(suffix)", isDirectory: true)

@@ -1896,37 +1896,7 @@ private extension LibraryConversion {
     }
 
     private func saveBackup(_ folder: URL, kind: ModuleType) throws {
-        let fm = FileManager.default
-        let parent = try database.setAsideParent()
-        // UTC timestamps sort in creation order. A repeated failed compare
-        // needs another backup only if an input or the last copy changed.
-        let prefix = Self.backupPrefix(kind)
-        let temporaryPrefix = Self.backupScratchPrefix
-        let entries = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey])
-        for entry in entries where entry.lastPathComponent.hasPrefix(temporaryPrefix) {
-            if try entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
-                try fm.removeItem(at: entry)
-            }
-        }
-        let newest = entries.filter {
-            $0.lastPathComponent.hasPrefix(prefix) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-        }.max { $0.lastPathComponent < $1.lastPathComponent }
-        if let newest, fm.contentsEqual(atPath: folder.path, andPath: newest.path) { return }
-        let format = ISO8601DateFormatter()
-        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let stamp = format.string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let name = prefix + stamp
-        let target = parent.appendingPathComponent(name, isDirectory: true)
-        // Keep private inputs for comparison even if someone opens or
-        // replaces a backup in Files. Never overwrite an earlier attempt.
-        let temporary = parent.appendingPathComponent(temporaryPrefix + UUID().uuidString, isDirectory: true)
-        do {
-            try copyBackup(folder, temporary)
-            try fm.moveItem(at: temporary, to: target)
-        } catch {
-            try? fm.removeItem(at: temporary)
-            throw error
-        }
+        try Self.saveBackup(folder, kind: kind, in: database, copyBackup: copyBackup)
     }
 
     // Only the date of the name can come from a server. A missing date,
@@ -1997,6 +1967,46 @@ extension LibraryConversion {
         let prefix = backupPrefix(kind)
         guard name.hasPrefix(prefix) else { return false }
         return name.dropFirst(prefix.count).wholeMatch(of: /\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\.\d{3}Z/) != nil
+    }
+
+    /// The folder it is kept in, an earlier one if that has the same bytes.
+    @discardableResult
+    static func saveBackup(
+        _ folder: URL, kind: ModuleType, in database: ModuleDatabase,
+        copyBackup: (URL, URL) throws -> Void = { try FileManager.default.copyItem(at: $0, to: $1) }
+    ) throws -> URL {
+        let fm = FileManager.default
+        let parent = try database.setAsideParent()
+        // UTC timestamps sort in creation order. A repeated failed compare
+        // needs another backup only if an input or the last copy changed.
+        let prefix = Self.backupPrefix(kind)
+        let temporaryPrefix = Self.backupScratchPrefix
+        let entries = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey])
+        for entry in entries where entry.lastPathComponent.hasPrefix(temporaryPrefix) {
+            if try entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
+                try fm.removeItem(at: entry)
+            }
+        }
+        let newest = entries.filter {
+            $0.lastPathComponent.hasPrefix(prefix) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }.max { $0.lastPathComponent < $1.lastPathComponent }
+        if let newest, fm.contentsEqual(atPath: folder.path, andPath: newest.path) { return newest }
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let stamp = format.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let name = prefix + stamp
+        let target = parent.appendingPathComponent(name, isDirectory: true)
+        // Keep private inputs for comparison even if someone opens or
+        // replaces a backup in Files. Never overwrite an earlier attempt.
+        let temporary = parent.appendingPathComponent(temporaryPrefix + UUID().uuidString, isDirectory: true)
+        do {
+            try copyBackup(folder, temporary)
+            try fm.moveItem(at: temporary, to: target)
+            return target
+        } catch {
+            try? fm.removeItem(at: temporary)
+            throw error
+        }
     }
 }
 

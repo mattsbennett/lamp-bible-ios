@@ -252,7 +252,11 @@ extension ConversionInventory {
         var item: String?
         var conflict: String?
         var verseID: Int?
+        /// Every row of the kind, in any module or in none.
+        var all: Bool?
         var whole: Bool { item == nil && conflict == nil }
+
+        static func everything(of kind: ModuleType) -> Self { Self(kind: kind, id: "", all: true) }
 
         struct Stamp: Codable, Equatable {
             let counts: [String: Int]
@@ -264,6 +268,16 @@ extension ConversionInventory {
         }
 
         private var tables: [(String, String)] {
+            if all == true {
+                let ofKind = "type = :type", kinds = PersonalConversionPreflight.ledgerKinds(kind).map { "'\($0.rawValue)'" }
+                let entries = switch kind {
+                case .notes: ["note_entries"]
+                case .devotional: ["devotional_entries", "devotional_media", "devotional_publications", "devotional_subscriptions"]
+                default: ["highlight_sets", "highlights", "highlight_themes"]
+                }
+                return [("modules", ofKind)] + entries.map { ($0, "1") }
+                    + [("sync_pending_module_conflicts", ofKind), ("personal_sync_ledger", "kind IN (\(kinds.joined(separator: ",")))")]
+            }
             let owner = "CAST(:owner AS TEXT)"
             let key = "CAST(:item AS TEXT)"
             let header = "id = \(owner)"
@@ -317,6 +331,7 @@ extension ConversionInventory {
             var hash = SHA256()
             var counts: [String: Int] = [:]
             for (table, predicate) in tables {
+                if all == true, try !db.tableExists(table) { continue }
                 // Include SQLite storage classes, embedded NULs and binary conflict payloads.
                 let columns = try db.columns(in: table).map { column -> String in
                     let name = column.name.quotedDatabaseIdentifier
@@ -348,6 +363,7 @@ extension ConversionInventory {
                 try db.inTransaction(.deferred) {
                     for (table, predicate) in tables {
                         try Task.checkCancellation()
+                        if all == true, expected.counts[table] == nil { continue }
                         try db.execute(sql: """
                             CREATE TABLE main.\(table) AS SELECT * FROM phone.\(table)
                             WHERE \(predicate) ORDER BY rowid
@@ -359,6 +375,15 @@ extension ConversionInventory {
                 guard try stamp(in: db, exported: true) == expected else { throw LibraryConversion.Failure.counts }
             }
             try queue.close()
+        }
+
+        /// Whether a copy, once in its place, still has what was copied.
+        func isKept(in copy: URL, as expected: Stamp) throws -> Bool {
+            var config = Configuration()
+            config.readonly = true
+            let queue = try DatabaseQueue(path: copy.path, configuration: config)
+            defer { try? queue.close() }
+            return try queue.read { try stamp(in: $0, exported: true) } == expected
         }
 
         /// Its rows' keys on record, or only those of rows the person `saved`

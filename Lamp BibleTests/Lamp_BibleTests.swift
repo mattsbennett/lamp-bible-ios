@@ -13228,6 +13228,39 @@ final class PersonalLibraryTests: XCTestCase {
             ["", "-wal", "-shm", "-journal"].filter { FileManager.default.fileExists(atPath: store.fileURL.path + $0) }
         }
         func tally() throws -> ClaimedPassTally { try ClaimedPassTally.stored(in: defaults) }
+        /// The copies of a kind's rows in Set Aside.
+        func kept(_ kind: ModuleType) throws -> [URL] {
+            let parent = documents.appendingPathComponent("Set Aside")
+            return try FileManager.default.contentsOfDirectory(atPath: parent.path).filter { LibraryConversion.isBackup($0, of: kind) }
+                .map { parent.appendingPathComponent($0 + "/Rows.sqlite") }
+                .filter { FileManager.default.fileExists(atPath: $0.path) }
+        }
+    }
+
+    /// The person's own in the old store, by the kind each table is kept with.
+    private static let personalTables: [ModuleType: [String]] = [
+        .notes: ["modules WHERE type = 'notes'", "note_entries", "sync_pending_module_conflicts WHERE type = 'notes'",
+                 "personal_sync_ledger WHERE kind = 'note'"],
+        .devotional: ["modules WHERE type = 'devotional'", "devotional_entries", "devotional_media", "devotional_publications",
+                      "devotional_subscriptions", "sync_pending_module_conflicts WHERE type = 'devotional'",
+                      "personal_sync_ledger WHERE kind = 'devotional'"],
+        .highlights: ["modules WHERE type = 'highlights'", "highlight_sets", "highlights", "highlight_themes",
+                      "personal_sync_ledger WHERE kind IN ('highlightSet', 'highlight', 'highlightTheme')"]
+    ]
+
+    /// Every value by its type and bytes. Two spellings of one letter are
+    /// equal as strings.
+    @concurrent private func personalRows(_ kind: ModuleType, in file: URL) async throws -> [String: [String]] {
+        let queue = try DatabaseQueue(path: file.path)
+        defer { try? queue.close() }
+        return try await queue.read { db in
+            try XCTUnwrap(Self.personalTables[kind]).reduce(into: [:]) { found, source in
+                let table = String(source.prefix { $0 != " " })
+                guard try db.tableExists(table) else { return }
+                let values = try db.columns(in: table).map { "'\($0.name)=' || typeof(\"\($0.name)\") || ':' || hex(\"\($0.name)\")" }
+                found[table] = try String.fetchAll(db, sql: "SELECT \(values.joined(separator: " || ' ' || ")) FROM \(source) ORDER BY rowid")
+            }
+        }
     }
 
     private static let oldFolders = [
@@ -13294,7 +13327,9 @@ final class PersonalLibraryTests: XCTestCase {
 
     /// As a build from before the claims would, on a connection of its own.
     @concurrent private func olderBuild(_ device: Later, _ sql: String) async throws {
-        let queue = try DatabaseQueue(path: device.store.fileURL.path)
+        var config = Configuration()
+        config.foreignKeysEnabled = false
+        let queue = try DatabaseQueue(path: device.store.fileURL.path, configuration: config)
         try await queue.write { try $0.execute(sql: sql) }
         try queue.close()
     }
@@ -13334,7 +13369,8 @@ final class PersonalLibraryTests: XCTestCase {
         let before = try files(in: device.library.appendingPathComponent("Media"))
         let report = try await removeOld(device)
         XCTAssertEqual(report.files, report.held)
-        XCTAssertEqual(report.line, "LIBRARY OLD STORE stopped=none store=removed folders=8 foldersKept=0 files=\(report.files)"
+        XCTAssertGreaterThan(report.rows, 0)
+        XCTAssertEqual(report.line, "LIBRARY OLD STORE stopped=none store=removed rows=\(report.rows) folders=8 foldersKept=0 files=\(report.files)"
             + " held=\(report.files) setAside=0 owners=0 ownersUnknown=0 stuck=0")
         XCTAssertEqual(device.storeFiles, [])
         for name in Self.oldFolders { XCTAssertFalse(device.exists(name), name) }
@@ -13387,37 +13423,19 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertNil(report.stop)
     }
 
-    /// What an older build saved, put back for a while, is only there.
-    func testAnythingSavedInTheOldStoreSinceTheClaimKeepsItForGood() async throws {
+    func testAnOldStoreThatIsNotAsItWasAtTheClaimStaysForGood() async throws {
         let device = try await later()
-        let ahead = ModuleDatabase.nowMilliseconds() + 60_000, seconds = ahead / 1_000 + 60
-        let dates = { (kind: String, value: String) in
-            "PRAGMA ignore_check_constraints = 1; UPDATE library_claims SET claimed_at = \(value) WHERE kind = '\(kind)'"
-        }
-        let cases: [(String, String, OldStoreRemoval.Stop)] = [
-            ("note saved", "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('note', 'late', \(ahead))", .savedLater),
-            ("note deleted", "INSERT INTO personal_sync_ledger (kind, item_key, deleted_at) VALUES ('note', 'late', \(ahead))", .savedLater),
-            ("mark saved", "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('highlight', 'late', \(ahead))", .savedLater),
-            ("unknown kind", "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('later', 'late', 1)", .savedLater),
-            ("date in words", "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('note', 'late', 'soon')", .savedLater),
-            ("note row", "UPDATE note_entries SET last_modified = \(seconds) WHERE rowid = (SELECT MIN(rowid) FROM note_entries)", .savedLater),
-            ("writing row", "UPDATE devotional_entries SET last_modified = \(seconds) WHERE rowid = (SELECT MIN(rowid) FROM devotional_entries)", .savedLater),
-            ("set row", "UPDATE highlight_sets SET last_modified = \(seconds) WHERE rowid = (SELECT MIN(rowid) FROM highlight_sets)", .savedLater),
-            ("no claim", "DELETE FROM library_claims WHERE kind = 'highlights'", .savedLater),
-            ("claim at 0", dates("notes", "0"), .savedLater),
-            ("claim in words", dates("devotional", "'soon'"), .savedLater),
-            ("no ledger", "DROP TABLE personal_sync_ledger", .changed),
-            ("no claims", "DROP TABLE library_claims", .changed),
-            ("a record", "UPDATE sync_file_records SET updated_at = updated_at + 1", .changed)
-        ]
         let kept = device.documents.appendingPathComponent("kept.db")
         try await olderBuild(device, "PRAGMA user_version = user_version")
         try await copyStore(device, to: kept)
-        for (label, sql, stop) in cases {
+        for (label, sql) in [
+            ("no claims", "DROP TABLE library_claims"), ("no records", "DROP TABLE sync_file_records"),
+            ("a record", "UPDATE sync_file_records SET updated_at = updated_at + 1")
+        ] {
             try await prove(device)
             try await olderBuild(device, sql)
             var report = try await removeOld(device)
-            XCTAssertEqual(report.stop, stop, "\(label) \(report.line)")
+            XCTAssertEqual(report.stop, .changed, "\(label) \(report.line)")
             XCTAssertTrue(device.hasStore, label)
             XCTAssertTrue(device.exists("NoteMedia"), label)
             XCTAssertEqual(try device.tally().flags, ["tablesChanged"], label)
@@ -13429,6 +13447,169 @@ final class PersonalLibraryTests: XCTestCase {
         try await prove(device)
         let report = try await removeOld(device)
         XCTAssertNil(report.stop, report.line)
+    }
+
+    /// Rows the library may lack, which nothing can tell from ones it has.
+    private static let onlyInTheOldStore: String = {
+        /// A row like the table's first, but for these columns.
+        func row(_ table: String, _ changes: String) -> String {
+            """
+            CREATE TEMP TABLE another AS SELECT * FROM \(table) ORDER BY rowid LIMIT 1;
+            UPDATE another SET \(changes);
+            INSERT INTO \(table) SELECT * FROM another;
+            DROP TABLE another;
+
+            """
+        }
+        // Later than any claim here.
+        let later = 4_000_000_000
+        return row("modules", "id = 'class', type = 'notes', name = 'Class', is_editable = 0")
+            + row("note_entries", "id = 'in an installed module', module_id = 'class', verse_id = 43003016, content = 'Mine'")
+            + row("note_entries", "id = 'in no module', module_id = 'nobody', verse_id = 43003017")
+            + row("note_entries", "id = 'e' || char(769), module_id = 'nobody', verse_id = 43003018, last_modified = \(later)")
+            + row("note_entries", "id = char(233), module_id = 'nobody', verse_id = 43003019, last_modified = 'soon'")
+            + row("devotional_entries", "id = CAST(x'610062' AS TEXT), module_id = 'nobody'")
+            + row("highlight_sets", "id = 'in no module', module_id = 'nobody'")
+            + """
+            INSERT INTO sync_pending_module_conflicts VALUES ('notes', 'notes', '1001001', x'00FF7B'), ('writing', 'devotional', 'late', x'7B7D');
+            INSERT INTO personal_sync_ledger (kind, item_key, present_since, deleted_at) VALUES
+                ('note', 'unknown to the library', 1, NULL), ('devotional', 'late', NULL, \(later)000), ('highlight', 'late', 'soon', 2);
+            INSERT INTO devotional_media (id, devotional_id, module_id, type, filename, mime_type, duration, transcription)
+                VALUES ('voice', 'late', 'nobody', 'audio', 'voice.m4a', 'audio/mp4', 0.1, 'What I said');
+            INSERT INTO devotional_publications (id, name, filter_type, module_id) VALUES ('feed', 'Mine', 'all', 'nobody');
+            INSERT INTO devotional_subscriptions (id, publication_id, name, url, storage_type) VALUES ('feed', 'p', 'Theirs', 'u', 'webdav');
+            INSERT INTO highlights (set_id, ref, sc, ec, style, color) VALUES ('gone', 43003016, 1, 2, 0, 'ffee00');
+            INSERT INTO highlight_themes (id, set_id, color, style, name) VALUES ('theme', 'gone', 'ffee00', 0, 'Promises');
+            """
+    }()
+
+    func testEveryRowOfThePersonsIsKeptBeforeTheOldStoreGoes() async throws {
+        let device = try await later()
+        try await olderBuild(device, Self.onlyInTheOldStore)
+        var before: [ModuleType: [String: [String]]] = [:]
+        for kind in PersonalConversionPreflight.kinds {
+            before[kind] = try await personalRows(kind, in: device.store.fileURL)
+            for (table, rows) in try XCTUnwrap(before[kind]) { XCTAssertFalse(rows.isEmpty, "\(kind) \(table)") }
+        }
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(device.storeFiles, [])
+        XCTAssertEqual(report.rows, before.values.flatMap(\.values).map(\.count).reduce(0, +))
+        for (kind, rows) in before {
+            let kept = try device.kept(kind)
+            XCTAssertEqual(kept.count, 1, kind.rawValue)
+            let now = try await personalRows(kind, in: try XCTUnwrap(kept.first))
+            for (table, expected) in rows { XCTAssertEqual(now[table], expected, "\(kind) \(table)") }
+        }
+        XCTAssertEqual(try device.tally().flags, [])
+    }
+
+    /// A build that was killed leaves its newest rows in the log.
+    func testRowsOnlyInTheLogAreKept() async throws {
+        for sharesMemory in [true, false] {
+            let device = try await later()
+            try await leaveInTheLog(device, Self.onlyInTheOldStore, sharesMemory: sharesMemory)
+            let alone = device.documents.appendingPathComponent("alone.db")
+            try FileManager.default.copyItem(at: device.store.fileURL, to: alone)
+            let older = try await personalRows(.notes, in: alone)
+            XCTAssertFalse(older["note_entries", default: []].contains { $0.contains("Mine".utf8.map { String(format: "%02X", $0) }.joined()) })
+            let report = try await removeOld(device)
+            XCTAssertNil(report.stop, report.line)
+            XCTAssertEqual(device.storeFiles, [])
+            let now = try await personalRows(.notes, in: XCTUnwrap(device.kept(.notes).first))
+            XCTAssertEqual(now["note_entries"]?.count, older["note_entries", default: []].count + 4)
+            XCTAssertEqual(now["note_entries"]?.filter { $0.contains("4D696E65") }.count, 1)
+        }
+    }
+
+    @concurrent private func leaveInTheLog(_ device: Later, _ sql: String, sharesMemory: Bool) async throws {
+        let files = FileManager.default, path = device.store.fileURL.path
+        let away = device.documents.appendingPathComponent("away").path
+        var config = Configuration()
+        config.foreignKeysEnabled = false
+        let queue = try DatabaseQueue(path: path, configuration: config)
+        try await queue.writeWithoutTransaction { db in
+            try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint = 0")
+            try db.execute(sql: sql)
+        }
+        let suffixes = sharesMemory ? ["", "-wal", "-shm"] : ["", "-wal"]
+        for suffix in suffixes { try files.copyItem(atPath: path + suffix, toPath: away + suffix) }
+        try queue.close()
+        for suffix in ["", "-wal", "-shm"] where files.fileExists(atPath: path + suffix) { try files.removeItem(atPath: path + suffix) }
+        for suffix in suffixes { try files.moveItem(atPath: away + suffix, toPath: path + suffix) }
+    }
+
+    func testNothingGoesUnlessTheRowsAreKept() async throws {
+        let device = try await later { store in
+            try self.put(self.outline, "WritingWorkspaces/late/one.md", in: store.documentsURL)
+        }
+        let folders = Self.oldFolders.filter(device.exists), parent = device.documents.appendingPathComponent("Set Aside")
+        func expect(_ label: String, _ copying: @escaping @Sendable (URL) throws -> Void) async throws {
+            let report = try await OldStoreRemoval.$copying.withValue(copying) { try await removeOld(device) }
+            XCTAssertEqual(report.stop, .copy, "\(label) \(report.line)")
+            XCTAssertTrue(device.hasStore, label)
+            XCTAssertEqual(Self.oldFolders.filter(device.exists), folders, label)
+            XCTAssertFalse(device.exists(Self.asideFolder), label)
+            XCTAssertEqual(try device.tally().flags, [], label)
+        }
+        for kind in ["notes", "devotional", "highlights"] {
+            try await expect("no room for \(kind)") { if $0.path.contains(" \(kind) ") { throw CocoaError(.fileWriteOutOfSpace) } }
+            try await expect("\(kind) changed") { file in
+                guard file.path.contains(" \(kind) ") else { return }
+                let queue = try DatabaseQueue(path: file.path)
+                try queue.write { try $0.execute(sql: "UPDATE personal_sync_ledger SET item_key = item_key || 'x'") }
+                try queue.close()
+            }
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
+        try await expect("nowhere to put them") { _ in }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+    }
+
+    /// What the person asked to erase isn't written out again.
+    func testAKindWipedSinceItsClaimIsNotKept() async throws {
+        let device = try await later(), user = device.store.userDatabase
+        try await Task.detached {
+            try user.prepareBackendTransition(previousSettings: .default)
+            try user.clearPendingBackendTransition()
+        }.value
+        let wiped = try XCTUnwrap(user.lastWipe())
+        try await olderBuild(device, "UPDATE library_claims SET claimed_at = \(wiped + 60_000)")
+        try await olderBuild(device, "UPDATE library_claims SET claimed_at = \(wiped) WHERE kind = 'notes'")
+        try await olderBuild(device, "PRAGMA ignore_check_constraints = 1; UPDATE library_claims SET claimed_at = 0 WHERE kind = 'highlights'")
+        // When it was can't be read.
+        let file = user.databaseURL.path
+        @concurrent func change(_ sql: String) async throws {
+            let queue = try DatabaseQueue(path: file)
+            try await queue.write { try $0.execute(sql: sql) }
+            try queue.close()
+        }
+        try await change("ALTER TABLE last_wipe RENAME TO away")
+        var report = try await removeOld(device)
+        XCTAssertEqual(report.stop, .copy, report.line)
+        XCTAssertTrue(device.hasStore)
+        XCTAssertEqual(try device.tally().flags, [])
+        try await change("ALTER TABLE away RENAME TO last_wipe")
+        report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(device.storeFiles, [])
+        XCTAssertEqual(try device.kept(.notes), [])
+        XCTAssertEqual(try device.kept(.devotional).count, 1, "Wiped before its claim")
+        XCTAssertEqual(try device.kept(.highlights).count, 1, "A claim with no date")
+    }
+
+    func testAKindWithNoRowsMakesNoFolder() async throws {
+        let device = try await later()
+        try await olderBuild(device, """
+            DELETE FROM modules WHERE type IN ('devotional', 'highlights'); DELETE FROM devotional_entries; DELETE FROM highlight_sets;
+            DELETE FROM highlights; DELETE FROM highlight_themes; DELETE FROM devotional_media;
+            DELETE FROM personal_sync_ledger WHERE kind <> 'note'; DELETE FROM sync_pending_module_conflicts
+            """)
+        let report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(try PersonalConversionPreflight.kinds.map { try device.kept($0).count }, PersonalConversionPreflight.kinds.map { $0 == .notes ? 1 : 0 })
     }
 
     @concurrent private func copyStore(_ device: Later, to file: URL) async throws {
@@ -13506,20 +13687,20 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     /// A launch makes an empty one where there is none, which opens and lists.
-    func testALibraryMadeAnewKeepsTheOldStore() async throws {
+    func testALibraryMadeAnewLeavesTheRowsInSetAside() async throws {
         let device = try await later()
         for suffix in ["", "-wal", "-shm"] {
             try? FileManager.default.removeItem(at: device.library.appendingPathComponent("UserData.sqlite" + suffix))
         }
         let next = try await relaunched(device)
-        XCTAssertTrue(next.isRetired)
         let notes = try await next.phone.library.verseNotes()
         XCTAssertTrue(notes.isEmpty)
+        let before = try await personalRows(.notes, in: device.store.fileURL)
         let report = try await removeOld(device, launch: next)
-        XCTAssertEqual(report.stop, .library, report.line)
-        XCTAssertTrue(device.hasStore)
-        XCTAssertTrue(device.exists("NoteMedia"))
-        XCTAssertEqual(try device.tally().flags, [])
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(device.storeFiles, [])
+        let now = try await personalRows(.notes, in: XCTUnwrap(device.kept(.notes).first))
+        XCTAssertEqual(now, before)
     }
 
     /// It waits its turn, and then goes by what the one before it left.
@@ -13630,11 +13811,12 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertTrue(try LibraryExceptions.load(device.defaults).items.isEmpty, label)
             XCTAssertEqual(try device.tally().flags, [], label)
         }
-        try await expect("no room") { _ in throw CocoaError(.fileWriteOutOfSpace) }
-        try await expect("cut short") { try Data("Outl".utf8).write(to: $0) }
+        let isFile = { @Sendable (url: URL) in url.lastPathComponent != "Rows.sqlite" }
+        try await expect("no room") { if isFile($0) { throw CocoaError(.fileWriteOutOfSpace) } }
+        try await expect("cut short") { if isFile($0) { try Data("Outl".utf8).write(to: $0) } }
         let count = OSAllocatedUnfairLock(initialState: 0)
-        try await expect("the second") { _ in
-            if count.withLock({ $0 += 1; return $0 }) == 2 { throw CocoaError(.fileWriteOutOfSpace) }
+        try await expect("the second") {
+            if isFile($0), count.withLock({ $0 += 1; return $0 }) == 2 { throw CocoaError(.fileWriteOutOfSpace) }
         }
         // A link in the way leads out of Lamp's folder.
         let aside = device.documents.appendingPathComponent(Self.asideFolder), elsewhere = device.documents.appendingPathComponent("Mine")
@@ -13675,6 +13857,12 @@ final class PersonalLibraryTests: XCTestCase {
             let aside = try files(in: device.documents.appendingPathComponent(Self.asideFolder))
             XCTAssertEqual(aside, ["devotional/Older files/WritingWorkspaces/late/one.md": outline], label)
             XCTAssertEqual(try LibraryExceptions.load(device.defaults).items.count, 1, label)
+            for kind in PersonalConversionPreflight.kinds {
+                let kept = try device.kept(kind)
+                XCTAssertEqual(kept.count, 1, "\(label) \(kind)")
+                let rows = try await personalRows(kind, in: XCTUnwrap(kept.first))
+                XCTAssertEqual(rows["personal_sync_ledger"]?.isEmpty, false, "\(label) \(kind)")
+            }
         }
         for step in OldStoreRemoval.Step.allCases {
             let device = try await device()
@@ -13683,7 +13871,7 @@ final class PersonalLibraryTests: XCTestCase {
             }
             XCTAssertNotNil(report.stop, "\(step)")
             XCTAssertEqual(device.hasStore, step != .removedStore, "\(step)")
-            XCTAssertEqual(device.exists("NoteMedia"), step == .copied || step == .listed, "\(step)")
+            XCTAssertEqual(device.exists("NoteMedia"), [.keptRows, .copied, .listed].contains(step), "\(step)")
             try await finish(device, "\(step)")
         }
         for name in [".lamp-removing-NoteMedia", ".lamp-removing-WritingMedia", "usermodules.db", "usermodules.db-wal"] {
@@ -13743,29 +13931,100 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertTrue(device.exists("NoteMedia"))
     }
 
-    /// It may hold something, and the folders' dates can't be told without it.
+    /// It may hold something, and the folders' dates can't be told without
+    /// it. A kill between any two moves leaves the rest to the next launch.
     func testADamagedOldStoreIsSetAsideWhole() async throws {
-        let device = try await later()
-        try ModuleDatabase.removeOldStore(at: device.store.fileURL)
         let bytes = ["usermodules.db": Data(repeating: 7, count: 9_000), "usermodules.db-wal": Data("a log".utf8)]
-        for (name, data) in bytes { try put(data, name, in: device.documents) }
-        // Its log goes first, so a kill leaves no log alone to be removed.
-        let file = device.store.fileURL.path
-        let report = try await ModuleDatabase.$settingStoreAside.withValue({ url in
-            XCTAssertTrue(FileManager.default.fileExists(atPath: file))
-            if url.path == file { XCTAssertFalse(FileManager.default.fileExists(atPath: file + "-wal")) }
-        }) { try await removeOld(device) }
+        for killedAt in [nil, "usermodules.db", "usermodules.db-wal", ModuleDatabase.gatheringName] {
+            let label = killedAt ?? "not killed"
+            let device = try await later()
+            try ModuleDatabase.removeOldStore(at: device.store.fileURL)
+            for (name, data) in bytes { try put(data, name, in: device.documents) }
+            let parent = device.documents.appendingPathComponent("Set Aside")
+            func aside() throws -> [String] {
+                try FileManager.default.contentsOfDirectory(atPath: parent.path).filter { $0.hasPrefix("usermodules.db ") }
+            }
+            if let killedAt {
+                let report = try await ModuleDatabase.$settingStoreAside.withValue({ url in
+                    if url.lastPathComponent == killedAt { throw Interrupted() }
+                }) { try await removeOld(device) }
+                XCTAssertNotNil(report.stop, label)
+                XCTAssertEqual(try aside(), [], label)
+                XCTAssertEqual(device.store.retiredStore, .partlyAside, label)
+                let leftovers = WipeLeftovers(database: device.store, defaults: device.defaults)
+                let found = await leftovers.find()
+                XCTAssertEqual(found.databases, 1, "A wipe tells of it")
+                // Nor may a wipe take the rest of it.
+                let left = device.storeFiles
+                _ = await leftovers.remove()
+                XCTAssertEqual(device.storeFiles, left, label)
+                // Whatever the passes say now.
+                device.defaults.removeObject(forKey: ClaimedPassTally.key)
+            }
+            let next = try await relaunched(device)
+            let report = try await removeOld(device, launch: next)
+            XCTAssertNil(report.stop, "\(label) \(report.line)")
+            XCTAssertEqual(report.store, .setAside, label)
+            XCTAssertEqual(device.storeFiles, [], label)
+            XCTAssertEqual(try aside().count, 1, label)
+            XCTAssertEqual(try files(in: parent.appendingPathComponent(XCTUnwrap(aside().first))), bytes, label)
+            XCTAssertNil(next.retiredStore, label)
+            if killedAt == nil {
+                XCTAssertTrue(device.exists("NoteMedia"))
+                XCTAssertEqual(try device.tally().flags, [])
+            }
+        }
+    }
+
+    /// A name can be spelled two ways, and sync knows only one. Files keeps
+    /// a name's case. The records differ here, not the files: a simulator
+    /// won't make two names that differ so, and doesn't find one by the other.
+    func testNamesDifferingInFormOrCaseAreJudgedByTheirBytes() async throws {
+        let older = Data("Before".utf8), newer = Data("After".utf8)
+        let device = try await later { store in
+            let documents = store.documentsURL
+            let root = PhoneRoots(documents: documents, library: store.phone.library.rootURL).documentStore.rootURL
+            for name in ["late/Re\u{301}sume\u{301}.md", "late/Cafe\u{301}.md", "late/Plan.md"] {
+                try self.put(older, "WritingWorkspaces/" + name, in: documents)
+                try self.put(newer, name, in: root)
+            }
+            try self.put(older, "WritingWorkspaces/late/Gone.md", in: documents)
+            try self.put(newer, "Set Aside/Not moved/devotional/Older files/WritingWorkspaces/late/Gone.md", in: documents)
+            try self.put(self.outline, "NoteMedia/notes/1001002/Cafe\u{301}.PNG", in: documents)
+            try self.put(self.outline, "Media/Notes/1001002/caf\u{E9}.png", in: store.phone.library.rootURL)
+            for name in ["R\u{E9}sum\u{E9}.md", "plan.md"] {
+                try await self.addRecord(try LampWritingWorkspaceLayout.documentPath(folder: "late", name: name), LibrarySyncPass.digest(older), to: store)
+            }
+        }
+        let report = try await removeOld(device)
         XCTAssertNil(report.stop, report.line)
-        XCTAssertEqual(report.store, .setAside)
+        XCTAssertEqual(report.setAside, 3, "Agreed for the one, but not for another case or with no record")
+        XCTAssertEqual(report.files, report.held + 3)
+        let aside = try files(in: device.documents.appendingPathComponent(Self.asideFolder))
+        XCTAssertEqual(aside.values.filter { $0 == older }.count, 3)
+        XCTAssertEqual(aside.values.filter { $0 == newer }.count, 1)
         XCTAssertEqual(device.storeFiles, [])
-        XCTAssertTrue(device.exists("NoteMedia"))
-        let parent = device.documents.appendingPathComponent("Set Aside")
-        let folder = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: parent.path).first { $0.hasPrefix("usermodules.db ") })
-        XCTAssertEqual(try files(in: parent.appendingPathComponent(folder)), bytes)
-        XCTAssertEqual(try device.tally().flags, [])
-        let next = try await relaunched(device)
-        XCTAssertTrue(next.isRetired)
+    }
+
+    /// A device lists its files under /private/var and is asked for /var.
+    func testAPathThroughALinkIsJudgedTheSame() async throws {
+        let device = try await later { store in
+            try self.fillOldFolders(in: store)
+            try self.put(self.outline, "WritingWorkspaces/late/gone.md", in: store.documentsURL)
+        }
+        let link = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: device.documents)
+        defer { try? FileManager.default.removeItem(at: link) }
+        let (store, _) = try await relaunch(link.appendingPathComponent(device.store.fileURL.lastPathComponent), defaults: device.defaults)
+        XCTAssertTrue(store.isRetired)
+        let report = try await removeOld(device, launch: store)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual([report.folders, report.setAside], [8, 1])
+        XCTAssertEqual(report.files, report.held + 1)
+        XCTAssertEqual(device.data(Self.asideFolder + "/devotional/Older files/WritingWorkspaces/late/gone.md"), outline)
+        for name in Self.oldFolders { XCTAssertFalse(device.exists(name), name) }
         XCTAssertEqual(device.storeFiles, [])
+        for kind in PersonalConversionPreflight.kinds { XCTAssertEqual(try device.kept(kind).count, 1, kind.rawValue) }
     }
 
     /// Only the old store can say whose an item saved alone is, so that is
@@ -13788,9 +14047,12 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(device.storeFiles, [])
         XCTAssertEqual(try LibraryExceptions.load(device.defaults).items.map(\.personal), [true, false, nil, nil, true])
 
+        for kind in PersonalConversionPreflight.kinds { XCTAssertEqual(try device.kept(kind).count, 1, kind.rawValue) }
+
         let (next, _) = try await relaunch(device.store.fileURL, defaults: device.defaults)
         let checks = try await provider(next, defaults: device.defaults)
         try await checks.switchBackend(to: .none, migrateData: false)
+        for kind in PersonalConversionPreflight.kinds { XCTAssertEqual(try device.kept(kind), [], kind.rawValue) }
         for name in ["devotional/Alone 1", "devotional/Older files"] { XCTAssertFalse(device.exists(Self.asideFolder + "/" + name), name) }
         for name in ["notes/Class 1", "devotional/Orphan 1", "book/Older files"] {
             XCTAssertTrue(device.exists(Self.asideFolder + "/" + name), name)

@@ -469,8 +469,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             case "Lamp Bible/Data/LibraryConversion.swift":
                 try allow("empty")
             case "Lamp Bible/Data/ConversionInventory.swift":
-                // Set-aside exports copy a module's own old rows.
-                try allow("tables")
+                // Set-aside exports copy a module's own old rows, or all a
+                // kind has from a retired store.
+                try allow("tables", 2)
             case "Lamp Bible/Data/PersonalConversionDryRun.swift":
                 try allow("inspect", 2)
                 try allow("inspectEntries")
@@ -483,8 +484,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             case "Lamp Bible/Data/Sync/WipeLeftovers.swift":
                 // The rows saved with an item that couldn't be moved.
                 try allow("isPersonal", requiring: "try? DatabaseQueue(path: rows.path, configuration: config).read(")
-                // Only the latest date in the frozen rows, before they go.
-                try allow("requireNothingSavedLater", requiring: #"sql: "SELECT MAX(last_modified) FROM \(table)")"#)
             default: break
             }
             XCTAssertEqual(remaining, 0, path)

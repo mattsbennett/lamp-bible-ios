@@ -76,7 +76,7 @@ struct WipeLeftovers {
             let name = folder.lastPathComponent
             if PersonalConversionPreflight.kinds.contains(where: { LibraryConversion.isBackup(name, of: $0) }) {
                 found.backups.append(folder)
-            } else if name.hasPrefix(database.setAsideName) {
+            } else if name.hasPrefix(database.setAsideName) || name == ModuleDatabase.gatheringName {
                 found.databases += 1
             }
         }
@@ -281,17 +281,19 @@ struct WipeLeftovers {
 
 /// Removes what a device on the library no longer needs: the old store, and
 /// the folders in Documents its files came from. Fifty passes, with nothing
-/// amiss since the claim, are the proof that the library took it all.
+/// amiss since the claim, are the proof that the new sync works. They are no
+/// proof that every word reached the library, so the person's rows are all
+/// kept in Set Aside, needed or not.
 ///
 /// Every check has to hold, and each step can be repeated after a kill. The
-/// old store goes last, as the others are told by it. What the library
+/// old store goes last, as the others are told by it. A file the library
 /// doesn't hold is copied to Set Aside first, never moved there: that would
 /// change the folder's date, which is what says it is Lamp's.
 struct OldStoreRemoval {
     let database: ModuleDatabase
     let defaults: UserDefaults
     #if DEBUG
-    enum Step: CaseIterable { case copied, listed, removedFolders, removedStore }
+    enum Step: CaseIterable { case keptRows, copied, listed, removedFolders, removedStore }
     /// For a test to stop where it says.
     @TaskLocal static var reached: (@Sendable (Step) throws -> Void)?
     /// For a test to refuse a copy, or change one before it is read back.
@@ -304,7 +306,7 @@ struct OldStoreRemoval {
         /// Not proved yet.
         case passes, lastPass, flagged, tally, noFingerprint
         /// The old store isn't as it was at the claim.
-        case changed, savedLater
+        case changed
         /// It can't be read now, and may be later.
         case unread
         case switching, library, folder, list, copy, folderChanged, stuck
@@ -317,6 +319,8 @@ struct OldStoreRemoval {
         var stop: Stop?
         var error: String?
         var store = Store.kept
+        /// The person's own from the old store, now in Set Aside.
+        var rows = 0
         var folders = 0
         var foldersKept = 0
         var files = 0
@@ -328,7 +332,7 @@ struct OldStoreRemoval {
 
         var line: String {
             "LIBRARY OLD STORE stopped=\(stop?.rawValue ?? "none")" + (error.map { " error=\($0)" } ?? "")
-                + " store=\(store.rawValue) folders=\(folders) foldersKept=\(foldersKept) files=\(files) held=\(held)"
+                + " store=\(store.rawValue) rows=\(rows) folders=\(folders) foldersKept=\(foldersKept) files=\(files) held=\(held)"
                 + " setAside=\(setAside) owners=\(owners) ownersUnknown=\(ownersUnknown) stuck=\(stuck)"
         }
     }
@@ -359,18 +363,20 @@ struct OldStoreRemoval {
     }
 
     private func remove(_ report: inout Report) async throws {
+        if database.retiredStore == .partlyAside { return try setStoreAside(&report) }
         let first = try provenFingerprint()
         try requireNoSwitch()
-        let isEmptied = try await requireLibrary()
+        try await requireLibrary()
         guard database.retiredStore == .whole else {
             // The database went last time, after everything told by it.
             return try removeStore(&report)
         }
-        guard let agreed = try unchangedStore(since: first, isLibraryEmptied: isEmptied) else {
-            try database.setAsideRetiredStore()
-            report.store = .setAside
-            return
+        guard let agreed = try unchangedStore(since: first) else { return try setStoreAside(&report) }
+        do { report.rows = try await keepRows() } catch {
+            report.error = PhoneLibrary.errorCase(error)
+            throw Stop.copy
         }
+        try reach(.keptRows)
 
         var folders = WipeLeftovers.Found()
         leftovers.placeFolders(OldFolder.allCases.map { $0.name(in: database) }, into: &folders)
@@ -418,7 +424,7 @@ struct OldStoreRemoval {
     #if DEBUG
     private func reach(_ step: Step) throws { try Self.reached?(step) }
     #else
-    private enum Step { case copied, listed, removedFolders, removedStore }
+    private enum Step { case keptRows, copied, listed, removedFolders, removedStore }
     private func reach(_ step: Step) throws {}
     #endif
 
@@ -440,9 +446,8 @@ struct OldStoreRemoval {
         else { throw Stop.switching }
     }
 
-    /// Whether it has no record of any save or deletion, as one that was lost
-    /// and made anew at launch has none. Opening it here would make one.
-    private func requireLibrary() async throws -> Bool {
+    /// Opening one that is missing would make it.
+    private func requireLibrary() async throws {
         let library = database.phone.library
         guard FileManager.default.fileExists(atPath: library.rootURL.appendingPathComponent("UserData.sqlite").path)
         else { throw Stop.library }
@@ -451,7 +456,6 @@ struct OldStoreRemoval {
             _ = try await library.editableModules()
             _ = try await library.highlightSets()
             _ = try database.fileRecords()
-            return try await library.personalDeletionLedger().entries.values.allSatisfy(\.isEmpty)
         } catch { throw Stop.library }
     }
 
@@ -459,7 +463,7 @@ struct OldStoreRemoval {
 
     /// The digests a server had agreed to by the claim, by path, from a store
     /// unchanged since. Nil if it is no database, or was never filled.
-    private func unchangedStore(since first: Data, isLibraryEmptied: Bool) throws -> Agreed? {
+    private func unchangedStore(since first: Data) throws -> Agreed? {
         do {
             guard let now = try database.frozenTablesFingerprint() else {
                 if try database.retiredStoreLacksClaims() { throw Stop.changed }
@@ -469,9 +473,6 @@ struct OldStoreRemoval {
             return try database.frozenRead { db in
                 // A build from before user.db held it recorded a switch here.
                 guard try Int.fetchOne(db, sql: "SELECT 1 FROM sync_backend_transition") == nil else { throw Stop.switching }
-                try Self.requireNothingSavedLater(in: db)
-                // The library took these in, and only a wipe clears them there.
-                if isLibraryEmptied, try Int.fetchOne(db, sql: "SELECT 1 FROM personal_sync_ledger LIMIT 1") != nil { throw Stop.library }
                 var agreed = Agreed()
                 let rows = try Row.fetchCursor(db, sql: """
                     SELECT CAST(path AS BLOB) AS path, uploaded_digest FROM sync_file_records WHERE typeof(uploaded_digest) = 'text'
@@ -484,7 +485,7 @@ struct OldStoreRemoval {
                 return agreed
             }
         } catch let stop as Stop {
-            if stop == .changed || stop == .savedLater { flagTables() }
+            if stop == .changed { flagTables() }
             throw stop
         } catch let error where Self.mayPass(error) {
             throw error
@@ -506,35 +507,31 @@ struct OldStoreRemoval {
         return codes.contains(error.resultCode.primaryResultCode)
     }
 
-    /// A build from before the claims knows nothing of them. Put back on a
-    /// device for a while, it saves here, where no later build looks.
-    private static func requireNothingSavedLater(in db: Database) throws {
-        func number(_ value: GRDB.DatabaseValue) throws -> Int64? {
-            if value.isNull { return nil }
-            guard case .int64(let number) = value.storage else { throw Stop.savedLater }
-            return number
-        }
-        var claims: [ModuleType: Int64] = [:]
+    // MARK: Keeping the rows
+
+    /// Copies every row of the person's to a file of its kind, beside the
+    /// backups made as the kinds moved, and reads it back. Which of them the
+    /// library lacks can't be told: a row can have no record, or belong to an
+    /// installed module the claim left out.
+    private func keepRows() async throws -> Int {
+        let wiped = try database.userDatabase.lastWipe()
+        var rows = 0
         for kind in PersonalConversionPreflight.kinds {
-            let value = try GRDB.DatabaseValue.fetchOne(
-                db, sql: "SELECT claimed_at FROM library_claims WHERE kind = ?", arguments: [kind.rawValue]
-            )
-            guard let value, let date = try number(value), date > 0 else { throw Stop.savedLater }
-            claims[kind] = date
+            rows += try await LampSyncScratchFile.with { folder in
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                let name = "Rows.sqlite"
+                guard let stamp = try database.copyRetiredRows(of: kind, wiped: wiped, to: folder.appendingPathComponent(name))
+                else { return 0 }
+                let kept = try LibraryConversion.saveBackup(folder, kind: kind, in: database).appendingPathComponent(name)
+                #if DEBUG
+                try Self.copying?(kept)
+                #endif
+                guard try ConversionInventory.Selection.everything(of: kind).isKept(in: kept, as: stamp)
+                else { throw CocoaError(.fileWriteUnknown) }
+                return stamp.counts.values.reduce(0, +)
+            }
         }
-        for row in try Row.fetchAll(db, sql: """
-            SELECT kind, MAX(present_since) AS saved, MAX(deleted_at) AS deleted FROM personal_sync_ledger GROUP BY kind
-            """) {
-            guard let item = (row["kind"] as String?).flatMap(LampPersonalItemKind.init(rawValue:)), let claimed = claims[ModuleDatabase.owner(of: item)],
-                  max(try number(row["saved"]) ?? 0, try number(row["deleted"]) ?? 0) <= claimed
-            else { throw Stop.savedLater }
-        }
-        for (kind, table) in [(ModuleType.notes, "note_entries"), (.devotional, "devotional_entries"), (.highlights, "highlight_sets")] {
-            let value = try GRDB.DatabaseValue.fetchOne(db, sql: "SELECT MAX(last_modified) FROM \(table)")
-            guard let latest = try value.flatMap(number), let claimed = claims[kind] else { continue }
-            // Kept in seconds, unlike the claims.
-            guard latest <= (latest < 100_000_000_000 ? claimed / 1_000 : claimed) else { throw Stop.savedLater }
-        }
+        return rows
     }
 
     // MARK: What the library holds
@@ -755,6 +752,11 @@ struct OldStoreRemoval {
             report.stuck += 1
             report.error = PhoneLibrary.errorCase(error)
         }
+    }
+
+    private func setStoreAside(_ report: inout Report) throws {
+        try database.setAsideRetiredStore()
+        report.store = .setAside
     }
 
     private func removeStore(_ report: inout Report) throws {
