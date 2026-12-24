@@ -45,16 +45,6 @@ final class EditableModuleRoundTripTests: XCTestCase {
         try await shelf.pull()
     }
 
-    /// In the app's own store a hand import would go up to a synced library.
-    func testTakingInRefusesTheAppsOwnStore() async throws {
-        do {
-            try await ModuleSyncManager.shared.takeIn(Data(), id: moduleId, type: .notes)
-            XCTFail("Took a module into the app's own store")
-        } catch {
-            XCTAssertTrue(error is ModuleSyncManager.TakesInToTheAppsOwnStore, "\(error)")
-        }
-    }
-
     // MARK: - Notes
 
     private func saveNote(

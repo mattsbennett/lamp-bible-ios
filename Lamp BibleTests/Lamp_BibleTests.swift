@@ -5894,6 +5894,28 @@ final class BackendJournalTests: XCTestCase {
         }
     }
 
+    /// A simulator with a server set up must not get what these tests save in
+    /// the app's own library.
+    @MainActor
+    func testTheAppsOwnLibraryIsHeldOfflineInHostedTests() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        try user.saveSyncSettings(SyncSettings(
+            backend: .webdav, webdavURL: "https://fixture.invalid/Lamp", webdavUsername: "reader",
+            backendSelectionWasExplicit: true
+        ))
+        let suite = "held-offline-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for (database, connects) in [(store, true), (ModuleDatabase.shared, false)] {
+            let coordinator = SyncCoordinator(database: database, userDatabase: user, defaults: defaults)
+            await coordinator.launchTask?.value
+            XCTAssertEqual(coordinator.settings.backend, .webdav)
+            XCTAssertEqual(coordinator.activeStorage != nil, connects)
+            XCTAssertEqual(try coordinator.createStorage(for: .webdav) != nil, connects)
+        }
+    }
+
     /// Nil says sync is off, and anything else unsure throws.
     func testTheChosenServerIsNilOnlyWithSyncOff() async throws {
         let store = try UserModulesFixture.empty(in: self)
@@ -14425,11 +14447,8 @@ final class NewPlanTests: XCTestCase {
         XCTAssertEqual(form.restDays, [.saturday, .sunday])
     }
 
-    /// In the app's own store, the only one `ReadingPlanLibrary` reads. There
-    /// a hand import goes up to a synced library, so not where one is.
+    /// In the app's own store, the only one `ReadingPlanLibrary` reads.
     func testAMadePlanIsInstalledAndReadLikeAnyOther() async throws {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
         var form = NewPlanForm()
         form.name = "Test Plan \(UUID().uuidString.prefix(6))"
         form.tracks = [PlanFormTrack(passages: "Romans 1–8")]

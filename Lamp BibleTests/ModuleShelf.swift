@@ -51,13 +51,9 @@ struct ModuleShelf {
 }
 
 extension ModuleSyncManager {
-    struct TakesInToTheAppsOwnStore: Error {}
-
     /// Takes in a module file's bytes as a file named `<id>.lamp` picked by
-    /// hand. Never into the app's own store: there a hand import also goes up
-    /// to the library being synced, so a test gives it a store of its own.
+    /// hand.
     func takeIn(_ file: Data, id: String, type: ModuleType) async throws {
-        guard !database.isAppDatabase else { throw TakesInToTheAppsOwnStore() }
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("take-in-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

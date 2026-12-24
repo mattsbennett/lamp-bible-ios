@@ -280,9 +280,15 @@ class SyncCoordinator: ObservableObject {
     /// The Keychain's password is the app's own server's.
     private var savedPassword: String? { database.isAppDatabase ? KeychainHelper.getWebDAVPassword() : nil }
 
+    /// Hosted tests share the app's container, so there the app's own library
+    /// never reaches its server. A fixture's still does.
+    private var isHeldOffline: Bool {
+        database.isAppDatabase && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
     /// Configure storage provider based on current settings
     func configureStorage() {
-        guard backendRecoveryError == nil && !backendTransitionInProgress else {
+        guard backendRecoveryError == nil && !backendTransitionInProgress && !isHeldOffline else {
             storage = nil
             return
         }
@@ -958,6 +964,7 @@ class SyncCoordinator: ObservableObject {
 
     /// A storage instance for a backend, before it is the active one.
     func createStorage(for backend: SyncBackend) throws -> ModuleStorage? {
+        guard !isHeldOffline else { return nil }
         switch backend {
         case .icloudDrive:
             return ICloudModuleStorage.shared

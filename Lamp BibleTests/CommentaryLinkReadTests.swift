@@ -95,11 +95,8 @@ final class CommentaryLinkReadTests: XCTestCase {
     }
 
     /// Installs the volume in the app's own store, for a screen or manager
-    /// that reads no other. There a hand import goes up to a synced library,
-    /// so not where one is. `XcodeProjectSourcesTests` lists who calls it.
+    /// that reads no other.
     private func installInTheAppsOwnStore(_ tag: String, series: Bool) async throws -> String {
-        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
-        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
         let id = "\(tag)\(UUID().uuidString.prefix(6).uppercased())"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
