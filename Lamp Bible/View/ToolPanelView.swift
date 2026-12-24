@@ -1815,14 +1815,65 @@ private func noteFingerprint(_ sections: [NoteSection]) -> [LampExactID] {
     }
 }
 
+extension NoteSection {
+    /// This note without `part`, where it begins or ends with a whole copy of
+    /// it, set off by a blank line, its footnotes unchanged. As it is where
+    /// it doesn't.
+    func without(_ part: NoteSection) -> NoteSection {
+        guard !part.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return self }
+        var note = self
+        if content.hasPrefix(part.content + "\n\n") {
+            note.content = String(content.dropFirst((part.content + "\n\n").count))
+        } else if content.hasSuffix("\n\n" + part.content) {
+            note.content = String(content.dropLast(("\n\n" + part.content).count))
+        } else {
+            return self
+        }
+        for footnote in part.footnotes ?? [] {
+            guard let index = note.footnotes?.firstIndex(where: { $0.id == footnote.id && $0.plainText == footnote.plainText }) else {
+                return self
+            }
+            if !note.content.contains("[^\(footnote.id)]") { note.footnotes?.remove(at: index) }
+        }
+        return note
+    }
+
+    /// This note with another pane's words for its verse under its own, and
+    /// that one's footnotes numbered on from its own. Where one of the two
+    /// only goes on from the other, it is the longer.
+    func joined(with other: NoteSection) -> NoteSection {
+        func holds(_ note: NoteSection, _ words: NoteSection) -> Bool {
+            let footnotes = [words, note].map { ($0.footnotes ?? []).map { [$0.id, $0.plainText] } }
+            return (footnotes[0].isEmpty || footnotes[0] == footnotes[1])
+                && (note.content.hasPrefix(words.content) || note.content.hasSuffix("\n\n" + words.content))
+        }
+        var note = self
+        note.mediaJson = ModuleSyncManager.combinedMedia(mediaJson, other.mediaJson)
+        if holds(self, other) { return note }
+        if holds(other, self) {
+            (note.content, note.footnotes) = (other.content, other.footnotes)
+            return note
+        }
+        let own = footnotes ?? []
+        let first = max(own.count, own.compactMap { Int($0.id) }.max() ?? 0) + 1
+        var numbers: [String: String] = [:]
+        var added = other.footnotes ?? []
+        for index in added.indices {
+            let number = String(first + index)
+            numbers[added[index].id] = number
+            added[index].id = number
+        }
+        let words = other.content.replacing(#/\[\^([^\]]+)\]/#) { "[^\(numbers[String($0.1)] ?? String($0.1))]" }
+        note.content = content + "\n\n" + words
+        note.footnotes = own.isEmpty && added.isEmpty ? footnotes : own + added
+        return note
+    }
+}
+
 /// One pane's drafts and their last successful base. Enqueue on main in
 /// the turn that asked for the save. Only the debounce belongs to the asker.
 @MainActor @Observable
 final class NotesPane {
-    /// Every window's, to tell the others what one has saved.
-    private static let all = NSHashTable<NotesPane>.weakObjects()
-    init() { Self.all.add(self) }
-
     var sections: [NoteSection] = []
     var load = NotesLoad()
     private(set) var generation = 0
@@ -1837,6 +1888,30 @@ final class NotesPane {
     /// Counts saves that left the store with a note this pane hasn't shown,
     /// its own or another window's, for the view to read the chapter again.
     private(set) var unseenNotes = 0
+
+    /// The panes that have read notes. Two can have one chapter: another
+    /// window's, or one that has taken this one's place, as when the panel
+    /// moves beside the passage.
+    private static let panes = NSHashTable<NotesPane>.weakObjects()
+    /// Where this one read them: a save here is news only to panes there.
+    @ObservationIgnored private weak var database: ModuleDatabase?
+    private func others(on store: NotesStore) -> [NotesPane] {
+        Self.panes.allObjects.filter { $0 !== self && $0.database === store.database }
+    }
+    private let id = UUID()
+    /// What another pane has stored at a verse, in its own words. A note
+    /// changed here too keeps them, until this pane has read them.
+    private struct Elsewhere {
+        let pane: UUID
+        let scope: NotesScope
+        let section: NoteSection
+        /// `unseenNotes` once this was told.
+        let order: Int
+        /// The load that brought it. An editor drawn from an earlier one can
+        /// still hand its last words back.
+        var load: Int?
+    }
+    @ObservationIgnored private var elsewhere: [Elsewhere] = []
     /// The note whose deletion is being confirmed.
     var deletionAsked: NoteDeletion?
     /// The note whose verses are being changed, in a sheet.
@@ -1962,9 +2037,9 @@ final class NotesPane {
     /// The notes as asked about, so an editor that hands the same words back
     /// as it closes doesn't ask again.
     private var askedAbout = Set<LampExactID>()
-    /// Nothing shows this pane now, so words it can't store are asked about
-    /// at once.
-    private var isClosed = false
+    /// The panel has gone, and its place may be another's: anything still
+    /// handed back is saved at once, and what can't be is asked about.
+    @ObservationIgnored private(set) var isClosed = false
     /// The module chosen was deleted here, and stays chosen while the pane
     /// holds words typed in it.
     private(set) var pickerWaits = false
@@ -2031,13 +2106,18 @@ final class NotesPane {
         isClosed = false
     }
 
-    /// The panel has gone. A save already waiting goes when it's due; what a
-    /// save has failed to store is tried once more, then asked about.
+    /// The panel has gone. Another in its place reads the notes at once, so a
+    /// save doesn't wait until it's due; what one has failed to store is tried
+    /// once more, then asked about.
     func closed(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
         isClosed = true
+        let isWaiting = isSaving
+        flushNotes(store: store, didSave: didSave)
+        // One under way can still fail.
+        guard isWaiting else { return }
         Task {
             await waitForSaves()
-            guard isClosed, saveTask == nil else { return }
+            guard isClosed else { return }
             flushNotes(store: store, didSave: didSave)
         }
     }
@@ -2053,6 +2133,7 @@ final class NotesPane {
         stopped = nil
         pickerWaits = false
         askedAbout = []
+        elsewhere = []
         sections = []
         load.clear()
     }
@@ -2090,8 +2171,9 @@ final class NotesPane {
     }
 
     func takeInSyncedNotes(
-        _ chapter: NotesStore.Chapter, for scope: NotesScope, beforeReplacing: () -> Void
+        _ chapter: NotesStore.Chapter, for scope: NotesScope, told: Int = .max, beforeReplacing: () -> Void
     ) -> Bool {
+        defer { hasRead(scope, told: told) }
         guard chapter.isReadOnly != load.isReadOnly ||
                 chapter.source != load.source ||
                 chapter.sections.map(\.stored) != load.savedSections.map(\.stored) ||
@@ -2100,6 +2182,59 @@ final class NotesPane {
         load.apply(.success(chapter), for: scope)
         sections = load.displaySections
         return true
+    }
+
+    /// The chapter was read once this pane had been told of `told` saves.
+    private func hasRead(_ scope: NotesScope, told: Int) {
+        for index in elsewhere.indices where elsewhere[index].load == nil && elsewhere[index].order <= told
+            && elsewhere[index].scope == scope {
+            elsewhere[index].load = load.number
+        }
+    }
+
+    /// Tells the other panes on a chapter what this one has stored there.
+    private func tellOthers(
+        _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, except kept: [Int], store: NotesStore
+    ) {
+        func verse(_ section: NoteSection) -> Int { section.verseStart ?? 0 }
+        let before = Dictionary(base.map { (verse($0), noteFingerprint([$0])) }, uniquingKeysWith: { first, _ in first })
+        let written = draft.filter { section in
+            let was = before[verse(section)]
+            return (section.holdsText || was != nil) && was != noteFingerprint([section])
+                && !kept.contains(scope.verseId(verse(section)))
+        }
+        let changed = Set(written.map(verse)).union(Set(before.keys).subtracting(draft.map(verse)))
+        guard !changed.isEmpty else { return }
+        for pane in others(on: store) where pane.load.scope == scope || pane.asked == scope {
+            pane.unseenNotes += 1
+            pane.elsewhere.removeAll { $0.pane == id && $0.scope == scope && changed.contains(verse($0.section)) }
+            pane.elsewhere += written.filter(\.holdsText).map {
+                Elsewhere(pane: id, scope: scope, section: $0, order: pane.unseenNotes)
+            }
+        }
+    }
+
+    /// The draft as it is stored: a note changed both here and in another
+    /// pane, since the load `number` it was drawn from, has the words of both.
+    private func joined(
+        _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, load number: Int
+    ) -> [NoteSection] {
+        let missed = elsewhere.filter { $0.scope == scope && ($0.load ?? .max) > number }
+        guard !missed.isEmpty else { return draft }
+        return draft.map { section in
+            let was = base.first { $0.verseStart == section.verseStart }
+            guard section.holdsText, was.map({ noteFingerprint([$0]) != noteFingerprint([section]) }) ?? true else {
+                return section
+            }
+            return missed.filter { ($0.section.verseStart ?? 0) == (section.verseStart ?? 0) }.reduce(section) { note, other in
+                guard let was else { return note.joined(with: other.section) }
+                // The base already has those words, so the draft was made from them.
+                if noteFingerprint([was]) == noteFingerprint([other.section]) { return note }
+                // That pane can have read this one's last words, and gone on
+                // under them. The draft has them as they are now.
+                return note.joined(with: other.section.without(was))
+            }
+        }
     }
 
     /// The section for a note on a verse, added if there is none. Verse 0, a
@@ -2277,6 +2412,8 @@ final class NotesPane {
         let source: NotesStore.DraftSource?
         let section: NoteSection
         let content: String
+        /// The load its section was drawn from.
+        let load: Int
         let since: Int
     }
     private(set) var pendingEditorEdits: [PendingEditorEdit] = []
@@ -2322,7 +2459,8 @@ final class NotesPane {
             sections[index].content = content
             scheduleSave(store: store, didSave: didSave)
         } else {
-            save(in: scope, store: store, lateEdit: (section, content), heldSource: source, since: since, didSave: didSave)
+            save(in: scope, store: store, lateEdit: (section, content), load: number, heldSource: source, since: since,
+                 didSave: didSave)
         }
     }
 
@@ -2336,7 +2474,7 @@ final class NotesPane {
         hasUnsavedNotes = true
         // The editor can hand back its last keystrokes as the pane closes.
         // The load must see that save before it replaces the draft.
-        if isLoading {
+        if isLoading || isClosed {
             flushNotes(store: store, didSave: didSave)
             return
         }
@@ -2357,7 +2495,7 @@ final class NotesPane {
         // Don't queue an older retry behind a newer edit already in flight.
         if !isSaving {
             for edit in pendingEditorEdits {
-                save(in: edit.scope, store: store, lateEdit: (edit.section, edit.content),
+                save(in: edit.scope, store: store, lateEdit: (edit.section, edit.content), load: edit.load,
                      heldSource: edit.source, since: edit.since, didSave: didSave)
             }
         }
@@ -2370,20 +2508,23 @@ final class NotesPane {
 
     /// `lateEdit`: an editor's last keystrokes, handed back after its section
     /// left the pane, with the section as the editor held it. They are saved
-    /// against that, never against notes the editor didn't show.
+    /// against that, never against notes the editor didn't show. `number` is
+    /// the load that section was drawn from.
     @discardableResult
     func save(
         in scope: NotesScope, store: NotesStore,
-        lateEdit: (section: NoteSection, content: String)? = nil, heldSource: NotesStore.DraftSource? = nil,
+        lateEdit: (section: NoteSection, content: String)? = nil, load number: Int? = nil,
+        heldSource: NotesStore.DraftSource? = nil,
         since: Int, didSave: @escaping @MainActor () -> Void = {}
     ) -> Task<Void, Never> {
         revision &+= 1
         let ticket = revision
-        let previous = tail
+        // Another pane's too: this one must know what that one stores.
+        let earlier = ([self] + others(on: store)).compactMap(\.tail)
         let files = OpenFiles.Hold(notes: scope)
         let task = Task {
             defer { files.end() }
-            await previous?.value
+            for save in earlier { await save.value }
             defer { if ticket == revision { tail = nil } }
             let source = lateEdit == nil ? load.source : heldSource
             let localDeletions = source?.localDeletions ?? 0
@@ -2406,6 +2547,7 @@ final class NotesPane {
                 // This draft also covers a failed write ahead of us.
                 hasUnsavedNotes = false
             }
+            let written = joined(draft, over: base, in: scope, load: number ?? load.number)
             do {
                 var kept: [Int] = []
                 do {
@@ -2414,14 +2556,15 @@ final class NotesPane {
                     if store.deletedHere(scope, since: localDeletions) {
                         throw ModuleSyncError.moduleNotEditable(scope.moduleId)
                     }
-                    kept = try await store.saveChapter(draft, base: base, in: scope, localDeletions: localDeletions, since: since)
+                    kept = try await store.saveChapter(written, base: base, in: scope, localDeletions: localDeletions, since: since)
+                    tellOthers(draft, over: base, in: scope, except: kept, store: store)
                     if recovery != nil, scope == load.scope { recovery = nil }
                 } catch let ended as PersonalWriteEnded {
                     throw ended
                 } catch where store.claimed {
                     do {
                         if let result = try await store.recoverChapter(
-                            draft, base: base, in: scope, source: source, after: error, since: since
+                            written, base: base, in: scope, source: source, after: error, since: since
                         ) {
                             let notice = RecoveryNotice(scope: scope, caption: result.caption(source?.name))
                             if let current = load.scope, current == scope || notice.belongs(to: current) {
@@ -2434,12 +2577,9 @@ final class NotesPane {
                         // The module took all there was.
                     }
                 }
-                for pane in Self.all.allObjects where pane !== self && (pane.load.scope == scope || pane.asked == scope) {
-                    pane.unseenNotes += 1
-                }
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
                     let saved = Self.saved(draft, over: base, in: scope)
-                    var isUnseen = !kept.isEmpty
+                    var isUnseen = !kept.isEmpty || noteFingerprint(written) != noteFingerprint(draft)
                     if lateEdit == nil {
                         load.savedSections = saved
                     } else if let index = load.savedSections.firstIndex(where: { Self.same($0, base[0]) }) {
@@ -2458,7 +2598,8 @@ final class NotesPane {
                     // A deletion under way can fail, and the words be saved.
                     if !isClosed, !isDeleted, store.claimed, store.database.moduleDeletions(scope.moduleId).pending > 0 {
                         pendingEditorEdits.append(.init(scope: scope, source: source, section: lateEdit.section,
-                                                        content: lateEdit.content, since: since))
+                                                        content: lateEdit.content, load: number ?? load.number,
+                                                        since: since))
                     } else {
                         // Never on screen, or not since. Tried again later,
                         // they could go over newer ones.
@@ -2527,6 +2668,14 @@ final class NotesPane {
         while let tail { await tail.value }
     }
 
+    /// Has every other pane on a chapter store what it holds of it.
+    private func waitForOthers(on asked: NotesScope, store: NotesStore, didSave: @escaping @MainActor () -> Void) async {
+        for pane in others(on: store) where pane.load.scope == asked || pane.pendingEditorEdits.contains(where: { $0.scope == asked }) {
+            pane.flushNotes(store: store, didSave: didSave)
+            await pane.waitForSaves()
+        }
+    }
+
     /// A later load supersedes this one. A save joining during the read
     /// makes it stale, so wait again before replacing the draft and base.
     func loadNote(
@@ -2536,10 +2685,13 @@ final class NotesPane {
         let request = generation
         isLoading = true
         self.asked = asked
+        database = store.database
+        Self.panes.add(self)
         defer { if request == generation { self.asked = nil } }
         flushNotes(store: store, didSave: didSave)
         var retried = false
         while request == generation {
+            await waitForOthers(on: asked, store: store, didSave: didSave)
             await waitForSaves()
             guard request == generation else { return false }
             // A write already in flight can fail after the switch was asked
@@ -2554,7 +2706,7 @@ final class NotesPane {
                 flushNotes(store: store, didSave: didSave)
                 continue
             }
-            let before = revision
+            let before = revision, told = unseenNotes
             let result = await NotesLoad.read(asked, store: store)
             guard request == generation, before == revision else { continue }
             let door = store.database.personalWrites
@@ -2566,10 +2718,13 @@ final class NotesPane {
             }
             isLoading = false
             stopped = door.isUnfinished ? PersonalWriteEnded.notice(holdingText: false) : nil
+            let last = load.scope
             load.apply(result, for: asked)
             if let recovery, !recovery.belongs(to: asked) { self.recovery = nil }
             guard load.scope != nil else { return false }
             sections = load.displaySections
+            elsewhere.removeAll { $0.scope != asked && $0.scope != last }
+            hasRead(asked, told: told)
             return true
         }
         return false
@@ -4812,7 +4967,7 @@ struct ToolPanelView: View {
         let generation = notesPane.generation
         // The notes as they stand now: a save or deletion made while the
         // read runs leaves them otherwise, and the read is older than it.
-        let before = (noteFingerprint(sections), noteFingerprint(notesPane.load.savedSections))
+        let before = (noteFingerprint(sections), noteFingerprint(notesPane.load.savedSections)), told = notesPane.unseenNotes
         guard let chapter = try? await notesStore.readChapter(scope, creatingMyNotes: false) else {
             syncedNotesWaiting = true
             return
@@ -4831,7 +4986,7 @@ struct ToolPanelView: View {
             return
         }
         let previousCount = sections.count
-        if notesPane.takeInSyncedNotes(chapter, for: scope, beforeReplacing: { forgetPooledNotes(in: scope) }) {
+        if notesPane.takeInSyncedNotes(chapter, for: scope, told: told, beforeReplacing: { forgetPooledNotes(in: scope) }) {
             if !chapter.isReadOnly { addNoteBlocked = false }
             syncedSectionDrift += sections.count - previousCount
         } else {

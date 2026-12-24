@@ -485,6 +485,14 @@ final class ReaderLoadTests: XCTestCase {
         @ObservationIgnored let source = PhoneVerseSource()
         @ObservationIgnored let notes = NotesPane()
         @ObservationIgnored let editor = NoteEditorHandle()
+        @ObservationIgnored let store: NotesStore
+        @ObservationIgnored let highlights: HighlightManager
+        /// The panel is beside the passage, not below it: another, with
+        /// notes of its own.
+        var isBeside = false
+        @ObservationIgnored let notesBeside = NotesPane()
+
+        init(_ store: NotesStore) { (self.store, highlights) = (store, HighlightManager(database: store.database)) }
     }
 
     fileprivate struct Panel: View {
@@ -493,18 +501,27 @@ final class ReaderLoadTests: XCTestCase {
 
         var body: some View {
             if request.isPanelVisible {
-                ToolPanelView(
-                    verseSource: request.source, highlightManager: HighlightManager(writes: .shared),
-                    book: request.place / 1_000_000, chapter: request.place / 1_000 % 1_000,
-                    currentVerse: request.place % 1_000, readerTranslationId: "BSB",
-                    toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
-                    requestAddNoteForVerse: $request.note, pane: pane, notesPane: request.notes,
-                    noteEditor: request.editor
-                )
-                .modifier(PlaceAfterNote(
-                    source: request.source, place: { request.place }, take: { request.place = $0 }, leave: { request.place = $0 }
-                ))
+                if request.isBeside {
+                    HStack { panel(request.notesBeside, NoteEditorHandle()) }
+                } else {
+                    panel(request.notes, request.editor)
+                }
             }
+        }
+
+        private func panel(_ notes: NotesPane, _ editor: NoteEditorHandle) -> some View {
+            ToolPanelView(
+                verseSource: request.source, highlightManager: request.highlights,
+                book: request.place / 1_000_000, chapter: request.place / 1_000 % 1_000,
+                currentVerse: request.place % 1_000, readerTranslationId: "BSB",
+                toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
+                requestAddNoteForVerse: $request.note, pane: pane, notesPane: notes, panelNoteEditor: editor,
+                notesStore: request.store
+            )
+            .environment(\.openingNotesModule, .constant("notes"))
+            .modifier(PlaceAfterNote(
+                source: request.source, place: { request.place }, take: { request.place = $0 }, leave: { request.place = $0 }
+            ))
         }
     }
 
@@ -516,6 +533,15 @@ final class ReaderLoadTests: XCTestCase {
                 verse: $request.note, place: request.place, isPanelVisible: request.isPanelVisible
             ))
         }
+    }
+
+    /// A library of its own, with nothing in My Notes.
+    private func notesStore() async throws -> NotesStore {
+        let database = try UserModulesFixture.empty(in: self)
+        try database.saveModule(Module(id: "notes", type: .notes, name: "Notes", filePath: "notes.lamp", isEditable: true))
+        let manager = ModuleSyncManager(database: database)
+        await manager.initialConflictLoad?.value
+        return NotesStore(database: database, manager: manager)
     }
 
     private func show(_ view: some View) -> UIWindow {
@@ -531,7 +557,7 @@ final class ReaderLoadTests: XCTestCase {
     /// A request the panel hasn't opened is let go once the reader is in
     /// another chapter, and not by a move to its own.
     func testARequestedNoteIsLetGoWhenTheReaderMovesOn() async throws {
-        let request = Request()
+        let request = Request(try await notesStore())
         request.place = 1_001_031
         let window = show(Requests(request: request))
         defer {
@@ -555,7 +581,7 @@ final class ReaderLoadTests: XCTestCase {
     /// A request left when the panel closes would turn it to Notes the next
     /// time it opened. One that opens the panel stands.
     func testARequestedNoteIsLetGoWhenThePanelCloses() async throws {
-        let request = Request()
+        let request = Request(try await notesStore())
         request.place = 1_002_001
         request.isPanelVisible = false
         let window = show(Requests(request: request))
@@ -602,7 +628,7 @@ final class ReaderLoadTests: XCTestCase {
         for (name, ask) in sheets {
             let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
             pane.mode = .notes
-            let request = Request()
+            let request = Request(try await notesStore())
             request.place = place
             request.note = place
             request.source.publish(.empty, translationID: "BSB")
@@ -641,12 +667,15 @@ final class ReaderLoadTests: XCTestCase {
 
     /// A panel with the note on Genesis 2:5 open, and the page left at
     /// Genesis 3.
-    private func holding(_ body: (Hosted, Request, PhoneStudyPane) async throws -> Void) async throws {
+    private func holding(
+        in store: NotesStore? = nil, _ body: (Hosted, Request, PhoneStudyPane) async throws -> Void
+    ) async throws {
         let suite = TemporaryDefaults()
         defer { withExtendedLifetime(suite) {} }
         let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
         pane.mode = .notes
-        let request = Request()
+        let fixture = store == nil ? try await notesStore() : nil
+        let request = Request(try XCTUnwrap(store ?? fixture))
         request.place = 1_002_005
         request.note = 1_002_005
         request.source.publish(.empty, translationID: "BSB")
@@ -681,6 +710,66 @@ final class ReaderLoadTests: XCTestCase {
             try await shown.eventually("the place to be let go") { !request.source.isNoteOpen }
             try await shown.eventually("the next chapter") { request.notes.load.scope?.chapter == 3 }
             XCTAssertEqual(request.place, 1_003_001)
+        }
+    }
+
+    /// The page has been scrolled to another chapter, and the note closes with
+    /// its panel: the panel beside the passage has that chapter's notes, and
+    /// the words once the reader is back.
+    func testAPanelMovedWithThePageAtAnotherChapterShowsTheNotesThere() async throws {
+        let store = try await notesStore()
+        try await holding(in: store) { shown, request, _ in
+            request.notes.debounce = { try await Task.sleep(for: .seconds(3_600)) }
+            try await shown.eventually("the editor") { shown.find(NoteEditorHostView.self)?.isShowingDocument == true }
+            request.editor.run("insertScriptureQuote('Genesis 2:5', 'Just typed')")
+            request.isBeside = true
+            try await shown.eventually("the notes of the page's chapter") { request.notesBeside.load.scope?.chapter == 3 }
+            XCTAssertEqual(request.place, 1_003_001)
+            try await shown.eventually("the words in the store") {
+                try await store.all(moduleId: "notes").contains { $0.content.contains("Just typed") }
+            }
+            request.place = 1_002_005
+            try await shown.eventually("the words in the other panel") {
+                request.notesBeside.sections.contains { $0.content.contains("Just typed") }
+            }
+        }
+    }
+
+    /// Split Right and Split Below put another panel in this one's place. It
+    /// has the words just typed, whether or not the editor has reported them.
+    /// A panel that closes, with none in its place, stores them too.
+    func testAPanelThatGoesKeepsTheWordsJustTyped() async throws {
+        for (isMoved, isReported) in [(true, false), (true, true), (false, false), (false, true)] {
+            let name = "moved: \(isMoved), reported: \(isReported)"
+            let store = try await notesStore()
+            try await holding(in: store) { shown, request, _ in
+                // Nothing is saved for having waited.
+                request.notes.debounce = { try await Task.sleep(for: .seconds(3_600)) }
+                try await shown.eventually("the editor") { shown.find(NoteEditorHostView.self)?.isShowingDocument == true }
+                request.editor.run("insertScriptureQuote('Genesis 2:5', 'Just typed')")
+                if isReported {
+                    try await shown.eventually("the words, \(name)") {
+                        request.notes.sections.contains { $0.content.contains("Just typed") }
+                    }
+                    XCTAssertTrue(request.notes.hasUnsavedNotes, name)
+                }
+                // The page is at the note's own chapter.
+                if isMoved { XCTAssertFalse(request.source.keepsPlace(request.place, from: 1_002_001), name) }
+                if isMoved { request.isBeside = true } else { request.isPanelVisible = false }
+                try await shown.eventually("the words in the store, \(name)") {
+                    try await store.all(moduleId: "notes").contains { $0.content.contains("Just typed") }
+                }
+                if isMoved {
+                    try await shown.eventually("the words in the other panel, \(name)") {
+                        request.notesBeside.sections.contains { $0.content.contains("Just typed") }
+                    }
+                    XCTAssertEqual(request.place, 1_002_005, name)
+                } else {
+                    XCTAssertTrue(request.notes.isClosed, name)
+                    request.isPanelVisible = true
+                    try await shown.eventually("the panel again, \(name)") { !request.notes.isClosed }
+                }
+            }
         }
     }
 
@@ -786,7 +875,7 @@ final class ReaderLoadTests: XCTestCase {
         defer { withExtendedLifetime(suite) {} }
         let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
         pane.mode = .notes
-        let request = Request()
+        let request = Request(try await notesStore())
         request.place = 1_002_005
         request.note = 1_002_005
         let window = show(Panel(request: request, pane: pane))
@@ -810,7 +899,7 @@ final class ReaderLoadTests: XCTestCase {
                                     (19_002_001, 19_003_000, "|19|3|general")] {
             let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
             pane.mode = .notes
-            let request = Request()
+            let request = Request(try await notesStore())
             request.place = first
             let otherWindow = PhoneVerseSource()
             let window = show(Panel(request: request, pane: pane))

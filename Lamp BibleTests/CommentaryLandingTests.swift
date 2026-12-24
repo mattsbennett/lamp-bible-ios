@@ -1275,9 +1275,31 @@ final class VerseListFocusTests: XCTestCase {
         }
     }
 
-    /// Two windows on one chapter: a note typed in and closed in the first
-    /// is typed in again in the second, which had read the chapter before.
-    func testTypingInANoteAnotherWindowHasChanged() async throws {
+    /// The second window goes straight from one note to the one changed in the
+    /// first, never free to read the chapter again: the note keeps both texts.
+    func testGoingFromAnOpenNoteToOneAnotherWindowHasChanged() async throws {
+        try await typingInTwoWindows { shown, notes, other, others in
+            others.asked = 1_001_005
+            try await editing("another note in the other window", in: other)
+            let first = seen(NoteEditorHostView.self, in: other.window).first
+            notes.editor.run("insertScriptureQuote('Genesis 1:4', 'First window')")
+            notes.editor.dismissKeyboard()
+            @MainActor func stored(_ words: [String]) async throws -> Bool {
+                try await notes.store.all(moduleId: "notes").contains { note in words.allSatisfy(note.content.contains) }
+            }
+            try await shown.eventually("the first window's words in the store") { try await stored(["Just typed", "First window"]) }
+
+            others.asked = 1_001_003
+            try await editing("the note in the other window", in: other, after: first)
+            others.editor.run("insertScriptureQuote('Genesis 1:5', 'Second window')")
+            others.editor.dismissKeyboard()
+            try await other.eventually("the words of both windows") {
+                try await stored(["Just typed", "First window", "Second window"])
+            }
+        }
+    }
+
+    private func typingInTwoWindows(_ change: (Hosted, Notes, Hosted, Notes) async throws -> Void) async throws {
         try await typing("another window") { shown, notes in
             let suite = TemporaryDefaults()
             defer { withExtendedLifetime(suite) {} }
@@ -1290,7 +1312,14 @@ final class VerseListFocusTests: XCTestCase {
             try await other.eventually("the other window's notes") {
                 others.pane.sections.contains { $0.content.contains("Three") }
             }
+            try await change(shown, notes, other, others)
+        }
+    }
 
+    /// Two windows on one chapter: a note typed in and closed in the first
+    /// is typed in again in the second, which had read the chapter before.
+    func testTypingInANoteAnotherWindowHasChanged() async throws {
+        try await typingInTwoWindows { shown, notes, other, others in
             notes.editor.run("insertScriptureQuote('Genesis 1:4', 'First window')")
             notes.editor.dismissKeyboard()
             try await other.eventually("the first window's words") {

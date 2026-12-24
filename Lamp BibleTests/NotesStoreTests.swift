@@ -228,6 +228,318 @@ final class NotesStoreTests: XCTestCase {
         await pane.waitForSaves()
     }
 
+    /// A pane that has read the chapter's one note, as a panel does, and is
+    /// told when to read it again.
+    @MainActor private func panel(on store: NotesStore, saving debounce: Duration = .seconds(60)) async -> NotesPane {
+        let pane = NotesPane()
+        pane.debounce = { try await Task.sleep(for: debounce) }
+        let loaded = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(loaded)
+        return pane
+    }
+
+    /// What the panel does when told, once no note is open in it.
+    @MainActor private func reread(_ pane: NotesPane, from store: NotesStore) async throws {
+        let told = pane.unseenNotes
+        let chapter = try await store.readChapter(scope, creatingMyNotes: false)
+        _ = pane.takeInSyncedNotes(chapter, for: scope, told: told, beforeReplacing: {})
+    }
+
+    @MainActor private func type(_ words: String, in pane: NotesPane, to store: NotesStore) {
+        pane.editing(pane.sections[0], store: store).wrote(words)
+    }
+
+    /// Both stores, each with one note on verse 1.
+    @concurrent private func storesWithANote() async throws -> [NotesStore] {
+        var stores: [NotesStore] = []
+        for store in [try fixture(), try await claimedNotes()] {
+            try await store.saveChapter([.verse(1, content: "Here")], base: [], in: scope)
+            stores.append(store)
+        }
+        return stores
+    }
+
+    /// The panel moved beside the passage is another, reading the chapter
+    /// while the first's last words still wait to be saved.
+    @MainActor func testAPanelInAnothersPlaceShowsTheWordsJustTyped() async throws {
+        for store in try await storesWithANote() {
+            // Whichever comes first: the old one's going, or the new one's reading.
+            for goesFirst in [true, false] {
+                let old = await panel(on: store)
+                type("Typed \(goesFirst)", in: old, to: store)
+                XCTAssertTrue(old.hasUnsavedNotes)
+                if goesFirst {
+                    old.closed(store: store)
+                    XCTAssertTrue(old.isSaving, "It waited to save")
+                }
+                let new = await panel(on: store)
+                XCTAssertEqual(new.sections.map(\.content), ["Typed \(goesFirst)"])
+                XCTAssertFalse(old.hasUnsavedNotes)
+            }
+        }
+    }
+
+    /// The old panel's editor hands its last words back once the new one has
+    /// read: they are saved at once, and it is told to read again.
+    @MainActor func testLateWordsOfAPanelThatHasGoneReachTheOneInItsPlace() async throws {
+        for store in try await storesWithANote() {
+            let old = await panel(on: store)
+            let editor = old.editing(old.sections[0], store: store)
+            old.closed(store: store)
+            let new = await panel(on: store), told = new.unseenNotes, toldOld = old.unseenNotes
+            editor.wrote("Here, late")
+            await old.waitForSaves()
+            XCTAssertEqual(new.unseenNotes, told + 1)
+            try await reread(new, from: store)
+            XCTAssertEqual(new.sections.map(\.content), ["Here, late"])
+            await new.waitForSaves()
+            XCTAssertEqual(old.unseenNotes, toldOld, "Reading told the other pane")
+
+            // Its next words are typed over what it has read.
+            type("Here", in: new, to: store)
+            new.flushNotes(store: store)
+            await new.waitForSaves()
+            let rows = try await store.all(moduleId: scope.moduleId)
+            XCTAssertEqual(rows.map(\.content), ["Here"])
+        }
+    }
+
+    /// They come once the new one is being typed in, which can't read until
+    /// its note is closed. Neither's words go, whichever is saved first.
+    @MainActor func testLateWordsAndThoseTypedSinceAreBothKept() async throws {
+        for lateFirst in [true, false] {
+            for store in try await storesWithANote() {
+                let old = await panel(on: store)
+                let editor = old.editing(old.sections[0], store: store)
+                old.closed(store: store)
+                let new = await panel(on: store)
+                let typed = new.editing(new.sections[0], store: store)
+                typed.wrote("Here, new")
+                if lateFirst {
+                    editor.wrote("Here, late")
+                    new.flushNotes(store: store)
+                } else {
+                    new.flushNotes(store: store)
+                    editor.wrote("Here, late")
+                }
+                await old.waitForSaves()
+                await new.waitForSaves()
+                XCTAssertEqual(new.sections.map(\.content), ["Here, new"], "The note changed under the caret")
+                var rows = try await store.all(moduleId: scope.moduleId)
+                XCTAssertEqual(rows.map(\.content), [lateFirst ? "Here, new\n\nHere, late" : "Here, late\n\nHere, new"])
+
+                // More words join them once, not once a save.
+                for words in ["Here, newer", "Here, newest"] {
+                    typed.wrote(words)
+                    new.flushNotes(store: store)
+                    await new.waitForSaves()
+                }
+                rows = try await store.all(moduleId: scope.moduleId)
+                XCTAssertEqual(rows.map(\.content), ["Here, newest\n\nHere, late"])
+
+                // Its note closed, it reads both. Its editor's own last words
+                // come after that.
+                let closing = new.editing(new.sections[0], store: store)
+                try await reread(new, from: store)
+                XCTAssertEqual(new.sections.map(\.content), ["Here, newest\n\nHere, late"])
+                closing.wrote("Here, newest of all")
+                await new.waitForSaves()
+                rows = try await store.all(moduleId: scope.moduleId)
+                XCTAssertEqual(rows.map(\.content), ["Here, newest of all\n\nHere, late"])
+            }
+        }
+    }
+
+    /// Two windows on one chapter, each with a draft: of one note, and of
+    /// notes of their own. Saves by turns don't pile up in it.
+    @MainActor func testTwoWindowsTypingInOneChapterKeepBothTheirWords() async throws {
+        for store in try await storesWithANote() {
+            let a = await panel(on: store), b = await panel(on: store)
+            a.sections.append(.verse(2, content: "A's own"))
+            b.sections.append(.verse(3, content: "B's own"))
+            for round in 1...3 {
+                type("Here, A\(round)", in: a, to: store)
+                type("Here, B\(round)", in: b, to: store)
+                a.flushNotes(store: store)
+                b.flushNotes(store: store)
+                await a.waitForSaves()
+                await b.waitForSaves()
+            }
+            // One closes its note, reads both and goes on in it. The other's
+            // stays open, and its older words don't pile up either.
+            for round in 4...6 {
+                try await reread(a, from: store)
+                type(a.sections[0].content + "!", in: a, to: store)
+                a.flushNotes(store: store)
+                await a.waitForSaves()
+                type("Here, B\(round)", in: b, to: store)
+                b.flushNotes(store: store)
+                await b.waitForSaves()
+            }
+            try await reread(a, from: store)
+            try await reread(b, from: store)
+            for pane in [a, b] {
+                XCTAssertEqual(pane.sections.map(\.content), ["Here, B6\n\nHere, A3!!!", "A's own", "B's own"])
+            }
+        }
+    }
+
+    /// The chapter's only note deleted in one pane goes from another too,
+    /// unless it is being typed in there.
+    @MainActor func testTheOnlyNoteDeletedInAnotherPaneGoesUnlessItIsBeingTypedIn() async throws {
+        for isTyped in [false, true] {
+            for store in try await storesWithANote() {
+                let a = await panel(on: store), b = await panel(on: store)
+                if isTyped { type("Here still", in: b, to: store) }
+                a.deleteSection(at: 0)
+                await save(a, to: store)
+                XCTAssertEqual(b.unseenNotes, 1)
+                b.flushNotes(store: store)
+                await b.waitForSaves()
+                try await reread(b, from: store)
+                XCTAssertEqual(b.sections.map(\.id), [isTyped ? "v1" : "general"])
+                XCTAssertEqual(b.sections.map(\.content), [isTyped ? "Here still" : ""])
+                XCTAssertFalse(b.hasEditsNotYetStored)
+            }
+        }
+    }
+
+    /// A pane isn't told of another module's or another library's notes, nor
+    /// kept by being known to others.
+    @MainActor func testOnlyPanesOnTheSameNotesAreTold() async throws {
+        let store = try await claimedNotes(), elsewhere = try await claimedNotes()
+        try await store.database.phone.library.createEditableModule(kind: .notes, name: "Class", id: "class")
+        let writer = await panel(on: store), stranger = await panel(on: elsewhere), other = NotesPane()
+        let loaded = await other.loadNote(installedScope, store: store)
+        XCTAssertTrue(loaded)
+        weak var gone: NotesPane?
+        do {
+            let pane = await panel(on: store)
+            gone = pane
+        }
+        XCTAssertNil(gone)
+        writer.sections = [.verse(1, content: "Mine")]
+        await save(writer, to: store)
+        XCTAssertEqual([stranger.unseenNotes, other.unseenNotes, writer.unseenNotes], [0, 0, 0])
+    }
+
+    /// Its module deleted on another device, a note changed in two panes is
+    /// kept in My Notes with the words of both.
+    @MainActor func testANoteChangedInTwoPanesIsRecoveredWithTheWordsOfBoth() async throws {
+        let store = try await claimedNotes(), library = store.database.phone.library
+        try await library.createEditableModule(kind: .notes, name: "Study", id: "class")
+        try await library.setPersonalVerseNote(reference: scope.verseId(1), moduleID: "class", title: nil, content: "Before")
+        let pane = NotesPane(), other = NotesPane()
+        for pane in [pane, other] {
+            let loaded = await pane.loadNote(installedScope, store: store)
+            XCTAssertTrue(loaded)
+        }
+        other.sections[0].content = "Theirs"
+        await other.save(in: installedScope, store: store).value
+        pane.sections[0].content = "Mine"
+        try await library.deleteEditableModule(id: "class")
+        await pane.save(in: installedScope, store: store).value
+        XCTAssertNotNil(pane.recovery)
+        let kept = try await library.verseNotes(moduleID: LampPersonalModule.notes.id).map(\.content)
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertEqual(["Mine", "Theirs"].filter { kept.first?.contains($0) == true }, ["Mine", "Theirs"], "\(kept)")
+    }
+
+    /// One under way as its panel closes can fail: its words are tried again.
+    @MainActor func testASaveThatFailsAsItsPanelClosesIsTriedAgain() async throws {
+        let store = try await claimedNotes()
+        try await store.saveChapter([.verse(1, content: "Here")], base: [], in: scope)
+        var failing = store
+        let tries = OSAllocatedUnfairLock(initialState: 0)
+        failing.beforeWrite = {
+            if tries.withLock({ $0 += 1; return $0 }) == 1 { throw CocoaError(.fileWriteUnknown) }
+        }
+        let pane = await panel(on: store)
+        type("Kept", in: pane, to: failing)
+        pane.flushNotes(store: failing)
+        XCTAssertTrue(pane.isSaving)
+        pane.closed(store: failing)
+        let deadline = Date().addingTimeInterval(60)
+        while tries.withLock({ $0 }) < 2, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        await pane.waitForSaves()
+        XCTAssertFalse(pane.hasUnsavedNotes)
+        let stored = try await store.all(moduleId: "notes").map(\.content)
+        XCTAssertEqual(stored, ["Kept"])
+    }
+
+    /// A save that fails tells no other pane. As its own closes the words are
+    /// asked about, and tried again as another comes. Once wiped they come
+    /// back in neither.
+    @MainActor func testAFailedSaveAndAWipeTellNoOne() async throws {
+        let store = try await claimedNotes()
+        try await store.saveChapter([.verse(1, content: "Here")], base: [], in: scope)
+        var failing = store
+        failing.beforeWrite = { throw CocoaError(.fileWriteUnknown) }
+        let old = await panel(on: store), window = await panel(on: store), asked = Asked(old)
+        type("Kept", in: old, to: failing)
+        old.closed(store: failing)
+        await old.waitForSaves()
+        XCTAssertEqual(asked.texts, ["Kept"])
+        XCTAssertTrue(old.hasUnsavedNotes)
+        XCTAssertEqual(window.unseenNotes, 0)
+        let new = await panel(on: store)
+        XCTAssertEqual(new.sections.map(\.content), ["Kept"])
+        XCTAssertEqual(window.unseenNotes, 1)
+
+        // Told of words before the wipe, it adds them to nothing after it.
+        window.forget()
+        let loaded = await window.loadNote(scope, store: store)
+        XCTAssertTrue(loaded)
+        type("After", in: window, to: store)
+        window.flushNotes(store: store)
+        await window.waitForSaves()
+        let rows = try await store.all(moduleId: scope.moduleId)
+        XCTAssertEqual(rows.map(\.content), ["After"])
+    }
+
+    /// Only a whole copy of the other's last words is left out, never words
+    /// that hold them, nor a footnote changed since.
+    func testOnlyAWholeCopyOfAPanesLastWordsIsLeftOut() {
+        func note(_ content: String, _ footnotes: [String: String] = [:]) -> NoteSection {
+            .verse(1, content: content, footnotes: footnotes.sorted { $0.key < $1.key }.map {
+                UserNotesFootnote(id: $0.key, content: .text($0.value), type: nil)
+            })
+        }
+        for (words, part, left) in [
+            ("Last\n\nMine", "Last", "Mine"), ("Mine\n\nLast", "Last", "Mine"), ("One\n\nTwo\n\nMine", "One\n\nTwo", "Mine"),
+            ("Last, and\n\nMine", "Last", nil), ("Last\nMine", "Last", nil), ("At Last\n\nMine", "Last", nil),
+            ("Mine\n\nLast\n\nMore", "Last", nil), ("Last", "Last", nil), ("\n\nMine", "", nil),
+        ] {
+            XCTAssertEqual(note(words).without(note(part)).content, left ?? words, words)
+        }
+        let part = note("Last[^1]", ["1": "a"])
+        let left = note("Last[^1]\n\nMine[^2]", ["1": "a", "2": "b"]).without(part)
+        XCTAssertEqual(left.content, "Mine[^2]")
+        XCTAssertEqual(left.footnotes?.map(\.id), ["2"])
+        XCTAssertEqual(note("Last[^1]\n\nMine[^1]", ["1": "a"]).without(part).footnotes?.map(\.id), ["1"], "Still named")
+        let changed = "Last[^1]\n\nMine"
+        XCTAssertEqual(note(changed, ["1": "a, changed"]).without(part).content, changed)
+    }
+
+    /// Two notes made one have both their footnotes and pictures.
+    @MainActor func testJoinedNotesNumberTheirFootnotesOn() {
+        func note(_ content: String, _ footnotes: [String] = [], media: String? = nil) -> NoteSection {
+            .verse(1, content: content, footnotes: footnotes.enumerated().map { index, words in
+                UserNotesFootnote(id: String(index + 1), content: .text(words), type: nil)
+            }, mediaJson: media)
+        }
+        let joined = note("Mine[^1]", ["a"], media: #"[{"id":"p"}]"#)
+            .joined(with: note("Yours[^1] too[^2]", ["b", "c"], media: #"[{"id":"p"},{"id":"q"}]"#))
+        XCTAssertEqual(joined.content, "Mine[^1]\n\nYours[^2] too[^3]")
+        XCTAssertEqual(joined.footnotes?.map { "\($0.id) \($0.plainText)" }, ["1 a", "2 b", "3 c"])
+        XCTAssertEqual(joined.mediaJson, #"[{"id":"p"},{"id":"q"}]"#)
+
+        XCTAssertEqual(note("Mine, longer").joined(with: note("Mine")).content, "Mine, longer")
+        XCTAssertEqual(note("Mine").joined(with: note("Mine, longer")).content, "Mine, longer")
+        // The same words, with another footnote under them.
+        XCTAssertEqual(note("Mine[^1]", ["a"]).joined(with: note("Mine[^1]", ["b"])).content, "Mine[^1]\n\nMine[^2]")
+    }
+
     /// A psalm's title is verse 0, where the chapter note is stored.
     @MainActor func testANoteOnAPsalmsTitleIsTheChapterNote() async throws {
         let chapter = NoteSection.general(content: "Chapter"), verses = [NoteSection.verse(2, content: "Two"), .verse(5, content: "Five")]
@@ -3208,27 +3520,25 @@ final class NotesStoreTests: XCTestCase {
         return (pane, store, gate)
     }
 
-    /// A pane may have read the chapter it is loading before the save.
+    /// Also one that has asked for the chapter and not read it yet.
     @MainActor
     func testASaveTellsTheOtherPanesOnItsChapterEvenOneStillLoading() async throws {
-        let store = try await originalNote()
-        let saver = try await pane(on: store), shows = try await pane(on: store)
-        let elsewhere = NotesPane(), next = NotesScope(moduleId: "notes", book: 1, chapter: 2)
-        _ = await elsewhere.loadNote(next, store: store)
-        // Held at its load by a save of its own.
-        let (loading, held, gate) = try await paneFixture()
-        _ = await loading.loadNote(next, store: held)
-        loading.sections[0].content = "its own"
-        loading.save(in: next, store: held)
-        for await _ in gate.started.stream {}
-        let load = Task { await loading.loadNote(scope, store: held) }
-        while !loading.isLoading { await Task.yield() }
+        let (saver, store, gate) = try await paneFixture()
+        let shows = NotesPane(), loading = NotesPane(), elsewhere = NotesPane()
+        let next = NotesScope(moduleId: "notes", book: 1, chapter: 2)
+        _ = await shows.loadNote(scope, store: store)
+        for pane in [loading, elsewhere] { _ = await pane.loadNote(next, store: store) }
 
         saver.sections[0].content = "changed"
-        await saver.save(in: scope, store: store).value
-        XCTAssertEqual([saver, shows, loading, elsewhere].map(\.unseenNotes), [0, 1, 1, 0])
+        saver.save(in: scope, store: store)
+        for await _ in gate.started.stream {}
+        // It waits for that save before it reads.
+        let load = Task { await loading.loadNote(scope, store: store) }
+        while !loading.isLoading { await Task.yield() }
         await gate.release()
         _ = await load.value
+        XCTAssertEqual([saver, shows, loading, elsewhere].map(\.unseenNotes), [0, 1, 1, 0])
+        XCTAssertEqual(loading.sections.map(\.content), ["changed"])
     }
 
     @MainActor
