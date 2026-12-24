@@ -1,6 +1,7 @@
 import LampCore
 import LampModuleKit
 import SwiftUI
+import os
 
 typealias WritingDocument = LampWritingDocumentStore.Document
 
@@ -114,8 +115,11 @@ enum WritingDocuments {
                 let writing = { (expected: Data?) in
                     try put(bytes, writingID: writingID, name: name, replacing: expected, store: store, in: write)
                 }
-                guard let outcome = try (moved ? writing(nil) : nil) ?? writing(source?.bytes)
+                // Taken along since, it has the links of its new home.
+                let there = moved ? opened?.relinked(from: opener, to: writingID).bytes : source?.bytes
+                guard let outcome = try (moved ? writing(nil) : nil) ?? writing(there)
                 else { return ((nil, false), .nothingToRecord) }
+                if moved, let opened { TakenAlongFiles.note(name, opened.bytes, from: opener, to: writingID, in: store) }
                 let carried = (try? LampWritingDocumentReview.carry(
                     text, ofDocument: name, writingID: writingID, from: known, in: store.database.roots.reviewStore
                 )) ?? false
@@ -123,6 +127,7 @@ enum WritingDocuments {
             }
         }
         guard var written = saved else { return nil }
+        if moved { store.database.unrecordedDocumentSaves.forget(opener, movedWith: name) }
         if !LampExactID.same(home, writingID) {
             written = await Task.detached { [written] in written.relinked(from: writingID, to: home) }.value
         }
@@ -278,6 +283,7 @@ enum WritingDocuments {
             line?.waits(document: name)
             unrecorded.keep(save, of: name, beside: writingID, line, store: store, since: write.count, turn: turn)
         }
+        line?.saved(document: name, beside: writingID)
         return (written, try await follow(name, from: writingID, line, store: store, in: write))
     }
 
@@ -288,7 +294,7 @@ enum WritingDocuments {
     ) async {
         line.began(document: name)
         defer { line.ended(document: name) }
-        await line.bringBack(writingID, in: write)
+        if await line.bringBack(writingID, in: write) == .failed { line.waits(document: name) }
         do {
             guard try await follow(name, from: writingID, line, store: store, in: write) != writingID else { return }
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
@@ -329,8 +335,11 @@ enum WritingDocuments {
         let outcome = try? await Task.detached(priority: .userInitiated) { () -> LampDocumentSaveOutcome? in
             let documents = store.database.roots.documentStore
             let file = documents.folderURL(writingID: writingID).appendingPathComponent(name)
-            let data = try WritingDocumentContents(Data(contentsOf: file)).relinked(from: writingID, to: home).bytes
-            if let outcome = try put(data, writingID: home, name: name, replacing: nil, store: store, in: write) { return outcome }
+            let old = try Data(contentsOf: file), data = WritingDocumentContents(old).relinked(from: writingID, to: home).bytes
+            if let outcome = try put(data, writingID: home, name: name, replacing: nil, store: store, in: write) {
+                TakenAlongFiles.note(name, old, from: writingID, to: home, in: store)
+                return outcome
+            }
             // Taken along already.
             let there = try? Data(contentsOf: documents.folderURL(writingID: home).appendingPathComponent(name))
             return there == data ? .nothingToRecord : nil
@@ -428,6 +437,54 @@ enum WritingDocumentProblem: LocalizedError {
         switch self {
         case .stopped(let why): why
         case .leftBehind: "This writing’s module was deleted on another device, so the writing was saved in My Writing. This file couldn’t be saved there with it."
+        }
+    }
+}
+
+/// The documents that went with a recovered writing to its new ID, for core
+/// once it moves a writing's files itself: it can't tell one changed or
+/// deleted there since from one that never went. Nothing reads this yet.
+///
+/// One file at the library's root, on this device only. A wipe takes it with
+/// the writings' files (`SyncCoordinator`). Each line is a JSON object, the
+/// digest being the SHA-256 of the old file's bytes in hex:
+///
+///     {"digest":"…","name":"outline.md","new_id":"…","old_id":"…"}
+///
+/// A line can be there twice. An empty one, or one cut short, means nothing.
+nonisolated enum TakenAlongFiles {
+    struct Line: Codable, Equatable {
+        let old_id: String, new_id: String, name: String, digest: String
+    }
+
+    private static let lock = OSAllocatedUnfairLock()
+
+    static func url(inLibraryAt root: URL) -> URL {
+        root.appendingPathComponent(".lamp-files-taken-along.jsonl")
+    }
+
+    /// Called with the file safely at its new home, as part of the write that
+    /// put it there. Failing takes nothing from that write.
+    static func note(_ name: String, _ bytes: Data, from old: String, to new: String, in store: WritingStore) {
+        guard store.usesLibrary else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        do {
+            let line = Line(old_id: old, new_id: new, name: name, digest: LampSyncContentRevision.digest(for: bytes))
+            try append(encoder.encode(line), to: url(inLibraryAt: store.database.phone.library.rootURL))
+        } catch {
+            NSLog("%@", "[Writing] A file taken along wasn't noted (\(PhoneLibrary.errorCase(error)))")
+        }
+    }
+
+    /// Begins a line of its own, whatever a write cut short left before it.
+    static func append(_ lines: Data, to url: URL) throws {
+        try lock.withLock {
+            if !FileManager.default.fileExists(atPath: url.path) { try Data().write(to: url, options: .withoutOverwriting) }
+            let file = try FileHandle(forWritingTo: url)
+            defer { try? file.close() }
+            try file.seekToEnd()
+            try file.write(contentsOf: [UInt8(ascii: "\n")] + lines)
         }
     }
 }
@@ -923,6 +980,10 @@ struct WritingDocumentPage: View {
     @State private var deletedWhileEdited = false
     @State private var leftBehind = false
     @State private var leavingUnsaved = false
+    /// Going back, which asks for itself what a refused save would say.
+    @State private var asksOnLeaving = false
+    /// To be asked what to keep once `problem` is answered.
+    @State private var asksNext = false
     @State private var problem: String?
     @State private var confirmingDelete = false
     /// The file's Markdown opened as written, for what the visual editor
@@ -1124,7 +1185,7 @@ struct WritingDocumentPage: View {
         }
         .alert(
             "Can’t Save",
-            isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })
+            isPresented: Binding(get: { problem != nil }, set: { if !$0 { problemAnswered() } })
         ) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -1386,7 +1447,8 @@ struct WritingDocumentPage: View {
         ended = why
         saveTask?.cancel()
         editing = false
-        if why == .unfinished { problem = "\(why.localizedDescription) Copy your text before leaving." }
+        // One alert, or SwiftUI drops the second and its flag stays set.
+        if why == .unfinished, !asksOnLeaving { problem = "\(why.localizedDescription) Copy your text before leaving." }
     }
 
     /// A wipe took the file.
@@ -1419,6 +1481,8 @@ struct WritingDocumentPage: View {
     /// Saves everything typed, then goes back to the files; a save refused
     /// stays here, to say so and ask what to keep.
     private func leave() async {
+        asksOnLeaving = true
+        defer { asksOnLeaving = false }
         guard await stopEditingAndSave() else { return }
         await dismissOrAsk()
     }
@@ -1429,7 +1493,18 @@ struct WritingDocumentPage: View {
            let live, live != text {
             text = live
         }
-        if ended != .wiped, holdsUnsaved { leavingUnsaved = true } else { dismiss() }
+        guard ended != .wiped, holdsUnsaved else { return dismiss() }
+        // Not over another that is up. Those that ask what to keep are
+        // answer enough; after one that only says so, this asks.
+        guard !changedMeanwhile, !deletedWhileEdited, !leftBehind else { return }
+        if problem == nil { leavingUnsaved = true } else { asksNext = true }
+    }
+
+    private func problemAnswered() {
+        problem = nil
+        guard asksNext else { return }
+        asksNext = false
+        Task { await dismissOrAsk() }
     }
 
     private func finishEditing() async {
@@ -1531,8 +1606,17 @@ struct WritingDocumentPage: View {
             accept(stored, baseline: loaded)
         } else {
             if let live = await pageText() { text = live }
-            changedMeanwhile = true
+            guard await isOwnTakenAlong(stored) else { return changedMeanwhile = true }
+            hold(stored)
+            scheduleSave()
         }
+    }
+
+    /// The copy held here, taken to the writing's new ID with its links.
+    private func isOwnTakenAlong(_ stored: WritingDocumentContents) async -> Bool {
+        guard let held, !LampExactID.same(heldBeside, home) else { return false }
+        let there = await Task.detached { [heldBeside, home] in held.relinked(from: heldBeside, to: home).bytes }.value
+        return there == stored.bytes && self.held?.bytes == held.bytes
     }
 
     private func accept(_ stored: WritingDocumentContents, baseline: String?) {

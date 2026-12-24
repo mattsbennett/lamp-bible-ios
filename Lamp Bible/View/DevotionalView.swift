@@ -206,8 +206,19 @@ final class WritingSaveLine {
     /// The ID `writingID` is saved under now. A recovery gives this line's
     /// writing another.
     func home(of writingID: String) -> String {
-        guard let recovery, LampExactID.same(writingID, self.writingID ?? "") else { return writingID }
-        return recovery.writing.id
+        guard let documentsHome, LampExactID.same(writingID, self.writingID ?? "") else { return writingID }
+        return documentsHome
+    }
+
+    /// Set before `recovery`, as soon as the writing is there. A document
+    /// saved while others are still being taken along goes straight to it.
+    /// The rest waits for `recovery`, which the view follows as it's set.
+    private var documentsHome: String?
+    /// Those the person has saved there.
+    private var savedAtHome: Set<String> = []
+
+    func saved(document name: String, beside id: String) {
+        if let documentsHome, LampExactID.same(id, documentsHome) { savedAtHome.insert(name) }
     }
 
     /// The documents being saved beside the writing. If it's recovered
@@ -233,6 +244,7 @@ final class WritingSaveLine {
     func end() {
         access.end()
         recovery = nil
+        documentsHome = nil
         keptCopy = nil
         keptText = nil
     }
@@ -496,7 +508,7 @@ final class WritingSaveLine {
     /// The writing this line saves, under the ID its next save takes, and
     /// one a recovery is saving it under now.
     var openFiles: OpenFiles.Held {
-        let ids = [recovery?.writing.id ?? writingID, reservation?.string]
+        let ids = [recovery?.writing.id ?? writingID, reservation?.string, documentsHome]
         return .init(writings: Set(ids.compactMap { $0 }))
     }
 
@@ -532,8 +544,8 @@ final class WritingSaveLine {
 
     /// The same for a document of the writing.
     func documentText(_ text: String) -> String {
-        guard let writingID, let recovery else { return text }
-        return WritingDocuments.relinked(text, from: writingID, to: recovery.writing.id)
+        guard let writingID, let documentsHome else { return text }
+        return WritingDocuments.relinked(text, from: writingID, to: documentsHome)
     }
 
     /// A snapshot can already be queued when recovery changes the ID.
@@ -604,11 +616,16 @@ final class WritingSaveLine {
             }
             let old = draft.id
             var going = Set(savingDocuments.keys)
-            // One being saved goes as its save ends.
+            documentsHome = saved.writing.id
+            savedAtHome = []
+            // One being saved goes as its save ends. One saved at its new
+            // home meanwhile has newer words there than this would take, or
+            // has been deleted there since.
             for name in waitingDocuments.subtracting(going) {
-                if await WritingDocuments.takeAlong(name, from: old, to: saved.writing.id, store: store, since: since) {
-                    going.insert(name)
-                }
+                if !savedAtHome.contains(name),
+                   await !WritingDocuments.takeAlong(name, from: old, to: saved.writing.id, store: store, since: since),
+                   !savedAtHome.contains(name), !isSaving(document: name) { continue }
+                going.insert(name)
             }
             leftDocuments = await Task.detached { [going] in
                 let documents = try? store.database.readRoots.documentStore.documents(writingID: old)

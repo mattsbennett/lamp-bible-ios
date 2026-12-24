@@ -4756,6 +4756,7 @@ class ModuleDatabase {
             try await phone.library.erasePersonalData(
                 kinds: [.highlights, .notes, .writing], includingLedger: true, keepingModules: false
             )
+            try? FileManager.default.removeItem(at: TakenAlongFiles.url(inLibraryAt: phone.library.rootURL))
         } catch {
             personalWrites.reopen()
             throw error

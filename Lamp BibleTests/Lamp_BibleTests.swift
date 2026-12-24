@@ -8262,7 +8262,8 @@ final class PersonalLibraryTests: XCTestCase {
     /// The library couldn't be told of the document's save, or the writing
     /// couldn't be put back. A later save of the writing recovers it.
     func testADocumentThatWaitedForItsWritingGoesWithIt() async throws {
-        for recorded in [false, true] {
+        enum How: CaseIterable { case busy, recorded, triedLater }
+        for how in How.allCases {
             let (store, server, pass) = try await settledNotes()
             try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
             _ = try workspace(store, "Paged")
@@ -8271,31 +8272,189 @@ final class PersonalLibraryTests: XCTestCase {
             line.putBack = { _, _ in .failed }
             let open = OpenFiles.Hold { line.openFiles }
             defer { open.end() }
-            try await moduleGone("Paged", server, pass)
             let link = "![Map](lamp-media://Paged/map.png) ![Map](lamp-media://Other/map.png)"
-            if recorded { try await saveDocument(link, beside: "Paged", line, writings) } else {
+            if how != .triedLater { try await moduleGone("Paged", server, pass) }
+            if how == .recorded { try await saveDocument(link, beside: "Paged", line, writings) } else {
                 try await whileBusy(store) { try await saveDocument(link, beside: "Paged", line, writings) }
+            }
+            if how == .triedLater {
+                // The writing was stored meanwhile, and only then went.
+                let draft = Devotional(meta: DevotionalMeta(id: "Paged", title: "Paged", created: 1, lastModified: 1_730_000_010),
+                                       markdownContent: "Stored")
+                let before = try await writings.writing(id: "Paged", in: "journal")?.toDevotional()?.meta.lastModified
+                let stored = try await line.saveHeld(.init(writing: draft, markdown: "Stored"), moduleId: "journal", over: before,
+                                                     snapshot: line.takeSnapshot(), store: writings)
+                guard case .saved = stored else { return XCTFail("Not stored: \(stored)") }
+                try await store.phone.library.deleteEditableModule(id: "journal", recordingRemoval: false)
+                try await userDatabase(store).write { try $0.execute(sql: "UPDATE absent_writings SET deleted_here = 0") }
+                await store.unrecordedDocumentSaves.retry(through: store.personalWrites)
+                await untilOutside(store.personalWrites)
+                XCTAssertEqual(store.unrecordedDocumentSaves.count, 0)
             }
             let home = try await recover("Paged", line, writings)
             // The picture is only the document's, so the writing's recovery
             // didn't copy it, and would take its link out. The link stays.
             XCTAssertEqual(line.recovery?.updatingLinks(in: "![Map](lamp-media://Paged/map.png)"), "Map")
             let moved = "![Map](lamp-media://\(home)/map.png) ![Map](lamp-media://Other/map.png)"
-            XCTAssertEqual(try documentTexts(home, store), [moved], "recorded \(recorded)")
+            XCTAssertEqual(try documentTexts(home, store), [moved], "\(how)")
             XCTAssertFalse(line.leftDocuments)
             XCTAssertEqual(try documentTexts("Paged", store), [link])
             XCTAssertFalse(OpenFiles.writings.contains("Paged"))
+            let digest = LampSyncContentRevision.digest(for: Data(link.utf8))
+            XCTAssertEqual(try takenAlong(store), [.init(old_id: "Paged", new_id: home, name: "outline.md", digest: digest)])
+
+            // Saved from an editor opened before it moved, on the old links.
+            let later = try await WritingDocuments.save(
+                link + " more", writingID: "Paged", name: "outline.md", opened: .init(Data(link.utf8)), store: writings,
+                beside: line, since: line.since
+            )
+            XCTAssertEqual(later?.decoded?.text, moved + " more", "\(how)")
+            XCTAssertEqual(try documentTexts(home, store), [moved + " more"])
 
             // Deleted from a page opened before it moved.
             let kept = try await WritingDocuments.delete(
-                writingID: "Paged", name: "outline.md", seen: Data(link.utf8), store: writings, beside: line, since: line.since
+                writingID: "Paged", name: "outline.md", seen: Data((link + " more").utf8), store: writings, beside: line, since: line.since
             )
             XCTAssertNil(kept)
             XCTAssertEqual(try documentTexts(home, store), [])
             await store.unrecordedDocumentSaves.retry(through: store.personalWrites)
             await untilOutside(store.personalWrites)
-            XCTAssertEqual(try documentTexts(home, store), [], "recorded \(recorded)")
+            XCTAssertEqual(try documentTexts(home, store), [], "\(how)")
         }
+    }
+
+    private func takenAlong(_ store: ModuleDatabase) throws -> [TakenAlongFiles.Line] {
+        let url = TakenAlongFiles.url(inLibraryAt: store.phone.library.rootURL)
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return try Data(contentsOf: url).split(separator: UInt8(ascii: "\n")).map {
+            try JSONDecoder().decode(TakenAlongFiles.Line.self, from: $0)
+        }
+    }
+
+    /// Files saved again while the recovery is still taking them along: each
+    /// has its newest words at the new home, whichever came first there.
+    func testDocumentsSavedWhileOthersAreTakenAlongGoToTheNewHome() async throws {
+        let (store, server, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+        _ = try await synced(pass)
+        let writings = await writings(store), (line, _) = openLine("Paged", in: "journal", writings)
+        line.putBack = { _, _ in .failed }
+        try await moduleGone("Paged", server, pass)
+        let names = (1...12).map { "\($0).md" }
+        func save(_ text: String, _ name: String, over old: String?) async throws {
+            let saved = try await WritingDocuments.save(
+                text, writingID: "Paged", name: name, opened: old.map { .init(Data($0.utf8)) }, store: writings,
+                beside: line, since: line.since
+            )
+            XCTAssertEqual(saved?.decoded?.text, text, name)
+        }
+        for name in names { try await save("Old", name, over: nil) }
+        // The writing's folder can't be noted in, which stops nothing.
+        let note = TakenAlongFiles.url(inLibraryAt: store.phone.library.rootURL)
+        try FileManager.default.createDirectory(at: note, withIntermediateDirectories: false)
+        let recovering = Task { try await self.recover("Paged", line, writings) }
+        await until("the new home is known") { line.home(of: "Paged") != "Paged" }
+        XCTAssertNil(line.recovery, "Files are still being taken along")
+        await withTaskGroup { group in
+            for name in names { group.addTask { @MainActor in
+                do { try await save("New", name, over: "Old") } catch { XCTFail("\(name): \(error)") }
+            } }
+        }
+        let home = try await recovering.value
+        XCTAssertEqual(try documentTexts(home, store), names.map { _ in "New" })
+        XCTAssertEqual(try documentTexts("Paged", store), names.map { _ in "Old" })
+        XCTAssertFalse(line.leftDocuments)
+    }
+
+    /// Left behind by the recovery, then saved to the new home by the page
+    /// that has it open. Trying the older save again would copy it there once
+    /// more, though the person has deleted it since.
+    func testAFileSavedToTheNewHomeIsNotTriedAgainUnderTheOldID() async throws {
+        let (store, server, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+        _ = try workspace(store, "Paged")
+        _ = try await synced(pass)
+        let writings = await writings(store), (line, _) = openLine("Paged", in: "journal", writings)
+        line.putBack = { _, _ in .failed }
+        let open = OpenFiles.Hold { line.openFiles }
+        defer { open.end() }
+        try await moduleGone("Paged", server, pass)
+        try await whileBusy(store) { try await saveDocument("Old", beside: "Paged", line, writings) }
+        let file = outline(store, "Paged").path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file)
+        let home = try await recover("Paged", line, writings)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file)
+        XCTAssertEqual(try documentTexts(home, store), [])
+        XCTAssertEqual(store.unrecordedDocumentSaves.count, 1)
+        _ = try await WritingDocuments.save(
+            "New", writingID: home, name: "outline.md", opened: .init(Data("Old".utf8)), openedBeside: "Paged",
+            store: writings, beside: line, since: line.since
+        )
+        XCTAssertEqual(try documentTexts(home, store), ["New"])
+        XCTAssertEqual(store.unrecordedDocumentSaves.count, 0)
+        XCTAssertEqual(try takenAlong(store).map(\.new_id), [home])
+    }
+
+    /// A wipe takes the note with the files it names. One undone puts it
+    /// back, beside what was noted since.
+    func testAWipeTakesTheNoteOfFilesTakenAlong() async throws {
+        let store = try await markedWriting(claimed: true), writings = await writings(store)
+        func note(_ name: String) { TakenAlongFiles.note(name, Data("Draft".utf8), from: "old", to: "new", in: writings) }
+        note("a.md")
+        try await prepareSwitch(in: store)
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { _ in
+                XCTAssertEqual(try self.takenAlong(store), [])
+                note("b.md")
+                throw Interrupted()
+            }
+            XCTFail("Not undone")
+        } catch is Interrupted {}
+        try await Task.detached { try store.userDatabase.clearPendingBackendTransition(restoring: true) }.value
+        XCTAssertEqual(try takenAlong(store).map(\.name).sorted(), ["a.md", "b.md"])
+        try await wipe(store)
+        XCTAssertEqual(try takenAlong(store), [])
+        let place = SyncCoordinator.wipeSetAside(inLibraryAt: store.phone.library.rootURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: place.path))
+    }
+
+    /// Its last save was taken along while more was typed, and only its links
+    /// changed: nobody else's copy.
+    func testAPageTypedInAsItsFileIsTakenAlongGoesOn() async throws {
+        let (store, server, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+        let documents = store.readRoots.documentStore
+        let first = "Draft\n\n![Map](lamp-media://Paged/map.png)\n\nEnd"
+        XCTAssertTrue(try documents.write(Data(first.utf8), writingID: "Paged", name: "outline.md", replacing: nil))
+        _ = try await synced(pass)
+        let open = OpenFiles.Hold(writing: "Paged")
+        defer { open.end() }
+        let writings = await writings(store), (line, _) = openLine("Paged", in: "journal", writings)
+        line.putBack = { _, _ in .failed }
+        let writing = ShownWriting("Paged")
+        let shown = Hosted(FilesHost(shown: writing, store: writings, line: line, since: line.since))
+        defer { shown.close() }
+        try await shown.openFile(0, of: 1)
+        try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+        try await shown.press("Edit")
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+        try await moduleGone("Paged", server, pass)
+        func text(_ id: String) throws -> String { try documents.documents(writingID: id).first?.text ?? "" }
+        try await shown.typeOnPage(9)
+        try await shown.eventually("the first save") { try text("Paged").contains("[^9]") }
+        await untilOutside(store.personalWrites)
+        try await shown.typeOnPage(8)
+        let home = try await recover("Paged", line, writings)
+        XCTAssertFalse(try text(home).contains("[^8]"), "Taken along before the newer typing")
+        writing.id = home
+        try await shown.eventually("the newer typing, or \(shown.alert?.title ?? "")") {
+            try text(home).contains("[^8]") || shown.alert != nil
+        }
+        XCTAssertNil(shown.alert?.title)
+        XCTAssertTrue(try text(home).contains("[^9]") && text(home).contains("lamp-media://\(home)/map.png"))
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertNil(shown.alert)
+        XCTAssertEqual(try documents.documents(writingID: home).map(\.name), ["outline.md"])
     }
 
     /// The page goes on with what is on disk, though its links changed. Too
@@ -8383,7 +8542,8 @@ final class PersonalLibraryTests: XCTestCase {
 
     /// Typed, then refused, so the words are on the page and nowhere else.
     func testAPageThatCannotSaveAsksBeforeItCloses() async throws {
-        for gone in [false, true] {
+        // Or going back at once, before the refusal has been said.
+        for (gone, atOnce) in [(false, false), (true, false), (false, true)] {
             let (store, _, _) = try await settledNotes()
             try await store.phone.library.savePersonalDevotional(writing("open"))
             _ = try workspace(store, "open")
@@ -8397,14 +8557,17 @@ final class PersonalLibraryTests: XCTestCase {
             store.personalWrites.leaveUnfinished()
             defer { store.personalWrites.reopen() }
             try await shown.typeOnPage(9)
-            try await shown.eventually("the refusal") { shown.alert?.title == "Can’t Save" }
-            try await shown.choose("OK")
+            if !atOnce {
+                try await shown.eventually("the refusal") { shown.alert?.title == "Can’t Save" }
+                try await shown.choose("OK")
+            }
             if gone {
                 try FileManager.default.removeItem(at: outline(store, "open"))
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             } else { try await shown.tap("Files") }
-            try await shown.eventually("the question, gone \(gone)") { shown.alert?.title == "File Couldn’t Be Saved" }
+            try await shown.eventually("the question, gone \(gone), at once \(atOnce)") { shown.alert?.title == "File Couldn’t Be Saved" }
             try await shown.choose("Cancel")
+            try await shown.eventually("no other") { shown.alert == nil }
             let text = await shown.pageText()
             XCTAssertEqual(text?.contains("[^9]"), true)
             try await shown.tap("Files")
