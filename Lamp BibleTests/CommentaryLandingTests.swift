@@ -1230,7 +1230,6 @@ final class VerseListFocusTests: XCTestCase {
         notes.editor.run("blur()")
     }
 
-    /// The row stays, drawn again without the editor.
     /// Two windows on one chapter: a note typed in and closed in the first
     /// is typed in again in the second, which had read the chapter before.
     func testTypingInANoteAnotherWindowHasChanged() async throws {
@@ -1265,6 +1264,7 @@ final class VerseListFocusTests: XCTestCase {
         }
     }
 
+    /// The row stays, drawn again without the editor.
     func testClosingAnOpenNote() async throws {
         try await typing("closed") { _, notes in notes.editor.run("blur()") }
     }

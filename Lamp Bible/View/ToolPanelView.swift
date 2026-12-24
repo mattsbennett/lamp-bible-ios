@@ -2192,7 +2192,9 @@ final class NotesPane {
                         }
                     }
                 }
-                for pane in Self.all.allObjects where pane !== self && pane.load.scope == scope { pane.unseenNotes += 1 }
+                for pane in Self.all.allObjects where pane !== self && (pane.load.scope == scope || pane.asked == scope) {
+                    pane.unseenNotes += 1
+                }
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
                     let saved = Self.saved(draft, over: base, in: scope)
                     var isUnseen = !kept.isEmpty

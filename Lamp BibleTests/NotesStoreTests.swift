@@ -2831,6 +2831,29 @@ final class NotesStoreTests: XCTestCase {
         return (pane, store, gate)
     }
 
+    /// A pane may have read the chapter it is loading before the save.
+    @MainActor
+    func testASaveTellsTheOtherPanesOnItsChapterEvenOneStillLoading() async throws {
+        let store = try await originalNote()
+        let saver = try await pane(on: store), shows = try await pane(on: store)
+        let elsewhere = NotesPane(), next = NotesScope(moduleId: "notes", book: 1, chapter: 2)
+        _ = await elsewhere.loadNote(next, store: store)
+        // Held at its load by a save of its own.
+        let (loading, held, gate) = try await paneFixture()
+        _ = await loading.loadNote(next, store: held)
+        loading.sections[0].content = "its own"
+        loading.save(in: next, store: held)
+        for await _ in gate.started.stream {}
+        let load = Task { await loading.loadNote(scope, store: held) }
+        while !loading.isLoading { await Task.yield() }
+
+        saver.sections[0].content = "changed"
+        await saver.save(in: scope, store: store).value
+        XCTAssertEqual([saver, shows, loading, elsewhere].map(\.unseenNotes), [0, 1, 1, 0])
+        await gate.release()
+        _ = await load.value
+    }
+
     @MainActor
     func testPaneSavesInOrderAndReadsDraftAtStart() async throws {
         let (pane, store, gate) = try await paneFixture()
