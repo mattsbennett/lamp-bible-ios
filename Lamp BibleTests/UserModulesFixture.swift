@@ -645,6 +645,38 @@ enum UserModulesFixture {
 extension ModuleDatabase {
     /// Where a fixture's old store is kept, open or not.
     var fileURL: URL { documentsURL.appendingPathComponent("usermodules.db") }
+
+    /// A copy of these files as a killed app leaves them, with nothing
+    /// holding them open and the old store's log still beside it. With or
+    /// without that store.
+    func killed(in test: XCTestCase, keepingOldStore keeping: Bool = true) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.copyItem(at: documentsURL, to: folder)
+        test.addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("usermodules.db")
+        XCTAssertNotNil(try Self.oldStore(at: file)["-wal"])
+        try Self.removeOldStore(at: file, only: keeping ? ["-shm"] : nil)
+        return file
+    }
+
+    static func removeOldStore(at file: URL, only suffixes: [String]? = nil) throws {
+        for suffix in suffixes ?? ["", "-wal", "-shm"] where FileManager.default.fileExists(atPath: file.path + suffix) {
+            try FileManager.default.removeItem(atPath: file.path + suffix)
+        }
+    }
+
+    /// Its file and log. A read may make the shared memory file.
+    static func oldStore(at file: URL) throws -> [String: Data] {
+        try ["", "-wal"].reduce(into: [:]) { found, suffix in
+            guard FileManager.default.fileExists(atPath: file.path + suffix) else { return }
+            found[suffix] = try Data(contentsOf: URL(fileURLWithPath: file.path + suffix))
+        }
+    }
+
+    /// Whether each open of that file was only to read.
+    static func opens(of file: URL) -> [Bool] {
+        storeOpens.withLock { $0.filter { $0.path == file.path }.map(\.readOnly) }
+    }
 }
 
 final class UserModulesFixtureTests: XCTestCase {

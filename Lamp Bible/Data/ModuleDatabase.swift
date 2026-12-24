@@ -267,7 +267,12 @@ class ModuleDatabase {
 
     private let fileURL: URL
     /// Where the database lives, for work on a connection of its own.
-    var storeURL: URL? { fileURL }
+    /// Nil once retired: a writable open would make a missing file.
+    var storeURL: URL? { isRetired ? nil : fileURL }
+    /// The library held everything when this opened, so the file wasn't
+    /// opened, and nothing writes, moves or remakes it. An empty store in
+    /// memory answers in its place.
+    private(set) var isRetired = false
     var documentsURL: URL { fileURL.deletingLastPathComponent() }
     let readOnly: Bool
     private(set) var setAsideFolder: URL?
@@ -325,9 +330,38 @@ class ModuleDatabase {
     var isSyncClaimed: Bool { ownership.withLock { $0.syncClaimed } }
 
     /// The old store's rows, for what still needs them once sync is claimed.
-    /// They are frozen then, and never to be shown.
+    /// They are frozen then, and never to be shown. Nil with none to read:
+    /// no file, or one that is damaged or was never filled. Any other
+    /// failure may pass, so it throws.
     func frozenRead<T>(_ body: (Database) throws -> T) throws -> T? {
-        try read(body)
+        guard isRetired else { return try read(body) }
+        // Opening an empty file, even to read, removes the log beside it.
+        guard let isDatabase = try hasSQLiteHeader() else { return nil }
+        do {
+            guard isDatabase else { throw GRDB.DatabaseError(resultCode: .SQLITE_NOTADB) }
+            var config = Configuration()
+            config.readonly = true
+            config.busyMode = .timeout(5)
+            let queue = try Self.openStore(at: fileURL, config)
+            defer { try? queue.close() }
+            return try queue.read { try $0.tableExists("library_claims") ? body($0) : nil }
+        } catch let error as GRDB.DatabaseError
+            where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB {
+            LibraryConversionPreflight.LogLine(publicText: "LIBRARY retired store damaged").write(level: .error)
+            return nil
+        }
+    }
+
+    #if DEBUG
+    /// For a test to count who opens a store's file.
+    static let storeOpens = OSAllocatedUnfairLock(initialState: [(path: String, readOnly: Bool)]())
+    #endif
+
+    static func openStore(at url: URL, _ config: Configuration) throws -> DatabaseQueue {
+        #if DEBUG
+        storeOpens.withLock { $0.append((url.path, config.readonly)) }
+        #endif
+        return try DatabaseQueue(path: url.path, configuration: config)
     }
 
     func syncClaimDate() throws -> Int64? { try frozenRead(Self.syncClaimed) ?? nil }
@@ -360,8 +394,6 @@ class ModuleDatabase {
 
     // Fixtures must never record their repairs in the owner's tally.
     private let repairDefaults: UserDefaults?
-    private let restored = OSAllocatedUnfairLock(initialState: 0)
-    var restoredClaimCount: Int { restored.withLock { $0 } }
 
     func frozenTablesFingerprint(probe: @Sendable () -> Void = {}) throws -> Data? {
         probe()
@@ -596,7 +628,7 @@ class ModuleDatabase {
         var config = Configuration()
         config.readonly = readOnly
         config.busyMode = .timeout(5)
-        dbQueue = try DatabaseQueue(path: url.path, configuration: config)
+        dbQueue = try Self.openStore(at: url, config)
         try loadLibraryClaims()
     }
 
@@ -604,30 +636,57 @@ class ModuleDatabase {
         ["-wal", "-shm", "-journal"].map { URL(fileURLWithPath: fileURL.path + $0) }
     }
 
-    private func hasSQLiteHeader() throws -> Bool {
+    /// Nil if there is no file.
+    private func hasSQLiteHeader() throws -> Bool? {
         let file: FileHandle
         do {
             file = try FileHandle(forReadingFrom: fileURL)
         } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
             // A move cut short can leave just the log.
-            return false
+            return nil
         }
         defer { try? file.close() }
         let header = Data("SQLite format 3\0".utf8)
         return try file.read(upToCount: header.count) == header
     }
 
+    private var isMarked: Bool {
+        (LibraryRecordsMove.enabled || !isAppDatabase)
+            && FileManager.default.fileExists(atPath: LibraryRecordsMove.marker(in: phone.library.rootURL).path)
+    }
+
+    /// The marker follows the sync claim, which follows every kind's.
+    private func openRetired() throws -> Bool {
+        guard migrate == nil, isMarked else { return false }
+        let start = DispatchTime.now().uptimeNanoseconds
+        isRetired = true
+        try open(at: nil)
+        try migrateDatabase()
+        // Dated so that nothing can be older than the claim here. The date
+        // it was made is the file's (`syncClaimDate`).
+        try dbQueue.write { db in
+            for kind in ModuleType.allCases.map(\.rawValue) + ["sync"] {
+                try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES (?, 0)", arguments: [kind])
+            }
+        }
+        try loadLibraryClaims()
+        let milliseconds = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync retired open ms=\(milliseconds)").write()
+        return true
+    }
+
     private func setupDatabase() throws {
+        if try openRetired() { return }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Even a failed open can rewrite the shared memory file and remove
         // the log on close. Keep both when there's no database to open.
         if sidecars.contains(where: { FileManager.default.fileExists(atPath: $0.path) }),
-           try !hasSQLiteHeader() {
+           try hasSQLiteHeader() != true {
             return try recoverCorruptedDatabase()
         }
 
         do {
-            try openDatabase()
+            try open(at: fileURL)
         } catch let error as GRDB.DatabaseError
             where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB {
             print("[ModuleDatabase] Failed to open database: \(error)")
@@ -670,14 +729,12 @@ class ModuleDatabase {
         }
     }
 
-    // The sync claim commits last. Only its marker survives replacement
-    // of usermodules.db. A records file can predate the commit.
-    private func repairSyncClaims(_ kinds: inout [String]) throws {
+    // The sync claim commits last, and its marker is written after it. If
+    // that failed, each launch would go on opening the file, so try again.
+    private func repairSyncMarker() {
         let root = phone.library.rootURL
-        let marker = LibraryRecordsMove.marker(in: root)
-        if !FileManager.default.fileExists(atPath: marker.path) {
-            guard kinds.contains("sync") else { return }
-            if (try? Data().write(to: marker, options: .atomic)) == nil {
+        if !isMarked {
+            if (try? Data().write(to: LibraryRecordsMove.marker(in: root), options: .atomic)) == nil {
                 ClaimedPassTally.recordRepair(\.markerRepairFailed, defaults: repairDefaults)
                 LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync markerRepairFailed").write(level: .error)
             } else {
@@ -685,39 +742,17 @@ class ModuleDatabase {
                 LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync markerRepaired").write()
             }
         }
-        let required = ModuleType.allCases.map(\.rawValue) + ["sync"]
-        if !Set(required).isSubset(of: kinds) {
-            // The queue starts an immediate transaction. Recheck after
-            // taking the write lock and preserve every existing timestamp.
-            let restored = try dbQueue.write { db in
-                let present = try String.fetchSet(db, sql: "SELECT kind FROM library_claims")
-                let missing = required.filter { !present.contains($0) }
-                for kind in missing {
-                    try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES (?, ?)",
-                                   arguments: [kind, Self.nowMilliseconds()])
-                }
-                return missing.count
-            }
-            if restored > 0 {
-                ClaimedPassTally.recordRepair(\.claimsRestored, defaults: repairDefaults)
-                self.restored.withLock { $0 += restored }
-            }
-            kinds = try dbQueue.read { try String.fetchAll($0, sql: "SELECT kind FROM library_claims") }
-            LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync claimsRestored=\(restored)").write()
-        }
         LibraryRecordsMove.removeStaging(in: root)
     }
 
     func loadLibraryClaims() throws {
-        var kinds = try dbQueue.read { db -> [String] in
+        let kinds = try dbQueue.read { db -> [String] in
             if readOnly, try !db.tableExists("library_claims") { return [] }
             return try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
         }
-        if !readOnly, LibraryRecordsMove.enabled || !isAppDatabase {
-            try repairSyncClaims(&kinds)
-        }
         let claims = Set(kinds.compactMap(ModuleType.init(rawValue:)))
         let syncClaimed = kinds.contains("sync")
+        if !readOnly, syncClaimed, LibraryRecordsMove.enabled || !isAppDatabase { repairSyncMarker() }
         ownership.withLock {
             $0.claims = claims
             $0.syncClaimed = syncClaimed
@@ -746,7 +781,8 @@ class ModuleDatabase {
         }
     }
 
-    private func openDatabase() throws {
+    /// In memory with no `url`.
+    private func open(at url: URL?) throws {
         var config = Configuration()
         // `SearchIndexRepair` writes on a second connection, in short
         // transactions. Wait one out rather than failing a write outright.
@@ -760,7 +796,11 @@ class ModuleDatabase {
         // A late commit from the old queue cannot claim the new file.
         // Open editors remember local deletions across a change of file.
         ownership.withLock { $0 = Ownership(moduleDeletions: $0.moduleDeletions) }
-        dbQueue = try DatabaseQueue(path: fileURL.path, configuration: config)
+        guard let url else {
+            dbQueue = try DatabaseQueue(configuration: config)
+            return
+        }
+        dbQueue = try Self.openStore(at: url, config)
         try dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA journal_mode = WAL")
             try db.execute(sql: "PRAGMA synchronous = NORMAL")
@@ -825,7 +865,14 @@ class ModuleDatabase {
         }
         setAsideFolder = folder
         print("[ModuleDatabase] Set aside database at \(folder.path)")
-        try openDatabase()
+        try openNew()
+    }
+
+    /// With the file gone. A new one would claim nothing, so if the library
+    /// holds everything there is none.
+    private func openNew() throws {
+        if try openRetired() { return }
+        try open(at: fileURL)
         try migrateDatabase()
         if migrate == nil { try loadLibraryClaims() }
     }
@@ -895,11 +942,12 @@ class ModuleDatabase {
         try dbQueue.writeWithoutTransaction(block)
     }
 
-    /// Reset usermodules.db but leave library files alone. The sync marker
-    /// restores ownership on open when the move is enabled. Otherwise
-    /// conversion blocks a kind with library-only files after a reset.
+    /// Reset usermodules.db but leave library files alone. With the sync
+    /// marker the library goes on owning them. Otherwise conversion blocks
+    /// a kind with library-only files after a reset.
     func forceResetDatabase() throws {
         precondition(!readOnly)
+        guard !isRetired else { return }
         print("[ModuleDatabase] Force resetting database...")
 
         isRecovering = true
@@ -911,9 +959,7 @@ class ModuleDatabase {
             try manager.removeItem(at: url)
         }
         setAsideFolder = nil
-        try openDatabase()
-        try migrateDatabase()
-        if migrate == nil { try loadLibraryClaims() }
+        try openNew()
 
         observeLegacyTranslationsIfNeeded()
         lastCorruptionError = nil
@@ -925,7 +971,8 @@ class ModuleDatabase {
 
     var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
-        let updatePreferences = isAppDatabase
+        // A retired store is made anew at every launch.
+        let updatePreferences = isAppDatabase && !isRetired
 
         // Migration v1: Initial schema
         migrator.registerMigration("v1") { db in
@@ -5573,15 +5620,16 @@ enum SearchIndexMaintenance {
 
     /// The word lists of the indexes written since they were made, after any
     /// maintenance running or refresh asked for before, one at a time.
-    static func refreshWordLists() {
+    @discardableResult
+    static func refreshWordLists(in database: ModuleDatabase? = nil) -> Task<Void, Never> {
         let previous = wordListTask ?? task
-        wordListTask = Task.detached(priority: .utility) {
+        let task = Task.detached(priority: .utility) {
             await previous?.value
-            guard let url = ModuleDatabase.shared.storeURL else { return }
+            guard let url = (database ?? .shared).storeURL else { return }
             do {
                 var config = Configuration()
                 config.busyMode = .timeout(10)
-                let queue = try DatabaseQueue(path: url.path, configuration: config)
+                let queue = try ModuleDatabase.openStore(at: url, config)
                 defer { try? queue.close() }
                 let started = Date()
                 let kept = try SearchWordLists.refresh(queue)
@@ -5590,6 +5638,8 @@ enum SearchIndexMaintenance {
                 print("[SearchIndex] word lists stopped: \(error)")
             }
         }
+        wordListTask = task
+        return task
     }
 
     static func start(defaults: UserDefaults = .standard) {
@@ -5600,7 +5650,7 @@ enum SearchIndexMaintenance {
             do {
                 var config = Configuration()
                 config.busyMode = .timeout(10)
-                let queue = try DatabaseQueue(path: url.path, configuration: config)
+                let queue = try ModuleDatabase.openStore(at: url, config)
                 defer { try? queue.close() }
                 if needsRepair {
                     let started = Date()

@@ -754,7 +754,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(conversion.contains("guard!database.isSyncClaimed,database.claimedKinds.isSuperset"))
         XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))
         let database = try compact("Data/ModuleDatabase.swift")
-        XCTAssertTrue(database.contains("if!readOnly,LibraryRecordsMove.enabled||!isAppDatabase{tryrepairSyncClaims(&kinds)}"))
+        XCTAssertTrue(database.contains("if!readOnly,syncClaimed,LibraryRecordsMove.enabled||!isAppDatabase{repairSyncMarker()}"))
+        XCTAssertTrue(database.contains("privatevarisMarked:Bool{(LibraryRecordsMove.enabled||!isAppDatabase)&&"))
+        XCTAssertTrue(database.contains("privatefuncopenRetired()throws->Bool{guardmigrate==nil,isMarkedelse{returnfalse}"))
+        // One made anew at every launch must not set the app's preferences again.
+        XCTAssertTrue(database.contains("letupdatePreferences=isAppDatabase&&!isRetired"))
         XCTAssertTrue(database.contains("guardLibraryRecordsMove.enabled||!isAppDatabaseelse{throwLibraryRecordsMove.Stop.disabled}"))
     }
 

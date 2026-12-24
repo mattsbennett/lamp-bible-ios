@@ -442,7 +442,8 @@ enum LibraryRecordsMove {
             await committed(milliseconds, inventory, "skippedLinks=\(links.count) skippedPictures=\(skipped)")
             try after(.claimed)
         }
-        // The marker is repairable. Only SQLite selects the pass.
+        // The claim stands without the marker. The next open writes it, and
+        // the one after goes by it.
         try Data().write(to: marker(in: root), options: .atomic)
         try after(.marked)
         removeStaging(in: root)

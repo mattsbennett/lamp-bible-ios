@@ -356,6 +356,10 @@ struct ClaimedPassTally: Codable {
     @concurrent private static func checkTables(
         _ database: ModuleDatabase, defaults: UserDefaults, probe: @Sendable () -> Void
     ) async throws -> String {
+        // Nothing opens the file to write now, so nothing can have changed it.
+        guard !database.isRetired else {
+            return try lock.withLock { try load(defaults) }.publicLine(tables: "retired")
+        }
         let current = Result { try database.frozenTablesFingerprint(probe: probe) }
         let tally = try update(defaults) { tally in
             switch current {

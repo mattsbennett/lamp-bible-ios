@@ -65,15 +65,16 @@ struct WipeLeftovers {
         // be moved in or renamed to one of the names. Its attributes' date
         // tells of either: a rename in place leaves every other date alone.
         if database.isSyncClaimed {
-            let claimed = try? database.syncClaimDate()
+            let claimed = Result { try database.syncClaimDate() }
             for name in Self.copies(in: documents) {
                 let url = documents.appendingPathComponent(name)
                 do {
                     let values = try url.resourceValues(
                         forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .creationDateKey, .attributeModificationDateKey]
                     )
-                    guard let claimed else {
-                        found.unlisted += 1
+                    // With the old store gone, so is the date.
+                    guard let claimed = try claimed.get() else {
+                        found.unplaced += 1
                         continue
                     }
                     if values.isDirectory == true, values.isSymbolicLink != true,

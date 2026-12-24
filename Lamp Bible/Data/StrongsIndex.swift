@@ -54,7 +54,7 @@ extension ModuleDatabase: TranslationVerseSource {
         var config = Configuration()
         config.readonly = true
         config.busyMode = .timeout(10)
-        return try DatabaseQueue(path: storeURL.path, configuration: config)
+        return try Self.openStore(at: storeURL, config)
     }
 }
 
