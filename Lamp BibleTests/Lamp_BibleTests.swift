@@ -7346,7 +7346,8 @@ final class PersonalLibraryTests: XCTestCase {
             _ = try await synced(pass)
             XCTAssertEqual(checks.heldWritings.map(\.reason), [step.reason], step.name)
             let writings = await writings(store)
-            let (view, _) = try await hosting("w", writings, mode: .edit)
+            let shown = ShownPhase()
+            let (view, _) = try await hosting("w", writings, mode: .edit, phase: shown)
             defer { view.close() }
             let page = try XCTUnwrap(view.find(WKWebView.self))
             try await view.eventually("the picture, \(step.name)") {
@@ -7370,6 +7371,8 @@ final class PersonalLibraryTests: XCTestCase {
             }
             let text = await view.pageText()
             XCTAssertEqual(text?.contains("Sun"), false, "\(step.name): \(text ?? "no page")")
+            // Saves at once. The first waits for the autosave.
+            if step.name != "another" { shown.phase = .background }
             try await view.eventually("the save, \(step.name)") {
                 try await library.heldWriting(id: "w")?.content.contains("Sun") == false
             }
@@ -8371,16 +8374,17 @@ final class PersonalLibraryTests: XCTestCase {
     /// The writing's own view, once it's there.
     private func hosting(
         _ id: String, in module: String = WritingCollection.id, _ writings: WritingStore, mode: DevotionalViewMode = .read,
-        unstored: WritingSaveLine.Unstored? = nil
+        unstored: WritingSaveLine.Unstored? = nil, phase shown: ShownPhase? = nil
     ) async throws -> (Hosted, WritingSaveLine) {
         let entry = try await writings.writing(id: id, in: module)
         let held = try XCTUnwrap(entry?.toDevotional())
         let line = WritingSaveLine(moduleId: module, writingID: id, store: writings,
                                    since: writings.database.personalWrites.count)
-        let view = Hosted(NavigationStack {
+        let page = NavigationStack {
             DevotionalView(devotional: held, moduleId: module, initialMode: mode,
                            store: writings, line: line, since: line.since)
-        }.environment(unstored ?? .init()))
+        }.environment(unstored ?? .init())
+        let view = shown.map { Hosted(InPhase(shown: $0, content: page)) } ?? Hosted(page)
         try await view.eventually("the view") { line.putBack != nil && OpenFiles.writings.contains(id) }
         if mode == .edit { try await view.eventually("editing") { await view.pageTakesTyping() == true } }
         return (view, line)
@@ -9233,10 +9237,10 @@ final class PersonalLibraryTests: XCTestCase {
                 XCTAssertEqual(try documents.documents(writingID: home).map(\.name), ["outline.md"])
                 // Its page is up still, on the file as it is there.
                 let old = try documents.documents(writingID: "Paged").map(\.data)
-                try await Task.sleep(for: .seconds(1))
-                XCTAssertNil(shown.alert, name)
+                try await shown.eventually("the save to end, \(name)") { store.personalWrites.insideCount == 0 }
                 try await shown.typeOnPage(8)
                 try await shown.eventually("typed after, \(name)") { try saved()?.contains("[^8]") == true }
+                XCTAssertNil(shown.alert, name)
                 XCTAssertEqual(try saved()?.contains("[^9]"), true, name)
                 XCTAssertEqual(try documents.documents(writingID: "Paged").map(\.data), old, name)
             }
@@ -9488,7 +9492,17 @@ final class PersonalLibraryTests: XCTestCase {
             try await deleteElsewhere("open", pass)
             _ = try await synced(pass)
             let write = try await store.personalWrites.entry(since: line.since)
-            try await whileBusy(store) { await line.bringBack("open", in: write) }
+            defer { write.end() }
+            let rows = try userDatabase(store)
+            try await rows.write {
+                try $0.execute(sql: """
+                    CREATE TRIGGER refused BEFORE INSERT ON personal_devotionals
+                    BEGIN SELECT RAISE(ABORT, 'Refused'); END
+                    """)
+            }
+            let outcome = await line.bringBack("open", in: write)
+            guard case .failed = outcome else { return XCTFail("\(outcome)") }
+            try await rows.write { try $0.execute(sql: "DROP TRIGGER refused") }
             write.end()
             _ = try await library.deleteImportedWriting(id: "open", expecting: writing("open"))
             if closing { view.close() }
@@ -9745,15 +9759,12 @@ final class PersonalLibraryTests: XCTestCase {
             let (view, line) = try await hosting("Paged", in: "journal", writings)
             defer { view.close() }
             let writing = ShownWriting("Paged"), putBack = try XCTUnwrap(line.putBack)
-            var page: WKWebView?, answered = false
+            var page: WKWebView?, stuck: StuckPage?
+            defer { stuck?.letGo() }
             line.putBack = { id, write in
                 let outcome = await putBack(id, write)
                 writing.id = line.home(of: "Paged")
-                if busy {
-                    page?.evaluateJavaScript("(() => { const end = Date.now() + 15000; while (Date.now() < end) {} })()") { _, _ in
-                        answered = true
-                    }
-                }
+                if busy { stuck = page.map { StuckPage($0, upTo: .seconds(15)) } }
                 return outcome
             }
             let shown = Hosted(FilesHost(shown: writing, store: writings, line: line, since: line.since))
@@ -9772,8 +9783,8 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertTrue(try saved().contains(link))
             if busy {
                 try await shown.eventually("the save to end") { store.personalWrites.insideCount == 0 }
-                XCTAssertFalse(answered)
-                try await shown.eventually("the page to answer") { answered }
+                XCTAssertEqual(stuck?.isHeld, true)
+                stuck?.letGo()
             }
             try await shown.eventually("the page's link") { await shown.pageText()?.contains(link) == true }
             XCTAssertTrue(WritingReviewTexts.shared.known(for: home, document: "outline.md").contains(try saved()))
@@ -10081,12 +10092,19 @@ final class PersonalLibraryTests: XCTestCase {
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             } else { try await shown.tap("Files") }
             try await shown.eventually("the question, gone \(gone), at once \(atOnce)") { shown.alert?.title == "File Couldn’t Be Saved" }
-            // SwiftUI drops some of those set just as another goes.
-            for round in 1...10 {
+            // SwiftUI drops some of those set just as another goes. The last
+            // here is always dropped.
+            for round in 1...4 {
                 try await shown.answer("Cancel")
                 // Gone, or on its way.
                 while let alert = shown.alert, round % 2 == 0 || !alert.isBeingDismissed { await Task.yield() }
+                let alerts = round == 4 ? try AlertsRefused() : nil
+                defer { alerts?.end() }
                 try await shown.tap("Files")
+                if let alerts {
+                    try await shown.eventually("the question to be refused") { alerts.count > 0 }
+                    alerts.end()
+                }
                 try await shown.eventually("the question again, \(round)") { shown.alert?.isBeingDismissed == false }
             }
             try await shown.answer("Cancel")

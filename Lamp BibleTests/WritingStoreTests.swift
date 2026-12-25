@@ -25,6 +25,7 @@ final class Hosted {
     func close() {
         window.isHidden = true
         window.rootViewController = nil
+        isRead = false
     }
 
     func find<V: UIView>(_ type: V.Type, in view: UIView? = nil) -> V? {
@@ -166,9 +167,10 @@ final class Hosted {
     }
 
     /// What VoiceOver finds on screen. SwiftUI says only while something
-    /// that reads the screen is on.
+    /// that reads the screen is on, and pages load slowly then. So it's off
+    /// again once every view read has closed.
     var spoken: [NSObject] {
-        _ = Self.readsScreen
+        if window.rootViewController != nil { isRead = true }
         func all(_ element: NSObject) -> [NSObject] {
             let count = element.accessibilityElementCount()
             let held = count == NSNotFound ? [] : (0..<count).compactMap { element.accessibilityElement(at: $0) as? NSObject }
@@ -177,11 +179,26 @@ final class Hosted {
         return all(window)
     }
 
-    private static let readsScreen: Void = {
-        typealias Set = @convention(c) (Int32) -> Void
-        guard let library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
-              let set = dlsym(library, "_AXSSetAutomationEnabled") else { return XCTFail("Nothing to read the screen with") }
-        unsafeBitCast(set, to: Set.self)(1)
+    private var isRead = false {
+        didSet {
+            guard isRead != oldValue else { return }
+            Self.readers += isRead ? 1 : -1
+            if Self.readers == (isRead ? 1 : 0) { Self.readScreens(isRead) }
+        }
+    }
+
+    private static var readers = 0
+
+    private static func readScreens(_ on: Bool) {
+        _ = endsReading
+        guard let set = dlsym(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "_AXSSetAutomationEnabled") else {
+            return XCTFail("Nothing to read the screen with")
+        }
+        unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self)(on ? 1 : 0)
+    }
+
+    /// A run that ends with a view still open leaves it off too.
+    private static let endsReading: Void = {
         atexit {
             guard let set = dlsym(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW), "_AXSSetAutomationEnabled") else { return }
             unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self)(0)
@@ -277,6 +294,57 @@ extension XCTestCase {
         shot.lifetime = .keepAlways
         add(shot)
     }
+}
+
+/// Holds a page as one too busy to answer, until it's let go. What it's asked
+/// meanwhile waits.
+@MainActor
+final class StuckPage: NSObject, WKUIDelegate {
+    /// True only once the page is on its alert.
+    var isHeld: Bool { answer != nil }
+    private var answer: (() -> Void)?
+    private var isLetGo = false
+    private var limit: Task<Void, Never>?
+
+    /// Let go by itself after `limit`, so that a test of what mustn't wait
+    /// for the page fails, and doesn't hang. Held until then: WebKit traps
+    /// if its alert is never answered.
+    init(_ page: WKWebView, upTo limit: Duration) {
+        super.init()
+        page.uiDelegate = self
+        page.evaluateJavaScript("alert('')", completionHandler: nil)
+        self.limit = Task {
+            try? await Task.sleep(for: limit)
+            letGo()
+        }
+    }
+
+    func letGo() {
+        isLetGo = true
+        limit?.cancel()
+        answer?()
+        answer = nil
+    }
+
+    func webView(
+        _ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor @Sendable () -> Void
+    ) {
+        if isLetGo || isHeld { completionHandler() } else { answer = completionHandler }
+    }
+}
+
+/// Whether Lamp is in front, as a hosted view is told. Going to the
+/// background saves at once.
+@MainActor
+final class ShownPhase: ObservableObject {
+    @Published var phase = ScenePhase.active
+}
+
+struct InPhase<Content: View>: View {
+    @ObservedObject var shown: ShownPhase
+    let content: Content
+    var body: some View { content.environment(\.scenePhase, shown.phase) }
 }
 
 /// The Files sheet as a writing's view presents it, whose ID a recovery changes.
@@ -3805,7 +3873,8 @@ final class WritingStoreTests: XCTestCase {
             if way == .duringRecovery {
                 store.beforePutBack = { _ = try? await library.deleteEditableModuleWriting(moduleID: "journal", id: "abc") }
             }
-            let (hosted, line) = try await openHeld(store)
+            let shown = HeldHost.Shown()
+            let (hosted, line) = try await openHeld(store, in: shown)
             defer { hosted.close() }
             var notices: [String] = []
             let heard = NotificationCenter.default.addObserver(forName: .writingPutBack, object: nil, queue: nil) { note in
@@ -3815,6 +3884,8 @@ final class WritingStoreTests: XCTestCase {
             try await startEditing(hosted, "Visual Edit")
             try await deleteHere(way, in: store)
             try await type(" Later.", in: hosted, markdown: false)
+            // Saves at once. The first waits for the autosave.
+            if way != .module { shown.phase = .background }
             try await hosted.eventually("the editor to stop, \(way)") { line.access.isStopped }
             XCTAssertTrue(line.access.message?.hasPrefix(way.said) == true, "\(way)")
             try await hosted.eventually("reading, \(way)") { await hosted.pageTakesTyping() == false }
@@ -4039,21 +4110,20 @@ final class WritingStoreTests: XCTestCase {
     /// A page too busy to answer, before the picture is sent to it and
     /// after. What waits behind doesn't wait for the page.
     @MainActor func testAStuckPageHoldsUpNeitherASaveNorAWipe() async throws {
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        bridge.setMode("edit")
         for sent in [false, true] {
             for wiping in [false, true] {
                 let name = "sent \(sent), wiping \(wiping)", store = try await claimedStore()
-                let (web, bridge) = try await editor()
-                defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
-                bridge.setMode("edit")
                 bridge.load("Mercy came.")
                 let there = await bridge.answers(within: 10)
                 XCTAssertTrue(there)
                 let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
                 let door = store.database.personalWrites
-                func stick() {
-                    web.evaluateJavaScript("(() => { const end = Date.now() + 4000; while (Date.now() < end) {} })()",
-                                           completionHandler: nil)
-                }
+                var stuck: StuckPage?
+                defer { stuck?.letGo() }
+                func stick() { stuck = StuckPage(web, upTo: .seconds(10)) }
                 var media: [DevotionalMediaReference]?, saves = 0, finished: [WritingSaveLine.Inserted] = [], through = false
                 if !sent { stick() }
                 line.insertMedia(
@@ -4074,6 +4144,8 @@ final class WritingStoreTests: XCTestCase {
                 XCTAssertEqual(saves, sent ? 1 : 0, name)
                 XCTAssertEqual(media?.count ?? 0, sent ? 1 : 0, name)
                 if wiping { door.reopen() }
+                XCTAssertEqual(stuck?.isHeld, true, name)
+                stuck?.letGo()
                 // Placed after all, which nobody hears of a second time.
                 let deadline = Date().addingTimeInterval(20)
                 while await !bridge.answers(within: 1), Date() < deadline {}
@@ -4101,6 +4173,8 @@ final class WritingStoreTests: XCTestCase {
         let store = try await claimedStore()
         let (hosted, _) = try await openHeld(store)
         defer { hosted.close() }
+        // Nothing is said on screen until it has been read once.
+        _ = hosted.spoken
         try await startEditing(hosted, "Visual Edit")
         let web = try XCTUnwrap(hosted.find(WKWebView.self))
         let bridge = try XCTUnwrap(web.navigationDelegate as? TipTapEditorCoordinator)
@@ -4110,21 +4184,25 @@ final class WritingStoreTests: XCTestCase {
         func sheet() -> UIViewController? { hosted.window.rootViewController?.presentedViewController }
         try await hosted.eventually("the sheet") { sheet().flatMap { hosted.find(UITextView.self, in: $0.view) } != nil }
         try XCTUnwrap(sheet().flatMap { hosted.find(UITextView.self, in: $0.view) }).insertText("Lost words.")
-        web.evaluateJavaScript("(() => { const end = Date.now() + 4000; while (Date.now() < end) {} })()", completionHandler: nil)
+        let stuck = StuckPage(web, upTo: .seconds(20))
+        defer { stuck.letGo() }
+        try await hosted.eventually("the page stuck") { stuck.isHeld }
         try await hosted.press("Add", in: sheet()?.view)
         try await hosted.press("Cancel", in: sheet()?.view)
         try await hosted.eventually("the sheet gone") { sheet() == nil }
         XCTAssertFalse(hosted.says("Not Added"))
+        XCTAssertTrue(stuck.isHeld)
         bridge.webView(web, didStartProvisionalNavigation: nil)
+        stuck.letGo()
         try await hosted.eventually("what happened") { hosted.says("Not Added") }
     }
 
     /// The writing with its page loading, which takes nothing, and `choice`
     /// chosen from what can be added.
     @MainActor private func adding(
-        _ choice: String, to store: WritingStore, in navigator: AppNavigator? = nil
+        _ choice: String, to store: WritingStore, in navigator: AppNavigator? = nil, shown: HeldHost.Shown? = nil
     ) async throws -> (Hosted, WritingSaveLine, WKWebView) {
-        let (hosted, line) = try await openHeld(store, with: navigator)
+        let (hosted, line) = try await openHeld(store, in: shown, with: navigator)
         try await startEditing(hosted, "Visual Edit")
         let web = try XCTUnwrap(hosted.find(WKWebView.self))
         _ = try await web.evaluateJavaScript(
@@ -4175,8 +4253,8 @@ final class WritingStoreTests: XCTestCase {
     @MainActor func testARecordingRefusedCanBeAddedAgain() async throws {
         let source = try recording()
         for choice in ["Record Audio", "Import Audio"] {
-            let store = try await claimedStore()
-            let (hosted, line, web) = try await adding(choice, to: store)
+            let store = try await claimedStore(), shown = HeldHost.Shown()
+            let (hosted, line, web) = try await adding(choice, to: store, shown: shown)
             defer { hosted.close() }
             func sheet() -> UIViewController? { hosted.window.rootViewController?.presentedViewController }
             if choice == "Record Audio" {
@@ -4192,8 +4270,11 @@ final class WritingStoreTests: XCTestCase {
                 try await loadAgain(web, hosted)
                 try await hosted.choose("Try Again")
             }
+            try await hosted.eventually("the recording, \(choice)") { await hosted.pageText()?.contains("](media/") == true }
+            try await hosted.eventually("the sheet gone, \(choice)") { sheet() == nil }
+            // Saves at once. The other waits for the autosave.
+            if choice == "Import Audio" { shown.phase = .background }
             try await hosted.eventually("the save, \(choice)") { try await self.text(store)?.contains("](media/") == true }
-            XCTAssertNil(sheet(), choice)
             await line.drained()
         }
     }
@@ -4786,7 +4867,9 @@ final class WritingStoreTests: XCTestCase {
     /// The recovery changes the text on screen, for a picture that went with it,
     /// and the page reports typing before the view has updated: one change.
     @MainActor func testTypingReportedWithTheRecoveredTextIsSaved() async throws {
-        for typing in [false, true] {
+        func recovered(
+            typing: Bool
+        ) async throws -> (hosted: Hosted, line: WritingSaveLine, library: LampLibrary, words: (String) -> String) {
             let store = try await claimedStore(), library = store.database.phone.library
             let picture = try store.saveImage(UIGraphicsImageRenderer(size: .init(width: 2, height: 2)).image { _ in },
                                               id: "pic", writingId: "abc", moduleId: "journal")
@@ -4802,33 +4885,47 @@ final class WritingStoreTests: XCTestCase {
             let hosted = Hosted(NavigationStack {
                 DevotionalView(devotional: held, moduleId: "journal", store: store, line: line, since: line.since)
             })
-            defer { hosted.close() }
+            addTeardownBlock { await hosted.close() }
             try await hosted.eventually("the page") { await hosted.pageText()?.hasPrefix("One") == true }
             try await startEditing(hosted, "Visual Edit")
             let bridge = try XCTUnwrap(hosted.find(WKWebView.self)?.navigationDelegate as? TipTapEditorCoordinator)
             // Posted by the turn that takes the recovered text in.
+            var taken = false
             let heard = NotificationCenter.default.addObserver(forName: .writingPutBack, object: nil, queue: nil) { _ in
-                MainActor.assumeIsolated { if typing { bridge.onContentChanged?(words("Three")) } }
+                MainActor.assumeIsolated {
+                    if typing { bridge.onContentChanged?(words("Three")) }
+                    taken = true
+                }
             }
             defer { NotificationCenter.default.removeObserver(heard) }
             try await loseJournalElsewhere(store)
             bridge.onContentChanged?(words("Two"))
-            try await hosted.eventually("the recovery") { line.recovery != nil }
-            let recovery = try XCTUnwrap(line.recovery), recovered = recovery.writing
-            XCTAssertNotEqual(recovery.updatingLinks(in: words("Two")), words("Two"))
-            if typing {
-                try await hosted.eventually("the typing saved") {
-                    try await library.heldWriting(id: recovered.id)?.content == recovery.updatingLinks(in: words("Three"))
-                }
-            } else {
-                // Longer than an autosave waits. The text alone isn't an edit.
-                try await Task.sleep(for: .seconds(9))
-                let stored = try await library.heldWriting(id: recovered.id)
-                XCTAssertEqual(stored?.content, recovery.updatingLinks(in: words("Two")))
-                XCTAssertEqual(stored?.lastModified, recovered.lastModified)
-            }
-            hosted.close()
-            await line.drained()
+            try await hosted.eventually("the recovery") { line.recovery != nil && taken }
+            XCTAssertNotEqual(line.recovery?.updatingLinks(in: words("Two")), words("Two"))
+            return (hosted, line, library, words)
+        }
+        let still = try await recovered(typing: false), typed = try await recovered(typing: true)
+        let recovery = try XCTUnwrap(typed.line.recovery)
+        let deadline = Date().addingTimeInterval(60), expected = recovery.updatingLinks(in: typed.words("Three"))
+        var saved: String?
+        while saved != expected, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            saved = try await typed.library.heldWriting(id: recovery.writing.id)?.content
+        }
+        XCTAssertEqual(saved, expected)
+        // Recovered before that one, so an autosave of its own would have come
+        // first. The text alone isn't an edit.
+        await still.line.drained()
+        let before = try XCTUnwrap(still.line.recovery)
+        let stored = try await still.library.heldWriting(id: before.writing.id)
+        XCTAssertEqual(stored?.content, before.updatingLinks(in: still.words("Two")))
+        XCTAssertEqual(stored?.lastModified, before.writing.lastModified)
+        // Closing one asks its page for its words, and can save them.
+        for each in [still, typed] {
+            each.hosted.close()
+            let id = try XCTUnwrap(each.line.recovery).writing.id
+            try await each.hosted.eventually("the page let go") { !OpenFiles.writings.contains(id) }
+            await each.line.drained()
         }
     }
 
