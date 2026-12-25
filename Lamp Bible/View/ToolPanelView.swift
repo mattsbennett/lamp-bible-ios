@@ -2375,6 +2375,11 @@ final class NotesPane {
         notesShown += 1
     }
 
+    /// The list is at a note it was asked for; another can have been since.
+    func showed(_ serial: Int) {
+        if serial == notesShown { noteToShow = nil }
+    }
+
     func canAdd(_ start: Int, _ end: Int, in scope: NotesScope?) -> Bool {
         scope != nil && scope == load.scope && !isReadOnly && section(overlapping: start, end) == nil
     }
@@ -4204,7 +4209,7 @@ struct ToolPanelView: View {
                         onToolbarCollapseChange: nil,
                         toolbarsCollapsed: toolbarsCollapsed,
                         landing: maximized == isMaximized ? noteLanding(in: items) : nil,
-                        onLanded: { _ in notesPane.noteToShow = nil }
+                        onLanded: { notesPane.showed($0) }
                     )
                     .ignoresSafeArea(.container, edges: hideHeader ? [] : .top)
 

@@ -1263,6 +1263,18 @@ final class VerseListFocusTests: XCTestCase {
         }
     }
 
+    /// The list says it is at one note once another has been asked for.
+    func testALandingOnAnEarlierNoteLeavesTheNextToShow() {
+        let pane = NotesPane()
+        pane.open("v3")
+        let first = pane.notesShown
+        pane.open("v5")
+        pane.showed(first)
+        XCTAssertEqual(pane.noteToShow, "v5")
+        pane.showed(pane.notesShown)
+        XCTAssertNil(pane.noteToShow)
+    }
+
     /// Add Note on a verse whose place in the list is out of sight.
     func testANewNoteBelowTheOnesInSightIsOpened() async throws {
         let long = String(repeating: "Words enough to fill the panel. ", count: 20)
