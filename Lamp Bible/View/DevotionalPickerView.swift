@@ -1321,6 +1321,7 @@ struct DevotionalEditorSheet: View {
                     Button("Cancel") {
                         if isTyped { discarding = true } else { dismiss() }
                     }
+                    .disabled(saving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Create") {

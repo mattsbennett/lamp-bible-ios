@@ -1085,7 +1085,7 @@ struct WritingDocumentPage: View {
                     Image(systemName: "chevron.backward")
                 }
                 .accessibilityLabel("Files")
-                .disabled(leaving)
+                .disabled(leaving || asksOnLeaving)
             }
             if editable, file != nil {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -2602,6 +2602,7 @@ struct WritingDocumentEditor: View {
                     Button("Cancel") {
                         if !isEdited { dismiss() } else if notSaved { leavingUnsaved = true } else { discarding = true }
                     }
+                    .disabled(working)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { Task { await save() } }

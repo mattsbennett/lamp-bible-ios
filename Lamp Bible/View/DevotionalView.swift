@@ -1485,6 +1485,8 @@ struct DevotionalView: View {
                 tiptapCoordinator?.getContent { markdown in
                     if let markdown, markdown != markdownContent, isTyped(markdown) {
                         markdownContent = saveLine.pageText(markdown)
+                        // Lamp can be in the background before the change is seen.
+                        hasUnsavedChanges = true
                     }
                 }
             case .background where hasUnsavedChanges || mode == .edit:
