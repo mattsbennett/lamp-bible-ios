@@ -1312,6 +1312,107 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Replaced"].waitForExistence(timeout: 10))
     }
 
+    /// The verses whose numbers are on the page, and where.
+    @MainActor private func verseNumbers(in app: XCUIApplication) -> [Int: CGRect] {
+        let probe = app.descendants(matching: .any)["lamp.reader.wordFrames"].firstMatch
+        guard probe.exists, let value = probe.value as? String,
+              let frames = try? JSONDecoder().decode([String: CGRect].self, from: Data(value.utf8)) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: frames.compactMap { key, frame in
+            key.hasPrefix("verse.") ? Int(key.dropFirst(6)).map { ($0, frame) } : nil
+        })
+    }
+
+    /// Opens a new note on a verse from its number in the passage.
+    @MainActor private func addNote(on verse: Int, in app: XCUIApplication) throws -> XCUIElement {
+        XCTAssertTrue(app.descendants(matching: .any)["lamp.reader.wordFrames"].firstMatch.waitForExistence(timeout: 60))
+        for _ in 0..<40 where verseNumbers(in: app)[verse] == nil { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
+        let number = try XCTUnwrap(verseNumbers(in: app)[verse])
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: number.midX, dy: number.midY)).tap()
+        let add = app.descendants(matching: .any)["Add Note"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 10))
+        add.tap()
+        let page = app.webViews.firstMatch
+        XCTAssertTrue(page.waitForExistence(timeout: 20))
+        return page
+    }
+
+    /// A plan's reading of two chapters: a note added on a verse of the
+    /// second is that chapter's, and stays open to be typed in while the
+    /// passage is scrolled through both. On a phone the note takes the
+    /// passage's room while it is typed in, so there is nothing to scroll.
+    @MainActor func testANoteAddedInAReadingsSecondChapterStaysOpenAsThePassageScrolls() throws {
+        let study = StudyReaderUI()
+        let app = study.app
+        let days = (1...366).map { #"{"day":\#($0),"readings":[{"sv":19117001,"ev":19118029}]}"# }
+        app.launchEnvironment["LAMP_TEST_PLAN"] = #"""
+            {"meta":{"schemaVersion":"1.0","id":"today","type":"plan","name":"Two psalms","duration":366},
+             "days":[\#(days.joined(separator: ","))]}
+            """#
+        app.launchArguments += ["-notesPanelOrientation", "right", "-lamp-word-targets"]
+        let isBeside = UIDevice.current.userInterfaceIdiom == .pad
+        study.launch(sideBySide: isBeside)
+
+        func verses() -> [Int: CGRect] { verseNumbers(in: app) }
+        /// Scrolls the passage a verse at a time until one is on the page.
+        func scroll(to verse: Int, line: UInt = #line) {
+            for _ in 0..<30 where verses()[verse] == nil {
+                let isBelow = (verses().keys.max() ?? 0) < verse
+                let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: isBelow ? 0.4 : 0.25))
+                let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: isBelow ? 0.25 : 0.4))
+                from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.1)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+            }
+            XCTAssertNotNil(verses()[verse], "Verse \(verse) didn't come: \(verses().keys.sorted())", line: line)
+        }
+        let page = app.webViews.firstMatch
+        let heading = app.buttons.matching(NSPredicate(format: "label ENDSWITH ' 118:2'")).firstMatch
+        func isOpen(_ step: String, line: UInt = #line) {
+            keepScreenshot("two-chapters-" + step)
+            XCTAssertTrue(page.exists && heading.exists, "The note closed: \(step)", line: line)
+        }
+        func says(_ words: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", words, words)).firstMatch
+        }
+
+        XCTAssertTrue(app.descendants(matching: .any)["lamp.reader.wordFrames"].firstMatch.waitForExistence(timeout: 60))
+        for _ in 0..<40 where verses().isEmpty { RunLoop.current.run(until: Date().addingTimeInterval(0.25)) }
+        scroll(to: 19_118_002)
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        keepScreenshot("two-chapters-reading")
+        if isBeside {
+            XCTAssertGreaterThan(verses()[19_118_002]!.minY, verses()[19_117_001]?.minY ?? .infinity, "The page isn't at the first chapter")
+        }
+        _ = try addNote(on: 19_118_002, in: app)
+        XCTAssertTrue(heading.waitForExistence(timeout: 10), "The note is another verse's")
+        page.typeText("Love")
+        isOpen("typed")
+
+        if isBeside {
+            scroll(to: 19_118_026)
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            isOpen("below")
+            page.typeText(" endures")
+            scroll(to: 19_117_001)
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            isOpen("above")
+        } else {
+            page.typeText(" endures")
+        }
+        page.typeText(" for ever")
+        XCTAssertTrue(says("Love endures for ever").waitForExistence(timeout: 5), "The caret moved")
+
+        // Closed, the panel follows the passage again, and the words are only
+        // in the chapter they were written on.
+        app.buttons["Dismiss keyboard"].firstMatch.tap()
+        XCTAssertTrue(page.waitForNonExistence(timeout: 10))
+        if !isBeside { scroll(to: 19_117_001) }
+        XCTAssertTrue(says("Love endures for ever").waitForNonExistence(timeout: 15), "Psalm 117 has Psalm 118's note")
+        keepScreenshot("two-chapters-first")
+        scroll(to: 19_118_026)
+        XCTAssertTrue(says("Love endures for ever").waitForExistence(timeout: 15), "The words weren't saved")
+        keepScreenshot("two-chapters-second")
+    }
+
     /// More is the reader's when the notes stand beside it.
     @MainActor func testNotesSyncTroubleShowsInTheSideBySideBar() throws {
         for (trouble, words) in [("conflict", "1 sync conflict"), ("unavailable", "Sync unavailable")] {

@@ -892,6 +892,8 @@ struct StudyUITestLibrary {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     let dictionary: String
     let book: String?
+    /// A reading plan, followed, whose reading the reader opens at.
+    let plan = ProcessInfo.processInfo.environment["LAMP_TEST_PLAN"]
     /// Says this of the notes' sync, which the fixture never runs.
     @MainActor let notesSync: NotesSyncState? = switch ProcessInfo.processInfo.environment["LAMP_TEST_NOTES_SYNC"] {
     case "conflict": .conflicts(1)
@@ -993,6 +995,16 @@ struct StudyUITestLibrary {
                             }
                         }
                     }
+                    // The verses' numbers, which a tap opens the verse's menu from.
+                    text.enumerateAttribute(.verseId, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+                        guard let verse = value as? Int, text.attribute(.strongsWord, at: range.location, effectiveRange: nil) == nil,
+                              frames["verse.\(verse)"] == nil else { return }
+                        let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                        let rect = layout.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
+                            .offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top)
+                        let frame = view.convert(rect, to: window)
+                        if visible.contains(frame) { frames["verse.\(verse)"] = frame }
+                    }
                 }
                 guard let data = try? JSONEncoder().encode(frames) else { return nil }
                 return String(decoding: data, as: UTF8.self)
@@ -1044,7 +1056,9 @@ struct StudyUITestLibrary {
         if let quiz = ProcessInfo.processInfo.environment["LAMP_TEST_QUIZ"] {
             try await install(quiz, id: "creation", kind: .quiz)
         }
+        if let plan { try await install(plan, id: "today", kind: .plan) }
         try await store.phone.load()
+        if plan != nil { try user.updateSettings { $0.addPlan("today") } }
         if ProcessInfo.processInfo.arguments.contains("-lamp-today-plans") {
             let plans = ReadingPlanLibrary.plansBySource().bundled
             try user.updateSettings { settings in
@@ -1132,8 +1146,9 @@ private struct StudyUITestReader: View {
                 NavigationStack(path: $navigator.stack) {
                     Color.clear
                         .navigationDestination(for: AppNavigator.Screen.self) { screen in
-                            if case .passage = screen {
-                                SplitReaderView(date: $date, initialVerseId: 1_001_001, initialTranslationId: "BSB")
+                            if case .passage(let passage) = screen {
+                                SplitReaderView(date: $date, initialVerseId: passage.verseID, initialTranslationId: "BSB",
+                                                initialToolbarMode: passage.planMode ? .plan : nil)
                             } else if case .writings = screen {
                                 DevotionalPickerView(showNewProminent: true)
                             } else if case .writing(let writing) = screen {
@@ -1195,7 +1210,8 @@ private struct StudyUITestReader: View {
                 } else if fixture.book != nil {
                     showingBook = true
                 } else {
-                    navigator.open(.passage(.init(verseID: 1_001_001)))
+                    navigator.open(.passage(fixture.plan == nil ? .init(verseID: 1_001_001)
+                                            : .init(verseID: 19_117_001, planMode: true)))
                     if ProcessInfo.processInfo.arguments.contains("-lamp-open-writings") {
                         navigator.open(.writings)
                     }
