@@ -1954,7 +1954,7 @@ final class AppNavigatorTests: XCTestCase {
         for route in routes {
             let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()
             var told = 0
-            nav.tell = { _ in told += 1 }
+            nav.tell = { answered in told += 1; answered(true) }
             nav.open(.passage(.init(verseID: 43_003_016)))
             nav.open(.plans)
             let before = nav.path
@@ -1978,7 +1978,7 @@ final class AppNavigatorTests: XCTestCase {
         // A link under an alert, covered again as it is read again.
         let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels)
         var told = 0, loads = 0
-        nav.tell = { _ in told += 1 }
+        nav.tell = { answered in told += 1; answered(true) }
         levels.isCovered = true
         await nav.openWriting { loads += 1; levels.isCovered = loads < 3; return self.linked("a") }.value
         for _ in 0..<2 {
@@ -2032,9 +2032,9 @@ final class AppNavigatorTests: XCTestCase {
             if pauses == 4 { nav.note(form, isUnsaved: true, at: .init(nav)) }
         }
         let told = expectation(description: "It is told")
-        nav.tell = { dontOpen in
+        nav.tell = { answered in
             XCTAssertEqual(pauses, 4)
-            dontOpen()
+            answered(false)
             told.fulfill()
         }
         nav.open(.search)
@@ -2063,29 +2063,38 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertEqual(told, 1)
     }
 
-    func testDontOpenEndsOnlyWhatItWasToldOf() async throws {
-        let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()
-        var dontOpen: [() -> Void] = []
-        nav.tell = { dontOpen.append($0) }
-        nav.open(.plans)
-        note(form, isUnsaved: true, at: .init(nav), in: nav, levels)
-        nav.open(.search)
-        nav.settle()
-        try XCTUnwrap(dontOpen.last)()
-        XCTAssertFalse(nav.settle(), "It still waits")
-        note(form, isUnsaved: false, at: .init(nav), in: nav, levels)
-        nav.settle()
-        XCTAssertEqual(nav.path, [.plans])
+    /// While the notice is up nothing opens behind it and no other joins it,
+    /// so its answer is for what waits by then.
+    func testANoticesAnswerIsForWhatWaits() async throws {
+        for (tapsAgain, opens) in [(false, true), (false, false), (true, true), (true, false)] {
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()
+            var answers: [(Bool) -> Void] = []
+            nav.tell = { answers.append($0) }
+            nav.open(.plans)
+            note(form, isUnsaved: true, at: .init(nav), in: nav, levels)
+            nav.open(.search)
+            nav.settle()
+            if tapsAgain { nav.open(.decks) }
+            await nav.looksAgain(3)
+            XCTAssertEqual(answers.count, 1, "Another notice waits behind it")
+            note(form, isUnsaved: false, at: .init(nav), in: nav, levels)
+            XCTAssertTrue(nav.settle())
+            XCTAssertEqual(nav.path, [.plans], "It opened behind the notice")
+            answers[0](opens)
+            await nav.looksAgain(2)
+            XCTAssertEqual(nav.path, opens ? [.plans, tapsAgain ? .decks : .search] : [.plans])
+            XCTAssertFalse(nav.settle(), "It still waits")
 
-        note(form, isUnsaved: true, at: .init(nav), in: nav, levels)
-        nav.open(.search)
-        nav.settle()
-        XCTAssertEqual(dontOpen.count, 2)
-        nav.open(.decks)
-        dontOpen[1]()
-        note(form, isUnsaved: false, at: .init(nav), in: nav, levels)
-        nav.settle()
-        XCTAssertEqual(nav.path, [.plans, .decks], "It ended a newer tap")
+            // Told of again only for a new tap, and once what it was told of is answered.
+            note(form, isUnsaved: true, at: .init(nav), in: nav, levels)
+            nav.open(.bibles)
+            nav.settle()
+            XCTAssertEqual(answers.count, 2)
+            nav.open(.commentaries)
+            answers[1](true)
+            await nav.looksAgain(3)
+            XCTAssertEqual(answers.count, 2, "Told again of what the notice was up for")
+        }
     }
 
     /// With nothing unsaved a tap doesn't even look, so nothing it can't see
@@ -2290,14 +2299,14 @@ final class AppNavigatorTests: XCTestCase {
             if isAlert { page.alert = true } else { page.sheet = true }
             try await shown.eventually("what is over it") { up(2) }
             var looks = 0, told = 0
-            nav.tell = { _ in told += 1 }
+            nav.tell = { answered in told += 1; answered(true) }
             let pause = nav.pause
             nav.pause = { looks += 1; await pause() }
             nav.present(.importedDecks)
             try await shown.eventually("a few looks") { looks > 3 }
             XCTAssertNil(nav.presented)
             XCTAssertTrue(up(2), "It closed for the link")
-            XCTAssertEqual(told, 1)
+            XCTAssertEqual(told, isAlert ? 0 : 1, "An alert says itself what it waits for")
             if isAlert { page.alert = false } else { page.sheet = false }
             try await shown.eventually("the link") { nav.presented != nil && up(2) }
         }

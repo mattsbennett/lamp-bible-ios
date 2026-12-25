@@ -847,8 +847,6 @@ struct LinkedWritingSheet: View {
             // that would close the sheet under them.
             DevotionalView(
                 linked: linked,
-                // A verse opened through a link opens the reader under this
-                // sheet: closed first, so the reader is what's seen.
                 closeHost: { dismiss() }
             )
         }
@@ -1316,7 +1314,7 @@ struct DevotionalView: View {
                     translationID: reader,
                     // As the preview's arrow: naming no translation, it
                     // opens the reader in its own.
-                    onNavigateToVerse: { Self.openReader(at: $0, translationID: nil, in: navigator, closingHost: closeHost) }
+                    onNavigateToVerse: { Self.openReader(at: $0, translationID: nil, in: navigator) }
                 )
             }
             .opensLinksOver()
@@ -1329,7 +1327,7 @@ struct DevotionalView: View {
                     state: $previewState,
                     translationId: itemTranslationId ?? reader,
                     onNavigateToVerse: {
-                        Self.openReader(at: $0, translationID: itemTranslationId, in: navigator, closingHost: closeHost)
+                        Self.openReader(at: $0, translationID: itemTranslationId, in: navigator)
                     },
                     // A writing's references, and a commentary's it links to,
                     // are in the English scheme unless they name a translation.
@@ -2089,7 +2087,6 @@ struct DevotionalView: View {
         pinTask?.cancel()
         pinTask = Task {
             guard await prepareSavedPage(includeSelection: false) != nil, !Task.isCancelled else { return }
-            closeHost?()
             PhoneStudyPane.shared.pinBesideReader(devotional.writingPin(moduleID: moduleId), in: navigator)
         }
     }
@@ -3844,15 +3841,14 @@ struct DevotionalView: View {
     }
 
     /// Opens a verse where the writing is shown, whichever window was used
-    /// last: the sheet the writing is in closed first, so the reader isn't
-    /// left under it (found by Codex). In the reader's own translation where
+    /// last. The sheet the writing is in closes as the reader opens, and
+    /// stays while that has to wait. In the reader's own translation where
     /// the one named isn't here.
     @discardableResult
     static func openReader(
-        at verse: Int, translationID: String?, in navigator: AppNavigator?, closingHost closeHost: (() -> Void)? = nil
+        at verse: Int, translationID: String?, in navigator: AppNavigator?
     ) -> Task<Void, Never> {
-        closeHost?()
-        return Task {
+        Task {
             let held = await Task.detached { translationID.flatMap { DeepLinkManager.linkedTranslation($0, in: .shared) } }.value
             navigator?.open(ContentView.reader(verseID: verse, translationID: held, planMode: false))
         }

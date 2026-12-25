@@ -292,11 +292,15 @@ final class AppNavigator {
         /// Whether a sheet hides what it opens over, as on an iPhone held
         /// sideways. A hidden view appears again after, and may start afresh.
         var sheetsHide = false
+        /// Whether an alert or a confirmation is in front, which says itself
+        /// what it waits for.
+        var isAsking = false
 
-        init(levels: [[Mark]], isMoving: Bool = false, sheetsHide: Bool = false) {
+        init(levels: [[Mark]], isMoving: Bool = false, sheetsHide: Bool = false, isAsking: Bool = false) {
             self.levels = levels
             self.isMoving = isMoving
             self.sheetsHide = sheetsHide
+            self.isAsking = isAsking
         }
 
         fileprivate func level(of mark: Mark) -> Int? {
@@ -321,6 +325,7 @@ final class AppNavigator {
             levels = controllers.map { controller in placed.filter { $0.1 === controller }.map(\.0) }
             isMoving = controllers.contains { $0.isBeingPresented || $0.isBeingDismissed }
             sheetsHide = top.traitCollection.verticalSizeClass == .compact
+            isAsking = top is UIAlertController
         }
     }
 
@@ -360,8 +365,8 @@ final class AppNavigator {
     private struct UnsavedForm {
         weak var form: Form?
         let position: Position
-        /// Whether what it holds is being saved, or it is asking the person
-        /// about that itself. Only the notice of a wait asks.
+        /// Whether what it holds is being saved. Only the notice of a wait
+        /// asks.
         let isSaving: Bool
     }
 
@@ -461,14 +466,18 @@ final class AppNavigator {
     @ObservationIgnored var pause: @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(250)) }
     @ObservationIgnored private var looking: Task<Void, Never>?
     @ObservationIgnored private var held: Held?
-    /// Tells the person that what they asked for waits for them.
-    @ObservationIgnored var tell: @MainActor (_ dontOpen: @escaping @MainActor () -> Void) -> Void = { dontOpen in
+    /// Tells the person that what they asked for waits for them, and hears
+    /// whether it is still to open.
+    @ObservationIgnored var tell: @MainActor (_ answered: @escaping @MainActor (_ opens: Bool) -> Void) -> Void = { answered in
         TopAlert(title: "Not Opened Yet", message: "It opens when you save or close what’s in front.", buttons: [
-            ("OK", .cancel, {}), ("Don’t Open", .default, { dontOpen() }),
+            ("OK", .cancel, { answered(true) }), ("Don’t Open", .default, { answered(false) }),
         ]).show()
     }
     /// The last request told of, which can be held more than once.
     @ObservationIgnored private var told: UUID?
+    /// Whether that is still to be answered. Nothing held opens behind it, and
+    /// its answer is for whatever is held by then.
+    @ObservationIgnored private var isTelling = false
 
     func isRoot(on mark: Mark, in outer: AppNavigator? = nil) {
         root = mark
@@ -589,20 +598,24 @@ final class AppNavigator {
                 if sheet.mark.misses == 2 { withdraw(sheet) }
             }
         }
-        if let held { followHeld(held) }
+        if let held, !isTelling { followHeld(held) }
         if let seen { tellOfWait(seen) }
         return isWaiting
     }
 
-    /// Once for each request, and never of a wait that ends by itself: for
-    /// what slides, for a sheet on its way up, or for a form that is saving.
+    /// Once for each request, and never of a wait that ends by itself, for
+    /// what slides, for a sheet on its way up or for a form that is saving,
+    /// nor over what asks something itself.
     private func tellOfWait(_ seen: Seen) {
-        guard let held, !held.isOpen, told != held.request.id, !isChanging(seen),
+        guard let held, !isTelling, !held.isOpen, told != held.request.id, !isChanging(seen), !seen.isAsking,
               !unsavedForms.contains(where: { $0.isSaving && isLive($0) }) else { return }
-        let id = held.request.id
-        told = id
-        tell { [weak self] in
-            if self?.held?.request.id == id { self?.held = nil }
+        told = held.request.id
+        isTelling = true
+        tell { [weak self] opens in
+            guard let self else { return }
+            isTelling = false
+            guard let held = self.held, !held.isOpen else { return }
+            if opens { told = held.request.id } else { self.held = nil }
         }
     }
 

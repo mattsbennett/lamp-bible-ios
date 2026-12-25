@@ -1052,12 +1052,6 @@ struct WritingDocumentPage: View {
 
     private var isSaving: Bool { leaving || saving || keeping || takingIncoming || restoreBase != nil }
 
-    /// Whether a question or notice of its own is up, or going back may yet
-    /// ask one.
-    private var isAsking: Bool {
-        asksOnLeaving || alerted
-    }
-
     /// Words here that are stored nowhere, though the writing may have
     /// stopped taking them since they were typed.
     private var holdsUnsaved: Bool { held?.isEdit(text, baseline: baseline, canEdit: true) == true }
@@ -1086,7 +1080,7 @@ struct WritingDocumentPage: View {
         // nowhere to ask what to keep.
         .navigationBarBackButtonHidden(true)
         .interactiveDismissDisabled(true)
-        .notesUnsaved(holdsTyping, isSaving: isSaving || isAsking)
+        .notesUnsaved(holdsTyping, isSaving: isSaving || asksOnLeaving)
         .keepsUp(alerts, while: alerted)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -2592,8 +2586,6 @@ struct WritingDocumentEditor: View {
 
     private var isNew: Bool { editing.document == nil }
 
-    private var isAsking: Bool { confirmingDelete || changedMeanwhile || leftBehind || leavingUnsaved || discarding }
-
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -2660,7 +2652,7 @@ struct WritingDocumentEditor: View {
             .discardChangesAlert(alerts.up($discarding)) { dismiss() }
         }
         .interactiveDismissDisabled(isEdited)
-        .keepsUp(alerts, while: isAsking)
+        .keepsUp(alerts, while: confirmingDelete || changedMeanwhile || leftBehind || leavingUnsaved || discarding)
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
             text = ""
             changedMeanwhile = false
@@ -2668,7 +2660,7 @@ struct WritingDocumentEditor: View {
             discarding = false
             dismiss()
         }
-        .staysForLinks(whileUnsaved: isEdited, isSaving: working || isAsking)
+        .staysForLinks(whileUnsaved: isEdited || working, isSaving: working)
         .onFirstAppear { text = editing.source?.text ?? "" }
         .onChange(of: current?.document.data) { _, _ in
             guard !isNew, let current, current.contents.decoded == nil else { return }

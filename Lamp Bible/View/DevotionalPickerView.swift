@@ -1294,8 +1294,6 @@ struct DevotionalEditorSheet: View {
     @StateObject private var alerts = AlertsKeptUp()
     private var isTyped: Bool { !(title + subtitle + author + tagsText).isEmpty }
 
-    private var isAsking: Bool { saveFailure != nil || discarding }
-
     var body: some View {
         NavigationStack {
             Form {
@@ -1333,9 +1331,9 @@ struct DevotionalEditorSheet: View {
                 }
             }
         }
-        .keepsUp(alerts, while: isAsking)
+        .keepsUp(alerts, while: saveFailure != nil || discarding)
         .interactiveDismissDisabled(isTyped)
-        .staysForLinks(whileUnsaved: isTyped, isSaving: saving || isAsking)
+        .staysForLinks(whileUnsaved: isTyped, isSaving: saving)
     }
 
     private func createDevotional() {

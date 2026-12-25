@@ -244,18 +244,20 @@ final class ReaderPlacesTests: XCTestCase {
         XCTAssertEqual(SearchView.readerTranslation(standalone: false, shown: nil, searched: "KJV", hostReader: nil), "KJV")
     }
 
-    /// A writing in a sheet opens a verse where it is itself, the sheet
-    /// closed first so the reader isn't left under it (found by Codex).
+    /// A writing in a sheet opens a verse where it is itself. Its sheet goes
+    /// as the reader opens, and stays while something unsaved holds that back.
     @MainActor
-    func testAWritingsSheetClosesBeforeItsVerseOpens() async throws {
+    func testAWritingsSheetClosesAsItsVerseOpens() async throws {
         for (named, opened) in [(nil, nil), (bundledID("ASV"), bundledID("ASV")), ("not here", nil)] {
-            let navigator = AppNavigator.seeing()
-            var closed = 0
-            await DevotionalView.openReader(at: 19_003_000, translationID: named, in: navigator) {
-                XCTAssertTrue(navigator.path.isEmpty)
-                closed += 1
-            }.value
-            XCTAssertEqual(closed, 1)
+            let navigator = AppNavigator.seeing(), form = AppNavigator.Form()
+            navigator.note(form, isUnsaved: true, at: .init(navigator))
+            navigator.present(.importedDecks)
+            await DevotionalView.openReader(at: 19_003_000, translationID: named, in: navigator).value
+            XCTAssertNotNil(navigator.presented, "Its sheet went, and nothing opened")
+            XCTAssertTrue(navigator.path.isEmpty)
+            navigator.note(form, isUnsaved: false, at: .init(navigator))
+            navigator.settle()
+            XCTAssertNil(navigator.presented)
             guard case .passage(let passage) = navigator.path.last else { return XCTFail("No reader opened") }
             XCTAssertEqual(passage.verseID, 19_003_000)
             XCTAssertEqual(passage.translationID, opened.map(LampExactID.init))

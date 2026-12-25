@@ -4640,7 +4640,8 @@ final class WritingStoreTests: XCTestCase {
             Data("First".utf8), writingID: "over", name: "outline.md", replacing: nil))
         let navigator = AppNavigator(), over = ShownWriting("over")
         var told = 0
-        navigator.tell = { _ in told += 1 }
+        var hosted: Hosted?
+        navigator.tell = { answered in told += 1; answered(true) }
         // Files is over the page, and each sheet is up as soon as asked for.
         navigator.seen = { [weak navigator] marks in
             guard let navigator else { return nil }
@@ -4649,7 +4650,7 @@ final class WritingStoreTests: XCTestCase {
                 !sequence(first: mark.view as UIResponder?, next: { $0?.next }).contains { ($0 as? UIViewController)?.isBeingDismissed == true }
                     && ((mark as? AppNavigator.CoverHost).map { $0.position.navigator === navigator } ?? (mark is AppNavigator.Form))
             }
-            return .init(levels: [[]] + (files.isEmpty ? [] : [files]) + navigator.sheets.map { [$0.mark] })
+            return .init(levels: [[]] + (files.isEmpty ? [] : [files]) + navigator.sheets.map { [$0.mark] }, isAsking: hosted?.alert != nil)
         }
         let writing = LinkedWriting(devotional: draft(id: "over"), moduleId: "journal")
         navigator.open(.writing(.init(linked: writing)))
@@ -4658,6 +4659,7 @@ final class WritingStoreTests: XCTestCase {
             line: WritingSaveLine(moduleId: "journal", writingID: "over", store: store), store: store
         ).navigates(with: navigator))
         defer { shown.close() }
+        hosted = shown
         /// Whether a link to the writing would close Files.
         func closes() -> Bool {
             let last = navigator.returned
