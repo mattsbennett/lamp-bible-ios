@@ -497,12 +497,13 @@ final class NotesStoreTests: XCTestCase {
                 XCTAssertEqual(state.withLock { $0.tries }, number, way)
             }
             let pane = await panel(on: store), asked = Asked(pane), editor = pane.editing(pane.sections[0], store: failing)
+            var form = (isUnsaved: false, isSaving: false)
             editor.wrote("Kept")
             pane.flushNotes(store: failing)
             XCTAssertTrue(pane.isSaving)
             pane.closed(store: failing)
             var again: Asked?
-            if way.hasPrefix("closed") || way.hasPrefix("shown") { again = Asked(pane) }
+            if way.hasPrefix("closed") || way.hasPrefix("shown") { again = Asked(pane) { form = ($0, $1) } }
             if way == "closed twice" { pane.closed(store: failing) }
             try await reach(1)
             state.withLock { $0.ended = 1 }
@@ -511,6 +512,7 @@ final class NotesStoreTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(100))
                 XCTAssertTrue(pane.hasUnsavedNotes)
                 XCTAssertEqual(again?.texts, [], "The words are on screen")
+                XCTAssertTrue(form == (true, false), "\(form)")
                 pane.closed(store: failing)
             }
             try await reach(2)
@@ -2397,19 +2399,22 @@ final class NotesStoreTests: XCTestCase {
         /// save that is due ends as the one that is made begins.
         private(set) var releases = 0
         private var isUnsaved = false
+        private let position: AppNavigator.Position
         init(_ panes: NotesPane...) {
+            var position = AppNavigator.Position(nav)
+            position.page = .plans
+            self.position = position
             nav.tell = { [weak self] answered in self?.told += 1; answered(true) }
             nav.open(.passage(.init(verseID: 1_001_001)))
             nav.open(.plans)
-            var position = AppNavigator.Position(nav)
-            position.page = .plans
-            for pane in panes {
-                asked.append(Asked(pane) { [weak self, nav, form = pane.form] in
-                    self?.isUnsaved = $0
-                    if !$0 { Task { if self?.isUnsaved == false { self?.releases += 1 } } }
-                    nav.note(form, isUnsaved: $0, isSaving: $1, at: position)
-                })
-            }
+            for pane in panes { show(pane) }
+        }
+        func show(_ pane: NotesPane) {
+            asked.append(Asked(pane) { [weak self, nav, position, form = pane.form] in
+                self?.isUnsaved = $0
+                if !$0 { Task { if self?.isUnsaved == false { self?.releases += 1 } } }
+                nav.note(form, isUnsaved: $0, isSaving: $1, at: position)
+            })
         }
         /// Whether it has opened, a few looks later.
         func opens() async -> Bool {
@@ -2463,6 +2468,36 @@ final class NotesStoreTests: XCTestCase {
             try await link.toOpen(way)
             XCTAssertEqual(link.told, way == "stored" ? 0 : 1, way)
             XCTAssertEqual(pane.sections.map(\.content), [way == "discarded" ? "Here" : "Kept"], way)
+        }
+    }
+
+    /// The panel shown again before its save ends has no other try to come,
+    /// and the words on screen: the link waits only for that save.
+    @MainActor func testALinkWaitsNoLongerThanTheSaveOfNotesShownAgain() async throws {
+        for isStored in [true, false] {
+            let (pane, failing, fails) = try await failingPanel()
+            var store = failing
+            let isHeld = OSAllocatedUnfairLock(initialState: true)
+            store.beforeWrite = {
+                while isHeld.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+                if fails.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) }
+            }
+            let link = Waiting(pane)
+            type("Kept", in: pane, to: store)
+            pane.flushNotes(store: store)
+            pane.closed(store: store)
+            link.show(pane)
+            link.nav.open(.search)
+            var opens = await link.opens()
+            XCTAssertFalse(opens, "stored \(isStored)")
+            XCTAssertEqual(link.told, 0)
+            fails.withLock { $0 = !isStored }
+            isHeld.withLock { $0 = false }
+            await pane.waitForSaves()
+            opens = await link.opens()
+            XCTAssertEqual(opens, isStored)
+            XCTAssertEqual(link.told, isStored ? 0 : 1)
+            XCTAssertEqual(link.asked.flatMap(\.texts), [])
         }
     }
 

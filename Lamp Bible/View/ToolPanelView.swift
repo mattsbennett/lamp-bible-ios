@@ -2272,10 +2272,12 @@ final class NotesPane {
     /// being saved, for as long as the pane is kept.
     func appeared(noting: ((Bool, Bool) -> Void)? = nil, asking: @escaping (Unstored) -> Void) {
         ask = asking
-        note = noting
-        noting?(noted.isUnsaved, noted.isSaving)
         isClosed = false
         closings += 1
+        // The words are on screen again: one that fails is theirs to retry.
+        triesAgain = false
+        note = noting
+        noting?(noted.isUnsaved, noted.isSaving)
         if !isSaving { questions.removeAll { $0.isDiscarded && $0.draft.load == load.number } }
     }
 
