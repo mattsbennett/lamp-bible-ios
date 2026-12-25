@@ -63,19 +63,21 @@ final class ScriptedLevels {
 }
 
 extension AppNavigator {
-    /// One that sees what `levels` shows, and looks only when told to.
+    /// One that sees what `levels` shows, and looks only when told to. The
+    /// notice of a wait is answered at once: it still opens.
     static func seeing(_ levels: ScriptedLevels? = nil) -> AppNavigator {
         let levels = levels ?? ScriptedLevels(), nav = AppNavigator(), (turns, _) = AsyncStream<Void>.makeStream()
         nav.seen = { [weak nav] marks in nav.map { levels.seen(marks, in: $0) } }
         nav.pause = { for await _ in turns {} }
-        nav.tell = { _ in }
+        nav.tell = { answered in answered(true) }
         return nav
     }
 
-    /// One that looks at the screen itself, and tells nobody of a wait.
+    /// One that looks at the screen itself, and has the notice of a wait
+    /// answered at once.
     static func untelling() -> AppNavigator {
         let nav = AppNavigator()
-        nav.tell = { _ in }
+        nav.tell = { answered in answered(true) }
         return nav
     }
 
