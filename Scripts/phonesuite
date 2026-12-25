@@ -20,13 +20,17 @@ shards: one with no time is given a guess, and a time for one that is gone is
 ignored. The last shard names no tests, but skips what the others name.
 
 How many shards. The unit tests take two on minitail, and one elsewhere until
-that has been measured. The UI tests take one everywhere: splitting them hasn't
-been tried. --shards says otherwise. What has been measured is two runs of the
-unit tests on minitail on 24 December 2026, each with one failure and at
-slightly different commits:
+that has been measured. The UI tests take one everywhere until a split run of
+them has passed. --shards says otherwise. What has been measured, all at one
+commit, on minitail, a shared Mac of 12 cores, on 24 December 2026:
 
-    one simulator   2,917 tests in 1,045 s, at a load of 130 to 350
-    two shards      2,904 tests in 588 s, at a load of 288 to 634
+    unit, two shards   2,998 tests in 891 s, at a load of 13 to 519
+    unit, two shards   2,998 tests in 940 s, at a load of 20 to 428
+    UI, one shard      63 tests in 2,125 s, at a load of 9 to 588
+    UI, two shards     63 tests in 1,210 s, at a load of 26 to 631; one failed
+
+The second unit run's tests took 1,755 s in all. There is no run of the unit
+tests on one simulator at that commit, so what two save isn't known.
 
 What ran is compared with the tests compiled into the bundle. The run fails if
 one is missing or ran twice.
@@ -221,8 +225,8 @@ def selection(shard: Shard, kind: Kind, plan: list[Shard], whole: bool) -> list[
 
 def default_shards(kind: Kind, root: str = ROOT) -> int:
     """Two for the unit tests on minitail, whose checkouts `remotebuild` keeps
-    in ~/lamp-remote. One anywhere else, and for the UI tests, until splitting
-    them there has been tried."""
+    in ~/lamp-remote. One anywhere else, until that has been measured, and for
+    the UI tests, until a split run of them has passed."""
     on_minitail = os.path.realpath(root).startswith(os.path.realpath(os.path.expanduser("~/lamp-remote")) + os.sep)
     return 2 if kind.name == "unit" and on_minitail else 1
 
@@ -919,8 +923,8 @@ def main() -> int:
     parser.add_argument("--unit", action="store_true", help="the unit tests only")
     parser.add_argument("--ui", action="store_true", help="the UI tests only")
     parser.add_argument("--shards", type=int, choices=range(1, POOL_SIZE + 1), metavar="N",
-                        help=f"how many, up to {POOL_SIZE} (unit: 2 on minitail, 1 elsewhere; UI: 1, as splitting them "
-                             "hasn't been tried)")
+                        help=f"how many, up to {POOL_SIZE} (unit: 2 on minitail, 1 elsewhere; UI: 1, as no split run "
+                             "of them has passed yet)")
     parser.add_argument("--only", nargs="+", metavar="NAME", help="just these, each a Class or a Class/test")
     parser.add_argument("--plan", action="store_true", help="print what each shard would run, and run nothing")
     parser.add_argument("--stall", type=float, help="minutes a shard's log may stand still (unit 10, UI 20)")
