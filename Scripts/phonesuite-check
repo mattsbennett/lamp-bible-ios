@@ -432,6 +432,7 @@ class Check:
             ("a job that ended after a long silence hasn't stalled", self.quiet_end),
             ("a command that ended at its time limit wasn't late, and one still going is", self.ended_in_time),
             ("a run that couldn't stop every process leaves its simulators to the watcher", self.not_all_stopped),
+            ("the watcher asks after core's before it hears from the run", self.asked_first),
             ("every full plan has a last shard for the tests it doesn't know of", self.catch_all),
             ("a run killed as it writes a simulator's place leaves the id", self.killed_as_it_saves),
             ("a simulator used as another run tidies is left alone", self.used_as_it_tidies),
@@ -497,6 +498,7 @@ class Check:
         self.watching()
         self.in_one_checkout()
         self.letting_go()
+        self.not_stopped()
         self.together()
         self.idle()
         self.killed_as_it_tidies()
@@ -574,6 +576,27 @@ class Check:
             if len(told) != wanted:
                 return f"stopped {stopped}: told {told}"
         return None
+
+    def asked_first(self, module) -> str | None:
+        """Later, core's number could be another process's."""
+        said: list = []
+
+        def lines():
+            said.append("read")
+            yield from ()
+
+        def control(changes, _most, timeout):
+            said.append((changes[0].ident if changes else None, timeout))
+            return []
+
+        real, module.sys.stdin = sys.stdin, lines()
+        module.select = types.SimpleNamespace(**{**vars(module.select), "kqueue": lambda: types.SimpleNamespace(control=control)})
+        module.signal = types.SimpleNamespace(**{**vars(signal), "signal": lambda *_: None})
+        try:
+            module.watch(7, 4321, set())
+        finally:
+            sys.stdin = real
+        return None if said == [(4321, 0), "read", (None, 7)] else f"{said}"
 
     def catch_all(self, module) -> str | None:
         unit = module.KINDS["unit"]
@@ -835,6 +858,58 @@ class Check:
         self.end(run, printed)
         self.expect("with both kinds, each one's simulators are let go when its tests are done", **facts)
 
+    def core_with(self, *changes: tuple[str, str]) -> None:
+        """Puts a changed copy of core's lampsuite beside the runner, or with
+        no changes the real one again."""
+        core, real = os.path.join(self.root, "lamp-bible-core"), os.path.join(self.root, "real-core")
+        if os.path.islink(core):
+            os.rename(core, real)
+        else:
+            shutil.rmtree(core)
+        if not changes:
+            os.rename(real, core)
+            return
+        with open(os.path.join(real, "Scripts", "lampsuite")) as handle:
+            text = handle.read()
+        for old, new in changes:
+            if text.count(old) != 1:
+                raise SystemExit(f"phonesuite-check: core's lampsuite no longer has {old!r} once")
+            text = text.replace(old, new)
+        os.makedirs(os.path.join(core, "Scripts"))
+        with open(os.path.join(core, "Scripts", "lampsuite"), "w") as handle:
+            handle.write(text)
+
+    def not_stopped(self) -> None:
+        """Core says it couldn't stop the first `simctl shutdown`, an idle
+        simulator's, nor the first shard. Then, that its watcher is late."""
+        self.run("pass", "--unit", "--shards", "2")
+        self.age("unit-2", 3)
+        self.forget()
+        self.core_with(("        told: list[int] = []\n", """        told: list[int] = []
+        for word in ("shutdown", "test-without-building"):
+            if word in process.args and word not in vars(self):
+                setattr(self, word, True)
+                return 1, [process.pid]
+"""))
+        run, printed = self.start("hold-ui", "--shards", "1")
+        up = self.soon(lambda: len(self.lines("pids")) >= 2, PATIENCE)
+        facts = dict(up=up, unit_held=not self.is_free("unit-1"), idle_held=not self.is_free("unit-2"))
+        before = len(self.lines("stopping"))
+        run.terminate()
+        self.end(run, printed)
+        asked = {line.split()[0] for line in self.lines("stopping")[before:]}
+        self.expect("with a process left, a kind's simulators are held to the end, then shut down", **facts,
+                    shut_down={self.simulator(p)[0] for p in ("unit-1", "unit-2")} <= asked,
+                    let_go=self.is_free("unit-1") and self.is_free("unit-2"))
+        self.core_with()
+        self.run("pass", "--unit", "--shards", "1")
+        self.core_with(("    reap(sessions)\n    return 0", "    reap(sessions)\n    time.sleep(4)\n    return 0"),
+                       ("self.watcher.wait(timeout=30)", "self.watcher.wait(timeout=0)"))
+        self.case("a run that ends before core's watcher does", "build-fails", ["--unit", "--shards", "1"], 65)
+        self.expect("leaves the simulators it has to its own", shut_down=self.simulator("unit-1")[1].get("state") == "Shutdown",
+                    let_go=self.is_free("unit-1"))
+        self.core_with()
+
     def killed(self, name: str, mode: str, number: signal.Signals) -> None:
         self.forget()
         run, printed = self.start(mode, "--unit", "--shards", "2")
@@ -893,9 +968,9 @@ class Check:
         third, third_printed = self.start("hold", "--unit", "--shards", "1", "--derived-data", data, logs="logs2")
         while len(self.lines("pids")) < 4 and time.monotonic() < deadline + PATIENCE:
             time.sleep(0.1)
-        fourth = self.end(*self.start("pass", "--unit", "--derived-data", data, logs="logs3"))
-        if fourth[0] != 75:
-            problems.append(f"with every simulator in use it exited {fourth[0]}, not 75")
+        fourth = self.end(*self.start("pass", "--unit", "--derived-data", os.path.join(self.root, "dd3"), logs="logs3"))
+        if fourth[0] != 75 or "other runs have all 4 unit simulators" not in fourth[1]:
+            problems.append(f"with every simulator in use it exited {fourth[0]}, or didn't say why")
         for each, out in ((run, printed), (third, third_printed)):
             each.terminate()
             self.end(each, out)

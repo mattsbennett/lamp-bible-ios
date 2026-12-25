@@ -494,12 +494,15 @@ def watch(limit: float, core: int, places: set[int]) -> int:
     one that won't shut down is let go, marked dirty if a shard was on it."""
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, signal.SIG_IGN)
+    # Asked for now, while the number is sure to be its own. Empty unless it
+    # has gone already.
+    exits = select.kqueue()
+    gone = exits.control([select.kevent(core, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 1, 0)
     for line in sys.stdin:
         places.remove(int(line))
         os.close(int(line))
-    # Returns at once if it has gone already.
-    select.kqueue().control(
-        [select.kevent(core, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 1, limit)
+    if not gone:
+        exits.control(None, 1, limit)
     stops = [subprocess.Popen(["xcrun", "simctl", "shutdown", fields[0]], stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
              for fields in map(recorded, places) if fields]
@@ -543,10 +546,13 @@ class Run:
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, pass_fds=places + [f.fileno() for f in self.locks])
 
-    def release(self, name: str) -> None:
-        """Lets go of a kind's simulators. Any still busy is left to the
+    def release(self, name: str, stopped: bool) -> None:
+        """Lets go of a kind's simulators. Any still busy, and all of them
+        unless every process started so far has `stopped`, are left to the
         watcher, to shut down as the run ends."""
         group = self.simulators[name]
+        for simulator in group:
+            simulator.busy = simulator.busy or not stopped
         self.simulators[name] = [s for s in group if s.busy]
         for simulator in group:
             if not simulator.busy:
@@ -558,13 +564,11 @@ class Run:
                 simulator.file.close()
 
     def close(self, stopped: bool) -> None:
-        """Lets everything go. Unless every process is known to have `stopped`,
-        that is left to the watcher, as when this run is killed."""
+        """Lets everything go, or leaves that to the watcher: see `release`."""
         if not self.watcher:
             return
-        if stopped:
-            for name in self.simulators:
-                self.release(name)
+        for name in self.simulators:
+            self.release(name, stopped)
         try:
             self.watcher.stdin.close()
             self.watcher.wait(timeout=2 * SHUTTING_DOWN + 10)
@@ -791,7 +795,7 @@ class Run:
         self.start_watcher()
         self.known, self.runtime = devices(), newest_runtime()
         tidy(self.simulators["idle"], self.known)
-        self.release("idle")
+        self.release("idle", not processes.sessions)
         for old in glob.glob(os.path.join(self.logs, "*")):  # what an earlier run left
             if old.endswith(".log"):
                 os.remove(old)
@@ -829,7 +833,7 @@ class Run:
                     self.boot(kind)
                 self.booted(kind, app_ids(xctestrun, targets(xctestrun)[kind.target]))
                 passed = self.test(kind, plan, chosen, whole, xctestrun) and passed
-            self.release(kind.name)
+            self.release(kind.name, not processes.sessions)  # core forgets each once it has stopped
         self.how_to_rerun()
         say(f"\nphonesuite: {'every test passed' if passed else 'FAILED'}")
         return 0 if passed else 1
@@ -953,7 +957,7 @@ def main() -> int:
         stopping.append(0)
         with suite.cancels_held():
             found, left = processes.close()
-            run.close(stopped=left == [])
+            run.close(stopped=left == [] and processes.watcher.poll() is not None)
         if found:
             say(f"phonesuite: stopped {suite.plural(found, 'process')} still running as the run ended")
         if left != []:
