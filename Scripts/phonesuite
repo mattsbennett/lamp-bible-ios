@@ -19,18 +19,17 @@ class, and each launches the app afresh, so --shards splits them test by test.
 shards: one with no time is given a guess, and a time for one that is gone is
 ignored. The last shard names no tests, but skips what the others name.
 
-How many shards. The unit tests take two on minitail, and one elsewhere until
-that has been measured. The UI tests take one everywhere until a split run of
-them has passed. --shards says otherwise. What has been measured, all at one
-commit, on minitail, a shared Mac of 12 cores, on 24 December 2026:
+How many shards. Two of each kind on minitail, and one elsewhere until that has
+been measured. --shards says otherwise. What has been measured, all with the
+same tests, on minitail, a shared Mac of 12 cores, on 24 December 2026:
 
-    unit, two shards   2,998 tests in 891 s, at a load of 13 to 519
-    unit, two shards   2,998 tests in 940 s, at a load of 20 to 428
-    UI, one shard      63 tests in 2,125 s, at a load of 9 to 588
-    UI, two shards     63 tests in 1,210 s, at a load of 26 to 631; one failed
+    2,998 unit tests, one shard    1,700 s, at a load of 8 to 329
+                      two shards   891 and 940 s, at a load of 13 to 519
+    63 UI tests, one shard         2,125 s, at a load of 9 to 588
+                 two shards        1,210, 1,102 and 1,099 s, at a load of 11 to 989
 
-The second unit run's tests took 1,755 s in all. There is no run of the unit
-tests on one simulator at that commit, so what two save isn't known.
+One test failed, in the first UI run in two shards. It passed in the two after
+that and five times alone, and why it failed isn't known.
 
 What ran is compared with the tests compiled into the bundle. The run fails if
 one is missing or ran twice.
@@ -223,12 +222,11 @@ def selection(shard: Shard, kind: Kind, plan: list[Shard], whole: bool) -> list[
     return [f"-only-testing:{kind.target}/{name}" for name in sorted(shard.items if whole else shard.tests)]
 
 
-def default_shards(kind: Kind, root: str = ROOT) -> int:
-    """Two for the unit tests on minitail, whose checkouts `remotebuild` keeps
-    in ~/lamp-remote. One anywhere else, until that has been measured, and for
-    the UI tests, until a split run of them has passed."""
+def default_shards(root: str = ROOT) -> int:
+    """Two of either kind on minitail, whose checkouts `remotebuild` keeps in
+    ~/lamp-remote. One anywhere else, until that has been measured."""
     on_minitail = os.path.realpath(root).startswith(os.path.realpath(os.path.expanduser("~/lamp-remote")) + os.sep)
-    return 2 if kind.name == "unit" and on_minitail else 1
+    return 2 if on_minitail else 1
 
 
 # --- The tests in the build
@@ -776,7 +774,7 @@ class Run:
         if args.plan:
             return self.show_plan(kinds, times)
         load, cores = os.getloadavg()[0], os.cpu_count() or 1
-        counts = {kind.name: args.shards or default_shards(kind) for kind in kinds}
+        counts = {kind.name: args.shards or default_shards() for kind in kinds}
         said = " and ".join(f"{self.suite.plural(n, 'shard')} of {name} tests" for name, n in counts.items())
         say(f"phonesuite: {said}{' (asked)' if args.shards else ''}; load {load:.0f} on {cores} cores")
         for folder in sorted({self.data, self.logs}):
@@ -895,7 +893,7 @@ class Run:
             chosen = self.chosen(kind, tests, times[kind.name]) if xctestrun else tests
             if chosen is None:
                 return 1
-            for shard in make_plan(kind, chosen, times[kind.name], self.args.shards or default_shards(kind)):
+            for shard in make_plan(kind, chosen, times[kind.name], self.args.shards or default_shards()):
                 lines.append(f"{shard.name}: {shard.seconds:.0f}s, {len(shard.tests)} "
                              f"{'tests' if xctestrun or kind.by_test else 'classes'}: {' '.join(sorted(shard.items))}")
         if self.is_unmatched():
@@ -923,8 +921,7 @@ def main() -> int:
     parser.add_argument("--unit", action="store_true", help="the unit tests only")
     parser.add_argument("--ui", action="store_true", help="the UI tests only")
     parser.add_argument("--shards", type=int, choices=range(1, POOL_SIZE + 1), metavar="N",
-                        help=f"how many, up to {POOL_SIZE} (unit: 2 on minitail, 1 elsewhere; UI: 1, as no split run "
-                             "of them has passed yet)")
+                        help=f"how many, up to {POOL_SIZE} of each kind (2 on minitail, 1 elsewhere)")
     parser.add_argument("--only", nargs="+", metavar="NAME", help="just these, each a Class or a Class/test")
     parser.add_argument("--plan", action="store_true", help="print what each shard would run, and run nothing")
     parser.add_argument("--stall", type=float, help="minutes a shard's log may stand still (unit 10, UI 20)")

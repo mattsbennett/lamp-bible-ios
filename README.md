@@ -87,7 +87,7 @@ xcodebuild test -workspace "Lamp Bible.xcworkspace" -scheme "Lamp Bible" \
 
 `Scripts/phonesuite` runs the full suites on iPhone 17 simulators it makes for itself, and can split them over several. It needs an iOS 27 runtime and `lamp-bible-core` beside this repository.
 
-On a shared 12-core Mac on 24 December 2026, two simulators ran the 2,998 unit tests in 891 s and again in 940 s, all passing. There is no run on one simulator at the same commit to compare. The 63 UI tests took 2,125 s on one simulator, all passing, and 1,210 s on two, where one failed, so they run on one unless `--shards` says otherwise. The load was high and uneven throughout, from 9 to 631.
+On a shared 12-core Mac on 24 December 2026, the 2,998 unit tests took 1,700 s on one simulator, and 891 and 940 s on two. The 63 UI tests took 2,125 s on one, and 1,210, 1,102 and 1,099 s on two. One UI test failed in the first of those three runs, for a reason not known, and passed in the others. The load was high and uneven throughout, from 8 to 989.
 
 Tests that read bundled translations need the bundled module database described above.
 

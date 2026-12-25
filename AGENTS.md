@@ -67,7 +67,7 @@ the glossary, and decision records. This file adds what is specific to the phone
   ```
 
   `--unit` or `--ui` runs one of the two. It builds once, runs the tests on
-  simulators of its own (the unit tests split over two on minitail), and
+  simulators of its own (two for each suite on minitail), and
   fails if any test in the bundle didn't run exactly once. Read its exit
   status and its summary, which names each failure by file and line and gives
   the command to run that test alone; 75 means wait and retry. `Scripts/phonesuite-times.txt`

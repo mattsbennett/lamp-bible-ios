@@ -427,7 +427,7 @@ class Check:
         self.times(TIMES)
 
         for name, look in (
-            ("two shards by default for the unit tests on minitail, and one for all else", self.defaults),
+            ("two shards by default on minitail, and one elsewhere", self.defaults),
             ("xcodebuild's own list of failed tests, from a real log, is read", self.failing_list),
             ("a job that ended after a long silence hasn't stalled", self.quiet_end),
             ("a command that ended at its time limit wasn't late, and one still going is", self.ended_in_time),
@@ -521,10 +521,9 @@ class Check:
         self.report(name, [wrong] if wrong else [])
 
     def defaults(self, module) -> str | None:
-        unit, ui = module.KINDS["unit"], module.KINDS["ui"]
         there, here = os.path.expanduser("~/lamp-remote/0a1b/lamp-bible-ios"), os.path.expanduser("~/code/lamp-bible-ios")
-        got = [module.default_shards(kind, root) for kind in (unit, ui) for root in (there, here)]
-        return None if got == [2, 1, 1, 1] else f"unit there and here, UI there and here: {got}"
+        got = [module.default_shards(root) for root in (there, here)]
+        return None if got == [2, 1] else f"there and here: {got}"
 
     def failing_list(self, module) -> str | None:
         path = os.path.join(self.root, "failed.log")
