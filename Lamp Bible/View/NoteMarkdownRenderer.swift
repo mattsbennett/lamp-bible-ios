@@ -565,7 +565,10 @@ final class NotePictureAttachment: NSTextAttachment {
 enum NotePictures {
     private static let cache = NSCache<NSURL, UIImage>()
 
-    static func image(at url: URL, maxPixels: Int = 1600) -> UIImage? {
+    /// As large as a picture is read, on its longer side.
+    static let maxPixels = 1600
+
+    static func image(at url: URL, maxPixels: Int = maxPixels) -> UIImage? {
         if let hit = cache.object(forKey: url as NSURL) { return hit }
         let options = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

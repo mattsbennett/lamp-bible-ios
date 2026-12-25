@@ -17082,6 +17082,146 @@ final class NoteEditorPageTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(waits.last), 1, "\(waits)")
     }
 
+    // MARK: As it reads, so it is edited
+
+    private struct Letter { let letter: String; let x: Double; let top: Double }
+
+    /// A note as it reads, each of its letters where it is drawn. The marker
+    /// a list item opens with is the drawing's own.
+    private func drawn(_ markdown: String, fontSize: Int, media: NotePictureMap = [:]) throws -> [Letter] {
+        let shown = Hosted(InteractiveNoteContentView(
+            content: markdown, fontSize: fontSize, translationId: translation, media: media, onDictionary: { _ in }, onStrongs: { _ in }
+        ).frame(width: 336).fixedSize())
+        defer { shown.close() }
+        shown.window.layoutIfNeeded()
+        let view = try XCTUnwrap(shown.find(UITextView.self))
+        XCTAssertEqual(view.bounds.width, 336)
+        let text = view.attributedText.string as NSString, layout = view.layoutManager
+        // Room for its last line, whatever pixel the view's frame ends on.
+        view.textContainer.heightTracksTextView = false
+        view.textContainer.size.height = .greatestFiniteMagnitude
+        layout.ensureLayout(for: view.textContainer)
+        var letters: [Letter] = []
+        text.enumerateSubstrings(in: NSRange(location: 0, length: text.length), options: .byLines) { _, line, _, _ in
+            let words = text.substring(with: line) as NSString
+            let marker = words.range(of: "\t")
+            let start = marker.location == NSNotFound ? 0 : NSMaxRange(marker)
+            for offset in start..<max(start, words.length) where ![" ", "\u{FFFC}"].contains(words.substring(with: NSRange(location: offset, length: 1))) {
+                let index = line.location + offset, glyph = layout.glyphIndexForCharacter(at: index)
+                let place = layout.location(forGlyphAt: glyph), row = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                let font = view.attributedText.attribute(.font, at: index, effectiveRange: nil) as! UIFont
+                letters.append(Letter(
+                    letter: words.substring(with: NSRange(location: offset, length: 1)),
+                    x: row.minX + place.x, top: row.minY + place.y - font.ascender
+                ))
+            }
+        }
+        return letters
+    }
+
+    /// The same note open in the editor, its letters from where its text begins.
+    private func edited(_ markdown: String, fontSize: Int, media: NotePictureMap = [:]) async throws -> [Letter] {
+        let view = host()
+        defer { view.removeFromSuperview() }
+        view.attach(key: "test|letters", markdown: markdown, fontSize: CGFloat(fontSize), media: media)
+        await eventually("the note") { view.isShowingDocument }
+        let found = try await ask("""
+            for (const img of document.querySelectorAll('figure img')) { try { await img.decode() } catch {} }
+            const letters = [], range = document.createRange()
+            const walk = document.createTreeWalker(document.querySelector('.ProseMirror'), NodeFilter.SHOW_TEXT)
+            while (walk.nextNode()) {
+              const text = walk.currentNode
+              for (let i = 0; i < text.data.length; i++) {
+                if (/\\s/.test(text.data[i])) continue
+                range.setStart(text, i)
+                range.setEnd(text, i + 1)
+                const box = range.getBoundingClientRect()
+                letters.push([text.data[i], box.left - 12, box.top + window.scrollY - 10])
+              }
+            }
+            return letters
+            """, of: view) as? [[Any]]
+        view.detach()
+        return try XCTUnwrap(found).map { Letter(letter: $0[0] as! String, x: $0[1] as! Double, top: $0[2] as! Double) }
+    }
+
+    private let longLine = """
+        He that dwelleth in the secret place of the most High shall abide under the shadow of the Almighty, whoever 1234567890 he may be.
+        """
+
+    /// So a note's lines wrap alike read and edited, nothing moves as it
+    /// opens, and the caret goes to the letter tapped.
+    func testANoteIsEditedWithItsLettersWhereTheyRead() async throws {
+        func picture(_ name: String, _ size: CGSize) throws -> URL {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)-\(name).png")
+            addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+            try XCTUnwrap(UIGraphicsImageRenderer(size: size).image { _ in }.pngData()).write(to: url)
+            return url
+        }
+        let media: NotePictureMap = [
+            "small": try picture("small", CGSize(width: 100, height: 60)), "wide": try picture("wide", CGSize(width: 700, height: 300)),
+        ]
+        let long = longLine
+        let kinds = [
+            "plain": long + "\nA line typed under it\n\n" + long + "\n\nEnd",
+            "bold": "**A box of fluffy waffles** and **" + long + "**",
+            "italic": "*A box of fluffy waffles* and *" + long + "*",
+            "marks": "A **bold box**, *an italic one*, `code`, ~~a box~~ and [a link](https://example.com) then " + long,
+            "headings": "# A box of waffles\n\n" + long + "\n\n## A box of waffles\n\nWords\n\n### A box of waffles\n\nMore",
+            "bullets": "Before\n\n- " + long + "\n- two\n  - under it " + long + "\n- three\n\nAfter",
+            "spaced": "- one\n\n  more of one\n\n  - deep\n    - deeper " + long + "\n- two",
+            "numbers": (1...12).map { "\($0). item \($0) " + ($0 == 3 ? long : "") }.joined(separator: "\n"),
+            "quote": "Before\n\n> " + long + "\n>\n> second\n>\n> > deeper " + long + "\n\nAfter",
+            "rule": "One\n\n---\n\nTwo",
+            "pictures": "Before\n\n![](media/small)\n\nAfter\n\n![A caption](media/wide)\n\n# More",
+            "picture first": "![A caption](media/small)\n\nAfter",
+        ]
+        let looks: [(face: String, size: Int, spacing: Double)] = [
+            ("sansSerif", 12, 2), ("sansSerif", 18, 7), ("sansSerif", 24, 7), ("serif", 16, 7), ("serif", 18, 2), ("serif", 24, 7),
+        ]
+        for look in looks {
+            TipTapPagePool.shared.toolText = { LampToolText(size: look.size, typeface: look.face, lineSpacing: look.spacing) }
+            for (kind, markdown) in kinds.sorted(by: { $0.key < $1.key }) {
+                // A rule is drawn as dashes.
+                let read = try drawn(markdown, fontSize: look.size, media: media).filter { $0.letter != "\u{2014}" }
+                let page = try await edited(markdown, fontSize: look.size, media: media)
+                XCTAssertEqual(read.map(\.letter), page.map(\.letter), "\(look) \(kind)")
+                guard read.count == page.count else { continue }
+                // WebKit gives a letter's place in whole points.
+                let moved = zip(read, page).filter { read, page in
+                    abs(page.x - read.x) > 1.5 || abs(page.top - read.top) > 1.5
+                }
+                XCTAssertTrue(moved.isEmpty, "\(look) \(kind): \(moved.count) of \(read.count) moved, first \(moved.first.map { "\($0.letter) \($0.x) \($0.top), now \($1.x) \($1.top)" }!)")
+            }
+        }
+    }
+
+    func testATapLateInALongLinePutsTheCaretAtTheLetterTapped() async throws {
+        for face in ["sansSerif", "serif"] {
+            TipTapPagePool.shared.toolText = { LampToolText(size: 18, typeface: face, lineSpacing: 7) }
+            let read = try drawn(longLine, fontSize: 18)
+            let ends = read.indices.filter { $0 > 0 && read[$0].top > read[$0 - 1].top + 6 }.map { $0 - 2 }
+            XCTAssertGreaterThan(ends.count, 1)
+            for tapped in ends {
+                let view = host()
+                view.attach(
+                    key: "test|late", markdown: longLine, fontSize: 18,
+                    focusAt: CGPoint(x: 12 + read[tapped].x + 2, y: 10 + read[tapped].top + 9)
+                )
+                await eventually("the note") { isEditing(view) }
+                try await Task.sleep(for: .milliseconds(200))
+                let before = try await ask("""
+                    const caret = getSelection()
+                    return caret.anchorNode.textContent.slice(0, caret.anchorOffset)
+                    """, of: view) as? String
+                XCTAssertEqual(before?.filter { $0 != " " }, read[..<tapped].map(\.letter).joined(), face)
+                run("blur()", on: view)
+                view.detach()
+                view.removeFromSuperview()
+            }
+        }
+    }
+
     // MARK: Notes another app wrote its own way
 
     /// Markdown the editor writes back otherwise, as the Mac may store it.

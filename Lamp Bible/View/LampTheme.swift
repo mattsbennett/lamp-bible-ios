@@ -228,14 +228,6 @@ struct LampToolText: Equatable {
 
     /// The space between paragraphs: a little more than between lines.
     var paragraphSpacing: CGFloat { lineSpacing + 2 }
-
-    /// The line height a web view's CSS takes for this spacing, as a multiple
-    /// of `fontSize`: the face's own line, about 1.2 of its size, and the
-    /// chosen points on top.
-    func cssLineHeight(fontSize: CGFloat) -> Double {
-        guard fontSize > 0 else { return 1.6 }
-        return Double((fontSize * 1.2 + lineSpacing) / fontSize)
-    }
 }
 
 // MARK: - View helpers

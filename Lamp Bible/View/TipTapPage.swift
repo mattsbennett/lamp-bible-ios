@@ -780,27 +780,68 @@ final class NoteEditorHostView: UIView {
         applyToolText(fontSize: fontSize)
     }
 
-    /// The tool panel's typeface and line spacing, as the note reads when
-    /// not being edited. The editor's own style sheet fixes serif at a line
-    /// height of 1.6 and has nothing to set them by, so a rule of the app's
-    /// own, kept in one style element, overrides them.
+    /// The note set as it reads when not being edited (`NoteMarkdown`), in the
+    /// tool panel's typeface and at its line spacing, so each letter stays
+    /// where it was tapped. The editor's own style sheet sets a page of
+    /// writing: a twentieth larger, with larger headings and more room, and a
+    /// line's last space kept within it. The note page alone has these rules
+    /// over it, kept in one style element.
     @MainActor
     func applyToolText(fontSize: CGFloat) {
-        let text = TipTapPagePool.shared.toolText()
-        let family = text.isSerif
-            ? "ui-serif, \"New York\", \"Iowan Old Style\", Georgia, serif"
-            : "-apple-system, system-ui, sans-serif"
-        // The editor sets its text a twentieth larger than the size it's given.
-        let lineHeight = String(format: "%.3f", text.cssLineHeight(fontSize: fontSize * 1.05))
-        // Paragraphs and list items too: the editor sets their line height
-        // on them, which a rule on their parent doesn't reach.
-        let rule = ".tiptap{font-family:\(family) !important}"
-            + ".tiptap,.tiptap p,.tiptap li{line-height:\(lineHeight) !important}"
+        let rules = Self.rules(TipTapPagePool.shared.toolText(), fontSize: CGFloat(Int(fontSize)))
         page?.run("""
             (function(){var e=document.getElementById('lamp-tool-text');\
             if(!e){e=document.createElement('style');e.id='lamp-tool-text';document.head.appendChild(e);}\
-            e.textContent='\(rule)';})()
+            e.textContent=\(TipTapPage.literal(rules));})()
             """)
+    }
+
+    static func rules(_ text: LampToolText, fontSize: CGFloat) -> String {
+        let family = text.isSerif
+            ? "ui-serif, \"New York\", \"Iowan Old Style\", Georgia, serif"
+            : "-apple-system, system-ui, sans-serif"
+        func points(_ value: CGFloat) -> String { String(format: "%.3fpx", Double(value)) }
+        /// A line as it is drawn: its font's own height, and the space after it.
+        func line(_ size: CGFloat, _ weight: UIFont.Weight = .regular) -> String {
+            points(text.uiFont(size: size, weight: weight).lineHeight + text.lineSpacing)
+        }
+        /// Half the space after a line, which the page has above it instead.
+        let half = text.lineSpacing / 2
+        // A picture: the space above and below it, and its caption's size.
+        let around = fontSize * 0.3, caption = fontSize * 0.85
+        let scale = UITraitCollection.current.displayScale
+        // The system's semibold, which is lighter in the serif.
+        let bold = text.isSerif ? 568 : 600
+        let headings = (1...6).map { level in
+            let size = NoteMarkdown.Block(kind: .heading(level)).fontSize(fontSize)
+            return ".tiptap h\(level){font-size:\(points(size));line-height:\(line(size, .semibold))}"
+        }
+        return """
+            .tiptap.tiptap{font-family:\(family);font-size:1em;white-space:pre-wrap}
+            .tiptap,.tiptap p,.tiptap li{line-height:\(line(fontSize))}
+            .tiptap :is(p,h1,h2,h3,h4,h5,h6,ul,ol,li,blockquote){margin:0}
+            .tiptap :is(h1,h2,h3,h4,h5,h6){letter-spacing:normal}
+            .tiptap :is(h1,h2,h3,h4,h5,h6,strong){font-weight:\(bold)}
+            \(headings.joined(separator: "\n"))
+            .tiptap.tiptap>*+*,.tiptap :is(li,blockquote)>*+:not(ul,ol){margin-top:1lh}
+            .tiptap li>:is(ul,ol){margin-top:0}
+            .tiptap blockquote p{margin-bottom:0}
+            .tiptap.tiptap>hr{margin:1.5lh 0 0;padding-bottom:calc(0.5lh - 1px)}
+            .tiptap :is(ul,ol){padding-left:1.4em}
+            .tiptap blockquote{padding:0 0 0 1em;border-left:0;\
+            box-shadow:inset 3px 0 0 color-mix(in srgb,var(--accent-color) 55%,transparent)}
+            .tiptap code{padding:0;font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:0.95em}
+            #tiptap-editor{padding-top:\(points(10 - half)) !important}
+            .tiptap figure.image-block{margin:0;text-align:left}
+            .tiptap *+figure.image-block{margin-top:\(points(text.uiFont(size: fontSize).lineHeight + half + around))}
+            .tiptap>figure.image-block:first-child{margin-top:\(points(half))}
+            .tiptap figure.image-block+*{margin-top:calc(1lh + \(points(around - half)))}
+            .tiptap figure.image-block img{display:block;zoom:\(1 / scale);border-radius:\(points(8 * scale));\
+            max-width:min(100%,\(NotePictures.maxPixels)px);max-height:\(NotePictures.maxPixels)px}
+            .tiptap figure.image-block figcaption{margin:\(points(2 * around)) 0 0;\
+            font-size:\(points(caption));font-style:normal;line-height:\(points(text.uiFont(size: caption).lineHeight))}
+            .tiptap figure.image-block figcaption:empty{position:absolute;margin:0}
+            """
     }
 
     /// An editor losing the focus after the next has it doesn't take it from
