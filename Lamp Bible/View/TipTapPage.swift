@@ -583,6 +583,8 @@ final class NoteEditorHostView: UIView {
     fileprivate var media: NotePictureMap = [:]
     private var caret: CGRect?
     private var editorHasFocus = false
+    /// Where the caret is to go, until the view has a width.
+    private var pointToFocus: CGPoint?
     /// The controls it was opened with.
     private weak var handle: NoteEditorHandle?
     /// SwiftUI has taken this down for good.
@@ -683,10 +685,24 @@ final class NoteEditorHostView: UIView {
     }
 
     /// Puts the caret at a point and raises the keyboard, for the tap that
-    /// opened the section.
+    /// opened the section. Made before it is laid out, it has no width at
+    /// first, and nothing is at any point there. One that gets none still
+    /// takes the keyboard.
     @MainActor
     private func focus(at point: CGPoint?) {
-        guard let point, let page else { return }
+        pointToFocus = point
+        guard point != nil, bounds.width == 0 else { return takeFocus() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.takeFocus() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.width > 0 { takeFocus() }
+    }
+
+    private func takeFocus() {
+        guard let point = pointToFocus, let page else { return }
+        pointToFocus = nil
         TipTapKeyboard.allowFocus()
         page.run("window.editorAPI.focusAt(\(Double(point.x)), \(Double(point.y)))")
     }
@@ -717,7 +733,7 @@ final class NoteEditorHostView: UIView {
         // go of now: the editor's own blur waits for the page to be drawn,
         // which out of sight it isn't, and would come once the next note was
         // on it, closing that note or keeping the keyboard from coming up.
-        page.run("document.activeElement?.blur()")
+        page.run("window.editorAPI.forgetFocus(); document.activeElement?.blur()")
         page.webView.removeFromSuperview()
         TipTapPagePool.shared.giveBack(page)
         self.page = nil

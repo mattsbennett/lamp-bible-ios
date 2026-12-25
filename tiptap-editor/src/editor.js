@@ -1753,6 +1753,11 @@ window.swiftBridge = function (type, payload) {
   postToSwift(type, payload || {})
 }
 
+// Counts the times the caret was asked for, or no longer is.
+let focusAsked = 0
+// The selection is on its way to where the caret was asked for.
+let placingCaret = false
+
 // ---- Editor Setup ----
 
 function initEditor() {
@@ -1884,7 +1889,7 @@ function initEditor() {
     onSelectionUpdate({ editor }) {
       if (currentMode !== 'richtext') return
       reportSelectionState()
-      reportCaret()
+      if (!placingCaret) reportCaret()
     },
 
     onFocus() {
@@ -2824,7 +2829,14 @@ window.editorAPI = {
 
   // Focuses the editor with the caret at a point in the page, as near as the
   // text allows: where a host's own drawing of the document was tapped.
-  focusAt(x, y) {
+  // A page the host has just given a width can have none yet itself, and
+  // nothing is at any point there: it waits, though not for long.
+  focusAt(x, y, until = performance.now() + 500) {
+    const asked = ++focusAsked
+    if (!document.documentElement.clientWidth && performance.now() < until) {
+      setTimeout(() => { if (asked === focusAsked) window.editorAPI.focusAt(x, y, until) }, 16)
+      return
+    }
     // A page handed from one document to the next can still hold the last
     // one's focus; focusing it again would be no focus at all, and a host
     // waiting on one to raise the keyboard would wait.
@@ -2832,10 +2844,13 @@ window.editorAPI = {
     const found = editor.view.posAtCoords({ left: x, top: y - window.scrollY })
     // The editor puts its selection in the page only as it changes. Left where
     // it already is, the page's own caret, at the start once it is focused,
-    // could stand instead: so it comes from somewhere else.
+    // could stand instead: so it comes from somewhere else, which the host
+    // isn't told of.
     const { doc, tr } = editor.state
     const end = Selection.atEnd(doc)
+    placingCaret = true
     editor.view.dispatch(tr.setSelection(!found || found.pos === end.head ? Selection.atStart(doc) : end))
+    placingCaret = false
     if (found) {
       editor.chain().focus().setTextSelection(found.pos).run()
     } else {
@@ -2843,7 +2858,13 @@ window.editorAPI = {
     }
   },
 
+  // The note was closed before the page had a width to focus it at.
+  forgetFocus() {
+    focusAsked += 1
+  },
+
   blur() {
+    focusAsked += 1
     if (currentMode === 'richtext') {
       editor.commands.blur()
     } else {

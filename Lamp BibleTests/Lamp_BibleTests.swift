@@ -16809,6 +16809,75 @@ final class NoteEditorPageTests: XCTestCase {
         }
     }
 
+    /// An editor made before it is laid out puts the caret where it was asked
+    /// to once it has a width, whether the page has the note already or not.
+    /// With none it takes the keyboard all the same, unless closed by then.
+    func testATapOnAnEditorWithNoWidthYetWaitsForOne() async throws {
+        for (way, isHeld) in [("laid out", true), ("laid out", false), ("never laid out", true), ("closed", true)] {
+            let last = host()
+            last.attach(key: isHeld ? "test|width" : "test|other", markdown: "Oscar papa quebec romeo.", fontSize: 18)
+            await eventually("the note") { last.isShowingDocument }
+            last.detach()
+            last.removeFromSuperview()
+            let view = NoteEditorHostView(frame: .zero)
+            window.addSubview(view)
+            view.attach(key: "test|width", markdown: "Oscar papa quebec romeo.", fontSize: 18, focusAt: CGPoint(x: 175, y: 24))
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertFalse(isEditing(view), way)
+            if way == "closed" {
+                view.detach()
+                view.removeFromSuperview()
+                let next = host()
+                next.attach(key: "test|width", markdown: "Oscar papa quebec romeo.", fontSize: 18)
+                try await Task.sleep(for: .seconds(2))
+                XCTAssertFalse(isEditing(next), "Nobody tapped this one")
+                next.detach()
+                next.removeFromSuperview()
+                continue
+            }
+            if way == "laid out" { view.frame = CGRect(x: 0, y: 0, width: 360, height: 200) }
+            await eventually("the keyboard, \(way)") { isEditing(view) }
+            if way == "laid out" {
+                try await Task.sleep(for: .milliseconds(200))
+                let before = try await ask("""
+                    const caret = getSelection();
+                    return caret.anchorNode.textContent.slice(0, caret.anchorOffset);
+                    """, of: view) as? String
+                XCTAssertEqual(before?.hasPrefix("Oscar papa "), true, "held \(isHeld): \(before ?? "")")
+                XCTAssertNotEqual(before, "Oscar papa quebec romeo.", "held \(isHeld)")
+            }
+            run("blur()", on: view)
+            try await Task.sleep(for: .milliseconds(100))
+            view.detach()
+            view.removeFromSuperview()
+        }
+    }
+
+    /// Given its width, it doesn't wait the second that one with none does. A
+    /// busy machine can be as slow, though not every time.
+    func testAnEditorGivenAWidthTakesTheKeyboardAtOnce() async throws {
+        var waits: [TimeInterval] = []
+        for _ in 1...5 where waits.allSatisfy({ $0 >= 1 }) {
+            let last = host()
+            last.attach(key: "test|at once", markdown: "Oscar papa quebec romeo.", fontSize: 18)
+            await eventually("the note") { last.isShowingDocument }
+            last.detach()
+            last.removeFromSuperview()
+            let view = NoteEditorHostView(frame: .zero)
+            window.addSubview(view)
+            let start = Date()
+            view.attach(key: "test|at once", markdown: "Oscar papa quebec romeo.", fontSize: 18, focusAt: CGPoint(x: 175, y: 24))
+            view.frame = CGRect(x: 0, y: 0, width: 360, height: 200)
+            await eventually("the keyboard") { isEditing(view) }
+            waits.append(Date().timeIntervalSince(start))
+            run("blur()", on: view)
+            try await Task.sleep(for: .milliseconds(100))
+            view.detach()
+            view.removeFromSuperview()
+        }
+        XCTAssertLessThan(try XCTUnwrap(waits.last), 1, "\(waits)")
+    }
+
     // MARK: Notes another app wrote its own way
 
     /// Markdown the editor writes back otherwise, as the Mac may store it.

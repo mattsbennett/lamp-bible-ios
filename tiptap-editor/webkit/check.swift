@@ -159,6 +159,36 @@ func references() {
     }
 }
 
+// Asked for in a page that has no width yet, as a host's new view can be.
+func narrow(_ ways: [(name: String, isForgotten: Bool, reads: String)]) {
+    guard let way = ways.first else { return references() }
+    let width = view.frame.width
+    js("""
+        window.editorAPI.load('Alpha beta gamma delta'); window.editorAPI.blur();
+        {
+            const text = document.querySelector('.ProseMirror p').firstChild, range = document.createRange();
+            range.setStart(text, 13); range.setEnd(text, 14);
+            const box = range.getBoundingClientRect();
+            [box.left + 1, box.top + box.height / 2 + window.scrollY]
+        }
+        """) { r in
+        let point = r as? [Double] ?? [0, 0]
+        view.setFrameSize(NSSize(width: 0, height: view.frame.height))
+        after(100) {
+            js("window.editorAPI.focusAt(\(point[0]), \(point[1])); \(way.isForgotten ? "window.editorAPI.forgetFocus();" : "") document.documentElement.clientWidth") { r in
+                check(r as? Int == 0, "the page has no width (read: \(String(describing: r)))")
+                view.setFrameSize(NSSize(width: width, height: view.frame.height))
+                after(300) {
+                    js("window.editorAPI.insertFootnoteRef('9'); window.editorAPI.getContent()") { r in
+                        check(r as? String == way.reads, "the caret goes to a point asked for with no width \(way.name) (read: \(String(describing: r)))")
+                        narrow(Array(ways.dropFirst()))
+                    }
+                }
+            }
+        }
+    }
+}
+
 // A tap on the host's drawing of a note puts the caret by the word tapped.
 func focused() {
     print("-- focus at a point")
@@ -175,7 +205,24 @@ func focused() {
         check((r as? String) == "Alpha beta ga[^9]mma delta", "focusAt places the caret at the point (read: \(String(describing: r)))")
         js("window.editorAPI.load('Short'); window.editorAPI.focusAt(5, 5000); window.editorAPI.insertFootnoteRef('8'); window.editorAPI.getContent()") { r in
             check((r as? String) == "Short[^8]", "a point past the text puts the caret at the end (read: \(String(describing: r)))")
-            references()
+            js("window.editorAPI.load('One\\n\\nTwo\\n\\nThree\\n\\nFour')") { _ in
+                after(150) {
+                    probe.carets = []
+                    js("""
+                        const line = document.querySelectorAll('.ProseMirror p')[1].getBoundingClientRect();
+                        window.editorAPI.focusAt(line.left + 5, line.top + line.height / 2 + window.scrollY)
+                        """) { _ in
+                        after(150) {
+                            let tops = Set(probe.carets.map(\.top))
+                            check(tops.count == 1, "focusAt reports the caret only where it was asked for (read: \(probe.carets))")
+                            narrow([
+                                ("once it has one", false, "Alpha beta ga[^9]mma delta"),
+                                ("unless let go of first", true, "[^9]Alpha beta gamma delta"),
+                            ])
+                        }
+                    }
+                }
+            }
         }
     }
 }

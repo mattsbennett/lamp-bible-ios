@@ -1241,6 +1241,28 @@ final class VerseListFocusTests: XCTestCase {
         notes.editor.run("blur()")
     }
 
+    /// The page still has the note closed last, and its editor is made
+    /// before it is laid out.
+    func testATapOnTheNoteClosedLastPutsTheCaretThere() async throws {
+        try await typing("tapped", others: [.verse(5, content: "Oscar papa quebec romeo.")], rounds: 1) { shown, notes in
+            for tap in 1...6 {
+                notes.editor.dismissKeyboard()
+                try await shown.eventually("the note to close") { seen(NoteEditorHostView.self, in: shown.window).isEmpty }
+                notes.editor.focusOnOpen = CGPoint(x: 175, y: 24)
+                notes.pane.openNoteID = "v5"
+                try await editing("the note, tap \(tap)", in: shown)
+                try await Task.sleep(for: .milliseconds(300))
+                let page = try XCTUnwrap(seen(WKWebView.self, in: shown.window).first)
+                let before = try await page.callAsyncJavaScript("""
+                    const caret = getSelection();
+                    return caret.anchorNode.textContent.slice(0, caret.anchorOffset);
+                    """, in: nil, contentWorld: .page) as? String
+                XCTAssertEqual(before, "Oscar papa quebec r", "tap \(tap)")
+            }
+            notes.editor.dismissKeyboard()
+        }
+    }
+
     /// Add Note on a verse whose place in the list is out of sight.
     func testANewNoteBelowTheOnesInSightIsOpened() async throws {
         let long = String(repeating: "Words enough to fill the panel. ", count: 20)
