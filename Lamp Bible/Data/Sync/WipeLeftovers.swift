@@ -31,6 +31,10 @@ struct WipeLeftovers {
         var documents: [URL] = []
         var backups: [URL] = []
         var notMoved: [URL] = []
+        /// An installed module's old pictures, which `OldStoreRemoval` had
+        /// begun to take. They hold nothing of the person's, so one that
+        /// won't go holds nothing else up.
+        var pictures: [URL] = []
         /// Whole databases set aside damaged, which hold modules too.
         var databases = 0
         /// Installed modules, which a wipe leaves.
@@ -63,7 +67,12 @@ struct WipeLeftovers {
         var found = Found()
         let documents = database.documentsURL
         // Before the sync claim these are the folders in use.
-        if database.isSyncClaimed { placeFolders(Self.copies(in: documents), into: &found) }
+        if database.isSyncClaimed {
+            let names = Self.copies(in: documents)
+            placeFolders(names, into: &found)
+            // Once the old store is gone, nothing else would take them.
+            found.pictures = OldStoreRemoval.folderNames(in: database).filter { !names.contains($0) }.compactMap(taken)
+        }
         func folders(in parent: URL) -> [URL] {
             do {
                 if let folders = try Self.folders(in: parent) { return folders }
@@ -104,9 +113,7 @@ struct WipeLeftovers {
     fileprivate func placeFolders(_ names: [String], into found: inout Found) {
         let claimed = Result { try database.syncClaimDate() }
         for name in names {
-            // Taken by a removal cut short, which had judged it already.
-            let taken = database.documentsURL.appendingPathComponent(Self.takenPrefix + name)
-            if (try? taken.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { found.documents.append(taken) }
+            if let taken = taken(name) { found.documents.append(taken) }
             let url = database.documentsURL.appendingPathComponent(name)
             do {
                 let values = try url.resourceValues(
@@ -126,6 +133,12 @@ struct WipeLeftovers {
                 } else { found.unplaced += 1 }
             } catch CocoaError.fileReadNoSuchFile {} catch { found.unlisted += 1 }
         }
+    }
+
+    /// The folder as a removal cut short left it, having judged it already.
+    private func taken(_ name: String) -> URL? {
+        let url = database.documentsURL.appendingPathComponent(Self.takenPrefix + name)
+        return (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true ? url : nil
     }
 
     /// Records whose each item is that couldn't be moved, while the old store
@@ -233,12 +246,15 @@ struct WipeLeftovers {
             }
         }
         for url in found.going { try? remove(url) }
+        let kept = stuck
+        for url in found.pictures { try? remove(url) }
+        stuck = kept
         // Last, as finding the others reads it. The next wipe goes by its date
         // and owners for any of them still there.
         if stuck.isEmpty, found.unlisted == 0 { try? database.removeRetiredStore(remove) }
         Logger().notice("""
             WIPE LEFTOVERS documents=\(found.documents.count) backups=\(found.backups.count) \
-            notMoved=\(found.notMoved.count) stuck=\(stuck.count) databases=\(found.databases) \
+            notMoved=\(found.notMoved.count) pictures=\(found.pictures.count) stuck=\(stuck.count) databases=\(found.databases) \
             modules=\(found.modules) unplaced=\(found.unplaced) unlisted=\(found.unlisted)
             """)
         await unlist(found, keeping: stuck)
@@ -326,6 +342,12 @@ struct OldStoreRemoval {
         var files = 0
         var held = 0
         var setAside = 0
+        /// Files that weren't as they had been when first judged, and those
+        /// of them the library doesn't hold.
+        var judgedAgain = 0
+        var setAsideAgain = 0
+        /// What of them was different, or of the folder that stopped it.
+        var changed: Set<String> = []
         var owners = 0
         var ownersUnknown = 0
         var stuck = 0
@@ -334,6 +356,7 @@ struct OldStoreRemoval {
             "LIBRARY OLD STORE stopped=\(stop?.rawValue ?? "none")" + (error.map { " error=\($0)" } ?? "")
                 + " store=\(store.rawValue) rows=\(rows) folders=\(folders) foldersKept=\(foldersKept) files=\(files) held=\(held)"
                 + " setAside=\(setAside) owners=\(owners) ownersUnknown=\(ownersUnknown) stuck=\(stuck)"
+                + " judgedAgain=\(judgedAgain) setAsideAgain=\(setAsideAgain) changed=\(changed.isEmpty ? "none" : changed.sorted().joined(separator: ","))"
         }
     }
 
@@ -379,12 +402,12 @@ struct OldStoreRemoval {
         try reach(.keptRows)
 
         var folders = WipeLeftovers.Found()
-        leftovers.placeFolders(OldFolder.allCases.map { $0.name(in: database) }, into: &folders)
+        leftovers.placeFolders(Self.folderNames(in: database), into: &folders)
         report.folders = folders.documents.count
         report.foldersKept = folders.unplaced
         guard folders.unlisted == 0 else { throw Stop.folder }
         let held = Held(database: database, agreed: agreed)
-        var judged: [(folder: URL, entries: [Entry])] = []
+        var judged: [(folder: URL, kind: OldFolder, entries: [Entry])] = []
         var copied = Set<ModuleType>()
         for url in folders.documents {
             guard let folder = OldFolder.allCases.first(where: { url.lastPathComponent.hasSuffix($0.name(in: database)) })
@@ -401,13 +424,13 @@ struct OldStoreRemoval {
                 report.setAside += 1
                 copied.insert(folder.kind)
             }
-            judged.append((url, entries))
+            judged.append((url, folder, entries))
         }
         try reach(.copied)
         (report.owners, report.ownersUnknown) = try reporting(.list, in: &report) { try list(copied) }
         try reach(.listed)
         try requireNoSwitch()
-        for (folder, entries) in judged { try take(folder, entries, &report) }
+        for (folder, kind, entries) in judged { try take(folder, of: kind, entries, held: held, &report) }
         guard report.stuck == 0 else { throw Stop.stuck }
         try reach(.removedFolders)
         try removeStore(&report)
@@ -536,6 +559,8 @@ struct OldStoreRemoval {
 
     // MARK: What the library holds
 
+    fileprivate static func folderNames(in database: ModuleDatabase) -> [String] { OldFolder.allCases.map { $0.name(in: database) } }
+
     private enum OldFolder: CaseIterable {
         case documents, reviews, notePictures, writingPictures, olderWritingPictures, bookPictures, commentaryPictures, dictionaryPictures
 
@@ -596,6 +621,19 @@ struct OldStoreRemoval {
         let path: String
         /// Nil for a link.
         let identity: LampFileIdentity?
+
+        /// What is no longer as it was in `other`. Empty when only the
+        /// change time is, which an edit isn't needed to move.
+        func differences(from other: Entry) -> Set<String> {
+            guard let identity, let before = other.identity else { return identity == other.identity ? [] : ["type"] }
+            var found = Set<String>()
+            if (identity.device, identity.inode) != (before.device, before.inode) { found.insert("file") }
+            if identity.size != before.size { found.insert("size") }
+            if (identity.modifiedSeconds, identity.modifiedNanoseconds) != (before.modifiedSeconds, before.modifiedNanoseconds) {
+                found.insert("modified")
+            }
+            return found
+        }
 
         static func all(in folder: URL, under path: String = "") throws -> [Entry] {
             let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
@@ -731,7 +769,9 @@ struct OldStoreRemoval {
 
     /// Takes the folder out of reach of Files before it goes, so what goes
     /// is what was judged. A kill leaves it for the next launch to judge again.
-    private func take(_ folder: URL, _ entries: [Entry], _ report: inout Report) throws {
+    private func take(
+        _ folder: URL, of kind: OldFolder, _ entries: [Entry], held: Held, _ report: inout Report
+    ) throws {
         let files = FileManager.default
         var taken = folder
         do {
@@ -742,10 +782,39 @@ struct OldStoreRemoval {
                 taken = folder.deletingLastPathComponent().appendingPathComponent(WipeLeftovers.takenPrefix + folder.lastPathComponent)
                 try files.moveItem(at: folder, to: taken)
             }
-            guard try Entry.all(in: taken) == entries else {
-                // Its date is new now, so it stays from here on.
+            /// Someone's change. The folder's date is new now, so it stays from here on.
+            func giveBack() throws -> Never {
                 if taken != folder { try files.moveItem(at: taken, to: folder) }
                 throw Stop.folderChanged
+            }
+            var judged = entries, now = try Entry.all(in: taken), rounds = 0
+            while now != judged {
+                guard now.map(\.path) == judged.map(\.path) else {
+                    report.changed.insert("path")
+                    try giveBack()
+                }
+                // Left where it is, for the next launch to judge.
+                guard rounds < Self.rounds else { throw Stop.folderChanged }
+                rounds += 1
+                var unheld: [Entry] = []
+                for (entry, before) in zip(now, judged) where entry != before {
+                    let differences = entry.differences(from: before)
+                    report.judgedAgain += 1
+                    report.changed.formUnion(differences.isEmpty ? ["date"] : differences)
+                    if held.contains(entry, in: taken, of: kind) { continue }
+                    guard differences.isEmpty else { try giveBack() }
+                    unheld.append(entry)
+                }
+                // Copied already perhaps, but a date can't say that the bytes
+                // are still the same.
+                for entry in unheld { try setAside(entry, in: taken, of: kind) }
+                if !unheld.isEmpty { _ = try list([kind.kind]) }
+                report.setAsideAgain += unheld.count
+                #if DEBUG
+                try Self.taking?(taken)
+                #endif
+                judged = now
+                now = try Entry.all(in: taken)
             }
             try removeItem(taken)
         } catch let stop as Stop { throw stop } catch {
@@ -753,6 +822,8 @@ struct OldStoreRemoval {
             report.error = PhoneLibrary.errorCase(error)
         }
     }
+
+    private static let rounds = 3
 
     private func setStoreAside(_ report: inout Report) throws {
         try database.setAsideRetiredStore()

@@ -13700,7 +13700,7 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(report.files, report.held)
         XCTAssertGreaterThan(report.rows, 0)
         XCTAssertEqual(report.line, "LIBRARY OLD STORE stopped=none store=removed rows=\(report.rows) folders=8 foldersKept=0 files=\(report.files)"
-            + " held=\(report.files) setAside=0 owners=0 ownersUnknown=0 stuck=0")
+            + " held=\(report.files) setAside=0 owners=0 ownersUnknown=0 stuck=0 judgedAgain=0 setAsideAgain=0 changed=none")
         XCTAssertEqual(device.storeFiles, [])
         for name in Self.oldFolders { XCTAssertFalse(device.exists(name), name) }
         for path in backups { XCTAssertEqual(device.data(path), Data(path.utf8), path) }
@@ -14244,8 +14244,104 @@ final class PersonalLibraryTests: XCTestCase {
             try outline.write(to: folder.appendingPathComponent("Sermon.txt"))
         }) { try await removeOld(device) }
         XCTAssertEqual(report.stop, .folderChanged)
+        XCTAssertEqual(report.changed, ["path"])
         XCTAssertEqual(device.data("NoteMedia/Sermon.txt"), outline)
         XCTAssertTrue(device.hasStore)
+    }
+
+    /// Once the old store is gone, no launch looks for them. One that won't
+    /// go keeps nothing of the person's here.
+    func testAWipeTakesInstalledPicturesThatWereAlreadyGoing() async throws {
+        let going = [".lamp-removing-ModuleMediaCache", ".lamp-removing-CommentaryMediaCache"]
+        for refused in [nil, going[0]] {
+            let device = try await later()
+            for name in going + ["ModuleMediaCache"] { try put(outline, name + "/guide/map.png", in: device.documents) }
+            let leftovers = WipeLeftovers(database: device.store, defaults: device.defaults)
+            let done = await WipeLeftovers.$removing.withValue({ if $0.lastPathComponent == refused { throw Interrupted() } }) {
+                await leftovers.remove()
+            }
+            XCTAssertTrue(done)
+            XCTAssertEqual(device.storeFiles, [], refused ?? "all")
+            XCTAssertEqual(going.filter(device.exists), refused.map { [$0] } ?? [])
+            XCTAssertEqual(device.data("ModuleMediaCache/guide/map.png"), outline, "Still a module's")
+        }
+    }
+
+    /// A file can seem changed when nobody edited it. Only its bytes can say.
+    func testAFileThatSeemsChangedIsJudgedByItsBytes() async throws {
+        let older = Data("Before".utf8), edited = Data("Edited".utf8)
+        func device() async throws -> Later {
+            try await later { store in
+                let roots = PhoneRoots(documents: store.documentsURL, library: store.phone.library.rootURL)
+                for name in ["one.md", "two.md"] {
+                    try self.put(older, "WritingWorkspaces/late/" + name, in: store.documentsURL)
+                    try self.put(older, "late/" + name, in: roots.documentStore.rootURL)
+                }
+            }
+        }
+        let isDocuments = { @Sendable (url: URL) in url.lastPathComponent.hasSuffix("WritingWorkspaces") }
+        let touch = { @Sendable (folder: URL) in
+            guard chmod(folder.appendingPathComponent("late/one.md").path, 0o600) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        }
+
+        var late = try await device()
+        var report = try await OldStoreRemoval.$taking.withValue({
+            if $0.lastPathComponent == "WritingWorkspaces" { try touch($0) }
+        }) { try await removeOld(late) }
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual([report.judgedAgain, report.setAsideAgain], [1, 0])
+        XCTAssertEqual(late.storeFiles, [])
+        for name in Self.oldFolders { XCTAssertFalse(late.exists(name), name) }
+        XCTAssertFalse(late.exists(Self.asideFolder), "The library holds both")
+
+        // As long as before, with its old date put back.
+        late = try await device()
+        report = try await OldStoreRemoval.$taking.withValue({ folder in
+            guard folder.lastPathComponent == "WritingWorkspaces" else { return }
+            let file = folder.appendingPathComponent("late/one.md")
+            var info = stat()
+            guard stat(file.path, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.write(contentsOf: edited)
+            try handle.close()
+            guard utimensat(AT_FDCWD, file.path, [info.st_atimespec, info.st_mtimespec], 0) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }) { try await removeOld(late) }
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual([report.judgedAgain, report.setAsideAgain], [1, 1])
+        XCTAssertEqual(try files(in: late.documents.appendingPathComponent(Self.asideFolder)),
+                       ["devotional/Older files/WritingWorkspaces/late/one.md": edited])
+        XCTAssertEqual(try LibraryExceptions.load(late.defaults).items.map(\.kind), [.devotional])
+        XCTAssertEqual(late.storeFiles, [])
+
+        // Written anew: gone if the library holds the bytes, and else an edit.
+        for (bytes, goes) in [(older, true), (edited, false), (Data("Longer than before".utf8), false)] {
+            late = try await device()
+            report = try await OldStoreRemoval.$taking.withValue({ folder in
+                guard folder.lastPathComponent == "WritingWorkspaces" else { return }
+                try touch(folder)
+                try bytes.write(to: folder.appendingPathComponent("late/two.md"), options: .atomic)
+            }) { try await removeOld(late) }
+            XCTAssertEqual(report.stop, goes ? nil : .folderChanged, report.line)
+            XCTAssertTrue(report.changed.contains("file"), report.line)
+            XCTAssertEqual(late.hasStore, !goes)
+            XCTAssertEqual(late.data("WritingWorkspaces/late/two.md"), goes ? nil : bytes)
+            XCTAssertFalse(late.exists(Self.asideFolder))
+        }
+
+        // One that never settles waits, still Lamp's, for the next launch.
+        late = try await device()
+        report = try await OldStoreRemoval.$taking.withValue({ if isDocuments($0) { try touch($0) } }) { try await removeOld(late) }
+        XCTAssertEqual(report.stop, .folderChanged)
+        XCTAssertEqual(report.changed, ["date"])
+        XCTAssertTrue(late.hasStore)
+        XCTAssertEqual(late.data(".lamp-removing-WritingWorkspaces/late/one.md"), older)
+        let next = try await relaunched(late)
+        report = try await removeOld(late, launch: next)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(late.storeFiles, [])
+        XCTAssertFalse(late.exists(".lamp-removing-WritingWorkspaces"))
     }
 
     func testAStoreStillInUseStays() async throws {
