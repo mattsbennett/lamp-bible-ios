@@ -3686,8 +3686,10 @@ struct ToolPanelView: View {
                 Task { await takeInSyncedNotes() }
             }
             .onAppear {
-                notesPane.form.save = { [weak notesPane, notesStore] in
-                    if notesPane?.isClosed == false { notesPane?.flushNotes(store: notesStore) }
+                // `notesDidSave` would hold this view, and it the pane.
+                notesPane.form.save = { [weak notesPane, notesStore, sync = pane.notesSync] in
+                    guard let notesPane, !notesPane.isClosed else { return }
+                    notesPane.flushNotes(store: notesStore) { Task { await sync.check() } }
                 }
                 notesPane.appeared { [positions, form = notesPane.form] isUnsaved, isSaving in
                     for position in positions {
