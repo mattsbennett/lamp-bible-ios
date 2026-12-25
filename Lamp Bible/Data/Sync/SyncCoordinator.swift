@@ -183,8 +183,8 @@ class SyncCoordinator: ObservableObject {
     /// Libraries a pass now running has checked the files of.
     private var checkedThisPass: Set<String> = []
     private(set) var unreachableSource: String?
-    // A scheduled pass can overlap a provider edit. The removal file
-    // ceases to be source-specific at the sync claim.
+    // A scheduled pass can overlap a provider edit. The move is made for
+    // the server it began with.
     let moveSource = OSAllocatedUnfairLock(initialState: String?.none)
     @Published private(set) var settings: SyncSettings {
         willSet {
@@ -1274,8 +1274,8 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
-    func recordsMoveCommitted(handedOver source: String? = nil) async {
-        if let source { checkDefaults.set(true, forKey: LibraryRecordsMove.handOverKey(source)) }
+    func recordsMoveCommitted(handedOver sources: [String] = []) async {
+        for source in sources { checkDefaults.set(true, forKey: LibraryRecordsMove.handOverKey(source)) }
         await ClaimedPassTally.atClaim(database, defaults: checkDefaults)
     }
 

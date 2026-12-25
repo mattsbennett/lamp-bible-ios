@@ -4808,7 +4808,7 @@ class ModuleDatabase {
                 throw error
             }
         }
-        try Self.retryingOnce("droppedRemovals") { try dropPersonalRemovals() }
+        try Self.retryingOnce("damagedRemovals") { try removeDamagedRemovals() }
         try await hook(.erasedLibrary)
         // Failing here leaves the device shut to saves until recovery has
         // erased again, so each of these gets a second try.

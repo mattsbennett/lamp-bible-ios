@@ -1168,8 +1168,8 @@ extension LibrarySyncPass {
         guard let records = try? database.libraryRecords(source: source) else { return true }
         let unlisted: Set<String>
         if database.isSyncClaimed {
-            guard let queue = try? LampSyncRemovedModules.read(fromLibraryAt: database.phone.library.rootURL) else { return true }
-            unlisted = Set(queue.removedAt.keys)
+            guard let waiting = try? await database.phone.library.removalsWaiting(at: source) else { return true }
+            unlisted = Set(waiting.keys)
         } else {
             guard let queued = try? database.pendingManifestChanges(source: source) else { return true }
             unlisted = Set(queued.map(\.path))
@@ -1362,8 +1362,8 @@ extension LibrarySyncPass {
         database.userDatabase
     }
 
-    // The claim freezes SQLite. Only a pass at this source may add
-    // its old deletions to the live, library-wide removal file.
+    // The claim freezes SQLite. The move hands over what it held for every
+    // server. One by an earlier build left the rest to a pass at each.
     @concurrent private static func frozenDeletions(
         _ database: ModuleDatabase, source: String
     ) async throws -> [SyncPendingManifestChange] {

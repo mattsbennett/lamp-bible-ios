@@ -507,8 +507,9 @@ struct RemovalUnfinished: LocalizedError, Equatable {
 
 extension ModuleDatabase {
     /// Records a personal module's removal for the server, in the write that
-    /// removed it. Recorded any later, it could outlive a wipe that erased
-    /// what it was about, and the next server's copy would be deleted.
+    /// removed it. Recorded any later, it could follow a wipe that forgot
+    /// which servers had the module. It would then be for none of them, and
+    /// the module would come back once.
     ///
     /// Not for one the library was asked to queue itself. `stamp` is the
     /// library's own for an editable module. `source` is the server this
@@ -580,23 +581,24 @@ extension ModuleDatabase {
         }
     }
 
-    /// Drops what waits to be told of removals a wipe makes meaningless. The
-    /// queue names no server, so the next one would be told of them.
+    /// Clears away what can't be read as the queue of removals, for a wipe.
+    /// The queue itself stays: what was removed before the wipe still goes
+    /// from the servers that had it, and from no other. One that names none
+    /// is judged by the next pass, which has no record of what the wipe erased.
     ///
     /// Only once the erase has committed, and with the door shut. Each step
     /// leaves what the next needs, so a wipe stopped in between does it all
     /// again.
-    func dropPersonalRemovals() throws {
+    func removeDamagedRemovals() throws {
         let root = phone.library.rootURL
         var files = FileManager.default
         #if DEBUG
         if let refusing = Self.removalFiles { files = refusing }
         #endif
-        // `update` refuses a link or a folder, which would hold the wipe open.
+        // `read` refuses a link or a folder, which would hold the wipe open,
+        // and sets a damaged queue aside.
         try LampSyncRemovedModules.setAsideWhatIsNoQueue(inLibraryAt: root, fileManager: files)
-        try LampSyncRemovedModules.update(inLibraryAt: root, fileManager: files) { queue in
-            queue.forget(queue.removedAt.keys.filter(LibrarySyncPass.isPersonal))
-        }
+        _ = try LampSyncRemovedModules.read(fromLibraryAt: root, fileManager: files)
         // What was set aside, now or by an earlier sync, names what was
         // erased. Removing a link leaves what it points to.
         let names: [String]
@@ -623,7 +625,7 @@ extension ModuleSyncManager {
     /// An installed module the user removed here, already gone from the
     /// database. A wipe leaves these alone, so this needs no place inside its
     /// door; `ModuleDatabase.recordRemoval` is for what a wipe erases, whose
-    /// removal must not outlive one.
+    /// removal has to be recorded before one forgets the servers that had it.
     ///
     /// Each file this device synced for it is recorded as deleted, and the
     /// next pass tombstones it and reaps the copy. Deleting the files

@@ -246,6 +246,10 @@ struct PersonalConversion {
     let database: ModuleDatabase
     let library: LampLibrary
     var dryRun = false
+    /// The server the old store last finished a sync with (`UserSettingsSyncManager.lastSyncedSource`), or nil.
+    var lastSyncedSource: String?
+    /// The server in use, or nil with sync off.
+    var activeSource: String?
     var withheldLedger = Set<Key>()
     var afterStage: (ModuleType, URL) async throws -> Void = { _, _ in }
     var hook: (LibraryConversion.Step) throws -> Void = { _ in }
@@ -821,9 +825,20 @@ private extension PersonalConversion {
         }
         try keepBackup(backup)
         try hook(.backedUp)
+        // The server last synced with had this device's copies, whichever is
+        // in use now: unless it counts as met, what others deleted there since
+        // would be taken for something else, and go back to them.
+        //
+        // The deletions here are its only while it is in use. The old store
+        // doesn't say where it heard of one, and a first pass at a server
+        // chosen since, cut off, can have brought some.
+        let owner = LampExactID.same(lastSyncedSource, activeSource) ? lastSyncedSource : nil
+        if owner == nil, let lastSyncedSource {
+            try await library.mergePersonalDeletionLedger(.init(), lastSyncedAt: lastSyncedSource)
+        }
         for ledger in batches {
             try Task.checkCancellation()
-            try await library.mergePersonalDeletionLedger(ledger)
+            try await library.mergePersonalDeletionLedger(ledger, lastSyncedAt: owner)
         }
     }
 

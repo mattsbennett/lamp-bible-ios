@@ -57,6 +57,19 @@ class UserSettingsSyncManager {
 
     nonisolated fileprivate static let readingsBaseKey = "UserSettingsSync.readingsBase.v1"
 
+    nonisolated private static let bundlePrefix = "bundle:"
+
+    /// The server this device last finished a sync with, as a pass names it,
+    /// or nil where there never was one. Settings go last, so the base is
+    /// kept only once a pass got that far.
+    nonisolated static func lastSyncedSource(in defaults: UserDefaults) -> String? {
+        struct Base: Decodable { let source: String }
+        guard let data = defaults.data(forKey: readingsBaseKey),
+              let base = try? JSONDecoder().decode(Base.self, from: data) else { return nil }
+        // One without the prefix is from before the library was synced by file.
+        return LampPath.removingPrefix(bundlePrefix, from: base.source)
+    }
+
     struct SettingsSyncBase: Codable {
         let source: String
         let token: String?
@@ -757,7 +770,7 @@ extension UserSettingsSyncManager {
     /// The settings and preference bases for the bundle, kept apart from the
     /// archive's: the revisions they were taken at are the bundle's own.
     func bundleSource(for storage: ModuleStorage) -> String {
-        "bundle:" + syncSource(for: storage)
+        Self.bundlePrefix + syncSource(for: storage)
     }
 
     /// The bundle's settings and completed readings merged into this device

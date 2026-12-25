@@ -6645,7 +6645,7 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertFalse(restored)
         try await library.savePersonalDevotional(writing("stamp"))
         let advanced = await pass.hasPersonalWork()
-        XCTAssertFalse(advanced)
+        XCTAssertTrue(advanced)
         let edited = await waiting(at: pass.source)
         XCTAssertTrue(edited)
         _ = try await synced(pass)
@@ -6683,6 +6683,61 @@ final class PersonalLibraryTests: XCTestCase {
         _ = try workspace(store, "evening")
         let gone = await waiting()
         XCTAssertFalse(gone)
+    }
+
+    /// A deletion that can only act at another server keeps nothing here.
+    func testAWritingIsNotUnsentForADeletionAtAnotherServer() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let library = store.phone.library, elsewhere = UserModulesFixture.otherSource
+        try await library.savePersonalDevotional(writing("sketch"))
+        _ = try await synced(pass)
+        let document = try LampWritingWorkspaceLayout.documentPath(writingID: "sketch", name: "outline.md")
+        for path in [document, collection] {
+            func waiting(for source: String) async throws -> Bool {
+                try LampSyncRemovedModules.update(inLibraryAt: library.rootURL) {
+                    $0 = .init()
+                    $0.record(path, at: ModuleDatabase.nowMilliseconds(), for: source)
+                }
+                return await unsent("sketch", store, pass)
+            }
+            let there = try await waiting(for: elsewhere), here = try await waiting(for: pass.source)
+            XCTAssertFalse(there, path)
+            XCTAssertTrue(here, path)
+        }
+        // One no pass has asked about may be for this server.
+        try LampSyncRemovedModules.update(inLibraryAt: library.rootURL) {
+            $0 = .init()
+            $0.record(document, at: ModuleDatabase.nowMilliseconds())
+        }
+        let unasked = await unsent("sketch", store, pass)
+        XCTAssertTrue(unasked)
+    }
+
+    /// The clock that dated the other item may have run ahead.
+    func testAnEditAsksForAPassWhateverAnotherItemsDate() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let library = store.phone.library
+        let ahead = Date(timeIntervalSince1970: 4_000_000_000)
+        try await library.savePersonalDevotional(LampDevotional(
+            id: "ahead", moduleID: LampPersonalModule.writing.id, moduleName: "", title: "Ahead", content: "Ahead",
+            created: ahead, lastModified: ahead
+        ))
+        func settle() async throws {
+            for _ in 0..<3 where await pass.hasPersonalWork() { _ = try await synced(pass) }
+            let more = await pass.hasPersonalWork()
+            XCTAssertFalse(more)
+        }
+        try await settle()
+        for edit in ["writing", "note"] {
+            if edit == "note" {
+                try await library.setPersonalVerseNote(reference: 1_001_005, content: "Edited")
+            } else {
+                try await library.savePersonalDevotional(writing("now"))
+            }
+            let asked = await pass.hasPersonalWork()
+            XCTAssertTrue(asked, edit)
+            try await settle()
+        }
     }
 
     // MARK: A writing held over a picture link
@@ -13131,17 +13186,26 @@ final class PersonalLibraryTests: XCTestCase {
         }).union(await server.deleteAttempts)
     }
 
-    /// The next library, the same after a wipe that recovery finished, and
-    /// the library left, synced with again.
-    func testAWipeLeavesNoDeletionForTheNextPass() async throws {
-        for (stopped, returns) in [(false, false), (true, false), (false, true)] {
-            let (store, other, queued) = try await deletedSinceTheLastPass()
-            // Core works out a set's removal at a server it synced with from
-            // the ledger, which a wipe keeps, whatever the queue holds.
-            let personal = (returns ? [] : ["set"]) + ["document", "notes module", "writing module"]
-            let paths = personal.flatMap { queued[$0] ?? [] }
-            let server = returns ? left : other
-            let before = await server.files
+    /// What was deleted before a wipe still goes from the library left, and
+    /// from no other, also where recovery finished the wipe and where an
+    /// earlier build queued it without saying whose it was.
+    func testADeletionFromBeforeAWipeIsForTheLibraryLeftAlone() async throws {
+        enum First { case left, another, anEmptyOne }
+        for (stopped, unnamed, first) in [
+            (false, false, First.left), (false, false, .another), (false, false, .anEmptyOne),
+            (true, false, .left), (false, true, .left), (false, true, .another), (false, true, .anEmptyOne),
+        ] {
+            let label = "stopped \(stopped) unnamed \(unnamed) first \(first)"
+            let (store, holding, queued) = try await deletedSinceTheLastPass()
+            let other = first == .anEmptyOne ? LibraryServer() : holding, returnsFirst = first == .left
+            let paths = queued.values.flatMap { $0 }.sorted(), root = store.phone.library.rootURL
+            let installed = ["read-only notes", "quiz", "translation"].flatMap { queued[$0] ?? [] }.sorted()
+            XCTAssertEqual(installed.count, 3)
+            if unnamed {
+                let removals = LampSyncRemovedModules.load(fromLibraryAt: root).removedAt
+                try JSONEncoder().encode(["removedAt": removals]).write(to: LampSyncRemovedModules.url(inLibraryAt: root))
+            }
+            let queue = try LampSyncRemovedModules.read(fromLibraryAt: root)
             if stopped {
                 try await prepareSwitch(in: store)
                 do {
@@ -13155,19 +13219,47 @@ final class PersonalLibraryTests: XCTestCase {
             } else {
                 try await wipe(store)
             }
-            let waiting = LampSyncRemovedModules.load(fromLibraryAt: store.phone.library.rootURL).removedAt.keys
-            XCTAssertEqual(waiting.filter { (paths + (queued["set"] ?? [])).contains($0) }.sorted(), [])
-            // An installed module isn't the wipe's to forget.
-            for name in ["quiz", "translation"] {
-                XCTAssertEqual(queued[name]?.filter { !waiting.contains($0) }, [], name)
+            XCTAssertEqual(try LampSyncRemovedModules.read(fromLibraryAt: root), queue, label)
+            for returns in [returnsFirst, !returnsFirst] {
+                let server = returns ? left : other, before = await server.files
+                let gone = try await deleted(
+                    at: server, source: returns ? UserModulesFixture.source : UserModulesFixture.otherSource, by: store
+                )
+                // A personal file fetched from the other library is held here
+                // again, which core judges for itself at the library left.
+                let judged = first == .another && returns ? installed : paths
+                XCTAssertEqual(gone.filter(judged.contains).sorted(), returns ? judged : [], label)
+                for path in judged {
+                    let now = await server.file(path)
+                    XCTAssertEqual(now?.data, returns ? nil : before[path]?.data, "\(path) \(label)")
+                }
             }
-            let gone = try await deleted(
-                at: server, source: returns ? UserModulesFixture.source : UserModulesFixture.otherSource, by: store
-            )
-            XCTAssertEqual(gone.filter { paths.contains($0) }.sorted(), [])
-            for path in paths {
-                let now = await server.file(path)
-                XCTAssertEqual(now?.data, before[path]?.data, path)
+        }
+    }
+
+    /// Not what the person deleted, so it goes from neither library.
+    func testWhatAWipeErasesIsDeletedAtNoLibrary() async throws {
+        for returnsFirst in [true, false] {
+            let store = try await markedWriting(claimed: true), library = store.phone.library
+            XCTAssertTrue(try store.roots.documentStore.write(outline, writingID: "w", name: "outline.md", replacing: nil))
+            _ = try await phoneSet(library)
+            try await library.createEditableModule(kind: .notes, name: "Study", id: "study")
+            try await library.setPersonalVerseNote(reference: UserModulesFixture.verse, moduleID: "study", content: "Study note")
+            try await library.createEditableModule(kind: .devotional, name: "Daily", id: "daily")
+            try await passAtTheLibraryLeft(store)
+            let other = LibraryServer(), files = await left.files
+            for (path, file) in files { await other.restore(path, file) }
+            for path in ["Notes/study.lamp", "Writing/daily.lamp", "Highlights/demo-highlights.lamp"] {
+                XCTAssertNotNil(files[path], path)
+            }
+            try await wipe(store)
+            XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: library.rootURL), .init())
+            for returns in [returnsFirst, !returnsFirst] {
+                let server = returns ? left : other
+                let gone = try await deleted(
+                    at: server, source: returns ? UserModulesFixture.source : UserModulesFixture.otherSource, by: store
+                )
+                XCTAssertEqual(gone, [], "Returned \(returns)")
             }
         }
     }
@@ -13247,7 +13339,7 @@ final class PersonalLibraryTests: XCTestCase {
         }
     }
 
-    /// Read as empty, the queue would stay for the next server to be told.
+    /// Read as empty, a damaged one would stay, naming what was erased.
     func testAQueueTheWipeCannotReadHoldsItOpen() async throws {
         enum Trouble: CaseIterable { case deniedOnce, deniedTwice, unreadable }
         for trouble in Trouble.allCases {
@@ -13382,14 +13474,10 @@ final class PersonalLibraryTests: XCTestCase {
         }
     }
 
-    /// Core forgets a removal of a notes or writing module that the server
-    /// was never told of holding.
-    func testAKeptSwitchDeletesNoNotesOrWritingModuleAtTheNextLibrary() async throws {
+    func testAKeptSwitchDeletesNothingAtTheNextLibrary() async throws {
         let (store, other, queued) = try await deletedSinceTheLastPass()
         let gone = try await deleted(at: other, by: store)
-        for name in ["notes module", "writing module", "read-only notes"] {
-            XCTAssertEqual(queued[name]?.filter { gone.contains($0) }, [], name)
-        }
+        for (name, paths) in queued { XCTAssertEqual(paths.filter { gone.contains($0) }, [], name) }
     }
 
     // MARK: What a wipe leaves
@@ -29840,8 +29928,35 @@ final class FinalConversionTests: XCTestCase {
             checks.moveSource.withLock { $0 = nil }
             await conversion.runAtLaunch(manager: manager, checks: checks, schedule: {})
             XCTAssertTrue(store.isSyncClaimed)
-            XCTAssertTrue(LampSyncRemovedModules.load(fromLibraryAt: root).removedAt.isEmpty)
             checks.moveSource.withLock { [source] in $0 = source }
+        }
+
+        /// As a build whose move handed over only the active server's
+        /// deletions left it, claiming with sync off: none are in the queue,
+        /// no record was made for one, and no server is marked.
+        func claimOfflineAsAnEarlierBuild() async throws {
+            await claimOffline()
+            let (rows, recorded) = try await Task.detached { [store] in
+                try XCTUnwrap(store.frozenRead { db in
+                    (try SyncPendingManifestChange.filter(Column("change") == "delete").fetchAll(db),
+                     try SyncFileRecord.fetchAll(db).map { [$0.source, NotesSyncSnapshot.currentPath($0.path).string] })
+                })
+            }.value
+            var records = try await records()
+            for row in rows {
+                let path = NotesSyncSnapshot.currentPath(row.path).string
+                suite.defaults.removeObject(forKey: LibraryRecordsMove.handOverKey(row.source))
+                guard !recorded.contains([row.source, path]) else { continue }
+                records.sources[row.source]?.files[path] = nil
+                if records.sources[row.source]?.files.isEmpty == true { records.sources[row.source] = nil }
+            }
+            try records.save(toLibraryAt: root)
+            try LampSyncRemovedModules.update(inLibraryAt: root) { $0 = .init() }
+        }
+
+        /// The deletions `endpoint` is still to hear of.
+        func waiting(at endpoint: String) async throws -> [String: Int64] {
+            try await library.removalsWaiting(at: endpoint)
         }
 
         func atOtherSource(_ server: LibraryServer) -> Fixture {
@@ -31092,9 +31207,10 @@ extension FinalConversionTests {
             path, revision: revision, replacing: nil, at: later ? when + 1 : when - 1)
         try await f.seed(manifest)
         let versioned = [.notes, .writing, .document, .marks].contains(shape)
+        let stays = [.laterDocument, .unversionedDocument].contains(shape)
         let digest = LampSyncContentRevision.digest(for: data)
         if shape == .duringUpload { try await f.agree(path, revision: revision, digest: digest) }
-        try await f.queue(path, revision: versioned ? revision : nil, at: when)
+        try await f.queue(path, revision: versioned ? revision : shape == .laterDocument ? "earlier" : nil, at: when)
         try await f.queue("Notes/other.lamp", revision: "elsewhere", at: when, endpoint: UserModulesFixture.otherSource)
         try await f.move()
         XCTAssertTrue(f.store.isSyncClaimed)
@@ -31106,15 +31222,22 @@ extension FinalConversionTests {
             XCTAssertEqual(record, .init(uploadedDigest: digest, installedRevision: revision))
         } else if shape == .unversionedNotes {
             XCTAssertEqual(record, .init())
+        } else if shape == .laterDocument {
+            XCTAssertEqual(record, .init(installedRevision: "earlier"))
         } else {
             XCTAssertNil(record)
         }
-        XCTAssertNil(history.record("Notes/other.lamp", in: UserModulesFixture.otherSource))
-        XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt, [path: when])
+        let other = "Notes/other.lamp", elsewhere = UserModulesFixture.otherSource
+        XCTAssertEqual(history.record(other, in: elsewhere), .init(installedRevision: "elsewhere"))
+        let named = shape == .unversionedDocument ? [:] : [path: when]
+        XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt, named.merging([other: when]) { $1 })
+        let here = try await f.waiting(at: source), there = try await f.waiting(at: elsewhere)
+        XCTAssertEqual(here, named)
+        XCTAssertEqual(there, [other: when])
         guard case .synced(_, let first) = try await f.pass.run() else { throw SyncError.notConfigured }
         let after = try await f.manifest()
         let files = await f.server.files.filter { $0.key != bundle }.mapValues(\.data)
-        if shape == .laterDocument {
+        if stays {
             XCTAssertTrue(after.entry(at: path)?.isMember == true)
             XCTAssertEqual(files[path], data)
             let docs = f.store.roots.documentStore
@@ -31124,12 +31247,12 @@ extension FinalConversionTests {
             XCTAssertEqual(after.entry(at: path)?.deletedAt, shape == .duringUpload ? when + 2 : when, "\(shape)")
             XCTAssertNil(files[path])
         }
-        XCTAssertTrue(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt.isEmpty)
+        XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt, [other: when])
         let second = try await f.sync()
         XCTAssertEqual(second.deletionsSent, [])
         let deletes = await f.server.deletes
-        XCTAssertEqual(deletes, shape == .laterDocument ? [] : [path])
-        if shape != .laterDocument {
+        XCTAssertEqual(deletes, stays ? [] : [path])
+        if !stays {
             let peer = try await fixture(claims: ModuleType.allCases, server: f.server)
             let pass = try await peer.sync()
             XCTAssertFalse(pass.broughtDown.contains(path))
@@ -31144,9 +31267,104 @@ extension FinalConversionTests {
     func testMarksRemoval() async throws { try await remove(.marks) }
     func testUploadRecordKept() async throws { try await remove(.duringUpload) }
     func testEmptyNotesSeed() async throws { try await remove(.unversionedNotes) }
-    func testUnagreedDocument() async throws {
-        try await remove(.unversionedDocument)
-        try await remove(.laterDocument)
+    /// Nothing says this server had it from here.
+    func testUnagreedDocument() async throws { try await remove(.unversionedDocument) }
+    func testDocumentWrittenThereSinceItsDeletion() async throws { try await remove(.laterDocument) }
+
+    /// Deleted before the move, while a server that never had them from here
+    /// is in use. Another device's edit of its own copy there stays.
+    func testADocumentGoesOnlyFromTheServerThatHadItFromHere() async throws {
+        enum Way: CaseIterable { case move, offline, earlierBuild }
+        for way in Way.allCases {
+            var f = try await fixture(claims: ModuleType.allCases), had = f.atOtherSource(LibraryServer())
+            let store = f.store, source = source, name = "outline.md", text = Data("Draft".utf8)
+            let document = try LampWritingWorkspaceLayout.documentPath(writingID: "writer", name: name)
+            let marks = try LampSyncFolderLayout.writingReviewPath(writingID: "writer", document: name)
+            let paths = [document, marks].sorted(), before = ModuleDatabase.nowMilliseconds() - 60_000
+            func review(_ words: String) -> LampWritingReview {
+                LampWritingReview(writingID: "writer", document: name).markingAssistantChange(from: "First", to: words)
+            }
+            XCTAssertTrue(try store.roots.documentStore.write(text, writingID: "writer", name: name, replacing: nil))
+            try store.roots.reviewStore.save(review("Draft"))
+            let theirs = [document: Data("Their edit".utf8), marks: try review("Their edit").encoded()]
+            let mine = [document: text, marks: try review("Draft").encoded()]
+            for (server, files) in [(had, mine), (f, theirs)] {
+                var manifest = LampSyncLibraryManifest()
+                for (path, data) in files {
+                    let revision = await server.server.seed(path, data)
+                    manifest = try manifest.recordingWrite(path, revision: revision, replacing: nil, at: before)
+                    if server.source == had.source { try await f.agree(path, revision: revision, endpoint: had.source) }
+                }
+                try await server.seed(manifest)
+            }
+            _ = try await Task.detached {
+                try LibrarySyncPass.deleteDocument(writingID: "writer", name: name, seen: text, source: source,
+                                                   device: "Phone", database: store)
+            }.value
+            for (server, known) in [(had.source, true), (source, false)] {
+                let rows = try store.pendingManifestChanges(source: server)
+                XCTAssertEqual(rows.map(\.path).sorted(), paths, "\(way)")
+                XCTAssertTrue(rows.allSatisfy { ($0.revision != nil) == known }, "\(way)")
+            }
+
+            // The move waits for a launch in which nothing has used the folders.
+            f = try await reopened(f)
+            had = f.atOtherSource(had.server)
+            switch way {
+            case .move: try await f.move()
+            case .offline: await f.claimOffline()
+            case .earlierBuild: try await f.claimOfflineAsAnEarlierBuild()
+            }
+            XCTAssertTrue(f.store.isSyncClaimed, "\(way)")
+            f.checks.moveSource.withLock { [source = had.source] in $0 = source }
+            let there = try await had.sync()
+            XCTAssertEqual(there.deletionsSent.sorted(), paths, "\(way)")
+            f.checks.moveSource.withLock { $0 = source }
+            let here = try await f.sync()
+            XCTAssertEqual(here.deletionsSent, [], "\(way)")
+            let deleted = await f.server.deleteAttempts
+            XCTAssertEqual(deleted, [], "\(way)")
+            for path in paths {
+                let gone = await had.server.file(path), kept = await f.server.file(path)
+                XCTAssertNil(gone, "\(way) \(path)")
+                XCTAssertEqual(kept?.data, theirs[path], "\(way) \(path)")
+            }
+        }
+    }
+
+    /// Core's records have one key for two sources that differ only in how an
+    /// accent is written, and the active one must get it.
+    func testAnEquivalentSpellingOfTheServerNeverStopsTheMove() async throws {
+        let spellings = ["https://caf\u{E9}.invalid|reader", "https://cafe\u{301}.invalid|reader"]
+        for (active, other) in [(spellings[0], spellings[1]), (spellings[1], spellings[0])] {
+            let f = try await fixture(claims: ModuleType.allCases)
+            try await f.queue(book, revision: "active", at: when, endpoint: active)
+            try await f.queue(book, revision: "other", at: when - 1, endpoint: other)
+            f.checks.moveSource.withLock { $0 = active }
+            try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+                let pause = await LibraryRecordsMove.run(manager: f.manager, source: active, checks: f.checks)
+                XCTAssertNil(pause)
+            }
+            XCTAssertTrue(f.store.isSyncClaimed)
+            let records = try await f.records()
+            XCTAssertEqual(records.sources.keys.map { LampExactID($0) }, [LampExactID(active)])
+            XCTAssertEqual(records.record(book, in: active)?.installedRevision, "active")
+            let here = try await f.waiting(at: active), there = try await f.waiting(at: other)
+            XCTAssertEqual(here, [book: when])
+            XCTAssertEqual(there, [book: when - 1])
+
+            // Nor does what one had say anything of the other.
+            let g = try await fixture(claims: ModuleType.allCases), document = try Removal.document.path()
+            try await g.agree(document, revision: "other", endpoint: other)
+            try await g.queue(document, revision: nil, at: when, endpoint: active)
+            g.checks.moveSource.withLock { $0 = active }
+            try await LibrarySyncPass.withPassGate(g.manager, schedule: {}) {
+                _ = await LibraryRecordsMove.run(manager: g.manager, source: active, checks: g.checks)
+            }
+            XCTAssertTrue(g.store.isSyncClaimed)
+            let named = try await g.waiting(at: active)
+            XCTAssertEqual(named, [:])
+        }
     }
 
     func testDeletedDuringUpload() async throws {
@@ -31200,6 +31418,7 @@ extension FinalConversionTests {
         try await f.store.phone.load()
         try await f.seed(.init())
         try await f.queue(path, revision: "old", at: when)
+        try await f.queue(path, revision: "old", at: when, endpoint: UserModulesFixture.otherSource)
         try await f.queue("Notes/notes.lamp", revision: nil, at: when)
         try await f.queue("Writing/writing.lamp", revision: nil, at: when)
         try await f.move()
@@ -31310,6 +31529,214 @@ extension FinalConversionTests {
         XCTAssertTrue(reads.isEmpty)
     }
 
+    /// The server the old store last finished a sync with is named as met
+    /// before the first pass. The store's deletions are for it only while it
+    /// is the one in use. With another in use, a first pass there may have
+    /// brought them, and the server left can hold a note of its own at the
+    /// same verse.
+    func testTheConversionNamesTheServerLastSyncedWith() async throws {
+        let verse = UserModulesFixture.verse, other = UserModulesFixture.otherSource, source = source
+        func notes(_ f: Fixture) async throws -> [String] { try await f.library.verseNotes().map(\.content) }
+        for (left, active) in [(source, source), (other, source), (nil, source), (source, nil), (nil, nil)] as [(String?, String?)] {
+            let label = "\(left ?? "never synced"), \(active ?? "sync off")"
+            let peer = try await fixture(claims: ModuleType.allCases)
+            let away = try await fixture(claims: ModuleType.allCases).atOtherSource(LibraryServer())
+            away.checks.moveSource.withLock { $0 = other }
+            for (device, text) in [(peer, "Theirs"), (away, "Mine")] {
+                try await device.library.setPersonalVerseNote(reference: verse, content: text)
+                try await device.sync()
+            }
+
+            let f = try await fixture(server: peer.server)
+            if let left {
+                // As a pass there leaves it.
+                let donor = left == source ? peer : away, key = "UserSettingsSync.readingsBase.v1"
+                XCTAssertEqual(donor.pass.source, left)
+                f.suite.defaults.set(donor.suite.defaults.data(forKey: key), forKey: key)
+            }
+            XCTAssertEqual(UserSettingsSyncManager.lastSyncedSource(in: f.suite.defaults), left)
+            let owner = left == active ? left : nil
+            try await Task.detached { [store = f.store] in
+                var ledger = LampPersonalDeletionLedger()
+                ledger.recordDeletion(.note, LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: verse),
+                                      at: ModuleDatabase.nowMilliseconds())
+                try store.mergePersonalDeletionLedger(ledger)
+            }.value
+            let manifest = try await f.manifest()
+            var job = f.job
+            job.isSyncOff = { active == nil }
+            await job.run(active.map { .init(source: $0, storage: f.pass.storage, manifest: manifest) })
+            XCTAssertTrue(PersonalConversionPreflight.kinds.allSatisfy { f.store.isClaimed($0) }, label)
+            let met = try await f.library.syncServersMet().servers
+            XCTAssertEqual(met.map(\.source), left.map { [$0] } ?? [], label)
+            XCTAssertTrue(met.allSatisfy(\.isNamedOnly), label)
+
+            // The server left first: a note that comes down elsewhere is here again.
+            // There it meets the second server's, and the later save stays.
+            let first = left ?? source
+            for server in [first, first == other ? source : other] {
+                f.checks.moveSource.withLock { $0 = server }
+                let device = server == other ? away : peer
+                try await (server == other ? f.atOtherSource(away.server) : f).sync()
+                try await device.sync()
+                let there = try await notes(device)
+                XCTAssertEqual(there.count, server == owner ? 0 : 1, "\(label) at \(server)")
+                if server == first, server != owner {
+                    XCTAssertEqual(there, [server == other ? "Mine" : "Theirs"], label)
+                }
+            }
+        }
+    }
+
+    /// Settings last agreed before the library was synced by file name no
+    /// server of it.
+    func testOnlyALibrarySyncNamesAServer() throws {
+        let suite = TemporaryDefaults(), key = "UserSettingsSync.readingsBase.v1"
+        for (stored, expected) in [("bundle:\(source)", source), (source, nil), ("icloud-documents", nil)] {
+            suite.defaults.set(try JSONEncoder().encode(["source": stored]), forKey: key)
+            XCTAssertEqual(UserSettingsSyncManager.lastSyncedSource(in: suite.defaults), expected)
+        }
+        suite.defaults.set(Data("{".utf8), forKey: key)
+        XCTAssertNil(UserSettingsSyncManager.lastSyncedSource(in: suite.defaults))
+    }
+
+    private enum Convert: CaseIterable {
+        case syncOff, otherServer, killedOnceNamed, killedOnceJoined, killedBeforeClaim, backBetweenKinds, awayBetweenKinds
+    }
+
+    /// Another device deletes a note at the server this one last synced with,
+    /// while sync here is off or at another server. Converted meanwhile, this
+    /// device still had the copy that was deleted there, and mustn't send it
+    /// back.
+    func testANoteDeletedAtTheServerLeftStaysDeleted() async throws {
+        let verse = UserModulesFixture.verse, path = "Notes/notes.lamp", source = source
+        let id = LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: verse)
+        let collection = LampSyncLocalDeletion.notesCollectionID
+        XCTAssertEqual(NoteEntry.panelID(moduleId: collection, verseId: verse), id)
+        for way in Convert.allCases {
+            let label = "\(way)"
+            let peer = try await fixture(claims: ModuleType.allCases)
+            try await peer.library.setPersonalVerseNote(reference: verse, content: "Theirs")
+            try await peer.sync()
+
+            // As a pass of the old store there left this one.
+            var f = try await fixture(server: peer.server)
+            let key = "UserSettingsSync.readingsBase.v1"
+            f.suite.defaults.set(peer.suite.defaults.data(forKey: key), forKey: key)
+            let ledger = try await peer.library.personalDeletionLedger()
+            let kept = try await peer.library.verseNotes(), note = try XCTUnwrap(kept.first)
+            try await Task.detached { [store = f.store] in
+                try store.saveModule(Module(id: collection, type: .notes, name: "My Notes",
+                                            filePath: "notes.lamp", isEditable: true))
+                try store.write { db in
+                    try NoteEntry(id: id, moduleId: collection, verseId: verse, content: note.content,
+                                  lastModified: Int(note.lastModified.timeIntervalSince1970)).insert(db)
+                }
+                try store.mergePersonalDeletionLedger(ledger)
+            }.value
+            try await f.agree(path, revision: await f.server.file(path)?.revision)
+
+            try await peer.library.deleteVerseNote(id: id)
+            try await peer.sync()
+
+            let elsewhere = f.atOtherSource(LibraryServer())
+            let here = LibraryConversion.Server(source: source, storage: f.pass.storage, manifest: try await f.manifest())
+            let there = LibraryConversion.Server(source: elsewhere.source, storage: elsewhere.pass.storage, manifest: .init())
+            func convert(_ kind: ModuleType, at server: LibraryConversion.Server?) async {
+                var job = f.job
+                job.kinds = [kind]
+                await job.run(server)
+                XCTAssertTrue(f.store.isClaimed(kind), label)
+            }
+            func kill(at last: LibraryConversion.Step) async throws {
+                struct Killed: Error {}
+                var job = f.job, reached = false
+                job.kinds = [.notes]
+                job.hook = { if $0 == last { reached = true; throw Killed() } }
+                await job.run(there)
+                XCTAssertTrue(reached, label)
+                XCTAssertFalse(f.store.isClaimed(.notes), label)
+                f = try await reopened(f)
+            }
+            switch way {
+            case .syncOff: break
+            case .otherServer:
+                f.checks.moveSource.withLock { $0 = UserModulesFixture.otherSource }
+                try await elsewhere.sync()
+            case .killedOnceNamed:
+                try await f.library.mergePersonalDeletionLedger(.init(), lastSyncedAt: source)
+                await convert(.notes, at: there)
+            case .killedOnceJoined: try await kill(at: .joined)
+            case .killedBeforeClaim: try await kill(at: .beforeFlip)
+            case .backBetweenKinds:
+                await convert(.highlights, at: there)
+                await convert(.notes, at: here)
+            case .awayBetweenKinds:
+                await convert(.highlights, at: here)
+                await convert(.notes, at: there)
+            }
+            if way != .otherServer { await f.claimOffline() }
+            let held = try await f.library.verseNotes().map(\.content)
+            XCTAssertEqual(held, ["Theirs"], label)
+
+            f.checks.moveSource.withLock { $0 = source }
+            try await f.sync()
+            try await peer.sync()
+            let left = try await f.library.verseNotes().map(\.content), returned = try await peer.library.verseNotes().map(\.content)
+            XCTAssertEqual(left, [], label)
+            XCTAssertEqual(returned, [], label)
+        }
+    }
+
+    /// Another device deleted its note at a new server. This one heard of it
+    /// in a first pass there that was cut off, then had the update.
+    func testADeletionHeardAtANewServerIsNotForTheServerLeft() async throws {
+        let verse = UserModulesFixture.verse, left = UserModulesFixture.otherSource
+        let home = try await fixture(claims: ModuleType.allCases).atOtherSource(LibraryServer())
+        home.checks.moveSource.withLock { $0 = left }
+        try await home.library.setPersonalVerseNote(reference: verse, content: "Mine")
+        try await home.sync()
+
+        let peer = try await fixture(claims: ModuleType.allCases)
+        try await peer.library.setPersonalVerseNote(reference: verse, content: "Theirs")
+        try await peer.sync()
+        try await peer.library.deleteVerseNote(id: LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: verse))
+        try await peer.sync()
+        let heard = try await peer.library.personalDeletionLedger()
+        XCTAssertEqual(heard.entries[.note]?.values.compactMap(\.deletedAt).count, 1)
+
+        // The last starts at the server left, which takes the deletion for its
+        // own, and is stopped.
+        for (offline, stopped) in [(false, false), (true, false), (false, true)] {
+            var f = try await fixture(server: peer.server)
+            let key = "UserSettingsSync.readingsBase.v1"
+            f.suite.defaults.set(home.suite.defaults.data(forKey: key), forKey: key)
+            try await Task.detached { [store = f.store] in try store.mergePersonalDeletionLedger(heard) }.value
+            if stopped {
+                struct Killed: Error {}
+                var job = f.job, reached = false
+                job.hook = { if $0 == .joined, f.store.isClaimed(.highlights) { reached = true; throw Killed() } }
+                _ = try? await job.runOfflinePersonal(source: left)
+                XCTAssertTrue(reached)
+                XCTAssertFalse(f.store.isClaimed(.notes))
+                f = try await reopened(f)
+            }
+            if offline {
+                let pause = try await f.job.runOfflinePersonal(source: source)
+                XCTAssertNil(pause)
+            } else {
+                await f.job.run(.init(source: source, storage: f.pass.storage, manifest: try await f.manifest()))
+            }
+            XCTAssertTrue(PersonalConversionPreflight.kinds.allSatisfy { f.store.isClaimed($0) })
+            try await f.sync()
+            f.checks.moveSource.withLock { $0 = left }
+            try await f.atOtherSource(home.server).sync()
+            try await home.sync()
+            let notes = try await home.library.verseNotes().map(\.content)
+            XCTAssertEqual(notes, ["Mine"], "offline \(offline), stopped \(stopped)")
+        }
+    }
+
     func testRecreatedBeforeNotesClaim() async throws {
         let f = try await fixture()
         let path = "Notes/group.lamp"
@@ -31365,7 +31792,9 @@ extension FinalConversionTests {
             _ = await LibraryRecordsMove.run(manager: f.manager, source: endpoint, checks: f.checks)
         }
         XCTAssertTrue(f.store.isSyncClaimed)
-        XCTAssertTrue(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt.isEmpty)
+        let left = try await f.waiting(at: source), next = try await f.waiting(at: endpoint)
+        XCTAssertEqual(left, ["Notes/group.lamp": when])
+        XCTAssertEqual(next, [:])
     }
 }
 
@@ -31487,7 +31916,9 @@ extension FinalConversionTests {
     }
 
     /// At `date`, and `claimed` or left for the test to claim.
-    private func offlineQueue(at date: Int64? = nil, claimed: Bool = true) async throws -> (Fixture, [String: Data]) {
+    private func offlineQueue(
+        at date: Int64? = nil, claimed: Bool = true, byAnEarlierBuild: Bool = false
+    ) async throws -> (Fixture, [String: Data]) {
         let when = date ?? when
         let f = try await fixture(claims: ModuleType.allCases)
         let bytes = try await bookBytes(in: f)
@@ -31501,7 +31932,9 @@ extension FinalConversionTests {
             try await f.queue(path, revision: revision, at: when)
         }
         try await f.seed(manifest)
-        if claimed { await f.claimOffline() }
+        if claimed {
+            if byAnEarlierBuild { try await f.claimOfflineAsAnEarlierBuild() } else { await f.claimOffline() }
+        }
         return (f, copies)
     }
 
@@ -31520,7 +31953,8 @@ extension FinalConversionTests {
     }
 
     /// The person's own deletions from before a wipe stay here, though the
-    /// server they were made for is only now reached. A module's removal goes.
+    /// server they were made for is only now reached, where an earlier build's
+    /// move left them in the old store. A module's removal goes.
     /// Nor does one dated ahead, as a name given on a fast clock leaves it, or
     /// a clock set back since the claim.
     func testAFrozenDeletionFromBeforeAWipeIsNotHandedOver() async throws {
@@ -31546,7 +31980,7 @@ extension FinalConversionTests {
         let earlier = "Devotionals/journal.lamp"
         XCTAssertEqual(NotesSyncSnapshot.currentPath(earlier).string, "Writing/journal.lamp")
         try await first.queue(earlier, revision: nil, at: date)
-        await first.claimOffline()
+        try await first.claimOfflineAsAnEarlierBuild()
         if clockSetBack {
             try await Task.detached { [store = first.store] in
                 try store.write {
@@ -31585,8 +32019,8 @@ extension FinalConversionTests {
         XCTAssertEqual(dates, 0)
     }
 
-    /// Wiped before the claim, which hands over what the old store holds if
-    /// it knows the server, and leaves it for the first pass there if not.
+    /// Wiped before the claim, which hands over what the old store holds
+    /// whether or not sync is on.
     func testOnlyADeletionMadeAfterAWipeIsHandedOverByTheClaim() async throws {
         for (online, at) in [(true, Int64(1_000)), (false, 1_000), (true, Self.ahead), (false, Self.ahead)] {
             let (first, seeded) = try await offlineQueue(at: at, claimed: false)
@@ -31598,15 +32032,11 @@ extension FinalConversionTests {
             try await f.seed(f.manifest().recordingWrite(later, revision: revision, replacing: nil, at: 999))
             try await f.queue(later, revision: revision, at: ModuleDatabase.nowMilliseconds())
             f = try await reopened(f)
-            if online {
-                try await f.move()
-                XCTAssertTrue(f.store.isSyncClaimed)
-                let removed = LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt
-                XCTAssertEqual(removed.keys.sorted(), [book, later].sorted())
-            } else {
-                await f.claimOffline()
-                f = try await reopened(f)
-            }
+            if online { try await f.move() } else { await f.claimOffline() }
+            XCTAssertTrue(f.store.isSyncClaimed)
+            let removed = try await f.waiting(at: source)
+            XCTAssertEqual(removed.keys.sorted(), [book, later].sorted())
+            if !online { f = try await reopened(f) }
             try await expectOnlyDeleted([book, later], of: copies, by: f)
         }
     }
@@ -31622,7 +32052,11 @@ extension FinalConversionTests {
     }
 
     func testOfflineQueueTransfersOnceAtItsSource() async throws {
-        let (f, copies) = try await offlineQueue()
+        for earlier in [false, true] { try await expectOneTransfer(byAnEarlierBuild: earlier) }
+    }
+
+    private func expectOneTransfer(byAnEarlierBuild earlier: Bool) async throws {
+        let (f, copies) = try await offlineQueue(byAnEarlierBuild: earlier)
         let first = try await f.sync()
         XCTAssertEqual(first.deletionsSent.sorted(), copies.keys.sorted())
         let manifest = try await f.manifest()
@@ -31638,12 +32072,13 @@ extension FinalConversionTests {
         XCTAssertTrue(Set(files.keys).isDisjoint(with: copies.keys))
     }
 
-    /// Removals for two servers, on a device opened again since the claim.
+    /// Removals for two servers, which an earlier build's move left in the old
+    /// store, on a device opened again since the claim.
     private func frozenAtTwoServers() async throws -> (here: Fixture, other: Fixture, copies: [String: Data]) {
         let (first, copies) = try await offlineQueue(claimed: false)
         let server = LibraryServer(), revision = await server.seed(elsewhere, try XCTUnwrap(copies[book]))
         try await first.queue(elsewhere, revision: revision, at: when, endpoint: UserModulesFixture.otherSource)
-        await first.claimOffline()
+        try await first.claimOfflineAsAnEarlierBuild()
         let f = try await reopened(first), other = f.atOtherSource(server)
         XCTAssertTrue(f.store.isRetired)
         try await other.seed(.init().recordingWrite(elsewhere, revision: revision, replacing: nil, at: when - 1))
@@ -31720,8 +32155,15 @@ extension FinalConversionTests {
         }
     }
 
+    /// The other server's book at the path comes down here. That doesn't take
+    /// back the deletion for the first, once it is in the queue under its name.
+    /// One an earlier build left in the old store is judged by what is here.
     func testOfflineQueueDoesNotDeleteFromAnotherServer() async throws {
-        let (f, copies) = try await offlineQueue()
+        for earlier in [false, true] { try await expectNoDeletionElsewhere(byAnEarlierBuild: earlier) }
+    }
+
+    private func expectNoDeletionElsewhere(byAnEarlierBuild earlier: Bool) async throws {
+        let (f, copies) = try await offlineQueue(byAnEarlierBuild: earlier)
         let other = f.atOtherSource(LibraryServer())
         f.checks.moveSource.withLock { [endpoint = other.source] in $0 = endpoint }
         let revision = await other.server.seed(book, try XCTUnwrap(copies[book]))
@@ -31735,12 +32177,14 @@ extension FinalConversionTests {
         f.checks.moveSource.withLock { [source] in $0 = source }
         XCTAssertTrue(report.broughtDown.contains(book))
         let returned = try await f.sync()
-        XCTAssertEqual(returned.deletionsSent.sorted(), copies.keys.filter { $0 != book }.sorted())
+        XCTAssertEqual(returned.deletionsSent.sorted(), copies.keys.filter { !earlier || $0 != book }.sorted())
         let original = try await f.manifest()
-        XCTAssertNil(original.entry(at: book)?.deletedAt)
+        XCTAssertEqual(original.entry(at: book)?.deletedAt, earlier ? nil : when)
         let stillHeld = await f.server.file(book)
-        XCTAssertEqual(stillHeld?.data, copies[book])
+        XCTAssertEqual(stillHeld?.data, earlier ? copies[book] : nil)
         XCTAssertNil(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt[book])
+        let keptThere = await other.server.file(book)
+        XCTAssertEqual(keptThere?.data, copies[book])
     }
 
     func testDeferredCanonicalTwinKeepsAgreementAndRemoval() async throws {
@@ -31749,7 +32193,7 @@ extension FinalConversionTests {
         let live = "Books/café.lamp"
         try await f.queue(queued, revision: "old", at: when)
         try await f.queue(book, revision: "second", at: when)
-        await f.claimOffline()
+        try await f.claimOfflineAsAnEarlierBuild()
         try await Task.detached { [root = f.root, source] in
             var records = LampSyncFileRecords()
             records.sources[source, default: .init()].files[live] = .init(installedRevision: "live")
@@ -31769,7 +32213,7 @@ extension FinalConversionTests {
     func testUnmappableHoldingDoesNotBlockDeferredRemoval() async throws {
         let f = try await fixture(claims: ModuleType.allCases)
         try await f.queue(book, revision: "old", at: when)
-        await f.claimOffline()
+        try await f.claimOfflineAsAnEarlierBuild()
         try await f.library.saveHighlightSet(.init(id: "bad", name: "Bad", translationID: "BSB"))
         try await Task.detached { [root = f.root] in
             let queue = try DatabaseQueue(path: root.appendingPathComponent("UserData.sqlite").path)
@@ -31813,7 +32257,81 @@ extension FinalConversionTests {
         }
     }
 
-    func testActiveClaimLeavesOtherQueueForItsOwnPass() async throws {
+    /// Two servers can hold different files at one path. The first's was saved
+    /// again after it was deleted there, and stays. The other's wasn't.
+    func testEachServerIsToldOfADeletionAtItsOwnTime() async throws {
+        for (online, firstIsLater) in [(true, false), (true, true), (false, false), (false, true)] {
+            let label = "online \(online) later \(firstIsLater)"
+            let f = try await fixture(claims: ModuleType.allCases), second = f.atOtherSource(LibraryServer())
+            let bytes = try await bookBytes(in: f)
+            let (kept, gone) = firstIsLater ? (second, f) : (f, second)
+            for (server, at) in [(kept, when - 2), (gone, when)] {
+                let revision = await server.server.seed(book, bytes)
+                try await server.seed(.init().recordingWrite(book, revision: revision, replacing: nil, at: when - 1))
+                try await f.queue(book, revision: at == when ? revision : "deleted", at: at, endpoint: server.source)
+            }
+            if online { try await f.move() } else { await f.claimOffline() }
+            XCTAssertTrue(f.store.isSyncClaimed, label)
+            for (server, at) in [(kept, when - 2), (gone, when)] {
+                let waiting = try await f.waiting(at: server.source)
+                XCTAssertEqual(waiting, [book: at], label)
+                XCTAssertTrue(f.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(server.source)), label)
+            }
+            let records = try await f.records()
+            XCTAssertEqual(records.record(book, in: kept.source)?.installedRevision, "deleted", label)
+            f.checks.moveSource.withLock { [source = gone.source] in $0 = source }
+            let there = try await gone.sync()
+            XCTAssertEqual(there.deletionsSent, [book], label)
+            f.checks.moveSource.withLock { [source = kept.source] in $0 = source }
+            let here = try await kept.sync()
+            XCTAssertEqual(here.deletionsSent, [], label)
+            XCTAssertEqual(here.broughtDown, [book], label)
+            let left = await kept.server.file(book), removed = await gone.server.file(book)
+            XCTAssertEqual(left?.data, bytes, label)
+            XCTAssertNil(removed, label)
+        }
+    }
+
+    /// On a device an earlier build moved.
+    func testALateHandOverLeavesWhatAlreadyWaits() async throws {
+        let f = try await fixture(claims: ModuleType.allCases), other = UserModulesFixture.otherSource
+        let document = try Removal.document.path(), earlier = when - 1, now = when
+        for path in [book, quiz] { try await f.queue(path, revision: "old", at: earlier) }
+        try await f.claimOfflineAsAnEarlierBuild()
+        try LampSyncRemovedModules.update(inLibraryAt: f.root) { [book, quiz, source] in
+            $0.record(book, at: now, for: other)
+            $0.record(document, at: now, for: other)
+            $0.record(quiz, at: now, for: source)
+        }
+        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) { try await f.pass.handOverQueuedDeletions() }
+        let here = try await f.waiting(at: source), there = try await f.waiting(at: other)
+        XCTAssertEqual(here, [book: earlier, quiz: now])
+        XCTAssertEqual(there, [book: now, document: now])
+    }
+
+    /// Neither a path spelled two ways there nor a module here with no path
+    /// in sync, which stop it over the active server's queue.
+    func testAnotherServersQueueNeverStopsTheMove() async throws {
+        let f = try await fixture(claims: ModuleType.allCases), other = UserModulesFixture.otherSource
+        let queued = "Books/cafe\u{301}.lamp", recorded = "Books/caf\u{E9}.lamp"
+        try await f.agree(recorded, revision: "live", endpoint: other)
+        for path in [queued, book] { try await f.queue(path, revision: "old", at: when, endpoint: other) }
+        let file = f.store.documentsURL.appendingPathComponent(".heb.lamp")
+        try await Task.detached {
+            let json = UserModulesFixture.translation.replacingOccurrences(of: "\"HEB1\"", with: "\".heb\"")
+            _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: ".heb.json", destinationURL: file)
+        }.value
+        _ = try await f.library.install(from: file)
+        try await f.move()
+        XCTAssertTrue(f.store.isSyncClaimed)
+        let records = try await f.records()
+        XCTAssertEqual(records.record(recorded, in: other)?.installedRevision, "live")
+        XCTAssertEqual(records.record(book, in: other)?.installedRevision, "old")
+        let waiting = try await f.waiting(at: other)
+        XCTAssertEqual(waiting, [queued: when, book: when])
+    }
+
+    func testActiveClaimHandsOverTheOtherServersQueue() async throws {
         let f = try await fixture(claims: ModuleType.allCases)
         let other = f.atOtherSource(LibraryServer())
         let path = try Removal.notes.path()
@@ -31824,23 +32342,31 @@ extension FinalConversionTests {
         try await f.seed(.init())
         try await f.sync()
         XCTAssertTrue(f.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(source)))
-        XCTAssertFalse(f.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(other.source)))
+        XCTAssertTrue(f.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(other.source)))
         let first = try await f.manifest()
         XCTAssertNil(first.entry(at: path))
+        let waiting = try await f.waiting(at: other.source)
+        XCTAssertEqual(waiting, [path: when])
         f.checks.moveSource.withLock { [endpoint = other.source] in $0 = endpoint }
         let report = try await other.sync()
         XCTAssertEqual(report.deletionsSent, [path])
     }
 
     func testReinstalledBeforeFirstPass() async throws {
-        let (f, copies) = try await offlineQueue()
+        for earlier in [false, true] { try await expectKeptReinstalled(byAnEarlierBuild: earlier) }
+    }
+
+    private func expectKeptReinstalled(byAnEarlierBuild earlier: Bool) async throws {
+        let (f, copies) = try await offlineQueue(byAnEarlierBuild: earlier)
         let url = f.store.documentsURL.appendingPathComponent("guide.lamp")
         _ = try await f.library.install(from: url)
         // Core can independently protect a recent pick. Inspect the
         // phone's hand-over before the pass gets to forget any removal.
-        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
-            try await f.pass.handOverQueuedDeletions()
-            XCTAssertNil(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt[book])
+        if earlier {
+            try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+                try await f.pass.handOverQueuedDeletions()
+                XCTAssertNil(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt[book])
+            }
         }
         let report = try await f.sync()
         XCTAssertFalse(report.deletionsSent.contains(book))
@@ -31855,7 +32381,7 @@ extension FinalConversionTests {
         let path = try Removal.document.path()
         let live = try Removal.marks.path()
         try await f.queue(path, revision: "queued", at: when)
-        await f.claimOffline()
+        try await f.claimOfflineAsAnEarlierBuild()
         try LampSyncRemovedModules.update(inLibraryAt: f.root) {
             $0.record(live, at: when)
             $0.record(path, at: when + 1)
@@ -31876,9 +32402,9 @@ extension FinalConversionTests {
     func testLostMarkReplaysOriginalTimeOffMain() async throws {
         let f = try await fixture(claims: ModuleType.allCases)
         let path = try Removal.document.path()
-        try await f.queue(path, revision: nil, at: when)
+        try await f.queue(path, revision: "old", at: when)
         try await f.seed(.init())
-        await f.claimOffline()
+        try await f.claimOfflineAsAnEarlierBuild()
         let reads = OSAllocatedUnfairLock(initialState: [Bool]())
         try await LibrarySyncPass.$readingQueue.withValue({
             reads.withLock { $0.append(Thread.isMainThread) }
@@ -32784,6 +33310,8 @@ extension FinalConversionTests {
         let revision = await f.server.seed(writings, theirs)
         try await f.agree(writings, revision: "earlier", digest: LibrarySyncPass.digest(sent))
         let manifest = try named.recordingWrite(writings, revision: revision, replacing: nil, at: when)
+        // As the pass that sent the collection leaves it, so the deletion is for this server.
+        f.suite.defaults.set(try JSONEncoder().encode(["source": "bundle:\(source)"]), forKey: "UserSettingsSync.readingsBase.v1")
         try await Task.detached { [store = f.store] in try store.deleteDevotionalEntry(id: "gone") }.value
         let update = try await changing(bytes, "UPDATE devotional_entries SET id = 'gone', last_modified = 4000000000")
         try await f.manager.takeIn(update, id: "daily", type: .devotional)
@@ -33070,11 +33598,15 @@ extension FinalConversionTests {
             try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
                                         filePath: "journal.lamp", isEditable: false))
         }.value
-        try await f.queue("Devotionals/journal.lamp", revision: "old", at: when)
+        for endpoint in [source, UserModulesFixture.otherSource] {
+            try await f.queue("Devotionals/journal.lamp", revision: "old", at: when, endpoint: endpoint)
+        }
         await f.claimOffline()
         let state = try LibraryExceptions.load(f.suite.defaults)
         XCTAssertTrue(state.withheld.isEmpty)
         XCTAssertTrue(state.excludedRemovals(source).contains(LampExactID(path)))
+        XCTAssertEqual(try queued(in: f), [], "Protected at every server")
+        f.suite.defaults.removeObject(forKey: LibraryRecordsMove.handOverKey(source))
         try await f.pass.handOverQueuedDeletions()
         XCTAssertNil(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt[path])
     }
@@ -33533,16 +34065,14 @@ extension FinalConversionTests {
         try await f.queue(book, revision: revision, at: when)
         try await f.seed(.init().recordingWrite(book, revision: revision, replacing: nil, at: when - 1))
         try await launchOffline(f)
-        let key = LibraryRecordsMove.handOverKey(source)
-        XCTAssertFalse(f.suite.defaults.bool(forKey: key))
+        XCTAssertTrue(f.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(source)))
         let reads = OSAllocatedUnfairLock(initialState: 0)
         try await LibrarySyncPass.$readingQueue.withValue({ reads.withLock { $0 += 1 } }) {
             let first = try await f.sync()
             XCTAssertEqual(first.deletionsSent, [book])
-            XCTAssertTrue(f.suite.defaults.bool(forKey: key))
             try await f.quiet()
         }
-        XCTAssertEqual(reads.withLock { $0 }, 1)
+        XCTAssertEqual(reads.withLock { $0 }, 0, "The claim handed them over")
     }
 
     func testSkippedLinksAndPictureLeaveNoAgreement() async throws {
@@ -34312,7 +34842,7 @@ extension FinalConversionTests {
         for claims in [true, false] {
             let f = try await fixture(claims: ModuleType.allCases), key = LibraryRecordsMove.handOverKey(source)
             try await f.queue(book, revision: "old", at: when)
-            if !claims { await f.claimOffline() }
+            if !claims { try await f.claimOfflineAsAnEarlierBuild() }
             let unblock = try blockQueue(of: f)
             func handOver() async throws {
                 if claims { return try await f.move() }

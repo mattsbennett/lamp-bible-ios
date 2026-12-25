@@ -283,7 +283,7 @@ final class PersonalWriteDoorTests: XCTestCase {
             "highlightPassage", "highlightSets", "highlightThemes", "installedDatabaseURL", "installedModuleFiles",
             "installedModules", "isWritingUnsent", "isWritingWaiting", "itemsHeldElsewhere", "moduleVerseNotes", "notesAndHighlights", "pendingErasure",
             "pendingRescueNotices", "pendingSyncConflictPairs", "pendingSyncConflicts", "personalArchive",
-            "personalChangeStamp", "personalDeletionLedger", "personalHighlightsDocument", "personalRevision", "pictureFault", "searchDatabases", "syncConflictCopies", "verseHighlights",
+            "personalChangeStamp", "personalDeletionLedger", "personalHighlightsDocument", "personalRevision", "pictureFault", "removalsWaiting", "searchDatabases", "syncConflictCopies", "verseHighlights",
             "verseNotes", "writingDeletion", "writingImportStore",
             // Of the app's own that share the name: the quizzes, a
             // translation's file, the module list.
@@ -335,8 +335,8 @@ final class PersonalWriteDoorTests: XCTestCase {
         ])
     }
 
-    /// The queue of removals names no server. What a wipe drops from it must
-    /// be there by then, so a personal one is recorded inside its own write.
+    /// A removal is for the servers the records name, and a wipe forgets them
+    /// for what it erases. So a personal one is recorded inside its own write.
     func testARemovalIsQueuedOnlyInItsWrite() throws {
         let queue = try NSRegularExpression(pattern: #"\bLampSyncRemovedModules\s*\.\s*(?:update|forget)\("#)
         let functions = try NSRegularExpression(pattern: #"\bfunc (\w+)(?:<[^>]*>)?\("#)
@@ -355,8 +355,8 @@ final class PersonalWriteDoorTests: XCTestCase {
             }
         }
         XCTAssertEqual(found, [
-            // Installed modules only; and the wipe's own drop.
-            "LibrarySyncPass": ["recordClaimedRemoval", "dropPersonalRemovals"],
+            // Installed modules only.
+            "LibrarySyncPass": ["recordClaimedRemoval"],
             // Under the pass gate.
             "LibraryRecordsMove": ["handOver"],
         ])

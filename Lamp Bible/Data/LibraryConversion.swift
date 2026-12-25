@@ -1764,6 +1764,8 @@ private extension LibraryConversion {
         var move = PersonalConversion(database: database, library: library, hook: hook, keepBackup: {
             try saveBackup($0, kind: kind)
         })
+        move.lastSyncedSource = exceptionDefaults.flatMap(UserSettingsSyncManager.lastSyncedSource)
+        move.activeSource = source
         try requireSameStores()
         if try move.hasPersonalRows(kind) { try block("libraryOnly") }
         if kind == .notes || kind == .devotional {

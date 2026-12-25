@@ -317,11 +317,11 @@ enum LibraryRecordsMove {
             return .init(reason: Stop.disabled.rawValue, moduleID: nil)
         }
         do {
-            let protected = try LibraryExceptions.load(checks.checkDefaults).excludedRemovals(source)
-            try await move(store, protected: protected, source: source, selection: checks.moveSource,
+            let exceptions = try LibraryExceptions.load(checks.checkDefaults)
+            try await move(store, exceptions: exceptions, source: source, selection: checks.moveSource,
                            trackingRoot: trackingRoot ?? store.phone.library.rootURL,
-                           afterHeldRead: afterHeldRead, after: after) { milliseconds, inventory, skips in
-                await checks.recordsMoveCommitted(handedOver: source)
+                           afterHeldRead: afterHeldRead, after: after) { milliseconds, handedOver, inventory, skips in
+                await checks.recordsMoveCommitted(handedOver: handedOver)
                 log("LIBRARY MOVE sync commit ms=\(milliseconds) \(skips)")
                 for line in inventory { log("LIBRARY MOVE sync " + line) }
             }
@@ -343,9 +343,9 @@ enum LibraryRecordsMove {
     }
 
     @concurrent private static func move(
-        _ store: ModuleDatabase, protected: Set<LampExactID>, source: String?, selection: OSAllocatedUnfairLock<String?>,
+        _ store: ModuleDatabase, exceptions: LibraryExceptions, source: String?, selection: OSAllocatedUnfairLock<String?>,
         trackingRoot: URL, afterHeldRead: @Sendable () async throws -> Void, after: @Sendable (Step) throws -> Void,
-        committed: @MainActor (UInt64, [String], String) async -> Void
+        committed: @MainActor (UInt64, _ handedOver: [String], _ inventory: [String], _ skips: String) async -> Void
     ) async throws {
         let root = store.phone.library.rootURL
         let staging = root.appendingPathComponent(".lamp-sync-staged", isDirectory: true)
@@ -355,7 +355,7 @@ enum LibraryRecordsMove {
             let wiped = try store.userDatabase.lastWipe()
             let snapshot = try store.read { db in
                 try check(db, source: source, documents: store.documentsURL)
-                return try Snapshot(db, active: source, wiped: wiped)
+                return try Snapshot(db, wiped: wiped)
             }
             try after(.checked)
 
@@ -394,7 +394,14 @@ enum LibraryRecordsMove {
                     records.sources[source]?.highlightModuleIDsBySet[set.id] = id
                 }
             }
-            try await handOver(snapshot.deletions, protected: protected, source: source, library: store.phone.library,
+            // The active server first, to have the records' key where another
+            // is spelled as an equivalent of it: that would stop every move.
+            let isActive = { (server: ServerDeletions) in LampExactID.same(server.source, source) }
+            let waiting = snapshot.deletions.map {
+                ServerDeletions(source: $0.source, rows: $0.rows, protected: exceptions.excludedRemovals($0.source))
+            }
+            let deletions = waiting.filter(isActive) + waiting.filter { !isActive($0) }
+            try await handOver(deletions, active: source, library: store.phone.library,
                                records: &records, afterHeldRead: afterHeldRead)
             // A missing copy must be eligible for download at every source.
             if !links.isEmpty || !skippedPictures.isEmpty {
@@ -439,7 +446,8 @@ enum LibraryRecordsMove {
                     guard LampExactID.same(active, source) else { throw Stop.changed }
                 }
             }
-            await committed(milliseconds, inventory, "skippedLinks=\(links.count) skippedPictures=\(skipped)")
+            let handedOver = deletions.map(\.source).filter { !LampExactID.same($0, source) } + (source.map { [$0] } ?? [])
+            await committed(milliseconds, handedOver, inventory, "skippedLinks=\(links.count) skippedPictures=\(skipped)")
             try after(.claimed)
         }
         // The claim stands without the marker. The next open writes it, and
@@ -507,71 +515,104 @@ enum LibraryRecordsMove {
         "LibrarySync.handedOver.v1." + Data(source.utf8).base64EncodedString()
     }
 
+    /// What the old store still had to tell one server.
+    private struct ServerDeletions {
+        let source: String
+        let rows: [SyncPendingManifestChange]
+        /// Never to be deleted there, whatever the rows say.
+        let protected: Set<LampExactID>
+    }
+
+    /// For a server the move left out, as one by an earlier build left all but
+    /// the active one, or whose key was lost to a kill just after the claim.
     @concurrent static func mergeDeletions(
         _ deletions: [SyncPendingManifestChange], at store: ModuleDatabase, source: String, protected: Set<LampExactID> = []
     ) async throws {
         var records = try store.fileRecords()
         let before = records
-        try await handOver(deletions, protected: protected, source: source, library: store.phone.library,
-                           records: &records, merge: true, afterHeldRead: {})
+        try await handOver([.init(source: source, rows: deletions, protected: protected)], active: source,
+                           library: store.phone.library, records: &records, merge: true, afterHeldRead: {})
         if records != before { try records.save(toLibraryAt: store.phone.library.rootURL) }
     }
 
+    /// Each deletion goes in the queue for the server it was waiting for, at
+    /// the time it had there. A server keeps a copy written after the time it
+    /// is told, so another's would delete too much or too little.
     private static func handOver(
-        _ deletions: [SyncPendingManifestChange], protected: Set<LampExactID>, source: String?, library: LampLibrary,
+        _ servers: [ServerDeletions], active: String?, library: LampLibrary,
         records: inout LampSyncFileRecords, merge: Bool = false, afterHeldRead: @Sendable () async throws -> Void
     ) async throws {
-        var removals = LampSyncRemovedModules()
-        var seeds = [String: LampSyncFileRecords.Record]()
-        if let source, !deletions.isEmpty {
-            let held = try await heldModules(library, merging: merge)
+        // Only the server in use is worth stopping the move for.
+        let isLenient = { (source: String) in merge || !LampExactID.same(source, active) }
+        let lenient = servers.allSatisfy { isLenient($0.source) || $0.rows.isEmpty }
+        var handed: [(path: String, at: Int64, source: String)] = []
+        var seeds: [(source: String, files: [String: LampSyncFileRecords.Record])] = []
+        if servers.contains(where: { !$0.rows.isEmpty }) {
+            let held = try await heldModules(library, merging: lenient)
             try await afterHeldRead()
-            // A revision belongs to the exact path. Core carries only
-            // the upload digest from Devotionals/ to Writing/.
-            let existing = Set(records.sources[source]?.files.keys.map { LampExactID($0) } ?? [])
-            for deletion in deletions {
-                let key = NotesSyncSnapshot.currentPath(deletion.path)
-                let path = key.string
-                guard !protected.contains(key), !held.contains(key), LampSyncLocalDeletion.target(of: path) != .collection else { continue }
-                removals.record(path, at: deletion.at)
-                guard !existing.contains(key) else { continue }
-                let kind = LampSyncFolderLayout.kind(of: path)
-                if LampExactID.same(deletion.path, path), let revision = deletion.revision {
-                    seeds[path] = .init(installedRevision: revision)
-                } else if kind == .module(.notes) || kind == .module(.devotionals), seeds[path] == nil {
-                    // Core forgets unagreed module removals. The old phone
-                    // queued these only when it had an agreement.
-                    let digest = records.record(deletion.path, in: source)?.uploadedDigest
-                    seeds[path] = .init(uploadedDigest: digest)
+            for server in servers {
+                // A revision belongs to the exact path. Core carries only
+                // the upload digest from Devotionals/ to Writing/.
+                let found = records.sources.index(forKey: server.source).map { records.sources[$0] }
+                let existing = Set(found?.value.files.keys.map { LampExactID($0) } ?? [])
+                let hasRecords = LampExactID.same(found?.key, server.source)
+                var files = [String: LampSyncFileRecords.Record]()
+                for deletion in server.rows {
+                    let key = NotesSyncSnapshot.currentPath(deletion.path)
+                    let path = key.string
+                    // One held here is here for every server, as in core's queue.
+                    guard !server.protected.contains(key), !held.contains(key),
+                          LampSyncLocalDeletion.target(of: path) != .collection else { continue }
+                    let kind = LampSyncFolderLayout.kind(of: path)
+                    // These were queued for the server in use whether or not
+                    // it had the file from here. Named without a sign that it
+                    // did, another device's document would go.
+                    if deletion.revision == nil, kind == .writingDocument || kind == .writingReview,
+                       !hasRecords || !existing.contains(key) { continue }
+                    handed.append((path, deletion.at, server.source))
+                    guard !existing.contains(key) else { continue }
+                    if LampExactID.same(deletion.path, path), let revision = deletion.revision {
+                        files[path] = .init(installedRevision: revision)
+                    } else if kind == .module(.notes) || kind == .module(.devotionals), files[path] == nil {
+                        // Core forgets unagreed module removals. The old phone
+                        // queued these only when it had an agreement.
+                        let digest = records.record(deletion.path, in: server.source)?.uploadedDigest
+                        files[path] = .init(uploadedDigest: digest)
+                    }
                 }
+                if !files.isEmpty { seeds.append((server.source, files)) }
             }
         }
         let root = library.rootURL
         try LampSyncRemovedModules.update(inLibraryAt: root) { live in
-            if merge {
-                for (path, time) in removals.removedAt { live.record(path, at: time) }
-            } else {
-                live = removals
-            }
+            // Before the claim the queue holds only what an earlier attempt
+            // wrote. After it, it holds what has been removed here since.
+            if !merge { live = LampSyncRemovedModules() }
+            for (path, time, source) in handed { live.record(path, at: time, for: source) }
         }
-        guard let source, !removals.removedAt.isEmpty else { return }
+        guard !handed.isEmpty else { return }
         // A create may already have cancelled its removal before we wrote.
         // After this read the creator itself will cancel under the same lock.
-        let nowHeld = try await heldModules(library, merging: merge)
-        try LampSyncRemovedModules.forget(nowHeld.map(\.string), carried: removals.removedAt, inLibraryAt: root)
-        if let index = records.sources.index(forKey: source),
-           !LampExactID.same(records.sources[index].key, source) {
-            guard merge else { throw Stop.ambiguous }
-            LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped seeds: ambiguous source").write()
-            return
-        }
-        for (path, seed) in seeds where !nowHeld.contains(LampExactID(path)) {
-            guard records.record(path, in: source) == nil else {
-                guard merge else { throw Stop.ambiguous }
-                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped seed: ambiguous path").write()
+        let nowHeld = try await heldModules(library, merging: lenient)
+        let carried = Dictionary(handed.map { ($0.path, $0.at) }, uniquingKeysWith: max)
+        try LampSyncRemovedModules.forget(nowHeld.map(\.string), carried: carried, inLibraryAt: root)
+        for (source, files) in seeds {
+            // A module removed with no record there comes back from it once.
+            let skips = isLenient(source)
+            if let index = records.sources.index(forKey: source),
+               !LampExactID.same(records.sources[index].key, source) {
+                guard skips else { throw Stop.ambiguous }
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped seeds: ambiguous source").write()
                 continue
             }
-            records.sources[source, default: .init()].files[path] = seed
+            for (path, seed) in files where !nowHeld.contains(LampExactID(path)) {
+                guard records.record(path, in: source) == nil else {
+                    guard skips else { throw Stop.ambiguous }
+                    LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped seed: ambiguous path").write()
+                    continue
+                }
+                records.sources[source, default: .init()].files[path] = seed
+            }
         }
     }
 
@@ -599,14 +640,16 @@ enum LibraryRecordsMove {
         var records = LampSyncFileRecords()
 
         let queue: [Row]
-        let deletions: [SyncPendingManifestChange]
+        /// Every server's, not only the active one's: the old store goes, and
+        /// what it still had to tell another would go with it.
+        let deletions: [(source: String, rows: [SyncPendingManifestChange])]
 
-        init(_ db: Database, active: String?, wiped: Int64?) throws {
+        init(_ db: Database, wiped: Int64?) throws {
             queue = try Self.queue(in: db)
-            if let active {
-                deletions = try LibraryRecordsMove.deletions(in: db, source: active, wiped: wiped, retired: false)
-            } else {
-                deletions = []
+            deletions = try String.fetchAll(db, sql: """
+                SELECT DISTINCT source FROM sync_pending_manifest_changes WHERE change = 'delete' ORDER BY source
+                """).map {
+                ($0, try LibraryRecordsMove.deletions(in: db, source: $0, wiped: wiped, retired: false))
             }
             rows = try Self.rows(in: db)
             for source in try String.fetchAll(db, sql: "SELECT DISTINCT source FROM sync_file_records") {
