@@ -5015,7 +5015,9 @@ final class LibraryRecordMappingTests: XCTestCase {
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: NSObject])
         }
 
-        let allowedOmissions: [String: String] = [:] // Codable key to reason
+        let allowedOmissions = [ // Codable key to reason
+            "unanswered": "Core sets it only for a deck it sends, and the phone sends none."
+        ]
         let expected = try fields(record)
         let restored = try saveAndLoad(record, "initial save")
         let actual = try fields(restored)
@@ -5036,9 +5038,8 @@ final class LibraryRecordMappingTests: XCTestCase {
             XCTAssertNotEqual(expected[key], defaults[key], "Set Record.\(key) to a non-default value in the fixture")
             XCTAssertEqual(actual[key], expected[key], "Record.\(key) did not survive saveLibraryRecords / libraryRecords")
         }
-        if allowedOmissions.isEmpty {
-            XCTAssertEqual(restored, record)
-        }
+        // An omitted field stays nil in the fixture, so the whole record compares.
+        XCTAssertEqual(restored, record)
 
         // Unsorted output can match the expected bytes by chance.
         XCTAssertTrue(ModuleDatabase.makeOfferEncoder().outputFormatting.contains(.sortedKeys))
