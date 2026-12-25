@@ -294,8 +294,8 @@ final class AppNavigator {
         /// Whether a sheet hides what it opens over, as on an iPhone held
         /// sideways. A hidden view appears again after, and may start afresh.
         var sheetsHide = false
-        /// Whether an alert or a confirmation is in front, which says itself
-        /// what it waits for.
+        /// Whether an alert or a confirmation is in front, or one is up in a
+        /// window of its own. It says itself what it waits for.
         var isAsking = false
 
         init(levels: [[Mark]], isMoving: Bool = false, sheetsHide: Bool = false, isAsking: Bool = false) {
@@ -327,7 +327,7 @@ final class AppNavigator {
             levels = controllers.map { controller in placed.filter { $0.1 === controller }.map(\.0) }
             isMoving = controllers.contains { $0.isBeingPresented || $0.isBeingDismissed }
             sheetsHide = top.traitCollection.verticalSizeClass == .compact
-            isAsking = top is UIAlertController
+            isAsking = top is UIAlertController || TopAlert.isUp
         }
     }
 

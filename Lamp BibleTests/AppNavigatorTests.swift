@@ -2044,6 +2044,28 @@ final class AppNavigatorTests: XCTestCase {
     }
 
     /// Nothing but the looks says that a save has failed.
+    /// Notes that couldn't be saved are asked about in a window of its own,
+    /// which no look at this one sees.
+    func testNothingIsToldUnderAnAlertInAWindowOfItsOwn() async throws {
+        let nav = AppNavigator(), form = AppNavigator.Form(), shown = Hosted(Text("Page").navigates(with: nav))
+        defer { shown.close() }
+        var told = 0
+        nav.tell = { answered in told += 1; answered(true) }
+        try await shown.eventually("the page") { nav.look()?.levels.count == 1 }
+        nav.open(.plans)
+        nav.note(form, isUnsaved: true, at: .init(nav))
+        TopAlert(title: "Question", message: "", buttons: [("Answer", .default, {})]).show()
+        nav.open(.search)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(told, 0)
+        try await shown.choose("Answer")
+        try await shown.eventually("the notice") { told == 1 }
+        XCTAssertEqual(nav.path, [.plans], "Something is still unsaved")
+        nav.note(form, isUnsaved: false, at: .init(nav))
+        try await shown.eventually("the link") { nav.path.last == .search }
+        XCTAssertEqual(told, 1)
+    }
+
     func testASaveThatFailsIsToldOfByTheNextLook() async throws {
         let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()
         nav.open(.plans)
