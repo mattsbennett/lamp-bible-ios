@@ -2301,7 +2301,11 @@ final class NotesPane {
         guard !changed.isEmpty else { return }
         for pane in others(on: store) where pane.load.scope == scope || pane.asked == scope {
             pane.unseenNotes += 1
-            pane.elsewhere.removeAll { $0.pane == id && $0.scope == scope && changed.contains(verse($0.section)) }
+            pane.elsewhere.removeAll {
+                $0.scope == scope && changed.contains(verse($0.section))
+                    // Another's words, which this one had read and has changed.
+                    && ($0.pane == id || before[verse($0.section)] == noteFingerprint([$0.section]))
+            }
             pane.elsewhere += written.filter(\.holdsText).map {
                 Elsewhere(pane: id, scope: scope, section: $0, order: pane.unseenNotes)
             }
@@ -2688,6 +2692,9 @@ final class NotesPane {
                         throw ended
                     } catch where store.deletedHere(scope, since: localDeletions) && Self.typed(draft, over: base).isEmpty {
                         // The module took all there was.
+                    }
+                    for pane in others(on: store) where pane.load.scope == scope || pane.asked == scope {
+                        pane.unseenNotes += 1
                     }
                 }
                 // Stored after all, they are no longer a question's.

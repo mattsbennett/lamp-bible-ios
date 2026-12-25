@@ -384,6 +384,33 @@ final class NotesStoreTests: XCTestCase {
         }
     }
 
+    /// What one panel stored, and another read there and changed or deleted,
+    /// doesn't come back with a third's words. What the other never read does.
+    @MainActor func testWordsAnotherPaneHasSinceChangedAreNotJoined() async throws {
+        for way in ["changed", "deleted", "unread"] {
+            for store in try await storesWithANote() {
+                let late = await panel(on: store), first = await panel(on: store)
+                var second = way == "unread" ? await panel(on: store) : nil
+                type("First's", in: first, to: store)
+                await save(first, to: store)
+                if second == nil { second = await panel(on: store) }
+                let pane = try XCTUnwrap(second)
+                if way == "deleted" { pane.deleteSection(at: 0) } else { type("Second's", in: pane, to: store) }
+                await save(pane, to: store)
+                type("Late", in: late, to: store)
+                await save(late, to: store)
+                let stored = try await store.all(moduleId: "notes").map(\.content)
+                XCTAssertEqual(stored.count, 1)
+                let expected = switch way {
+                case "changed": ["Second's", "Late"]
+                case "deleted": ["Late"]
+                default: ["First's", "Second's", "Late"]
+                }
+                XCTAssertEqual(["First's", "Second's", "Late"].filter { stored[0].contains($0) }, expected, "\(way): \(stored)")
+            }
+        }
+    }
+
     /// The chapter's only note deleted in one pane goes from another too,
     /// unless it is being typed in there.
     @MainActor func testTheOnlyNoteDeletedInAnotherPaneGoesUnlessItIsBeingTypedIn() async throws {
@@ -438,8 +465,10 @@ final class NotesStoreTests: XCTestCase {
         await other.save(in: installedScope, store: store).value
         pane.sections[0].content = "Mine"
         try await library.deleteEditableModule(id: "class")
+        let told = other.unseenNotes
         await pane.save(in: installedScope, store: store).value
         XCTAssertNotNil(pane.recovery)
+        XCTAssertEqual(other.unseenNotes, told + 1, "To read the chapter again")
         let kept = try await library.verseNotes(moduleID: LampPersonalModule.notes.id).map(\.content)
         XCTAssertEqual(kept.count, 1)
         XCTAssertEqual(["Mine", "Theirs"].filter { kept.first?.contains($0) == true }, ["Mine", "Theirs"], "\(kept)")
