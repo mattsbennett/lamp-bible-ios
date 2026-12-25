@@ -1413,6 +1413,66 @@ final class Lamp_BibleUITests: XCTestCase {
         keepScreenshot("two-chapters-second")
     }
 
+    /// With a hardware keyboard the note's buttons are in the note, not at
+    /// the foot of the screen over the passage; with the system's own they
+    /// are on it. The words stay where they are, and the caret in them, as
+    /// one gives way to the other.
+    @MainActor func testANotesButtonsAreInItWithAHardwareKeyboard() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "An iPad's keyboard can be shown and hidden")
+        for orientation in ["right", "bottom"] {
+            let study = StudyReaderUI()
+            let app = study.app
+            app.launchArguments += ["-notesPanelOrientation", orientation, "-lamp-word-targets"]
+            study.launch(sideBySide: true)
+            let page = try addNote(on: 1_001_002, in: app)
+            let bold = app.buttons["Bold"].firstMatch, hide = app.buttons["Hide keyboard"].firstMatch
+            /// The buttons are under the words, in the note's own pane.
+            func areInTheNote(_ step: String, line: UInt = #line) {
+                let come = Date().addingTimeInterval(10)
+                while bold.frame.minY < page.frame.maxY || bold.frame.minY > page.frame.maxY + 30, Date() < come {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+                }
+                RunLoop.current.run(until: Date().addingTimeInterval(1))
+                keepScreenshot("note-buttons-\(orientation)-\(step)")
+                XCTAssertTrue((0...30).contains(bold.frame.minY - page.frame.maxY), "\(step): \(bold.frame) by \(page.frame)", line: line)
+                XCTAssertGreaterThanOrEqual(bold.frame.minX, page.frame.minX, step, line: line)
+                XCTAssertEqual(app.buttons.matching(identifier: "Bold").count, 1, step, line: line)
+                XCTAssertTrue(bold.isHittable, step, line: line)
+            }
+            if hide.waitForExistence(timeout: 3), app.frame.contains(hide.frame) { hide.tap() }
+            areInTheNote("opened")
+            let place = page.frame
+            XCTAssertGreaterThan(orientation == "right" ? place.minX : place.minY, 400, "The notes took the passage's room")
+            page.typeText("one")
+            bold.tap()
+            page.typeText(" two")
+            areInTheNote("typed")
+
+            // Twice, since a keyboard shown again comes back to a place it left.
+            for time in ["", "-again"] {
+                app.buttons["Keyboard"].firstMatch.tap()
+                let show = app.buttons["Show Keyboard"].firstMatch
+                XCTAssertTrue(show.waitForExistence(timeout: 5))
+                show.tap()
+                XCTAssertTrue(hide.wait(for: \.isHittable, toEqual: true, timeout: 10))
+                RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+                keepScreenshot("note-buttons-\(orientation)-keyboard\(time)")
+                XCTAssertEqual(app.buttons.matching(identifier: "Bold").count, 1)
+                XCTAssertTrue((0...80).contains(app.keyboards.firstMatch.frame.minY - bold.frame.maxY), "\(bold.frame) isn't on the keyboard")
+                if orientation == "right" { XCTAssertEqual(page.frame, place, "The words moved") }
+                hide.tap()
+                areInTheNote("hidden" + time)
+                XCTAssertEqual(page.frame, place, "The words moved")
+            }
+            page.typeText(" three")
+            let words = NSPredicate(format: "label CONTAINS 'one two three' OR value CONTAINS 'one two three'")
+            app.buttons["Dismiss keyboard"].firstMatch.tap()
+            XCTAssertTrue(page.waitForNonExistence(timeout: 10))
+            XCTAssertTrue(app.descendants(matching: .any).matching(words).firstMatch.waitForExistence(timeout: 10), "The caret moved")
+            app.terminate()
+        }
+    }
+
     /// More is the reader's when the notes stand beside it.
     @MainActor func testNotesSyncTroubleShowsInTheSideBySideBar() throws {
         for (trouble, words) in [("conflict", "1 sync conflict"), ("unavailable", "Sync unavailable")] {

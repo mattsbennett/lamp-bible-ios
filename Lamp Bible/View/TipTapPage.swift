@@ -107,7 +107,7 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         // however soon after the page is ready that is.
         let bar = UIHostingController(rootView: AnyView(EmptyView()))
         bar.view.backgroundColor = .clear
-        let holder = UIInputView(frame: CGRect(x: 0, y: 0, width: 0, height: 46), inputViewStyle: .keyboard)
+        let holder = BarHolder(frame: CGRect(x: 0, y: 0, width: 0, height: NoteKeyboardBar.height), inputViewStyle: .keyboard)
         bar.view.frame = holder.bounds
         bar.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         holder.addSubview(bar.view)
@@ -348,8 +348,10 @@ enum TipTapKeyboard {
 /// that one view that answers `inputAccessoryView`: every other web view
 /// keeps WebKit's bar. If the content view is not where WebKit keeps it, or
 /// not a plain WebKit class, nothing is changed and the bar shows in the note.
+/// It shows there too while no keyboard is on the screen (`NoteKeyboard`).
 @MainActor
 enum NoteKeyboardBar {
+    static let height: CGFloat = 46
     private static let subclassName = "LampNoteEditorContentView"
     private static var subclass: AnyClass?
 
@@ -359,6 +361,7 @@ enum NoteKeyboardBar {
             return name == "WKContentView" || name == subclassName
         }) else { return false }
         objc_setAssociatedObject(content, &noteKeyboardBarKey, bar, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        NoteKeyboard.shared.texts.add(content)
         if NSStringFromClass(type(of: content)) == subclassName { return true }
         guard let subclass = subclass(of: type(of: content)) else { return false }
         object_setClass(content, subclass)
@@ -373,7 +376,8 @@ enum NoteKeyboardBar {
         }
         guard let made = objc_allocateClassPair(base, subclassName, 0) else { return nil }
         let accessory: @convention(block) (AnyObject) -> UIView? = { view in
-            objc_getAssociatedObject(view, &noteKeyboardBarKey) as? UIView
+            guard MainActor.assumeIsolated({ NoteKeyboard.shared.isOnScreen }) else { return nil }
+            return objc_getAssociatedObject(view, &noteKeyboardBarKey) as? UIView
         }
         class_addMethod(
             made, #selector(getter: UIResponder.inputAccessoryView),
@@ -386,6 +390,86 @@ enum NoteKeyboardBar {
 }
 
 nonisolated(unsafe) private var noteKeyboardBarKey: UInt8 = 0
+
+/// What a page's bar is in, on the keyboard.
+private final class BarHolder: UIInputView {
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { NoteKeyboard.shared.judge() }
+    }
+}
+
+/// Whether a note is typed on the on-screen keyboard, which has the note's
+/// formatting bar on it, or on a hardware one, which leaves the bar nothing
+/// to stand on: at the foot of the screen it lay over the passage.
+@MainActor
+final class NoteKeyboard: NSObject, ObservableObject {
+    static let shared = NoteKeyboard()
+
+    /// As the last note was typed, so the next opens as it will stay.
+    @Published private(set) var isOnScreen = true
+    /// The text of every note page.
+    fileprivate let texts = NSHashTable<UIView>.weakObjects()
+    /// Where the keyboard says it is, if that's a whole one.
+    private var whole: CGRect?
+    /// Where it said it was after it had gone from there, which it can say
+    /// again each time the bar is taken off it.
+    private var disproved: CGRect?
+    /// Counts the keyboard's moves, so only the last is judged.
+    private var moves = 0
+
+    private override init() {
+        super.init()
+        for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(keyboardMoved(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func keyboardMoved(_ note: Notification) {
+        let screen = (note.object as? UIScreen ?? .main).bounds
+        let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        whole = nil
+        if note.name == UIResponder.keyboardWillChangeFrameNotification, let frame, frame != disproved,
+           Self.isWhole(min(frame.height, screen.maxY - frame.minY) - NoteKeyboardBar.height) {
+            whole = frame
+            disproved = nil
+            show(onScreen: true)
+        }
+        judge()
+    }
+
+    /// Once all is still, by where the bar stands: a keyboard hidden to its
+    /// short bar can still say it is whole, and one that leaves only the
+    /// note's bar says nothing.
+    fileprivate func judge() {
+        moves += 1
+        let move = moves
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
+            // Gone with its note, which is no longer typed in.
+            guard move == moves, UIApplication.shared.applicationState == .active,
+                  let text = texts.allObjects.first(where: \.isFirstResponder) else { return }
+            guard let bar = text.inputAccessoryView, let window = bar.window else { return show(onScreen: whole != nil) }
+            let screen = window.screen
+            let foot = bar.convert(bar.bounds, to: screen.coordinateSpace).maxY
+            let isWhole = Self.isWhole(screen.bounds.maxY - foot)
+            if !isWhole { disproved = whole }
+            show(onScreen: isWhole)
+        }
+    }
+
+    /// Whether this much of a keyboard is one to type on. A hardware one
+    /// leaves only the system's short bar, or nothing.
+    static func isWhole(_ height: CGFloat) -> Bool { height >= 120 }
+
+    private func show(onScreen: Bool) {
+        guard isOnScreen != onScreen else { return }
+        isOnScreen = onScreen
+        // Not from within the keyboard's own move.
+        DispatchQueue.main.async { [self] in
+            texts.allObjects.first(where: \.isFirstResponder)?.reloadInputViews()
+        }
+    }
+}
 
 /// The verse catalog for each translation, made once, away from the main
 /// thread: a count of every chapter's verses is some twelve hundred reads.
@@ -549,8 +633,10 @@ final class NoteEditorHandle: ObservableObject {
     /// its text out where the editor will: the caret goes there.
     var focusOnOpen: CGPoint?
 
-    /// The formatting bar is on the keyboard rather than in the note.
+    /// The formatting bar can be on the keyboard rather than in the note, and
+    /// is while there is one on the screen (`NoteKeyboard`).
     @Published fileprivate(set) var barIsOnKeyboard = false
+    var barIsInNote: Bool { !barIsOnKeyboard || !NoteKeyboard.shared.isOnScreen }
     /// Asks for a footnote from the keyboard's bar.
     var onFootnote: (() -> Void)?
     /// Asks for a picture from the keyboard's bar.
@@ -936,13 +1022,16 @@ final class NoteEditorHostView: UIView {
         let inList = convert(caret, to: list)
         let top = list.adjustedContentInset.top
         var height = list.bounds.height
-        if !Self.keyboardFrame.isNull {
+        // Hidden to its short bar, a keyboard can still give its whole frame.
+        if !Self.keyboardFrame.isNull, NoteKeyboard.shared.isOnScreen || !NoteKeyboard.isWhole(Self.keyboardFrame.height) {
             let keyboard = list.convert(window.convert(Self.keyboardFrame, from: nil), from: nil)
             height = max(0, min(list.bounds.maxY, keyboard.minY) - list.bounds.minY)
         }
         let margin: CGFloat = 12
         // The offsets that show the caret, between the header and the keyboard.
-        let lowest = inList.maxY + margin - height
+        // Under the last line comes the bar, where that is in the note.
+        let under = handle?.barIsInNote == true ? NoteFormattingBar.height + 6 : 0
+        let lowest = inList.maxY + margin + under - height
         let highest = inList.minY - margin - top
         let wanted = sectionTopOffset ?? list.contentOffset.y
         var target = lowest > highest ? lowest : min(max(wanted, lowest), highest)
@@ -1044,8 +1133,8 @@ struct PooledNoteEditor: UIViewRepresentable {
     }
 }
 
-/// A note section open in the editor: its formatting bar, and the editor at
-/// the height of its text.
+/// A note section open in the editor, at the height of its text, and its
+/// formatting bar where that isn't on the keyboard.
 struct NoteSectionEditor: View {
     let key: String
     let content: String
@@ -1061,12 +1150,11 @@ struct NoteSectionEditor: View {
     var onPicture: (() -> Void)? = nil
 
     @State private var height: CGFloat = 44
+    /// The bar goes into the note and out of it with the keyboard.
+    @ObservedObject private var keyboard = NoteKeyboard.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if !handle.barIsOnKeyboard {
-                NoteFormattingBar(handle: handle, onFootnote: onFootnote)
-            }
             PooledNoteEditor(
                 key: key, markdown: content, fontSize: fontSize, handle: handle,
                 onContent: onContent,
@@ -1083,12 +1171,17 @@ struct NoteSectionEditor: View {
             .id(key)
             .frame(height: height)
             .background(Color(uiColor: .secondarySystemBackground).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+            // Under the text, which stays where it is as the bar comes and goes.
+            if handle.barIsInNote {
+                NoteFormattingBar(handle: handle, onFootnote: onFootnote)
+            }
         }
     }
 }
 
 /// The note editor's formatting, as the Mac's note editor offers it.
 struct NoteFormattingBar: View {
+    static let height: CGFloat = 30
     @ObservedObject var handle: NoteEditorHandle
     let onFootnote: () -> Void
 
@@ -1119,7 +1212,9 @@ struct NoteFormattingBar: View {
     private func toggle(_ icon: String, _ label: String, on: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .frame(width: 34, height: 30)
+                // Narrower only where a narrow pane has no room for them all.
+                .frame(minWidth: 24, maxWidth: 34)
+                .frame(height: Self.height)
                 .foregroundStyle(on ? Color.accentColor : Color.secondary)
                 .background(on ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
         }

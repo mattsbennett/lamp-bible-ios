@@ -117,8 +117,10 @@ struct SplitReaderView: View {
     /// The divider is dragged far enough that letting go closes the panel.
     @State private var panelDragWouldClose = false
     /// While a note is being typed with the keyboard up, the space above the
-    /// keyboard is too little for both panes, and the notes take it.
+    /// keyboard is too little for both panes, and the notes take it. Above the
+    /// short bar a hardware keyboard leaves there is room for both.
     @StateObject private var noteEditorFocus = NoteEditorFocus()
+    @ObservedObject private var noteKeyboard = NoteKeyboard.shared
     @State private var keyboardHeight: CGFloat = 0
     /// A request in the chat waits on the reader (`AgentRequestWaitingKey`):
     /// the bottom panel is raised for its card while it does.
@@ -133,7 +135,7 @@ struct SplitReaderView: View {
     /// not make room for the keyboard a second time.
     private var notesTakeTheSpace: Bool {
         notesPanelVisible
-            && (noteEditorFocus.isEditing && keyboardHeight > 0 || noteEditorFocus.isAwaitingSheet)
+            && (noteEditorFocus.isEditing && keyboardHeight > 0 && noteKeyboard.isOnScreen || noteEditorFocus.isAwaitingSheet)
             && effectiveOrientation != "right"
     }
 
