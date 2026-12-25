@@ -1167,8 +1167,10 @@ struct DevotionalView: View {
                         current: { [saveLine, openedAs] in saveLine.current(openedAs) },
                         assistant: assistantMark
                     ),
-                    // Its alert asks about a recording once it is refused.
-                    isSavingUnsaved: recordingsBeingAdded > 0 || unplacedRecording != nil
+                    // SwiftUI can drop the alert that asks about one refused,
+                    // so that isn't marked as saving: the wait is told of.
+                    isUnsaved: recordingsBeingAdded > 0 || unplacedRecording != nil,
+                    isSaving: recordingsBeingAdded > 0
                 )
             }
             .onChange(of: navigator?.returned) { _, request in comeBack(request) }

@@ -4214,11 +4214,12 @@ final class WritingStoreTests: XCTestCase {
     /// has it.
     @MainActor func testARecordingBeingAddedHoldsAPageAndNotALinkToItsWriting() async throws {
         let store = try await claimedStore(), navigator = AppNavigator.untelling()
+        var asks = false
         navigator.seen = { marks in
-            .init(levels: [marks.filter { $0 is AppNavigator.Form || ($0 as? AppNavigator.CoverHost)?.position.navigator != nil }])
+            .init(levels: [marks.filter { $0 is AppNavigator.Form || ($0 as? AppNavigator.CoverHost)?.position.navigator != nil }], isAsking: asks)
         }
         var told = 0
-        navigator.tell = { _ in told += 1 }
+        navigator.tell = { answered in told += 1; answered(true) }
         let (hosted, line, web) = try await adding("Import Audio", to: store, in: navigator)
         defer { hosted.close() }
         // Only now: choosing from the menus presses Back too.
@@ -4242,13 +4243,18 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertNotEqual(navigator.returned, last, "The link to its writing did nothing")
 
         try await hosted.eventually("what happened") { hosted.alert?.title == "Recording Not Added" }
+        asks = true
         XCTAssertTrue(holds(), "The recording went with its alert")
         XCTAssertEqual(told, 0, "The alert asks already")
+        // As when SwiftUI drops it.
+        asks = false
+        XCTAssertTrue(holds())
+        XCTAssertEqual(told, 1, "It waits, and nothing says so")
         try await loadAgain(web, hosted)
         try await hosted.choose("Try Again")
         try await hosted.eventually("the save") { try await self.text(store)?.contains("](media/") == true }
         try await hosted.eventually("the page asked for") { navigator.settle(); return navigator.path.last == .search }
-        XCTAssertEqual(told, 0)
+        XCTAssertEqual(told, 1)
         await line.drained()
     }
 

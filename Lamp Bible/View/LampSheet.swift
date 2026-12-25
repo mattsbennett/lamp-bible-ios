@@ -61,10 +61,11 @@ struct LinkedSheetHost: View {
     var isRoot = false
     /// The editor it's on, for a link to its writing to come back to.
     var editor: AppNavigator.Editor?
-    /// Whether the view it's on is saving something, or asks about it itself.
+    /// Whether the view it's on holds something unsaved, and is saving it.
     /// Noted here: with a mark of its own, a second view behind a writing's
     /// page, UI tests find the page's Mode button can't be tapped.
-    var isSavingUnsaved = false
+    var isUnsaved = false
+    var isSaving = false
     @State private var form = AppNavigator.Form()
     /// `opensLinksOver`, which a view that puts one on itself says by it.
     var isChecked = true
@@ -79,7 +80,7 @@ struct LinkedSheetHost: View {
             }
             .onChange(of: isChecked, initial: true) { host.isChecked = isChecked }
             .background { Marker(mark: host, form) }
-            .notes(form, isUnsaved: isSavingUnsaved, isSaving: true)
+            .notes(form, isUnsaved: isUnsaved, isSaving: isSaving)
             .background {
                 if let navigator, let sheet = navigator.sheet(on: isRoot ? nil : host.id) {
                     // Keep the binding with its own presenter throughout dismissal.

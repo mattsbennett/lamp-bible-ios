@@ -18,7 +18,9 @@ import SwiftUI
 /// recovered under another id.
 ///
 /// `openCover`, and a linked sheet that takes another's place, close this
-/// navigator's own sheets without asking.
+/// navigator's own sheets without asking. A commentary, article or preview
+/// closes itself before it asks for its page, and a pin is in the study pane
+/// before the reader is asked for, so both stand though that has to wait.
 @MainActor @Observable
 final class AppNavigator {
     struct Passage: Hashable {
