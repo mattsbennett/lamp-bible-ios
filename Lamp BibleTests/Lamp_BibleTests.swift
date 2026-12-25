@@ -6784,6 +6784,17 @@ final class PersonalLibraryTests: XCTestCase {
         return said
     }
 
+    /// Another device's bundle, with its own saves and deletions added.
+    private nonisolated func publish(
+        on server: LibraryServer, _ change: @escaping @Sendable (inout LampPersonalDeletionLedger) -> Void
+    ) async throws {
+        _ = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
+            var ledger = try bundle.personalDeletions.map(LampPersonalDeletionLedger.decode) ?? .init()
+            change(&ledger)
+            bundle.personalDeletions = try ledger.encoded()
+        }
+    }
+
     func testAWritingSavedHereWaitsUntilAPassHasSentIt() async throws {
         let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
         try await library.savePersonalDevotional(words("w", "First"))
@@ -6855,27 +6866,74 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     func testAWritingSavedWhileAPassRunsWaitsForTheNext() async throws {
+        for bundleMoves in [false, true] {
+            let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
+            try await library.savePersonalDevotional(words("w", "First"))
+            try await library.savePersonalDevotional(words("other", "Other"))
+            let second = words("w", "Second")
+            await server.whileWriting(collection) {
+                do {
+                    try await library.savePersonalDevotional(second)
+                    // The pass then reads both ledgers again before it writes.
+                    guard bundleMoves else { return }
+                    try await self.publish(on: server) { $0.recordDeletion(.devotional, "elsewhere", at: 1_730_000_000_000) }
+                } catch { XCTFail("\(error)") }
+            }
+            _ = try await synced(pass)
+            let file = await server.file(LampSyncSettingsStore.path)
+            let bundle = try LampSyncSettingsBundle.decode(XCTUnwrap(file).data)
+            let published = try LampPersonalDeletionLedger.decode(XCTUnwrap(bundle.personalDeletions))
+            let saved = try await library.writingDeletion(id: "w")
+            XCTAssertEqual(published.entry(.devotional, "w") == saved, bundleMoves)
+            let during = await said(["w", "other"], store, pass)
+            XCTAssertEqual(during, [.notSynced, .synced], "bundle moves: \(bundleMoves)")
+            _ = try await synced(pass)
+            let after = await said(["w", "other"], store, pass)
+            XCTAssertEqual(after, [.synced, .synced], "bundle moves: \(bundleMoves)")
+        }
+    }
+
+    /// The other server sends writings this one never had, saved before the
+    /// last pass here, one of them with no save in its ledger.
+    func testAnItemFromAnotherServerWaitsUntilThisOneHasIt() async throws {
         let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
         try await library.savePersonalDevotional(words("w", "First"))
-        let second = words("w", "Second")
-        await server.whileWriting(collection) {
-            do { try await library.savePersonalDevotional(second) } catch { XCTFail("\(error)") }
-        }
+        try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine")
         _ = try await synced(pass)
-        let during = await said(["w"], store, pass)
-        XCTAssertEqual(during, [.notSynced])
+        let away = UserModulesFixture.otherSource, next = LibraryServer()
+        for (path, file) in await server.files { await next.restore(path, file) }
+        try await sendElsewhere(try await library.personalDevotionals()
+            + [words("dated", "Theirs"), words("undated", "Theirs")], next)
+        let old = ModuleDatabase.nowMilliseconds() - 5 * 86_400_000
+        try await publish(on: next) { $0.recordPresence(.devotional, "dated", at: old) }
+        let there = LibrarySyncPass(storage: LibraryServerStorage(librarySource: away, server: next), source: away,
+                                    database: store, defaults: pass.defaults)
+        _ = try await synced(there)
+        let dated = try await library.writingDeletion(id: "dated"), undated = try await library.writingDeletion(id: "undated")
+        XCTAssertEqual(dated?.presentSince, old)
+        XCTAssertNil(undated)
+        let held = await said(["dated", "undated"], store, there)
+        XCTAssertEqual(held, [.synced, .synced])
+        // Back at the first, with no pass there yet.
+        let back = await said(["dated", "undated"], store, pass), work = await pass.hasPersonalWork()
+        XCTAssertEqual(back, [.notSynced, .notSynced])
+        XCTAssertTrue(work)
         _ = try await synced(pass)
-        let after = await said(["w"], store, pass)
-        XCTAssertEqual(after, [.synced])
+        let sent = await said(["w", "dated", "undated"], store, pass)
+        XCTAssertEqual(sent, [.synced, .synced, .synced])
     }
 
     /// Another device's change is taken in, and what goes back is left for
     /// the next pass, since something was saved here meanwhile.
     func testAMergeLeftForTheNextPassLeavesItsWritingsWaiting() async throws {
         let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
+        try await library.createEditableModule(kind: .devotional, name: "Journal", id: "diary")
         try await library.savePersonalDevotional(words("w", "First"))
+        try await library.savePersonalDevotional(words("before", "Before"))
         _ = try await synced(pass)
         try await library.savePersonalDevotional(words("w", "Second"))
+        try await library.savePersonalDevotional(words("day", "Day", in: "diary"))
+        try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine")
         try await sendElsewhere(try await library.personalDevotionals().filter { $0.id != "w" }
             + [words("w", "First"), words("theirs", "Theirs")], server)
         let meanwhile = words("later", "Later")
@@ -6883,8 +6941,14 @@ final class PersonalLibraryTests: XCTestCase {
             try await library.savePersonalDevotional(meanwhile)
         }) { try await synced(pass) }
         XCTAssertEqual(left.changedDuringPass, [collection])
-        let waiting = await said(["w", "later", "theirs"], store, pass)
-        XCTAssertEqual(Array(waiting.prefix(2)), [.notSynced, .notSynced])
+        let waiting = await said(["w", "later", "before"], store, pass)
+        XCTAssertEqual(waiting, [.notSynced, .notSynced, .synced])
+        // What went in the other files had gone.
+        let diary = await said(["day"], in: "diary", store, pass)
+        XCTAssertEqual(diary, [.synced])
+        let notes = await LibrarySyncPass.hasUnsentNotes(inModule: "notes", source: pass.source, database: store,
+                                                         defaults: pass.defaults)
+        XCTAssertFalse(notes)
         _ = try await synced(pass)
         let sent = await said(["w", "later", "theirs"], store, pass)
         XCTAssertEqual(sent, [.synced, .synced, .synced])
@@ -6909,22 +6973,73 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(sent, [.synced])
     }
 
+    /// The library holds every kind, and not yet sync.
     func testBeforeTheLibraryHoldsSyncTheServersAnswerStands() async throws {
-        for claimed in [false, true] {
-            let (store, server, pass) = try await UserModulesFixture.agreedPersonal(
-                in: self, myNotesOnly: true, claimingWriting: true)
-            if claimed { try await claimKinds(store, server, pass) }
-            let library = store.phone.library
-            try await library.savePersonalDevotional(words("w", "First"))
-            try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine")
-            XCTAssertEqual(store.isClaimed(.devotional), claimed)
-            XCTAssertFalse(store.isSyncClaimed)
-            let writing = await said(["w"], store, pass)
-            XCTAssertEqual(writing, [.synced], "claimed: \(claimed)")
-            let notes = await LibrarySyncPass.hasUnsentNotes(inModule: "notes", source: pass.source, database: store,
-                                                             defaults: pass.defaults)
-            XCTAssertFalse(notes, "claimed: \(claimed)")
+        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(
+            in: self, myNotesOnly: true, claimingWriting: true)
+        try await claimKinds(store, server, pass)
+        let library = store.phone.library
+        try await library.savePersonalDevotional(words("w", "First"))
+        try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine")
+        XCTAssertTrue(store.claimedKinds.isSuperset(of: ModuleType.allCases))
+        XCTAssertFalse(store.isSyncClaimed)
+        let writing = await said(["w"], store, pass)
+        XCTAssertEqual(writing, [.synced])
+        let notes = await LibrarySyncPass.hasUnsentNotes(inModule: "notes", source: pass.source, database: store,
+                                                         defaults: pass.defaults)
+        XCTAssertFalse(notes)
+    }
+
+    /// The ledger holds every highlight too, so it is read once for all the
+    /// modules after each change, and not at all until a pass has noted what
+    /// it sent.
+    func testTheLedgerIsReadOnceForEveryNotesModule() async throws {
+        let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
+        try await library.createEditableModule(kind: .notes, name: "Study", id: "study")
+        try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine")
+        _ = try await synced(pass)
+        func unsent(_ modules: [String]) async -> (said: [Bool], reads: Int) {
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            var said: [Bool] = []
+            for module in modules {
+                said.append(await LibrarySyncPass.$readingNotesLedger.withValue({ reads.withLock { $0 += 1 } }) {
+                    await LibrarySyncPass.hasUnsentNotes(inModule: module, source: pass.source, database: store,
+                                                         defaults: pass.defaults)
+                })
+            }
+            return (said, reads.withLock { $0 })
         }
+        let sent = await unsent(["notes", "study", "notes"])
+        XCTAssertEqual(sent.said, [false, false, false])
+        XCTAssertEqual(sent.reads, 1)
+
+        // A pass that fails has already joined the server's ledger to ours.
+        let now = ModuleDatabase.nowMilliseconds()
+        try await publish(on: server) {
+            $0.recordPresence(.note, "study:1001006", at: now)
+            $0.recordPresence(.note, "installed:1001006", at: now)
+        }
+        try await library.savePersonalDevotional(words("w", "First"))
+        await server.failNextWrite(of: collection)
+        do {
+            _ = try await synced(pass)
+            XCTFail("Synced")
+        } catch {}
+        let joined = try await library.personalDeletionLedger().entry(.note, "study:1001006")
+        XCTAssertNotNil(joined)
+        // No module here can be edited as "installed", asked first or later.
+        let failed = await unsent(["installed", "notes", "study", "installed"])
+        XCTAssertEqual(failed.said, [false, false, true, false])
+        XCTAssertEqual(failed.reads, 1)
+        _ = try await synced(pass)
+
+        pass.defaults.removeObject(forKey: "LibrarySync.sentSaves.v1")
+        try await LampLibrary.$fixedMilliseconds.withValue(ModuleDatabase.nowMilliseconds() + 5_000) {
+            _ = try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine again")
+        }
+        let unnoted = await unsent(["notes", "study", "installed"])
+        XCTAssertEqual(unnoted.said, [true, true, false])
+        XCTAssertEqual(unnoted.reads, 0)
     }
 
     func testNotesSavedOrDeletedHereWaitUntilAPassHasSentThem() async throws {

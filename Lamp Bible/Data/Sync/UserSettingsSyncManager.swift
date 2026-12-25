@@ -857,8 +857,10 @@ final class PhoneSettingsPart: LampSyncLibraryPass.SettingsPart {
     // Only the opening snapshot feeds the file plan. A write retry
     // prepares settings again after the file actions have finished.
     @MainActor var beforeGather: ((LampSyncLibraryManifest) async throws -> Void)?
+    @MainActor private(set) var opened: LampSyncSettingsStore.Snapshot?
 
     @MainActor func receive(_ snapshot: LampSyncSettingsStore.Snapshot) async throws {
+        opened = opened ?? snapshot
         try await beforeGather?(snapshot.bundle.manifest)
         beforeGather = nil
         let previous = LampSyncPreferenceState.cached(for: source, in: defaults, key: SharedPreferenceArchiveSync.baseKey)

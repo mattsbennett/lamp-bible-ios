@@ -918,33 +918,65 @@ extension LibrarySyncPass {
         return (defaults.dictionary(forKey: personalStampsKey)?[source] as? NSNumber)?.int64Value != stamp
     }
 
-    /// The saves and deletions of notes and writings that had reached a
-    /// server by the end of the last good pass there, as its bundle's ledger
-    /// has them. A pass reads that ledger after joining the server's to it
-    /// and before it gathers its files, so an edit made while it ran isn't
-    /// in it, and another device's save is, whatever that device's clock said.
+    /// Which saves and deletions of notes and writings had reached a server
+    /// by the end of the last good pass there. The ledger that pass published
+    /// can name others: a pass reads it again after its files are gathered.
+    /// So one counts only if it was made before the pass began, or was in
+    /// the server's ledger as the pass opened, as another device's is
+    /// whatever that device's clock said.
     nonisolated struct SentSaves: Codable, Equatable, Sendable {
-        /// Everything stamped before this had gone. It is a day before the
-        /// pass, so that a clock set back a little since hides no edit.
-        private let since: Int64
-        /// The time each later one was stamped with, by kind and item.
-        private let later: [String: [String: Int64]]
-
-        init(_ ledger: LampPersonalDeletionLedger, began: Int64) {
-            let since = began - 86_400_000
-            self.since = since
-            later = Dictionary(uniqueKeysWithValues: [LampPersonalItemKind.note, .devotional].map { kind in
-                (kind.rawValue, ledger.entries(of: kind).compactMapValues { entry in
-                    Self.time(entry).flatMap { $0 < since ? nil : $0 }
-                })
-            })
+        private struct Pass: Codable, Equatable {
+            /// Everything stamped before this had gone. It is a day before
+            /// the pass, so that a clock set back a little since hides no edit.
+            let since: Int64
+            /// The time each later one was stamped with, by kind and item.
+            var later: [String: [String: Int64]] = [:]
         }
 
-        /// Whether what the ledger here says of an item had gone.
-        func has(_ entry: LampPersonalDeletionLedger.Entry, _ kind: LampPersonalItemKind, _ key: String) -> Bool {
-            guard let time = Self.time(entry), time >= since else { return true }
-            return later[kind.rawValue]?[key] == time
+        private let last: Pass
+        /// The last pass that sent each module this one left out.
+        private let earlier: [String: Pass]
+
+        /// `known` are the ledgers from before the files were gathered, and
+        /// `paths` the files the pass left out.
+        init(
+            _ published: LampPersonalDeletionLedger, known: [LampPersonalDeletionLedger],
+            leavingOut paths: [String], after previous: Self?, began: Int64
+        ) {
+            var pass = Pass(since: began - 86_400_000)
+            for kind in [LampPersonalItemKind.note, .devotional] {
+                let known = known.map { $0.entries(of: kind) }
+                for (key, entry) in published.entries(of: kind) {
+                    guard let time = Self.time(entry), time >= pass.since,
+                          known.contains(where: { $0[key].flatMap(Self.time) == time }) else { continue }
+                    pass.later[kind.rawValue, default: [:]][key] = time
+                }
+            }
+            last = pass
+            earlier = paths.reduce(into: [:]) { earlier, path in
+                let kind: LampPersonalItemKind
+                switch LampSyncFolderLayout.kind(of: path) {
+                case .module(.notes): kind = .note
+                case .module(.devotionals): kind = .devotional
+                default: return
+                }
+                guard let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return }
+                let module = Self.name(kind, id)
+                // With none before it, nothing is known to have gone.
+                earlier[module] = previous.map { $0.earlier[module] ?? $0.last } ?? Pass(since: 0)
+            }
         }
+
+        /// Whether what the ledger here says of a module's item had gone.
+        func has(
+            _ entry: LampPersonalDeletionLedger.Entry, _ kind: LampPersonalItemKind, _ key: String, in module: String
+        ) -> Bool {
+            let pass = earlier[Self.name(kind, module)] ?? last
+            guard let time = Self.time(entry), time >= pass.since else { return true }
+            return pass.later[kind.rawValue]?[key] == time
+        }
+
+        private static func name(_ kind: LampPersonalItemKind, _ module: String) -> String { "\(kind.rawValue)/\(module)" }
 
         private static func time(_ entry: LampPersonalDeletionLedger.Entry) -> Int64? {
             [entry.presentSince, entry.deletedAt].compactMap(\.self).max()
@@ -958,32 +990,52 @@ extension LibrarySyncPass {
             .flatMap { try? JSONDecoder().decode(SentSaves.self, from: $0) }
     }
 
-    /// Notes what a good pass had sent. One that left a merge for the next
-    /// pass has a save in its ledger that no file it sent has.
-    private func noteSentSaves(_ written: LampSyncSettingsStore.Snapshot, leaving left: [String], began: Int64) {
-        guard !left.contains(where: { [.notes, .devotional].contains(Self.moduleType(of: $0)) }),
-              let ledger = try? written.bundle.personalDeletions.map(LampPersonalDeletionLedger.decode) ?? .init(),
-              let data = try? JSONEncoder().encode(SentSaves(ledger, began: began)) else { return }
-        var bySource = defaults.dictionary(forKey: Self.sentSavesKey) ?? [:]
+    /// Notes what a good pass had sent. `before` is this device's ledger as
+    /// the pass began, and `opened` the server's bundle as it read it first.
+    /// A held module is never among those withheld (`LibraryExceptions`):
+    /// each pass releases it first.
+    @concurrent nonisolated private static func noteSentSaves(
+        _ written: LampSyncSettingsStore.Snapshot, leavingOut paths: [String], before: LampPersonalDeletionLedger,
+        opened: LampSyncSettingsStore.Snapshot?, began: Int64, source: String, defaults: UserDefaults
+    ) async {
+        func ledger(_ bundle: LampSyncSettingsBundle) throws -> LampPersonalDeletionLedger {
+            try bundle.personalDeletions.map(LampPersonalDeletionLedger.decode) ?? .init()
+        }
+        let server = opened.map { [$0.bundle] + $0.versions.map(\.bundle) } ?? []
+        guard let published = try? ledger(written.bundle),
+              let data = try? JSONEncoder().encode(SentSaves(
+                published, known: [before] + server.compactMap { try? ledger($0) },
+                leavingOut: paths, after: sentSaves(source: source, defaults: defaults), began: began
+              )) else { return }
+        var bySource = defaults.dictionary(forKey: sentSavesKey) ?? [:]
         bySource[source] = data
-        defaults.set(bySource, forKey: Self.sentSavesKey)
+        defaults.set(bySource, forKey: sentSavesKey)
+    }
+
+    /// What was noted at every other server goes as a pass starts at this
+    /// one. It can bring items here that they never had, with old stamps.
+    private func forgetOtherSources() {
+        for key in [Self.personalStampsKey, Self.sentSavesKey] {
+            guard let noted = defaults.dictionary(forKey: key), noted.keys.contains(where: { $0 != source }) else { continue }
+            defaults.set(noted.filter { $0.key == source }, forKey: key)
+        }
     }
 
     /// Whether a writing was saved here since the last good pass at `source`,
-    /// or a document beside it was. It reads one row, for a status asked over
-    /// and over, and says nothing of words a pass kept back
+    /// or a document beside it was. It reads a row or two, for a status asked
+    /// over and over, and says nothing of words a pass kept back
     /// (`WritingStore.isWaiting`). Until a pass has noted what it sent, any
     /// change the poll would send counts as this writing's.
     @concurrent nonisolated static func hasUnsentSave(
         ofWriting id: String, inModule moduleID: String, source: String,
         database: ModuleDatabase = .shared, defaults: UserDefaults = .standard
     ) async -> Bool {
-        guard database.isSyncClaimed, database.isClaimed(.devotional) else { return false }
+        guard database.isSyncClaimed else { return false }
         let library = database.phone.library
         do {
-            guard let entry = try await library.writingDeletion(id: id), entry.presentSince != nil else { return false }
             if let sent = sentSaves(source: source, defaults: defaults) {
-                if sent.has(entry, .devotional, id) { return false }
+                guard let entry = try await library.writingDeletion(id: id), entry.presentSince != nil,
+                      !sent.has(entry, .devotional, id, in: moduleID) else { return false }
             } else if await !hasPersonalWork(source: source, database: database, defaults: defaults) {
                 return false
             }
@@ -993,49 +1045,64 @@ extension LibrarySyncPass {
         } catch { return false }
     }
 
-    /// The last answer about notes, good until one of them is saved or
-    /// deleted, or a pass notes what it sent.
-    nonisolated private struct NotesAnswer: Sendable {
+    /// The modules with notes not sent yet, good until a note is saved or
+    /// deleted, or a pass ends.
+    nonisolated private struct UnsentNotes: Sendable {
         let library: URL
-        let module: String
         let revision: LampLibrary.PersonalRevision
         let sent: SentSaves
-        let isUnsent: Bool
+        let modules: Set<LampExactID>
     }
 
-    nonisolated private static let notesAnswer = OSAllocatedUnfairLock<NotesAnswer?>(initialState: nil)
+    /// With how many passes have ended since launch, so that an answer read
+    /// before one did isn't kept after it.
+    nonisolated private static let unsentNotes = OSAllocatedUnfairLock(initialState: (passes: 0, kept: UnsentNotes?.none))
 
     /// The same for the notes of a module, a deleted one among them. It reads
-    /// the whole ledger, once after each change.
+    /// the whole ledger, once for every module after each change.
     @concurrent nonisolated static func hasUnsentNotes(
         inModule moduleID: String, source: String,
         database: ModuleDatabase = .shared, defaults: UserDefaults = .standard
     ) async -> Bool {
-        guard database.isSyncClaimed, database.isClaimed(.notes) else { return false }
-        func owner(_ id: String) -> String { NoteMedia.isKeptByVerse(id) ? LampPersonalModule.notes.id : id }
+        guard database.isSyncClaimed else { return false }
         /// An ID with no module in it is one of My Notes'.
         func module(ofNote key: String) -> String {
-            guard let colon = key.lastIndex(of: ":"), Int(key[key.index(after: colon)...]) != nil
-            else { return LampPersonalModule.notes.id }
-            return owner(String(key[..<colon]))
+            guard let colon = key.lastIndex(of: ":"), Int(key[key.index(after: colon)...]) != nil,
+                  !LampExactID.same(String(key[..<colon]), LampPersonalModule.notes.id)
+            else { return LampSyncLocalDeletion.notesCollectionID }
+            return String(key[..<colon])
         }
-        let library = database.phone.library, shown = owner(moduleID)
-        let sent = sentSaves(source: source, defaults: defaults)
-        if sent == nil, await !hasPersonalWork(source: source, database: database, defaults: defaults) { return false }
+        let library = database.phone.library
+        /// An installed module's notes can have the ID of ones kept here.
+        func isEditable() async throws -> Bool {
+            if NoteMedia.isKeptByVerse(moduleID) { return true }
+            return try await library.editableModule(id: moduleID)?.kind == .notes
+        }
         do {
+            guard let sent = sentSaves(source: source, defaults: defaults) else {
+                guard await hasPersonalWork(source: source, database: database, defaults: defaults) else { return false }
+                return try await isEditable()
+            }
+            let (passes, kept) = unsentNotes.withLock { $0 }
             // Read before the ledger, so a save between the two is asked about again.
             let revision = try await library.personalRevision(of: .note)
-            if let sent, let last = notesAnswer.withLock({ $0 }), last.library == library.rootURL,
-               LampExactID.same(last.module, shown), last.revision == revision, last.sent == sent { return last.isUnsent }
-            let isUnsent = try await library.personalDeletionLedger().entries(of: .note).contains { key, entry in
-                LampExactID.same(module(ofNote: key), shown) && sent?.has(entry, .note, key) != true
+            if let kept, kept.library == library.rootURL, kept.revision == revision, kept.sent == sent {
+                guard kept.modules.contains(LampExactID(moduleID)) else { return false }
+                return try await isEditable()
             }
-            if let sent {
-                notesAnswer.withLock {
-                    $0 = .init(library: library.rootURL, module: shown, revision: revision, sent: sent, isUnsent: isUnsent)
-                }
+            #if DEBUG
+            readingNotesLedger?()
+            #endif
+            let modules = try await library.personalDeletionLedger().entries(of: .note).reduce(into: Set<LampExactID>()) {
+                let module = module(ofNote: $1.key)
+                if !sent.has($1.value, .note, $1.key, in: module) { $0.insert(LampExactID(module)) }
             }
-            return isUnsent
+            unsentNotes.withLock {
+                guard $0.passes == passes else { return }
+                $0.kept = .init(library: library.rootURL, revision: revision, sent: sent, modules: modules)
+            }
+            guard modules.contains(LampExactID(moduleID)) else { return false }
+            return try await isEditable()
         } catch { return false }
     }
 
@@ -1247,6 +1314,7 @@ extension LibrarySyncPass {
     #if DEBUG
     @TaskLocal nonisolated static var readingQueue: (@Sendable () -> Void)?
     @TaskLocal nonisolated static var readingRecords: (@Sendable () -> Void)?
+    @TaskLocal nonisolated static var readingNotesLedger: (@Sendable () -> Void)?
     /// Holds a removal between its deletion and its record.
     @TaskLocal nonisolated static var beforeRecordingRemoval: (@Sendable () async -> Void)?
     @TaskLocal nonisolated static var afterRecordingRemoval: (@Sendable () async -> Void)?
@@ -1408,6 +1476,7 @@ extension LibrarySyncPass {
     }
 
     func runCore(started: ContinuousClock.Instant = .now) async throws -> Outcome {
+        forgetOtherSources()
         // Before the deletions this pass takes in are weighed against them.
         await database.unrecordedDocumentSaves.retry(through: database.personalWrites)
         let library = database.phone.library
@@ -1472,6 +1541,7 @@ extension LibrarySyncPass {
                 if database.isAppDatabase { Self.markPassSettled() }
             })
         )
+        let before = try await library.personalDeletionLedger()
         let result: LampSyncLibraryPass.Result
         do {
             result = try await pass.run()
@@ -1515,7 +1585,8 @@ extension LibrarySyncPass {
         var bySource = defaults.dictionary(forKey: Self.marksKey) ?? [:]
         bySource[source] = marks
         defaults.set(bySource, forKey: Self.marksKey)
-        noteSentSaves(written, leaving: outcome.changedDuringPass, began: began)
+        await Self.noteSentSaves(written, leavingOut: outcome.changedDuringPass, before: before, opened: part.opened,
+                                 began: began, source: source, defaults: defaults)
         return .synced(bundleRevision: written.revision, report: report)
     }
 
@@ -1526,6 +1597,8 @@ extension LibrarySyncPass {
         _ result: LampSyncLibraryPass.Result?, translations: [LampExactID: LampFileIdentity]?,
         writing: [LampExactID: LampFileIdentity]
     ) async {
+        // Even one that failed can have joined the server's ledger to ours.
+        Self.unsentNotes.withLock { $0 = ($0.passes + 1, nil) }
         var changed = Set<ModuleType>()
         if let result {
             let paths = result.broughtDown + result.outcome.deletedLocally + result.outcome.changedDuringPass
