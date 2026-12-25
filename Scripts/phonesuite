@@ -48,6 +48,10 @@ What shards share is the Mac: its cores, its memory, and `/tmp`, which every
 simulator sees as its own. Tests that write there use names of their own, or
 write pictures no test reads.
 
+A crash is shared too. When any "Lamp Bible" on the Mac crashes, on whatever
+simulator, UI tests running there can fail with "Critical process Lamp Bible
+crashed": look for another run's crash before a fault in the test.
+
 Nothing it starts outlives it. The build and the shards are stopped by core's
 `lampsuite` code, which says how, and a test left running inside a simulator
 is stopped by shutting that simulator down. `Scripts/phonesuite-check` shows
