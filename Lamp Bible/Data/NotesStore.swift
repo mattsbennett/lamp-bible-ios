@@ -307,6 +307,7 @@ struct NotesStore {
     var beforeWrite: @Sendable () async throws -> Void = {}
     #if DEBUG
     var beforeRecovery: (@Sendable (Int) async throws -> Void)?
+    var beforeRead: (@Sendable () async throws -> Void)?
     #endif
 
     static let shared = NotesStore(database: .shared, manager: .shared)
@@ -396,6 +397,9 @@ struct NotesStore {
             } catch is PersonalWriteEnded {}
         }
         try Task.checkCancellation()
+        #if DEBUG
+        try await beforeRead?()
+        #endif
         let start = DispatchTime.now().uptimeNanoseconds
         var source: DraftSource?
         let useLibrary = claimed

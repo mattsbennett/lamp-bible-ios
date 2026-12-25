@@ -16972,6 +16972,64 @@ final class NoteEditorPageTests: XCTestCase {
         return try await store.all(moduleId: "notes").map(\.content)
     }
 
+    /// Asked for what was typed last, the page can answer once the text has
+    /// been replaced from outside. What it had told before that isn't new.
+    func testAnAnswerFromBeforeTheTextWasReplacedBringsNothingBack() async throws {
+        let (view, reports) = await open("replaced|1", "Old")
+        run("insertFootnoteRef('9')", on: view)
+        await eventually("the edit") { reports().last?.contains("[^9]") == true }
+        let told = reports().count
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+        view.replace(with: "Old")
+        await settle()
+        view.detach()
+        await settle()
+        XCTAssertEqual(reports().count, told, "\(reports())")
+    }
+
+    /// The panel has closed with words it couldn't save, and is shown again
+    /// under the question with the note still open in its editor. Discarded,
+    /// they come back neither from the page nor from a page opened next.
+    /// Typing begun before the answer is newer, and stays.
+    func testThePageBringsNoDiscardedWordsBackAndLosesNoneTypedSince() async throws {
+        for typesOn in [false, true] {
+            let (pane, plain) = try await pane([.verse(3, content: "Old")])
+            var store = plain
+            let fails = OSAllocatedUnfairLock(initialState: true)
+            store.beforeWrite = { if fails.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) } }
+            pane.debounce = { try await Task.sleep(for: .seconds(60)) }
+            var discard: [@MainActor () -> Void] = []
+            pane.appeared { discard.append($0.discard) }
+            let view = try await openEditor(on: "v3", of: pane, store)
+            run("insertFootnoteRef('9')", on: view)
+            await eventually("the edit") { pane.sections[0].content.contains("[^9]") }
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            XCTAssertEqual(discard.count, 1)
+            pane.appeared { _ in }
+            if typesOn { run("insertFootnoteRef('8')", on: view) }
+            // An answer from the page is on its way as the text is replaced.
+            if !typesOn { NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil) }
+            discard[0]()
+            if !typesOn { view.replace(with: "Old") }
+            await pane.waitForSaves()
+            if typesOn { view.replace(with: pane.sections[0].content) }
+            await settle()
+            view.detach()
+            await settle()
+            XCTAssertEqual(pane.sections[0].content.contains("[^9]"), typesOn)
+            XCTAssertEqual(pane.sections[0].content.contains("[^8]"), typesOn)
+            let again = try await openEditor(on: "v3", of: pane, store)
+            await settle()
+            again.detach()
+            await settle()
+            fails.withLock { $0 = false }
+            let rows = try await saved(pane, store)
+            XCTAssertEqual(rows, [pane.sections[0].content])
+            XCTAssertEqual(rows == ["Old"], !typesOn, "\(rows)")
+        }
+    }
+
     func testADeletedNotesTextDoesNotReturnWhenItsPlaceIsOpenedAgain() async throws {
         for section in [NoteSection.general(content: "Old"), .verse(3, content: "Old")] {
             let (pane, store) = try await pane([section])

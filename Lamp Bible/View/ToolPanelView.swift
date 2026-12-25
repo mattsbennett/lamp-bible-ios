@@ -2024,19 +2024,36 @@ final class NotesPane {
         let text: String
         /// What this device had ended before they were typed.
         let since: Int
+        /// Lets go of these words for good.
+        let discard: @MainActor () -> Void
 
         /// Nothing is copied once a wipe has taken what they were typed in.
         @MainActor func ask(through door: PersonalWriteDoor) {
             TopAlert(title: "Notes Couldn’t Be Saved", message: message, buttons: [
                 ("Copy Text", .default, { if door.count == since { UIPasteboard.general.string = text } }),
-                ("Discard", .destructive, {})
+                ("Discard", .destructive, discard)
             ]).show()
         }
     }
     @ObservationIgnored private var ask: ((Unstored) -> Void)?
-    /// The notes as asked about, so an editor that hands the same words back
-    /// as it closes doesn't ask again.
-    private var askedAbout = Set<LampExactID>()
+    /// The draft some notes were typed in. A module made again under the same
+    /// ID is another, and so is the chapter once it is read again.
+    private struct Draft: Equatable {
+        let scope: NotesScope
+        let localDeletions: Int
+        let since: Int
+        let load: Int
+    }
+    /// What one question showed, and whether the answer was to discard it. An
+    /// editor that hands the same words back as it closes doesn't ask again.
+    private struct Question {
+        let id = UUID()
+        let draft: Draft
+        /// Those not stored since.
+        var notes: Set<LampExactID>
+        var isDiscarded = false
+    }
+    @ObservationIgnored private var questions: [Question] = []
     /// The panel has gone, and its place may be another's: anything still
     /// handed back is saved at once, and what can't be is asked about.
     @ObservationIgnored private(set) var isClosed = false
@@ -2081,13 +2098,16 @@ final class NotesPane {
 
     private func askAbout(
         _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, source: NotesStore.DraftSource?,
-        since: Int, store: NotesStore, after error: Error? = nil
+        since: Int, load number: Int, store: NotesStore, after error: Error? = nil
     ) {
         guard since == store.database.personalWrites.count else { return }
         let deletions = source?.localDeletions ?? 0
+        let asked = Draft(scope: scope, localDeletions: deletions, since: since, load: number)
         let typed = Self.typed(draft, over: base).filter { section in
-            let note = noteFingerprint([section])[0].string
-            return askedAbout.insert(LampExactID("\(scope.editorKeyPrefix)\(deletions)\u{1F}\(note)")).inserted
+            !questions.contains {
+                ($0.isDiscarded ? $0.draft == asked : $0.draft.scope == scope && $0.draft.localDeletions == deletions)
+                    && $0.notes.contains(noteFingerprint([section])[0])
+            }
         }
         guard !typed.isEmpty else { return }
         let module = source?.name.map { "“\($0)”" } ?? "This module"
@@ -2098,12 +2118,86 @@ final class NotesPane {
         } else {
             "Your last changes couldn’t be saved."
         }
-        ask?(.init(message: "\(why) You can still copy your text.", text: Self.text(of: typed), since: since))
+        let question = Question(draft: asked, notes: Set(noteFingerprint(typed)))
+        questions.append(question)
+        ask?(.init(message: "\(why) You can still copy your text.", text: Self.text(of: typed), since: since) { [weak self] in
+            self?.discard(question.id, store: store)
+        })
+    }
+
+    /// In turn with the saves, so none begun after it takes the words.
+    private func discard(_ question: UUID, store: NotesStore) {
+        guard let index = questions.firstIndex(where: { $0.id == question }) else { return }
+        questions[index].isDiscarded = true
+        revision &+= 1
+        let ticket = revision
+        let earlier = ([self] + others(on: store)).compactMap(\.tail)
+        tail = Task {
+            for save in earlier { await save.value }
+            await dropDiscarded(store: store)
+            if ticket == revision { tail = nil }
+        }
+    }
+
+    private func isDiscarded(_ note: NoteSection, in draft: Draft) -> Bool {
+        questions.contains { $0.isDiscarded && $0.draft == draft && $0.notes.contains(noteFingerprint([note])[0]) }
+    }
+
+    /// Puts the notes discarded back as they were read, those still as they
+    /// were asked about. The store has them so, or newer: a note that is as it
+    /// was read is never written, and the panel reads the chapter again.
+    /// Where the store can't be read they stay as typed.
+    private func dropDiscarded(store: NotesStore) async {
+        // Once the panel is shown again, the same words are typed anew. Those
+        // of an earlier load can still only be handed back late.
+        defer { if !isClosed { questions.removeAll { $0.isDiscarded && $0.draft.load == load.number } } }
+        guard questions.contains(where: \.isDiscarded), let scope = load.scope else { return }
+        let draft = Draft(scope: scope, localDeletions: load.source?.localDeletions ?? 0, since: load.since, load: load.number)
+        func dropped() -> [NoteSection] {
+            Self.typed(sections, over: load.savedSections).filter {
+                isDiscarded($0, in: draft)
+                    // Before the library, its pictures left the old verse with it.
+                    && ($0.movedFrom.isEmpty || ($0.mediaJson ?? "").isEmpty || store.claimed)
+            }
+        }
+        guard !dropped().isEmpty else { return }
+        // A module deleted here has nothing left to read, or to save to.
+        if !store.deletedHere(scope, since: draft.localDeletions) {
+            let stored = try? await store.readChapter(scope, creatingMyNotes: false)
+            guard let stored, stored.since == draft.since, (stored.source?.localDeletions ?? 0) == draft.localDeletions else {
+                questions.removeAll { $0.isDiscarded && $0.draft == draft }
+                return
+            }
+        }
+        // Typed since the editor's last report: newer than the question.
+        if !isClosed { await TipTapPagePool.shared.reportTyping { $0.hasPrefix(scope.editorKeyPrefix) } }
+        guard load.scope == scope, load.number == draft.load else { return }
+        let gone = dropped(), leaving = Set(noteFingerprint(gone))
+        guard !gone.isEmpty else { return }
+        let kept = sections.filter { !leaving.contains(noteFingerprint([$0])[0]) }
+        // A note given other verses left its row at the ones it had.
+        let verses = Set(gone.flatMap { [$0.verseStart ?? 0] + $0.movedFrom })
+        let held = Set(noteFingerprint(kept))
+        let rows = load.savedSections.filter {
+            verses.contains($0.verseStart ?? 0) && !held.contains(noteFingerprint([$0])[0])
+        }
+        func span(_ note: NoteSection) -> ClosedRange<Int> {
+            let start = note.verseStart ?? 0
+            return start...max(start, note.verseEnd ?? start)
+        }
+        // With another note in a row's place, saving that one would take the
+        // row, which only the note asked about still has the words of.
+        guard !rows.contains(where: { row in kept.contains { span($0).overlaps(span(row)) } }) else { return }
+        let left = (kept + rows).sorted { ($0.verseStart ?? 0) < ($1.verseStart ?? 0) }
+        sections = left.isEmpty ? [.general(content: "")] : left
+        hasUnsavedNotes = hasEditsNotYetStored
+        unseenNotes += 1
     }
 
     func appeared(asking: @escaping (Unstored) -> Void) {
         ask = asking
         isClosed = false
+        if !isSaving { questions.removeAll { $0.isDiscarded && $0.draft.load == load.number } }
     }
 
     /// The panel has gone. Another in its place reads the notes at once, so a
@@ -2132,7 +2226,7 @@ final class NotesPane {
         recovery = nil
         stopped = nil
         pickerWaits = false
-        askedAbout = []
+        questions = []
         elsewhere = []
         sections = []
         load.clear()
@@ -2452,6 +2546,11 @@ final class NotesPane {
         didSave: @escaping @MainActor () -> Void = {}
     ) {
         guard let scope else { return }
+        var written = section
+        written.content = content
+        guard !isDiscarded(written, in: Draft(
+            scope: scope, localDeletions: source?.localDeletions ?? 0, since: since, load: number
+        )) else { return }
         if scope == load.scope, since == load.since, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
            let index = Self.index(of: section, in: sections) ?? sections.firstIndex(where: { moved in
                // Given other verses while its editor was open, not another
@@ -2471,7 +2570,11 @@ final class NotesPane {
     func scheduleSave(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
         // A sheet can still call back after a failed load leaves no chapter to save.
         guard let scope = load.scope, !isReadOnly else {
-            if isClosed { flushNotes(store: store, didSave: didSave) }
+            if isClosed {
+                // New words, after those before them were discarded.
+                if hasEditsNotYetStored { hasUnsavedNotes = true }
+                flushNotes(store: store, didSave: didSave)
+            }
             return
         }
         saveTask?.cancel()
@@ -2545,6 +2648,7 @@ final class NotesPane {
                 base = [lateEdit.section]
                 draft = [edited]
             } else {
+                await dropDiscarded(store: store)
                 guard scope == load.scope else { return }
                 base = load.savedSections
                 draft = sections
@@ -2581,6 +2685,11 @@ final class NotesPane {
                         // The module took all there was.
                     }
                 }
+                // Stored after all, they are no longer a question's.
+                for index in questions.indices
+                where questions[index].draft.scope == scope && questions[index].draft.localDeletions == localDeletions {
+                    questions[index].notes.subtract(noteFingerprint(draft))
+                }
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
                     let saved = Self.saved(draft, over: base, in: scope)
                     var isUnseen = !kept.isEmpty || noteFingerprint(written) != noteFingerprint(draft)
@@ -2607,13 +2716,15 @@ final class NotesPane {
                     } else {
                         // Never on screen, or not since. Tried again later,
                         // they could go over newer ones.
-                        askAbout(draft, over: base, in: scope, source: source, since: since, store: store, after: error)
+                        askAbout(draft, over: base, in: scope, source: source, since: since,
+                                 load: number ?? load.number, store: store, after: error)
                     }
                 } else if scope == load.scope {
                     hasUnsavedNotes = true
                     if isDeleted { stopForDeletion() }
                     if isClosed {
-                        askAbout(sections, over: base, in: scope, source: source, since: since, store: store, after: error)
+                        askAbout(sections, over: base, in: scope, source: source, since: since, load: load.number,
+                                 store: store, after: error)
                     }
                 }
                 print("[Notes] Failed to save notes: \(error)")
@@ -2717,7 +2828,8 @@ final class NotesPane {
             // Read before a wipe that has since committed.
             if case .success(let chapter) = result, chapter.since != door.count { continue }
             if let leaving = load.scope, holdsWordsOfDeleted(in: store.database) {
-                askAbout(sections, over: load.savedSections, in: leaving, source: load.source, since: load.since, store: store)
+                askAbout(sections, over: load.savedSections, in: leaving, source: load.source, since: load.since,
+                         load: load.number, store: store)
                 hasUnsavedNotes = false
             }
             isLoading = false

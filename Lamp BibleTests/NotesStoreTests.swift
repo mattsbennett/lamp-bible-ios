@@ -2060,10 +2060,16 @@ final class NotesStoreTests: XCTestCase {
     @MainActor private final class Asked {
         private(set) var texts: [String] = []
         private(set) var messages: [String] = []
+        /// What "Discard" does in each.
+        private(set) var discard: [@MainActor () -> Void] = []
+        /// Answered so as soon as it is asked.
+        var discardsAtOnce = false
         init(_ pane: NotesPane) {
             pane.appeared { [unowned self] in
                 texts.append($0.text)
                 messages.append($0.message)
+                discard.append($0.discard)
+                if discardsAtOnce { $0.discard() }
             }
         }
 
@@ -2311,6 +2317,450 @@ final class NotesStoreTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(300))
             XCTAssertNil(shown.alertOverAll, "Asked once, \(way)")
         }
+    }
+
+    // MARK: Words the reader discards
+
+    /// A panel on "Here" at verse 1, whose saves fail until told otherwise.
+    @MainActor private func failingPanel() async throws -> (NotesPane, NotesStore, fails: OSAllocatedUnfairLock<Bool>) {
+        var store = try await claimedNotes()
+        try await store.saveChapter([.verse(1, content: "Here")], base: [], in: scope)
+        let fails = OSAllocatedUnfairLock(initialState: true)
+        store.beforeWrite = { if fails.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) } }
+        return (await panel(on: store), store, fails)
+    }
+
+    private func stored(in store: NotesStore) async throws -> [String] {
+        try await store.all(moduleId: scope.moduleId).map { "\($0.verseId % 1_000) \($0.content)" }.sorted()
+    }
+
+    /// The panel shown again, or another opened there, once saves work.
+    @MainActor private func reopen(_ pane: NotesPane, another: Bool, on store: NotesStore) async throws -> [String] {
+        if another { return await panel(on: store).sections.map(\.content) }
+        pane.appeared { _ in }
+        let loaded = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(loaded)
+        return pane.sections.map(\.content)
+    }
+
+    /// Neither as the chapter is opened again, nor from an editor that hands
+    /// them back late, which asks no more about them.
+    @MainActor func testWordsDiscardedAreNeverStored() async throws {
+        for (another, late) in [(false, false), (true, false), (false, true), (true, true)] {
+            let name = "another \(another), late \(late)"
+            let (pane, store, fails) = try await failingPanel()
+            let asked = Asked(pane)
+            pane.sections.append(.verse(4, content: ""))
+            let editors = pane.sections.map { pane.editing($0, store: store) }
+            editors[0].wrote("Kept")
+            editors[1].wrote("Four")
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            XCTAssertEqual(asked.texts, ["v. 1\n\nKept\n\nv. 4\n\nFour"], name)
+            asked.discard[0]()
+            await pane.waitForSaves()
+            XCTAssertEqual(pane.sections.map(\.content), ["Here"], name)
+            XCTAssertFalse(pane.hasUnsavedNotes, name)
+            if late {
+                editors[0].wrote("Kept")
+                editors[1].wrote("Four")
+                await pane.waitForSaves()
+                XCTAssertEqual(asked.texts.count, 1, name)
+            }
+            fails.withLock { $0 = false }
+            if late {
+                editors[0].wrote("Kept")
+                editors[1].wrote("Four")
+                await pane.waitForSaves()
+            }
+            let shown = try await reopen(pane, another: another, on: store)
+            XCTAssertEqual(shown, ["Here"], name)
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, ["1 Here"], name)
+        }
+    }
+
+    /// Each answer is for the words its question showed.
+    @MainActor func testNewerWordsThanThoseDiscardedAreKept() async throws {
+        for (answered, kept) in [([0], ["1 Kept and more", "4 Four"]), ([1], ["1 Here", "4 Four"]), ([0, 2], ["1 Kept and more"])] {
+            let (pane, store, fails) = try await failingPanel()
+            let asked = Asked(pane)
+            pane.sections.append(.verse(4, content: ""))
+            let editors = pane.sections.map { pane.editing($0, store: store) }
+            editors[0].wrote("Kept")
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            editors[0].wrote("Kept and more")
+            await pane.waitForSaves()
+            editors[1].wrote("Four")
+            await pane.waitForSaves()
+            XCTAssertEqual(asked.texts, ["Kept", "Kept and more", "Four"])
+            for question in answered { asked.discard[question]() }
+            fails.withLock { $0 = false }
+            _ = try await reopen(pane, another: true, on: store)
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, kept, "\(answered)")
+        }
+    }
+
+    /// Until the question is answered another panel there saves the words it
+    /// asks about. Discarded then, what is stored stays.
+    @MainActor func testAnotherPanelSavesTheWordsStillAskedAbout() async throws {
+        let (pane, store, fails) = try await failingPanel()
+        let asked = Asked(pane)
+        type("Kept", in: pane, to: store)
+        pane.closed(store: store)
+        await pane.waitForSaves()
+        let early = try await reopen(pane, another: true, on: store)
+        XCTAssertEqual(early, ["Here"], "Saves fail still")
+        XCTAssertEqual(asked.texts, ["Kept"])
+        fails.withLock { $0 = false }
+        let shown = try await reopen(pane, another: true, on: store)
+        XCTAssertEqual(shown, ["Kept"])
+        asked.discard[0]()
+        await pane.waitForSaves()
+        // Stored, changed, and typed again: no longer what was asked about.
+        let editor = pane.editing(pane.sections[0], store: store)
+        for words in ["Other", "Kept"] {
+            editor.wrote(words)
+            await pane.waitForSaves()
+        }
+        let rows = try await stored(in: store)
+        XCTAssertEqual(rows, ["1 Kept"])
+    }
+
+    /// With the notes read again first, or only shown again, before the answer
+    /// or after it.
+    @MainActor func testWordsDiscardedAndTypedAgainAreAskedAboutAgain() async throws {
+        for (isRead, isShownFirst) in [(true, false), (false, false), (false, true)] {
+            let name = "read \(isRead), shown first \(isShownFirst)"
+            let (pane, store, fails) = try await failingPanel()
+            let first = Asked(pane)
+            type("Kept", in: pane, to: store)
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            var again = isShownFirst ? Asked(pane) : first
+            first.discard[0]()
+            await pane.waitForSaves()
+            XCTAssertEqual(pane.sections.map(\.content), ["Here"], name)
+            if !isShownFirst { again = Asked(pane) }
+            if isRead {
+                let loaded = await pane.loadNote(scope, store: store)
+                XCTAssertTrue(loaded)
+            }
+            type("Kept", in: pane, to: store)
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            pane.flushNotes(store: store)
+            await pane.waitForSaves()
+            XCTAssertEqual(again.texts, ["Kept"], name)
+            XCTAssertEqual(first.texts, ["Kept"])
+            // The first question's answer isn't this one's.
+            first.discard[0]()
+            fails.withLock { $0 = false }
+            _ = try await reopen(pane, another: true, on: store)
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, ["1 Kept"], name)
+        }
+    }
+
+    /// Answered with that save not yet over, and another try to come or not.
+    @MainActor func testWordsDiscardedAsASaveFailsAreNotTriedAgain() async throws {
+        for isUnderWay in [true, false] {
+            let (pane, store, fails) = try await failingPanel()
+            let asked = Asked(pane)
+            asked.discardsAtOnce = true
+            type("Kept", in: pane, to: store)
+            if isUnderWay { pane.flushNotes(store: store) }
+            pane.closed(store: store)
+            try await asked.wait(for: 1, "the save, under way \(isUnderWay)")
+            fails.withLock { $0 = false }
+            try await Task.sleep(for: .milliseconds(200))
+            await pane.waitForSaves()
+            XCTAssertFalse(pane.hasUnsavedNotes)
+            XCTAssertEqual(pane.sections.map(\.content), ["Here"])
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, ["1 Here"])
+        }
+    }
+
+    /// Its save waits for another window's when they are discarded.
+    @MainActor func testASaveAlreadyWaitingLeavesOutWordsDiscarded() async throws {
+        let (pane, store, fails) = try await failingPanel()
+        let window = await panel(on: store), asked = Asked(pane)
+        type("Kept", in: pane, to: store)
+        pane.closed(store: store)
+        await pane.waitForSaves()
+        let isHeld = OSAllocatedUnfairLock(initialState: true)
+        var slow = store
+        slow.beforeWrite = { while isHeld.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) } }
+        window.sections.append(.verse(4, content: "Four"))
+        window.scheduleSave(store: slow)
+        window.flushNotes(store: slow)
+        fails.withLock { $0 = false }
+        pane.flushNotes(store: store)
+        asked.discard[0]()
+        isHeld.withLock { $0 = false }
+        await window.waitForSaves()
+        await pane.waitForSaves()
+        let rows = try await stored(in: store)
+        XCTAssertEqual(rows, ["1 Here", "4 Four"])
+    }
+
+    /// Changed by a sync since it was read, or since the question, a note
+    /// discarded here shows as it is stored now. Nothing older goes over it.
+    @MainActor func testANoteChangedElsewhereStaysSoAfterADiscard() async throws {
+        for more in [false, true] {
+            let (pane, store, fails) = try await failingPanel()
+            let asked = Asked(pane)
+            pane.sections.append(.verse(4, content: ""))
+            let editors = pane.sections.map { pane.editing($0, store: store) }
+            editors[0].wrote("Kept")
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            if more {
+                editors[1].wrote("Four")
+                await pane.waitForSaves()
+            }
+            fails.withLock { $0 = false }
+            try await store.saveChapter([.verse(1, content: "Newer")], base: [.verse(1, content: "Here")], in: scope)
+            asked.discard[0]()
+            await pane.waitForSaves()
+            let expected = ["Newer"] + (more ? ["Four"] : [])
+            let shown = try await reopen(pane, another: false, on: store)
+            XCTAssertEqual(shown, expected)
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, ["1 Newer"] + (more ? ["4 Four"] : []))
+        }
+    }
+
+    /// What can't be read isn't empty: the words stay, and are saved once
+    /// that works.
+    @MainActor func testWordsDiscardedStayWhereTheStoreCannotBeRead() async throws {
+        let (pane, plain, fails) = try await failingPanel()
+        var store = plain
+        let unreadable = OSAllocatedUnfairLock(initialState: false)
+        store.beforeRead = { if unreadable.withLock({ $0 }) { throw CocoaError(.fileReadUnknown) } }
+        let asked = Asked(pane)
+        type("Kept", in: pane, to: store)
+        pane.closed(store: store)
+        await pane.waitForSaves()
+        unreadable.withLock { $0 = true }
+        asked.discard[0]()
+        await pane.waitForSaves()
+        XCTAssertEqual(pane.sections.map(\.content), ["Kept"])
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        // Asked about again, as nothing came of the answer.
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        XCTAssertEqual(asked.texts, ["Kept", "Kept"])
+        unreadable.withLock { $0 = false }
+        fails.withLock { $0 = false }
+        _ = try await reopen(pane, another: true, on: store)
+        let rows = try await stored(in: store)
+        XCTAssertEqual(rows, ["1 Kept"])
+    }
+
+    /// The last words of a chapter that has left the panel, handed back twice.
+    @MainActor func testLateWordsDiscardedAreNotStoredWhenHandedBackAgain() async throws {
+        let (pane, store, fails) = try await failingPanel()
+        let asked = Asked(pane), editor = pane.editing(pane.sections[0], store: store)
+        let left = await pane.loadNote(NotesScope(moduleId: "notes", book: 1, chapter: 2), store: store)
+        XCTAssertTrue(left)
+        editor.wrote("Kept")
+        await pane.waitForSaves()
+        XCTAssertEqual(asked.texts, ["Kept"])
+        asked.discard[0]()
+        await pane.waitForSaves()
+        fails.withLock { $0 = false }
+        editor.wrote("Kept")
+        await pane.waitForSaves()
+        var rows = try await stored(in: store)
+        XCTAssertEqual(rows, ["1 Here"])
+        editor.wrote("Kept and more")
+        await pane.waitForSaves()
+        rows = try await stored(in: store)
+        XCTAssertEqual(rows, ["1 Kept and more"])
+    }
+
+    /// The answer was for words typed there before, not for these.
+    @MainActor func testLateWordsDiscardedAreAskedAboutOnceTypedAgainThere() async throws {
+        let (pane, store, _) = try await failingPanel()
+        let asked = Asked(pane), editor = pane.editing(pane.sections[0], store: store)
+        let left = await pane.loadNote(NotesScope(moduleId: "notes", book: 1, chapter: 2), store: store)
+        XCTAssertTrue(left)
+        editor.wrote("Kept")
+        await pane.waitForSaves()
+        asked.discard[0]()
+        await pane.waitForSaves()
+        let back = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(back)
+        type("Kept", in: pane, to: store)
+        pane.closed(store: store)
+        await pane.waitForSaves()
+        XCTAssertEqual(asked.texts, ["Kept", "Kept"])
+        XCTAssertEqual(pane.sections.map(\.content), ["Kept"])
+    }
+
+    /// Words copied, not let go, are the reader's own to save. Shown again
+    /// with their module gone, the panel has nowhere to, and has asked.
+    @MainActor func testWordsCopiedAreNotAskedAboutAgain() async throws {
+        let (pane, store) = try await openStudy()
+        let asked = Asked(pane)
+        try await deleteStudy(in: store)
+        pane.scheduleSave(store: store)
+        pane.closed(store: store)
+        try await asked.wait(for: 1, "closed")
+        await pane.waitForSaves()
+        let again = Asked(pane)
+        let left = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(left)
+        XCTAssertEqual(again.texts, [])
+        XCTAssertEqual(asked.texts, ["Draft"])
+    }
+
+    /// A note given other verses is back at its own, as it is stored. Newer
+    /// words there would take its row, so then nothing is let go.
+    @MainActor func testAMovedNoteDiscardedIsBackWhereItWas() async throws {
+        for newer in [false, true] {
+            let (pane, store, fails) = try await failingPanel()
+            let asked = Asked(pane)
+            pane.sections = [pane.sections[0].changingVerses(start: 3, end: 3)]
+            pane.scheduleSave(store: store)
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            XCTAssertEqual(asked.texts, ["Here"])
+            if newer { pane.sections.insert(.verse(1, content: "Newer"), at: 0) }
+            asked.discard[0]()
+            fails.withLock { $0 = false }
+            _ = try await reopen(pane, another: true, on: store)
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, newer ? ["1 Newer", "3 Here"] : ["1 Here"])
+        }
+    }
+
+    /// Before the library, a note's pictures leave its old verse as it moves.
+    /// Back there it would have none, so it stays where it is.
+    @MainActor func testAMovedNoteWithPicturesIsKeptBeforeTheLibrary() async throws {
+        for (store, places) in zip(try await storesWithANote(), [["v3"], ["v1"]]) {
+            var failing = store
+            failing.beforeWrite = { throw CocoaError(.fileWriteUnknown) }
+            let pane = await panel(on: store), asked = Asked(pane)
+            var note = pane.sections[0].changingVerses(start: 3, end: 3)
+            note.mediaJson = #"[{"id":"a","type":"image","filename":"a.png"}]"#
+            pane.sections = [note]
+            pane.scheduleSave(store: failing)
+            pane.closed(store: failing)
+            await pane.waitForSaves()
+            XCTAssertEqual(asked.texts, ["Here"], "\(places)")
+            asked.discard.first?()
+            await pane.waitForSaves()
+            XCTAssertEqual(pane.sections.map(\.id), places)
+        }
+    }
+
+    /// The same words in the same place, in a module made again under the ID
+    /// of the one the question was about.
+    @MainActor func testAnOldQuestionTakesNothingFromAModuleMadeAgain() async throws {
+        let (pane, store) = try await openStudy()
+        let library = store.database.phone.library, asked = Asked(pane)
+        try await deleteStudy(in: store)
+        pane.scheduleSave(store: store)
+        pane.closed(store: store)
+        try await asked.wait(for: 1, "the first module's words")
+        await pane.waitForSaves()
+        try await library.createEditableModule(kind: .notes, name: "New", id: "class")
+        pane.appeared { _ in }
+        pane.debounce = { try await Task.sleep(for: .seconds(60)) }
+        let loaded = await pane.loadNote(installedScope, store: store)
+        XCTAssertTrue(loaded)
+        pane.sections = [.verse(1, content: "Draft")]
+        pane.scheduleSave(store: store)
+        asked.discard[0]()
+        await pane.waitForSaves()
+        XCTAssertEqual(pane.sections.map(\.content), ["Draft"])
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        let rows = try await library.verseNotes(moduleID: "class").map(\.content)
+        XCTAssertEqual(rows, ["Draft"])
+    }
+
+    /// Though the pane can save nothing any more.
+    @MainActor func testNewerWordsInADeletedModuleAreAskedAboutAfterADiscard() async throws {
+        let (pane, store) = try await openStudy()
+        let asked = Asked(pane), editor = pane.editing(pane.sections[0], store: store)
+        try await deleteStudy(in: store)
+        await pane.save(in: installedScope, store: store).value
+        pane.closed(store: store)
+        try await asked.wait(for: 1, "closed")
+        await pane.waitForSaves()
+        asked.discard[0]()
+        await pane.waitForSaves()
+        XCTAssertFalse(pane.hasUnsavedNotes)
+        for words in ["Draft", "Draft and more"] {
+            editor.wrote(words)
+            await pane.waitForSaves()
+        }
+        XCTAssertEqual(asked.texts, ["Draft", "Draft and more"])
+    }
+
+    /// The alert itself, and the panel shown again after it.
+    @MainActor func testTheAlertsAnswerDecidesWhetherTheWordsAreStored() async throws {
+        for way in ["Discard", "Copy Text"] {
+            let suite = TemporaryDefaults()
+            defer { withExtendedLifetime(suite) {} }
+            let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+            tools.mode = .notes
+            let (_, store, fails) = try await failingPanel()
+            let reader = Reader(store, tools: tools), pane = reader.pane
+            reader.module = scope.moduleId
+            let shown = Hosted(ReaderView(reader: reader))
+            defer { shown.close() }
+            try await shown.eventually("the notes") { pane.load.scope == scope }
+            type("Kept", in: pane, to: store)
+            reader.isOpen = false
+            UIPasteboard.general.string = ""
+            try await shown.choose(way)
+            XCTAssertEqual(UIPasteboard.general.string ?? "", way == "Discard" ? "" : "Kept")
+            fails.withLock { $0 = false }
+            let before = pane.load.number
+            reader.isOpen = true
+            try await shown.eventually("the notes again, \(way)") { pane.load.number > before && !pane.isLoading }
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, [way == "Discard" ? "1 Here" : "1 Kept"], way)
+            XCTAssertNil(shown.alertOverAll, way)
+        }
+    }
+
+    /// The panel can be up again under the question, with the words in it.
+    @MainActor func testThePanelUnderTheQuestionShowsWhatIsStoredOnceDiscarded() async throws {
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        tools.mode = .notes
+        let (_, store, fails) = try await failingPanel()
+        let reader = Reader(store, tools: tools), pane = reader.pane
+        reader.module = scope.moduleId
+        let shown = Hosted(ReaderView(reader: reader))
+        defer { shown.close() }
+        try await shown.eventually("the notes") { pane.load.scope == scope }
+        type("Kept", in: pane, to: store)
+        reader.isOpen = false
+        try await shown.eventually("the question") { shown.alertOverAll != nil }
+        reader.isOpen = true
+        try await shown.eventually("the panel again") { !pane.isClosed && !pane.isLoading && !pane.isSaving }
+        XCTAssertEqual(pane.sections.map(\.content), ["Kept"])
+        var elsewhere = store
+        elsewhere.beforeWrite = {}
+        try await elsewhere.saveChapter([.verse(1, content: "Newer")], base: [.verse(1, content: "Here")], in: scope)
+        try await shown.choose("Discard")
+        try await shown.eventually("the stored note") { pane.sections.map(\.content) == ["Newer"] }
+        fails.withLock { $0 = false }
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        let rows = try await stored(in: store)
+        XCTAssertEqual(rows, ["1 Newer"])
     }
 
     @MainActor func testLocalDeletionStillSkipsLateEditAfterUnrelatedError() async throws {

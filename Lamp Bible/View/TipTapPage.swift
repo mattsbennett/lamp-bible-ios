@@ -461,6 +461,16 @@ final class TipTapPagePool {
         }
     }
 
+    /// Has the editors open on these sections report what was typed in the
+    /// last moment.
+    func reportTyping(where isAsked: (String) -> Bool) async {
+        for page in live.allObjects {
+            guard let key = page.documentKey, isAsked(key),
+                  let editor = page.webView.superview as? NoteEditorHostView else { continue }
+            await withCheckedContinuation { done in editor.reportTyping { done.resume() } }
+        }
+    }
+
     /// A section was deleted: no page brings its text back.
     func discardDocument(_ key: String) {
         for page in Array(idle.values) + live.allObjects { page.discardDocument(key) }
@@ -609,10 +619,16 @@ final class NoteEditorHostView: UIView {
     /// The app is leaving the foreground. What was typed in the last moment
     /// and not yet reported is reported now, while the page can still
     /// answer, so it is saved with the rest.
-    @objc private func reportBeforeLeaving() {
-        page?.content { [weak self] text in
-            guard let self, let text, text != self.lastReported else { return }
-            self.report(text)
+    @objc private func reportBeforeLeaving() { reportTyping {} }
+
+    fileprivate func reportTyping(then done: @escaping () -> Void) {
+        guard let page else { return done() }
+        // The answer can come once the text has been replaced from outside:
+        // what was reported before that isn't new.
+        let reported = lastReported
+        page.content { [weak self] text in
+            if let self, let text, text != reported, text != self.lastReported { self.report(text) }
+            done()
         }
     }
 
