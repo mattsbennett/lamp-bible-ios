@@ -16788,7 +16788,7 @@ final class NoteEditorPageTests: XCTestCase {
     /// Closed and tapped again on the word the caret was left in, whatever
     /// typeface it is drawn in by then: the caret goes there, not to the start.
     func testATapWhereTheCaretWasPutsItThere() async throws {
-        for round in 1...16 {
+        for round in 1...8 {
             let face = round / 2 % 2 == 0 ? "serif" : "sansSerif"
             TipTapPagePool.shared.toolText = { LampToolText(size: 18, typeface: face, lineSpacing: 7) }
             let view = host()

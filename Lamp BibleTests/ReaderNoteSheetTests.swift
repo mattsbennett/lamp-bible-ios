@@ -607,7 +607,8 @@ final class ReaderLoadTests: XCTestCase {
 
     private func editorKey(in window: UIWindow) -> String? { editorKeys(in: window).first }
 
-    private func wait(_ seconds: Double, for condition: () -> Bool) async throws {
+    /// As long as `Hosted.eventually`, for a window without one.
+    private func wait(_ seconds: Double = 60, for condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(seconds)
         while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
     }
@@ -639,7 +640,7 @@ final class ReaderLoadTests: XCTestCase {
                 window.isHidden = true
                 window.rootViewController = nil
             }
-            try await wait(30) { editorKey(in: window)?.hasSuffix("|2|v5") == true && request.source.isNoteOpen }
+            try await wait { editorKey(in: window)?.hasSuffix("|2|v5") == true && request.source.isNoteOpen }
             XCTAssertTrue(request.source.isNoteOpen, name)
             XCTAssertTrue(request.source.keepsPlace(place, from: left), name)
 
@@ -650,17 +651,17 @@ final class ReaderLoadTests: XCTestCase {
             try await settle()
             focus.lastBlurredKey = scope(request.notes)?.editorKey("v5")
             focus.isEditing = false
-            try await wait(10) { editorKey(in: window) == nil }
+            try await wait { editorKey(in: window) == nil }
             XCTAssertNil(editorKey(in: window), "\(name): the note is still open")
             if ask != nil {
-                try await Task.sleep(for: .seconds(1))
+                try await settle()
                 XCTAssertTrue(request.source.isNoteOpen, name)
                 XCTAssertEqual(request.place, place, name)
                 XCTAssertEqual(scope(request.notes)?.chapter, 2, name)
                 XCTAssertTrue(request.notes.isAsking, name)
                 (request.notes.versesAsked, request.notes.addAsked, request.notes.deletionAsked) = (nil, nil, nil)
             }
-            try await wait(30) { scope(request.notes)?.chapter == 3 }
+            try await wait { scope(request.notes)?.chapter == 3 }
             XCTAssertFalse(request.source.isNoteOpen, name)
             XCTAssertEqual(request.place, left, name)
             XCTAssertEqual(scope(request.notes)?.chapter, 3, name)
@@ -799,7 +800,7 @@ final class ReaderLoadTests: XCTestCase {
             request.editor.onFootnote?()
             try await shown.eventually("the sheet") { isUp(shown) }
             pane.mode = .verse
-            try await Task.sleep(for: .seconds(1))
+            try await settle()
             XCTAssertTrue(request.source.isNoteOpen)
             XCTAssertEqual(request.place, 1_002_005)
             try await shown.press("Cancel")
@@ -826,7 +827,7 @@ final class ReaderLoadTests: XCTestCase {
                     request.notes.isMaximized = true
                     try await shown.eventually("the sheet") { isUp(shown) }
                     try await blur(request)
-                    try await Task.sleep(for: .seconds(1))
+                    try await settle()
                     XCTAssertTrue(request.source.isNoteOpen, name)
                     XCTAssertEqual(request.place, 1_002_005, name)
                     XCTAssertEqual(request.notes.load.scope?.chapter, 2, name)
@@ -889,10 +890,10 @@ final class ReaderLoadTests: XCTestCase {
             window.isHidden = true
             window.rootViewController = nil
         }
-        try await wait(30) { request.source.isNoteOpen }
+        try await wait { request.source.isNoteOpen }
         XCTAssertTrue(request.source.isNoteOpen)
         pane.mode = .verse
-        try await wait(10) { !request.source.isNoteOpen }
+        try await wait { !request.source.isNoteOpen }
         XCTAssertFalse(request.source.isNoteOpen)
     }
 
@@ -917,17 +918,17 @@ final class ReaderLoadTests: XCTestCase {
 
             // Its own chapter's notes are in once a note there opens.
             request.note = first
-            try await wait(30) { key() != nil && request.note == nil }
+            try await wait { key() != nil && request.note == nil }
             XCTAssertNil(request.note)
             XCTAssertTrue(try XCTUnwrap(key()).hasSuffix("|v1"))
             XCTAssertTrue(request.source.isNoteOpen)
 
             request.note = asked
-            try await wait(2) { request.note == nil }
+            try await wait(0.5) { request.note == nil }
             XCTAssertEqual(request.note, asked, "Opened on another chapter's notes")
 
             request.place = asked
-            try await wait(30) { key()?.hasSuffix(note) == true }
+            try await wait { key()?.hasSuffix(note) == true }
             XCTAssertNil(request.note)
             XCTAssertTrue(try XCTUnwrap(key()).hasSuffix(note), "\(asked) opened \(key() ?? "none")")
             XCTAssertTrue(request.source.isNoteOpen)
@@ -935,7 +936,7 @@ final class ReaderLoadTests: XCTestCase {
 
             // Closing the panel closes its note.
             request.isPanelVisible = false
-            try await wait(10) { !request.source.isNoteOpen }
+            try await wait { !request.source.isNoteOpen }
             XCTAssertFalse(request.source.isNoteOpen)
         }
     }

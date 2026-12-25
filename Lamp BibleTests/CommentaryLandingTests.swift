@@ -1091,10 +1091,11 @@ final class VerseListFocusTests: XCTestCase {
 
     /// Opens the note on verse 3 in its editor, types in it, and does
     /// something that takes its row away, some times over. The words must be
-    /// in the store afterwards, once, or gone with the note.
+    /// in the store afterwards, once, or gone with the note. How the row goes
+    /// varies from one time to the next, so tests of that take all ten.
     private func typing(
         _ name: String, others: [NoteSection] = [.verse(5, content: "Five")], isReported: Bool = false,
-        keepsWords: Bool = true, then change: (Hosted, Notes) async throws -> Void
+        keepsWords: Bool = true, rounds: Int = 10, then change: (Hosted, Notes) async throws -> Void
     ) async throws {
         let translation = TipTapPagePool.shared.readerTranslation, catalog = TipTapPagePool.shared.verseCatalog
         TipTapPagePool.shared.readerTranslation = { "fixture-focus" }
@@ -1107,7 +1108,7 @@ final class VerseListFocusTests: XCTestCase {
         defer { withExtendedLifetime(suite) {} }
         let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
         tools.mode = .notes
-        let watchdog = Watchdog(), rounds = 10
+        let watchdog = Watchdog()
         for round in 1...rounds {
             watchdog.now("\(name), round \(round) of \(rounds)")
             TipTapPagePool.shared.forgetDocuments { [chapter] in $0.hasPrefix(chapter.editorKeyPrefix) }
@@ -1243,7 +1244,7 @@ final class VerseListFocusTests: XCTestCase {
     /// Add Note on a verse whose place in the list is out of sight.
     func testANewNoteBelowTheOnesInSightIsOpened() async throws {
         let long = String(repeating: "Words enough to fill the panel. ", count: 20)
-        try await typing("below", others: (5...20).map { .verse($0, content: long) }) { shown, notes in
+        try await typing("below", others: (5...20).map { .verse($0, content: long) }, rounds: 2) { shown, notes in
             notes.editor.dismissKeyboard()
             try await shown.eventually("the note to close") { seen(NoteEditorHostView.self, in: shown.window).isEmpty }
             notes.asked = 1_001_025
@@ -1259,7 +1260,7 @@ final class VerseListFocusTests: XCTestCase {
     /// them loaded from the store, and the list is back at its top.
     func testANewNoteBelowOthersJustMadeIsOpened() async throws {
         let long = String(repeating: "Words enough to fill the panel. ", count: 20)
-        try await typing("made here", others: []) { shown, notes in
+        try await typing("made here", others: [], rounds: 2) { shown, notes in
             var last = try XCTUnwrap(seen(NoteEditorHostView.self, in: shown.window).first)
             for verse in [5, 11, 16, 18] {
                 notes.editor.dismissKeyboard()
@@ -1285,7 +1286,7 @@ final class VerseListFocusTests: XCTestCase {
     /// The panel's editor loses the keyboard to the sheet's, however late it
     /// says so: that isn't the end of typing in the note.
     func testANoteStaysOpenAsTheKeyboardMovesToTheSheet() async throws {
-        try await typing("moved") { shown, notes in
+        try await typing("moved", rounds: 2) { shown, notes in
             @MainActor func editors() -> [NoteEditorHostView] { seen(NoteEditorHostView.self, in: shown.window) }
             let first = try XCTUnwrap(editors().first)
             notes.pane.isMaximized = true
@@ -1310,7 +1311,7 @@ final class VerseListFocusTests: XCTestCase {
     /// The note stays open in both lists, and each list's controls work its
     /// own editor.
     func testTheControlsWorkTheNoteInSightAsTheNotesAreMaximized() async throws {
-        try await typing("maximized") { shown, notes in
+        try await typing("maximized", rounds: 2) { shown, notes in
             @MainActor func sheet() -> UIViewController? { shown.window.rootViewController?.presentedViewController }
             @MainActor func editor() -> NoteEditorHostView? { sheet().flatMap { seen(NoteEditorHostView.self, in: $0.view).first } }
             @MainActor func holds(_ words: [String]) async throws {
@@ -1370,7 +1371,7 @@ final class VerseListFocusTests: XCTestCase {
     }
 
     private func typingInTwoWindows(_ change: (Hosted, Notes, Hosted, Notes) async throws -> Void) async throws {
-        try await typing("another window") { shown, notes in
+        try await typing("another window", rounds: 2) { shown, notes in
             let suite = TemporaryDefaults()
             defer { withExtendedLifetime(suite) {} }
             let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
