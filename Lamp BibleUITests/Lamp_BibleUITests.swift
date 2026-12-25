@@ -13,6 +13,11 @@ final class Lamp_BibleUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    /// Not in a `defer`: a failure ends its test without running those.
+    override func tearDownWithError() throws {
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     private func assertBar(_ app: XCUIApplication, selected: String) {
         var trailing: CGFloat = 0
         for title in ["Today", "Read", "Library", "Search", "Settings"] {
@@ -104,7 +109,6 @@ final class Lamp_BibleUITests: XCTestCase {
     @MainActor func testTheBarMatchesItsTitlesAcrossAWideIPad() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "The phone stays in portrait")
         XCUIDevice.shared.orientation = .landscapeLeft
-        defer { XCUIDevice.shared.orientation = .portrait }
         let app = launchOnToday()
         XCTAssertGreaterThan(app.frame.width, app.frame.height)
         try checkTheBar(app)
@@ -1189,19 +1193,27 @@ final class Lamp_BibleUITests: XCTestCase {
             XCTAssertFalse(page("Gihon").exists)
         }
 
-        // The assistant says nothing of links. One waits for it to close.
+        // The assistant doesn't say it may be closed. A link opens over it,
+        // and one back to the garden waits for it.
         stopTyping()
         press(app.buttons["Ask the Assistant"].firstMatch)
-        let close = app.buttons["Close"].firstMatch
-        XCTAssertTrue(close.waitForExistence(timeout: 15))
+        let assistant = app.navigationBars["In the garden"].buttons["Close"].firstMatch
+        XCTAssertTrue(assistant.waitForExistence(timeout: 15))
         link("rivers")
-        XCTAssertTrue(close.exists, "The assistant closed for the link")
-        keepScreenshot("linked-waiting")
-        XCTAssertFalse(page("Gihon").exists)
-        press(close)
-        XCTAssertTrue(page("Gihon").waitForExistence(timeout: 20), "The link was dropped")
+        XCTAssertTrue(page("Gihon").waitForExistence(timeout: 20), "The assistant kept the rivers from opening")
+        keepScreenshot("linked-over-assistant")
         link("garden")
+        let notice = app.alerts["Not Opened Yet"]
+        XCTAssertTrue(notice.waitForExistence(timeout: 10), "The link waits, and nothing says so")
+        notice.buttons["OK"].tap()
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(page("Gihon").exists, "It closed what is over the assistant")
+        // An iPad lists the assistant's too, under the rivers.
+        app.buttons.matching(identifier: "Close").allElementsBoundByIndex.first(where: \.isHittable)?.tap()
         XCTAssertTrue(page("Gihon").waitForNonExistence(timeout: 15))
+        XCTAssertTrue(assistant.wait(for: \.isHittable, toEqual: true, timeout: 10), "The assistant closed for the link")
+        press(assistant)
+        XCTAssertTrue(assistant.waitForNonExistence(timeout: 10))
         XCTAssertTrue(page("Tigris").waitForExistence(timeout: 10))
         stopTyping()
 
@@ -1234,6 +1246,48 @@ final class Lamp_BibleUITests: XCTestCase {
         study.tap("Discard Changes")
         study.tap("Close")
         XCTAssertTrue(page("Tigris").waitForExistence(timeout: 10))
+    }
+
+    /// The filter takes its choices from the list as it appears, so what
+    /// hides it on an iPhone held sideways would undo them.
+    @MainActor func testALinkOverTheWritingFilterKeepsWhatIsChosen() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-linked-writings", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        study.tap("lamp.bar.Library")
+        study.tap("lamp.library.writing")
+        XCTAssertTrue(app.staticTexts["In the garden"].firstMatch.waitForExistence(timeout: 15))
+        let byDate = app.switches["Filter by Date"].firstMatch, rivers = app.links["Read of the garden"].firstMatch
+        for isSideways in [false, true] {
+            XCUIDevice.shared.orientation = isSideways ? .landscapeLeft : .portrait
+            study.tap("More")
+            study.tap("Filter")
+            XCTAssertTrue(byDate.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            byDate.switches.firstMatch.tap()
+            XCTAssertEqual(byDate.value as? String, "1")
+            study.openFromAnotherApp("lampbible://writing/rivers")
+            if isSideways && UIDevice.current.userInterfaceIdiom == .phone {
+                XCTAssertFalse(rivers.waitForExistence(timeout: 5), "It hides the filter")
+                XCTAssertEqual(byDate.value as? String, "1")
+                keepScreenshot("filter-sideways")
+                let notice = app.alerts["Not Opened Yet"]
+                XCTAssertTrue(notice.exists, "The link waits, and nothing says so")
+                notice.buttons["OK"].tap()
+                XCTAssertTrue(notice.waitForNonExistence(timeout: 10))
+                study.tap("Cancel")
+                XCTAssertTrue(rivers.waitForExistence(timeout: 20), "The link was dropped")
+                study.tap("Close")
+            } else {
+                XCTAssertTrue(rivers.waitForExistence(timeout: 20))
+                keepScreenshot("filter-under-link")
+                study.tap("Close")
+                XCTAssertTrue(byDate.wait(for: \.isHittable, toEqual: true, timeout: 10), "The filter closed")
+                XCTAssertEqual(byDate.value as? String, "1", "What was chosen has gone")
+                study.tap("Cancel")
+            }
+            XCTAssertTrue(rivers.waitForNonExistence(timeout: 10))
+        }
     }
 
     /// An import's question stands in a window of its own.
@@ -1623,6 +1677,56 @@ final class Lamp_BibleUITests: XCTestCase {
             XCTAssertEqual(showsNicodemus(), top, "\(verse) is not the verse on screen")
             keepScreenshot("verse-\(verse)")
         }
+    }
+
+    /// A verse from outside, as from the Today widget, takes the sheets over
+    /// the page with it.
+    @MainActor func testAVerseLinkOpensOverTheBookPicker() {
+        let study = StudyReaderUI(), app = study.app
+        app.launchArguments += ["-lamp-study-today", "-notesPanelVisible", "NO", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        study.openFromAnotherApp("lampbible://verse/43003016")
+        let john = readerTitle(containing: "John 3", in: app)
+        XCTAssertTrue(john.wait(for: \.isHittable, toEqual: true, timeout: 20))
+        john.tap()
+        let luke = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Luke'")).firstMatch
+        XCTAssertTrue(luke.waitForExistence(timeout: 15), "The book picker didn’t open")
+        keepScreenshot("book-picker")
+        study.openFromAnotherApp("lampbible://verse/1001001")
+        XCTAssertTrue(
+            readerTitle(containing: "Genesis 1", in: app).wait(for: \.isHittable, toEqual: true, timeout: 15), "The link did nothing"
+        )
+        XCTAssertFalse(luke.exists, "The picker is still up")
+        keepScreenshot("reader-over-picker")
+    }
+
+    /// A verse from outside stays behind a plan being made, and says so.
+    @MainActor func testALinkBehindAPlanBeingMadeSaysThatItWaits() {
+        let app = assertLibraryPush("plans"), notice = app.alerts["Not Opened Yet"]
+        app.buttons["New Plan"].firstMatch.tap()
+        let empty = app.descendants(matching: .any).matching(NSPredicate(format: "placeholderValue == 'Matthew–John'")).firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 10))
+        empty.tap()
+        empty.typeText("Mark")
+        let typed = app.descendants(matching: .any).matching(NSPredicate(format: "value == 'Mark'")).firstMatch
+        XCTAssertTrue(typed.waitForExistence(timeout: 5))
+        for (answer, days) in [("OK", "31"), ("Don’t Open", "32")] {
+            StudyReaderUI().openFromAnotherApp("lampbible://verse/1001001")
+            XCTAssertTrue(notice.waitForExistence(timeout: 15), "The link waits, and nothing says so")
+            XCTAssertTrue(notice.staticTexts["It opens when you save or close what’s in front."].exists)
+            keepScreenshot("not-opened-yet")
+            notice.buttons[answer].tap()
+            XCTAssertTrue(notice.waitForNonExistence(timeout: 10))
+            XCTAssertFalse(notice.waitForExistence(timeout: 2), "It says so again")
+            XCTAssertTrue(typed.exists, "The form was closed")
+            app.buttons["Increment"].firstMatch.tap()
+            let length = app.textFields.matching(NSPredicate(format: "value == %@", days)).firstMatch
+            XCTAssertTrue(length.waitForExistence(timeout: 5), "A tap after \(answer) did nothing")
+        }
+        typed.tap()
+        typed.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4))
+        XCTAssertFalse(readerTitle(containing: "Genesis 1", in: app).waitForExistence(timeout: 3), "It opened after all")
+        XCTAssertTrue(app.navigationBars["New Plan"].exists)
     }
 
     func testLibraryOpensBooks() { assertLibraryPush("books") }

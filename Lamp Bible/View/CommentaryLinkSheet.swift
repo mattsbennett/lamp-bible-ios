@@ -133,7 +133,7 @@ struct CommentaryLinkSheet: View {
             }
         )
         .environment(\.leaveStudySheet, leaveStudySheet ?? StudySheetExit { dismiss() })
-        .sheet(item: $preview) { _ in
+        .lampSheet(item: $preview) { _ in
             PreviewSheet(
                 state: $preview,
                 translationId: translationID,
@@ -149,7 +149,7 @@ struct CommentaryLinkSheet: View {
                 readerTranslationId: readerTranslationID
             )
         }
-        .sheet(item: Binding(
+        .lampSheet(item: Binding(
             get: { strongsKey.map { CommentaryStrongsSheetItem(key: $0) } },
             set: { strongsKey = $0?.key }
         )) { item in
@@ -170,7 +170,7 @@ struct CommentaryLinkSheet: View {
             .presentationDragIndicator(.visible)
             .presentationContentInteraction(.scrolls)
         }
-        .sheet(item: $footnote) { footnote in
+        .lampSheet(item: $footnote) { footnote in
             CommentaryFootnoteSheet(footnote: footnote, text: text) { sv, ev in
                 self.footnote = nil
                 preview = CommentaryLinkOpening.passagePreview(sv, through: ev)
@@ -181,7 +181,7 @@ struct CommentaryLinkSheet: View {
         }
         // As the library opens a book: full screen, so pulling a section's
         // top down doesn't close it.
-        .fullScreenCover(item: $linkedBook) { linked in
+        .lampCover(item: $linkedBook) { linked in
             BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
         }
         .bookPlaceAlert($placeAlert)

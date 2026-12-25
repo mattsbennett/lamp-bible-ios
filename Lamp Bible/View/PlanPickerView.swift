@@ -62,7 +62,7 @@ struct PlanPickerView: View {
                 showsNewPlan = false
             }
         }
-        .sheet(item: $infoPlan) { plan in
+        .lampSheet(item: $infoPlan) { plan in
             PlanInfoSheet(plan: plan, isFollowed: userSettings.isPlanSelected(plan.id))
         }
         .confirmationDialog(

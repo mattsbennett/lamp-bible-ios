@@ -179,7 +179,7 @@ struct PresentationRemoteView: View {
             if phase == .ended { dismiss() }
         }
         .onDisappear { client.stop() }
-        .sheet(isPresented: $showingScanner) {
+        .lampSheet(isPresented: $showingScanner) {
             NavigationStack {
                 ZStack(alignment: .bottom) {
                     PresentationPairingScanner(

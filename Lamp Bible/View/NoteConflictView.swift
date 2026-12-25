@@ -104,7 +104,7 @@ struct ConflictRowView: View {
             }
             .padding(.vertical, 4)
         }
-        .sheet(isPresented: $showingDetail) {
+        .lampSheet(isPresented: $showingDetail) {
             ConflictDetailView(conflict: conflict)
         }
     }

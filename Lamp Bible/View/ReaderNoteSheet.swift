@@ -148,7 +148,7 @@ struct ReaderNoteContent: View {
         VStack(alignment: .leading, spacing: 14) { content }
         .environment(\.openURL, OpenURLAction(handler: open))
         .task(id: note.id) { await loadInstalled() }
-        .sheet(item: $previewState) { _ in
+        .lampSheet(item: $previewState) { _ in
             // Lamp's numbering only for a commentary's passage, which names
             // no translation: every passage of the note names its own.
             PreviewSheet(
@@ -159,13 +159,13 @@ struct ReaderNoteContent: View {
         .dictionaryArticleSheet(
             $articlePlace, translationID: translationId, readerTranslationID: translationId, onNavigateToVerse: onNavigateToVerse
         )
-        .sheet(item: $linkPage) { page in
+        .lampSheet(item: $linkPage) { page in
             CommentaryLinkSheet(
                 root: page, translationID: translationId ?? "", readerTranslationID: translationId,
                 onNavigateToVerse: onNavigateToVerse
             )
         }
-        .fullScreenCover(item: $linkedBook) { linked in
+        .lampCover(item: $linkedBook) { linked in
             BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
         }
         .bookPlaceAlert($placeAlert)

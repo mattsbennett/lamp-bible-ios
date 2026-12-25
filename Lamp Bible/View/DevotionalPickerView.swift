@@ -269,7 +269,7 @@ struct DevotionalPickerView: View {
             opening?.cancel()
         }
         .onChange(of: selectedModuleId) { opening?.cancel() }
-        .sheet(isPresented: $showingNewDevotional) {
+        .lampSheet(isPresented: $showingNewDevotional) {
             DevotionalEditorSheet(moduleId: selectedModuleId, moduleName: Self.displayName(of: selectedModule)) { _ in
                 loadDevotionals()
             }
@@ -285,7 +285,7 @@ struct DevotionalPickerView: View {
             devotionalsVersion &+= 1
             loadDevotionals()
         }
-        .sheet(isPresented: $showingConflicts, onDismiss: loadDevotionals) {
+        .lampSheet(isPresented: $showingConflicts, onDismiss: loadDevotionals) {
             DevotionalConflictView()
         }
         .onChange(of: moduleSyncManager.devotionalConflictState) { previous, current in
@@ -315,7 +315,7 @@ struct DevotionalPickerView: View {
             guard LibraryModulesChange.types(in: notification).contains(.devotional) else { return }
             loadDevotionals()
         }
-        .sheet(isPresented: $showingFilterSheet) {
+        .lampSheet(isPresented: $showingFilterSheet) {
             DevotionalFilterSheet(
                 filterOptions: $filterOptions,
                 availableTags: availableTags,
@@ -330,7 +330,7 @@ struct DevotionalPickerView: View {
         ) { result in
             handleFileImport(result)
         }
-        .sheet(item: $pendingWritingImport) { pending in
+        .lampSheet(item: $pendingWritingImport) { pending in
             WritingImportSheet(
                 pending: pending,
                 modules: devotionalModules,
@@ -351,7 +351,7 @@ struct DevotionalPickerView: View {
         } message: {
             Text(importError ?? "Unknown error")
         }
-        .sheet(isPresented: $showingImportPreview) {
+        .lampSheet(isPresented: $showingImportPreview) {
             if let preview = importPreview {
                 ImportPreviewSheet(
                     preview: preview,
@@ -1294,6 +1294,8 @@ struct DevotionalEditorSheet: View {
     @StateObject private var alerts = AlertsKeptUp()
     private var isTyped: Bool { !(title + subtitle + author + tagsText).isEmpty }
 
+    private var isAsking: Bool { saveFailure != nil || discarding }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -1331,9 +1333,9 @@ struct DevotionalEditorSheet: View {
                 }
             }
         }
-        .keepsUp(alerts, while: saveFailure != nil || discarding)
+        .keepsUp(alerts, while: isAsking)
         .interactiveDismissDisabled(isTyped)
-        .staysForLinks(whileUnsaved: isTyped)
+        .staysForLinks(whileUnsaved: isTyped, isSaving: saving || isAsking)
     }
 
     private func createDevotional() {

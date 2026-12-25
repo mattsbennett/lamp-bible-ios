@@ -114,7 +114,7 @@ struct DevotionalConflictRowView: View {
             }
             .padding(.vertical, 4)
         }
-        .sheet(isPresented: $showingDetail) {
+        .lampSheet(isPresented: $showingDetail) {
             DevotionalConflictDetailView(conflict: conflict)
         }
     }

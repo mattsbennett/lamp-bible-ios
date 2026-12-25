@@ -192,7 +192,7 @@ struct SplitReaderView: View {
         .environment(\.leaveStudySheet, nil)
         // A passage pushed inside a full-screen book owns its own stack.
         // Keep the pin’s destinations local there so Back returns to this passage.
-        .sheet(isPresented: Binding(
+        .lampSheet(isPresented: Binding(
             get: { localStudy.currentPlace == .dictionaries || localStudy.currentPlace == .writing },
             set: { if !$0 { localStudy.popToRoot() } }
         )) {
@@ -200,6 +200,7 @@ struct SplitReaderView: View {
                 if case .writing(let writing) = localStudy.path.last {
                     DevotionalView(linked: writing.linked,
                                    closeHost: { localStudy.popToRoot() })
+                        .opensLinksOver()
                 } else {
                     localDictionaries
                 }

@@ -123,7 +123,7 @@ struct ReaderNavigationToolbarView: View {
     var body: some View {
         LampScreenHeader(compact: isCompact) {
             title
-                .sheet(isPresented: $showingPlanMenu, onDismiss: runPlanSheetFollowUp) {
+                .lampSheet(isPresented: $showingPlanMenu, onDismiss: runPlanSheetFollowUp) {
                     if let planContext {
                         PlanReadingSheet(plan: planContext) { followUp in
                             planSheetFollowUp = followUp

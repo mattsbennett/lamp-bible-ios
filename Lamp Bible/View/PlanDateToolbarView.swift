@@ -123,7 +123,7 @@ struct PlanDateToolbarView: ToolbarContent {
         }
         .modifier(ConditionalGlassButtonStyle())
         .accessibilityIdentifier("lamp.plan.date")
-        .sheet(
+        .lampSheet(
             isPresented: $showingDatePicker
         ) {
                 NavigationStack {

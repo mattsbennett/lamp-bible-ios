@@ -4282,13 +4282,13 @@ struct ReaderView: View {
                     ReaderBottomToolbarView(bar: bottomBar)
                 }
             }
-            .sheet(isPresented: $showingSpeechTransport) {
+            .lampSheet(isPresented: $showingSpeechTransport) {
                 SpeechTransportSheet(controller: planSpeech, request: planSpeechRequest)
             }
-            .sheet(isPresented: $showingBookPicker) {
+            .lampSheet(isPresented: $showingBookPicker) {
                 bookPickerSheet
             }
-            .sheet(isPresented: $showingSearch, onDismiss: {
+            .lampSheet(isPresented: $showingSearch, onDismiss: {
                 bottomSearchText = ""
             }) {
                 searchSheet
@@ -4298,7 +4298,7 @@ struct ReaderView: View {
             .onReceive(SearchStateManager.shared.$showsAllHighlights) { asked in
                 if asked { showingSearch = true }
             }
-            .sheet(item: $sheetWord, onDismiss: {
+            .lampSheet(item: $sheetWord, onDismiss: {
                 NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: readerLexicon.paneWordID)
             }) { lookup in
                 lookup.view(translationID: translationId) { verseId in
@@ -4311,7 +4311,7 @@ struct ReaderView: View {
                 .presentationBackground(LampTheme.sheetBackground)
             }
             // A footnote's or cross-reference's note, as the lexicon is
-            .sheet(item: $loadState.shownNote, onDismiss: {
+            .lampSheet(item: $loadState.shownNote, onDismiss: {
                 NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil)
             }) { note in
                 ReaderNoteSheet(
@@ -4326,7 +4326,7 @@ struct ReaderView: View {
                 .presentationDetents([.medium, .large])
                 .presentationBackground(LampTheme.sheetBackground)
             }
-            .sheet(isPresented: $showingQuizSheet, onDismiss: {
+            .lampSheet(isPresented: $showingQuizSheet, onDismiss: {
                 // The sheet may have changed the age group preference; pick up
                 // the matching questions for the inline quiz card.
                 loadQuizForCurrentReading()
@@ -4348,7 +4348,7 @@ struct ReaderView: View {
                     .id(LampExactID("\(dayNum):\(reading.sv):\(reading.ev):\(module.id)"))
                 }
             }
-            .sheet(item: $themeEdit) { edit in
+            .lampSheet(item: $themeEdit) { edit in
                 HighlightThemeEditorSheet(edit: edit, manager: highlightManager)
             }
             // Two separate ideas share these modifiers: `toolbarsHidden` is the
@@ -5747,10 +5747,10 @@ struct QuizSheetView: View {
             }
             // A sheet presented from a sheet, which this view already relies on for
             // the passage preview below.
-            .sheet(isPresented: $showingSpeechTransport) {
+            .lampSheet(isPresented: $showingSpeechTransport) {
                 SpeechTransportSheet(controller: speech, request: currentSpeechRequest)
             }
-            .sheet(item: $previewState) { _ in
+            .lampSheet(item: $previewState) { _ in
                 PreviewSheet(
                     state: $previewState,
                     translationId: translationID,

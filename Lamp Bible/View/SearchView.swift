@@ -904,7 +904,7 @@ struct SearchView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // Here rather than on a list: the offer above the results
             // opens it when there are none.
-            .sheet(item: $analysisItem) { item in
+            .lampSheet(item: $analysisItem) { item in
                 StrongsAnalysisSheet(
                     key: item.key,
                     translationId: translationId,
@@ -1716,22 +1716,22 @@ struct SearchView: View {
             let reader = resultsReader(shown: nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { reader.open(verse) }
         }
-        .sheet(item: $selectedLexiconEntry) { lookup in
+        .lampSheet(item: $selectedLexiconEntry) { lookup in
             lookup.view(translationID: translationId)
         }
-        .sheet(item: $selectedDevotional) { result in
+        .lampSheet(item: $selectedDevotional) { result in
             DevotionalEntrySheet(moduleId: result.moduleId, entryId: result.id, searchQuery: currentSearchText)
         }
-        .sheet(item: $selectedNote) { result in
+        .lampSheet(item: $selectedNote) { result in
             NoteEntrySheet(moduleId: result.moduleId, entryId: result.id, verseId: result.verseId, searchQuery: currentSearchText)
         }
-        .sheet(item: $selectedCommentary) { result in
+        .lampSheet(item: $selectedCommentary) { result in
             CommentaryEntrySheet(
                 moduleId: result.moduleId, entryId: result.id, verseId: result.verseId,
                 searchQuery: currentSearchText, translationId: translationId, reader: resultsReader(shown: nil)
             )
         }
-        .sheet(item: $selectedCommentaryPage) { page in
+        .lampSheet(item: $selectedCommentaryPage) { page in
             // Its passages open in the reader a result opens, mapped into
             // that reader's numbering.
             let reader = resultsReader(shown: nil)
@@ -1746,10 +1746,10 @@ struct SearchView: View {
                 }
             )
         }
-        .sheet(item: $selectedPlan) { result in
+        .lampSheet(item: $selectedPlan) { result in
             PlanSearchResultSheet(planId: result.moduleId)
         }
-        .sheet(item: $selectedQuiz) { result in
+        .lampSheet(item: $selectedQuiz) { result in
             QuizSearchResultSheet(resultId: result.id) { verseId in
                 selectedQuiz = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -1757,10 +1757,10 @@ struct SearchView: View {
                 }
             }
         }
-        .fullScreenCover(item: $selectedBookSection) { result in
+        .lampCover(item: $selectedBookSection) { result in
             BookModuleView(moduleId: result.moduleId, initialSectionId: result.id)
         }
-        .sheet(item: $selectedHighlight) { result in
+        .lampSheet(item: $selectedHighlight) { result in
             HighlightPreviewSheet(
                 result: result,
                 onNavigate: { verseId in
@@ -1772,7 +1772,7 @@ struct SearchView: View {
                 }
             )
         }
-        .sheet(item: $selectedTranslation) { result in
+        .lampSheet(item: $selectedTranslation) { result in
             TranslationSearchPreviewSheet(
                 result: result,
                 onNavigate: { verseId in
@@ -2543,7 +2543,7 @@ struct SearchResultRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sheet(isPresented: $showingSheet) {
+        .lampSheet(isPresented: $showingSheet) {
             VersePreviewSheet(
                 title: sheetTitle,
                 verseId: result.id,
@@ -3914,14 +3914,14 @@ struct CommentaryEntrySheet: View {
             })
         }
         // Scripture reference sheet
-        .sheet(item: $previewState) { _ in
+        .lampSheet(item: $previewState) { _ in
             PreviewSheet(
                 state: $previewState,
                 translationId: translationId
             )
         }
         // Strong's lexicon sheet
-        .sheet(item: $strongsKey) { key in
+        .lampSheet(item: $strongsKey) { key in
             lexicon(for: key, leaving: StudySheetExit {
                 strongsKey = nil
                 dismiss()
@@ -3931,7 +3931,7 @@ struct CommentaryEntrySheet: View {
                 .presentationContentInteraction(.scrolls)
         }
         // Footnote sheet
-        .sheet(item: $footnoteItem) { footnote in
+        .lampSheet(item: $footnoteItem) { footnote in
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {

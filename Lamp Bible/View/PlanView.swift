@@ -284,7 +284,7 @@ struct PlanView: View {
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSCalendarDayChanged)) { _ in
                 date = Date()
             }
-            .fullScreenCover(item: $navigator.cover, onDismiss: { recentRevision &+= 1 }) { cover in
+            .lampCover(item: $navigator.cover, onDismiss: { recentRevision &+= 1 }) { cover in
                 Group {
                     switch cover {
                     case .deck(let deck): DeckViewerView(entry: deck)

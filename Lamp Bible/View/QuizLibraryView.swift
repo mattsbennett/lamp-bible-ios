@@ -120,7 +120,7 @@ struct QuizLibraryView: View {
         .lampScreenHeader("Quizzes") {
             Button("Import Quiz…", systemImage: "square.and.arrow.down", action: importQuiz)
         }
-        .sheet(item: $selection) { QuizLibrarySheet(item: $0) }
+        .lampSheet(item: $selection) { QuizLibrarySheet(item: $0) }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { change in
             if LibraryModulesChange.types(in: change).contains(.quiz) { revision &+= 1 }
         }

@@ -177,7 +177,7 @@ struct PhoneVerseTool: View {
                 unavailable.centeredInVisibleSpace()
             }
         }
-        .sheet(item: $preview) { _ in
+        .lampSheet(item: $preview) { _ in
             PreviewSheet(state: $preview, translationId: request?.translation.string,
                          onNavigateToVerse: openPassage, namedByLamp: true)
         }

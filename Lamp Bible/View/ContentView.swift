@@ -9,78 +9,15 @@ import SwiftUI
 import LampCore
 import LampModuleKit
 
-/// A full-screen book or deck, or a form, covers the scene's presenter. Host
-/// links on the visible view so opening one leaves what covers it in place.
-struct LinkedSheetHost: View {
-    @Environment(AppNavigator.self) private var navigator: AppNavigator?
-    @Environment(\.positions) private var positions
-    @State private var host = AppNavigator.CoverHost()
-    var isRoot = false
-    /// The editor it's on, for a link to its writing to come back to.
-    var editor: AppNavigator.Editor?
-
-    var body: some View {
-        Color.clear
-            .onAppear {
-                guard !isRoot else { navigator?.isRoot(on: host); return }
-                host.editor = editor
-                host.position = positions.last { $0.navigator === navigator } ?? AppNavigator.Position(navigator)
-                navigator?.coverAppeared(host)
-            }
-            .background { Marker(mark: host) }
-            .background {
-                if let navigator, let sheet = navigator.sheet(on: isRoot ? nil : host.id) {
-                    // Keep the binding with its own presenter throughout dismissal.
-                    Color.clear
-                        .sheet(isPresented: navigator.isPresented(sheet.id)) {
-                            linkedContent(sheet)
-                                .background { Marker(mark: sheet.mark) }
-                                .positioned(in: navigator) { $0.sheet = sheet.id }
-                        }
-                        .id(sheet.id)
-                }
-            }
-    }
-
-    @ViewBuilder
-    private func linkedContent(_ presentation: AppNavigator.Presentation) -> some View {
-        switch presentation.item {
-        case .writing(let linked):
-            LinkedWritingSheet(linked: linked)
-        case .readerChat:
-            ReaderChatSheet()
-        case .importedDecks:
-            DeckLibraryView().presentationDetents([.large])
-        case .commentary(let page):
-            LinkedReferenceSheet { reader in
-                CommentaryLinkSheet(
-                    root: page, translationID: reader, readerTranslationID: reader,
-                    onNavigateToVerse: { openReader(at: $0, in: reader) }
-                )
-            }
-        case .article(let place):
-            LinkedReferenceSheet { reader in
-                DictionaryArticleSheet(
-                    root: .article(place), translationID: reader, readerTranslationID: reader,
-                    onNavigateToVerse: { openReader(at: $0, in: reader) }
-                )
-            }
-        }
-    }
-
-    /// In this window, whichever was used last.
-    private func openReader(at verse: Int, in translationID: String) {
-        navigator?.open(ContentView.reader(verseID: verse, translationID: translationID, planMode: false))
-    }
-}
-
 struct Marker: UIViewRepresentable {
-    let mark: AppNavigator.Mark
+    let marks: [AppNavigator.Mark]
+
+    init(mark: AppNavigator.Mark...) { marks = mark }
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         view.isUserInteractionEnabled = false
-        mark.view = view
+        for mark in marks { mark.view = view }
         return view
     }
 
@@ -268,7 +205,6 @@ struct ContentView: View {
                     navigator.windowIsInUse()
                 }
             }
-            .navigates(with: navigator)
             .modifier(SceneTranslationUpdates { [navigator] in
                 navigator.path.contains { if case .passage = $0 { true } else { false } }
             })
@@ -285,7 +221,7 @@ struct ContentView: View {
             .onDisappear {
                 if stagedDevotionalURL != nil { writingPreviewDismissed() }
             }
-            .sheet(item: $dropFolderImport) { pending in
+            .lampSheet(item: $dropFolderImport) { pending in
                 WritingImportSheet(
                     pending: pending,
                     modules: devotionalModules,
@@ -310,7 +246,7 @@ struct ContentView: View {
                 )
                 .interactiveDismissDisabled()
             }
-            .sheet(isPresented: $showingDevotionalImport, onDismiss: writingPreviewDismissed) {
+            .lampSheet(isPresented: $showingDevotionalImport, onDismiss: writingPreviewDismissed) {
                 if let preview = devotionalImportPreview {
                     ImportPreviewSheet(
                         preview: preview,
@@ -321,6 +257,8 @@ struct ContentView: View {
                     )
                 }
             }
+            // Its own sheets have hosts for links too.
+            .navigates(with: navigator)
             .environment(unstored)
     }
 

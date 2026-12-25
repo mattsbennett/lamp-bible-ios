@@ -877,7 +877,6 @@ struct KeyScripturesRow: View {
 
 struct DevotionalView: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
     // Configuration
@@ -1023,6 +1022,8 @@ struct DevotionalView: View {
     @State private var unplacedPicture: UIImage?
     /// A recording chosen from Files, whose picker has closed by then.
     @State private var unplacedRecording: URL?
+    /// How many chosen from Files are on their way to the page.
+    @State private var recordingsBeingAdded = 0
 
     // Media insertion state
     @State private var showingImagePicker: Bool = false
@@ -1162,11 +1163,15 @@ struct DevotionalView: View {
     private var linkedPage: some View {
         tiptapWebView
             .background {
-                LinkedSheetHost(editor: .init(
-                    opened: openedAs,
-                    current: { [saveLine, openedAs] in saveLine.current(openedAs) },
-                    assistant: assistantMark
-                ))
+                LinkedSheetHost(
+                    editor: .init(
+                        opened: openedAs,
+                        current: { [saveLine, openedAs] in saveLine.current(openedAs) },
+                        assistant: assistantMark
+                    ),
+                    // Its alert asks about a recording once it is refused.
+                    isSavingUnsaved: recordingsBeingAdded > 0 || unplacedRecording != nil
+                )
             }
             .onChange(of: navigator?.returned) { _, request in comeBack(request) }
     }
@@ -1254,12 +1259,12 @@ struct DevotionalView: View {
         } message: {
             Text(keptEditsNotice ?? "")
         }
-        .sheet(isPresented: $showingMetadataEditor) {
+        .lampSheet(isPresented: $showingMetadataEditor) {
             MetadataEditorSheet(devotional: $devotional) {
                 scheduleAutoSave()
             }
         }
-        .sheet(item: $askingAssistant, onDismiss: {
+        .lampSheet(item: $askingAssistant, onDismiss: {
             Task { await takeInNewerStoredCopy() }
         }) { opening in
             AskAssistantSheet(writing: opening.writing).background { Marker(mark: assistantMark) }
@@ -1291,7 +1296,7 @@ struct DevotionalView: View {
         }
         // Read again once closed: a file added or deleted there with sync
         // off says so to nothing else.
-        .sheet(isPresented: $showingFiles, onDismiss: { Task { await reloadDocuments() } }) {
+        .lampSheet(isPresented: $showingFiles, onDismiss: { Task { await reloadDocuments() } }) {
             WritingFilesSheet(
                 writingID: devotional.meta.id,
                 writingTitle: devotional.meta.title,
@@ -1304,38 +1309,36 @@ struct DevotionalView: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .sheet(item: $commentaryLinkPage) { page in
+        .lampSheet(item: $commentaryLinkPage) { page in
             LinkedReferenceSheet { reader in
                 CommentaryLinkSheet(
                     root: page,
                     translationID: reader,
-                    onNavigateToVerse: { verseId in
-                        // As the preview's arrow: a verse link, naming no
-                        // translation, opens the reader in its own.
-                        Self.openThroughLink(buildVerseURL(verseId: verseId, translationId: nil), closingHost: closeHost) { openURL($0) }
-                    }
+                    // As the preview's arrow: naming no translation, it
+                    // opens the reader in its own.
+                    onNavigateToVerse: { Self.openReader(at: $0, translationID: nil, in: navigator, closingHost: closeHost) }
                 )
             }
+            .opensLinksOver()
         }
         .bookPlaceAlert($commentaryPlaceAlert)
-        .sheet(item: $previewState) { state in
+        .lampSheet(item: $previewState) { state in
             let itemTranslationId = state.currentItem.translationId
             LinkedReferenceSheet { reader in
                 PreviewSheet(
                     state: $previewState,
                     translationId: itemTranslationId ?? reader,
-                    onNavigateToVerse: { verseId in
-                        Self.openThroughLink(buildVerseURL(verseId: verseId, translationId: itemTranslationId), closingHost: closeHost) {
-                            openURL($0)
-                        }
+                    onNavigateToVerse: {
+                        Self.openReader(at: $0, translationID: itemTranslationId, in: navigator, closingHost: closeHost)
                     },
                     // A writing's references, and a commentary's it links to,
                     // are in the English scheme unless they name a translation.
                     namedByLamp: true
                 )
             }
+            .opensLinksOver()
         }
-        .sheet(isPresented: $showingLinkEditor) {
+        .lampSheet(isPresented: $showingLinkEditor) {
             LinkEditorSheet(
                 selectedText: linkEditorSelectedText,
                 onSave: { linkType in
@@ -1347,7 +1350,7 @@ struct DevotionalView: View {
             )
             .staysForLinks()
         }
-        .sheet(isPresented: $showingFootnoteEditor, onDismiss: { insertion = nil }) {
+        .lampSheet(isPresented: $showingFootnoteEditor, onDismiss: { insertion = nil }) {
             FootnoteEditorSheet(
                 onSave: { content in
                     insertFootnote(content)
@@ -1357,9 +1360,9 @@ struct DevotionalView: View {
                 }
             )
             .notAddedAlert($insertRefused)
-            .staysForLinks()
+            .staysForLinks(isSaving: insertion != nil)
         }
-        .sheet(isPresented: $showingScriptureQuoteSheet, onDismiss: { insertion = nil }) {
+        .lampSheet(isPresented: $showingScriptureQuoteSheet, onDismiss: { insertion = nil }) {
             ScriptureQuoteSheet(
                 onInsert: { citation, quotation in
                     insertScriptureQuote(citation: citation, quotation: quotation)
@@ -1369,9 +1372,9 @@ struct DevotionalView: View {
                 }
             )
             .notAddedAlert($insertRefused)
-            .staysForLinks()
+            .staysForLinks(isSaving: insertion != nil)
         }
-        .sheet(isPresented: $showingImagePicker, onDismiss: {
+        .lampSheet(isPresented: $showingImagePicker, onDismiss: {
             insertion = nil
             unplacedPicture = nil
         }) {
@@ -1379,15 +1382,15 @@ struct DevotionalView: View {
                 isPresented: $showingImagePicker, onImageSelected: insertImageBlock,
                 adding: insertion != nil ? .underWay : unplacedPicture.map { .refused($0) } ?? .nothing
             )
-            .staysForLinks()
+            .staysForLinks(isSaving: insertion != nil)
         }
-        .sheet(isPresented: $showingAudioRecorder, onDismiss: { insertion = nil }) {
+        .lampSheet(isPresented: $showingAudioRecorder, onDismiss: { insertion = nil }) {
             AudioRecorderSheet(isPresented: $showingAudioRecorder, isAdding: insertion != nil) { audioURL in
                 guard let turn = beginInsert() else { return }
                 insertAudioBlock(from: audioURL) { finishInsert(turn, $0, closing: $showingAudioRecorder) }
             }
             .notAddedAlert($insertRefused)
-            .staysForLinks()
+            .staysForLinks(isSaving: insertion != nil)
         }
         .alert(
             "Recording Not Added",
@@ -1399,7 +1402,7 @@ struct DevotionalView: View {
         } message: { _ in
             Text("The writing couldn’t take the recording just now.")
         }
-        .sheet(isPresented: $showingTableInsert) {
+        .lampSheet(isPresented: $showingTableInsert) {
             TableInsertSheet(
                 rows: $tableRows,
                 cols: $tableCols,
@@ -1427,7 +1430,7 @@ struct DevotionalView: View {
     var body: some View {
         let showMarks = Self.showsReviewMarks(mode: mode, marksReviewable: marksReviewable)
         editorWithSheets
-        .fullScreenCover(item: $openDeck) { entry in
+        .lampCover(item: $openDeck) { entry in
             DeckViewerView(entry: entry)
         }
         .task(id: devotional.meta.id) { await reloadLinkedDecks() }
@@ -1454,7 +1457,7 @@ struct DevotionalView: View {
         .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
             Task { await reloadLinkedDecks() }
         }
-        .fullScreenCover(item: $fullScreenImageItem) { item in
+        .lampCover(item: $fullScreenImageItem) { item in
             FullScreenImageView(
                 image: item.image,
                 caption: item.caption,
@@ -1463,6 +1466,7 @@ struct DevotionalView: View {
                     set: { if !$0 { fullScreenImageItem = nil } }
                 )
             )
+            .opensLinksOver()
         }
         .onDisappear {
             syncPollingTask?.cancel()
@@ -2312,16 +2316,21 @@ struct DevotionalView: View {
     }
 
     private func importRecording(_ url: URL) {
+        recordingsBeingAdded += 1
         insertAudioBlock(from: url) { outcome in
             switch outcome {
-            case .placed: scheduleAutoSave()
+            case .placed:
+                scheduleAutoSave()
+                recordingsBeingAdded -= 1
             case .refused:
                 Task {
                     await pickerHasGone()
                     unplacedRecording = url
+                    recordingsBeingAdded -= 1
                 }
             case .unknown:
                 scheduleAutoSave()
+                recordingsBeingAdded -= 1
                 putBackToast = outcome.notice()
             }
         }
@@ -3834,13 +3843,19 @@ struct DevotionalView: View {
         }
     }
 
-    /// A verse opened as a link to it, with no reader of the host's to move:
-    /// the sheet the writing is in closed first, so the reader the link
-    /// opens isn't left under it (found by Codex).
-    static func openThroughLink(_ url: URL?, closingHost closeHost: (() -> Void)?, open: (URL) -> Void) {
-        guard let url else { return }
+    /// Opens a verse where the writing is shown, whichever window was used
+    /// last: the sheet the writing is in closed first, so the reader isn't
+    /// left under it (found by Codex). In the reader's own translation where
+    /// the one named isn't here.
+    @discardableResult
+    static func openReader(
+        at verse: Int, translationID: String?, in navigator: AppNavigator?, closingHost closeHost: (() -> Void)? = nil
+    ) -> Task<Void, Never> {
         closeHost?()
-        open(url)
+        return Task {
+            let held = await Task.detached { translationID.flatMap { DeepLinkManager.linkedTranslation($0, in: .shared) } }.value
+            navigator?.open(ContentView.reader(verseID: verse, translationID: held, planMode: false))
+        }
     }
 
     /// A commentary place a writing links to: its note, or a section of front

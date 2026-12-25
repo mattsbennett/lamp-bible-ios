@@ -817,7 +817,7 @@ struct BookModuleView: View {
 
     var body: some View {
         bookStack
-        .sheet(isPresented: $showingContents) {
+        .lampSheet(isPresented: $showingContents) {
             if let book {
                 BookContentsView(
                     book: book,
@@ -832,13 +832,13 @@ struct BookModuleView: View {
                 }
             }
         }
-        .sheet(item: $selectedStrongs) { destination in
+        .lampSheet(item: $selectedStrongs) { destination in
             LexiconSheetView(
                 lookup: destination.lookup(translationID),
                 translationId: translationID
             )
         }
-        .sheet(item: $selectedFootnote, onDismiss: {
+        .lampSheet(item: $selectedFootnote, onDismiss: {
             guard let place = placeAfterFootnote else { return }
             placeAfterFootnote = nil
             openPlace(place)
@@ -860,10 +860,10 @@ struct BookModuleView: View {
             )
         }
         .dictionaryArticleSheet($articlePlace) { openReader(at: $0) }
-        .sheet(item: $linkPage) { page in
+        .lampSheet(item: $linkPage) { page in
             CommentaryLinkSheet(root: page, translationID: translationID) { openReader(at: $0) }
         }
-        .fullScreenCover(item: $linkedBook) { linked in
+        .lampCover(item: $linkedBook) { linked in
             BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
         }
         .alert(
@@ -875,7 +875,7 @@ struct BookModuleView: View {
         } message: { alert in
             Text(alert.message)
         }
-        .sheet(item: $preview) { _ in
+        .lampSheet(item: $preview) { _ in
             PreviewSheet(
                 state: $preview,
                 translationId: translationID,
@@ -2760,15 +2760,15 @@ private struct BookFootnoteSheet: View {
             }
             return .handled
         })
-        .sheet(item: $preview) { _ in
+        .lampSheet(item: $preview) { _ in
             PreviewSheet(state: $preview, translationId: translationID, onNavigateToVerse: openReader, namedByLamp: true)
         }
         .dictionaryArticleSheet($articlePlace, translationID: translationID, onNavigateToVerse: openReader)
-        .sheet(item: $linkPage) { page in
+        .lampSheet(item: $linkPage) { page in
             CommentaryLinkSheet(root: page, translationID: translationID, onNavigateToVerse: openReader)
         }
         .bookPlaceAlert($placeAlert)
-        .sheet(item: $strongs) { destination in
+        .lampSheet(item: $strongs) { destination in
             LexiconSheetView(
                 lookup: destination.lookup(translationID),
                 translationId: translationID

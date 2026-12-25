@@ -5,6 +5,20 @@ import SwiftUI
 
 /// One scene's path above the selected tab. The reader's opening arguments stay fixed
 /// as it scrolls, so updating the Back menu never recreates the reader.
+///
+/// A request for a page takes every page and sheet in its way with it, whoever
+/// asks, but waits while a form holds something unsaved. A writing asked for
+/// by a link closes only what has said it may. The person's own Back, Close
+/// and tabs ask nothing. So, for a page:
+/// - What is chosen in a sheet goes with it, unless the sheet says it's unsaved.
+/// - It opens beneath a sheet shown by a tab, or by a page that stays, and is
+///   seen once that closes.
+///
+/// A link waiting for a writing finds nothing, and ends, once the writing is
+/// recovered under another id.
+///
+/// `openCover`, and a linked sheet that takes another's place, close this
+/// navigator's own sheets without asking.
 @MainActor @Observable
 final class AppNavigator {
     struct Passage: Hashable {
@@ -155,8 +169,9 @@ final class AppNavigator {
             case item(Item)
             /// As a page of the path, or in a sheet over what is in front.
             case writing(asScreen: Bool, load: @MainActor () async -> LinkedWriting?)
-            /// A page that takes the place of what is open.
-            case screen(Screen)
+            /// A page that takes the place of what is open, or nil for the
+            /// reader as it is, with what is over it gone.
+            case page(Screen?)
         }
 
         let id = UUID()
@@ -236,6 +251,10 @@ final class AppNavigator {
         var sheet: UUID?
 
         init(_ navigator: AppNavigator?) { self.navigator = navigator }
+
+        fileprivate func isSame(as other: Self) -> Bool {
+            navigator === other.navigator && page == other.page && cover == other.cover && sheet == other.sheet
+        }
     }
 
     /// Where a view is on screen, for UIKit to be asked about.
@@ -270,10 +289,14 @@ final class AppNavigator {
         var levels: [[Mark]]
         /// Whether one is sliding in or out.
         var isMoving = false
+        /// Whether a sheet hides what it opens over, as on an iPhone held
+        /// sideways. A hidden view appears again after, and may start afresh.
+        var sheetsHide = false
 
-        init(levels: [[Mark]], isMoving: Bool = false) {
+        init(levels: [[Mark]], isMoving: Bool = false, sheetsHide: Bool = false) {
             self.levels = levels
             self.isMoving = isMoving
+            self.sheetsHide = sheetsHide
         }
 
         fileprivate func level(of mark: Mark) -> Int? {
@@ -297,6 +320,7 @@ final class AppNavigator {
             let placed = marks.map { ($0, $0.level) }
             levels = controllers.map { controller in placed.filter { $0.1 === controller }.map(\.0) }
             isMoving = controllers.contains { $0.isBeingPresented || $0.isBeingDismissed }
+            sheetsHide = top.traitCollection.verticalSizeClass == .compact
         }
     }
 
@@ -307,6 +331,9 @@ final class AppNavigator {
         weak var navigator: AppNavigator?
         /// Its view's editor, where it is a writing's.
         var editor: Editor?
+        /// Whether what it's on survives being hidden, and may be closed for
+        /// a link while nothing in it is unsaved.
+        var isChecked = true
         var position = Position(nil)
 
         deinit {
@@ -319,7 +346,7 @@ final class AppNavigator {
         weak var host: CoverHost?
     }
 
-    /// Every navigator's hosts. A level with one on it survives being hidden.
+    /// Every navigator's hosts.
     private static var hosts: [CoverRegistration] = []
     private var coverHosts: [CoverRegistration] = []
     private(set) var sheets: [Presentation] = []
@@ -333,15 +360,24 @@ final class AppNavigator {
     private struct UnsavedForm {
         weak var form: Form?
         let position: Position
+        /// Whether what it holds is being saved, or it is asking the person
+        /// about that itself. Only the notice of a wait asks.
+        let isSaving: Bool
     }
 
     @ObservationIgnored private var unsavedForms: [UnsavedForm] = []
 
     /// A form at `position` holds something that closing it would lose, or
     /// no longer does.
-    func note(_ form: Form, isUnsaved: Bool, at position: Position) {
-        unsavedForms.removeAll { $0.form == nil || $0.form === form }
-        if isUnsaved { unsavedForms.append(UnsavedForm(form: form, position: position)) }
+    func note(_ form: Form, isUnsaved: Bool, isSaving: Bool = false, at position: Position) {
+        unsavedForms.removeAll { $0.form == nil || !isUnsaved && $0.form === form }
+        guard isUnsaved else { return }
+        let unsaved = UnsavedForm(form: form, position: position, isSaving: isSaving)
+        if let index = unsavedForms.firstIndex(where: { $0.form === form }) {
+            unsavedForms[index] = unsaved
+        } else {
+            unsavedForms.append(unsaved)
+        }
     }
 
     /// Asks the system for a window. It answers at once where it can't, and
@@ -361,6 +397,9 @@ final class AppNavigator {
     /// When the window was last the one in use, by count.
     private static var uses = 0
     @ObservationIgnored private var lastUse = 0
+
+    /// Nil for a reader's own, in a full-screen book.
+    var scene: String? { window?.scene }
 
     func belongs(to window: Window) {
         self.window = window
@@ -394,10 +433,11 @@ final class AppNavigator {
         let cover: Cover.ID?
     }
 
-    /// A sheet already closing, or not up yet, isn't where a request comes from.
+    /// A sheet already closing, or not up yet, isn't where a request comes
+    /// from. Nor is one that isn't checked: a request can wait for it to close.
     private var front: Origin {
         let top = look()?.levels.last ?? []
-        let host = host(on: top)
+        let host = host(on: top).flatMap { $0.isChecked ? $0 : nil }
         let sheet = presented.flatMap { $0.mark.hasArrived && !$0.mark.isLeaving ? $0.id : nil }
         return Origin(host: host, isHosted: host != nil, sheet: sheet, cover: cover?.id)
     }
@@ -413,14 +453,27 @@ final class AppNavigator {
 
     /// The window's root, or the sheet a full-screen book's reader shows.
     @ObservationIgnored private weak var root: Mark?
+    /// The navigator that shows the book this one is in.
+    @ObservationIgnored private weak var outer: AppNavigator?
     /// Asks UIKit for the levels in front, by the marks given.
     @ObservationIgnored lazy var seen: @MainActor ([Mark]) -> Seen? = { [weak self] in Seen(from: self?.root, marks: $0) }
     /// Between one look and the next.
     @ObservationIgnored var pause: @MainActor () async -> Void = { try? await Task.sleep(for: .milliseconds(250)) }
     @ObservationIgnored private var looking: Task<Void, Never>?
     @ObservationIgnored private var held: Held?
+    /// Tells the person that what they asked for waits for them.
+    @ObservationIgnored var tell: @MainActor (_ dontOpen: @escaping @MainActor () -> Void) -> Void = { dontOpen in
+        TopAlert(title: "Not Opened Yet", message: "It opens when you save or close what’s in front.", buttons: [
+            ("OK", .cancel, {}), ("Don’t Open", .default, { dontOpen() }),
+        ]).show()
+    }
+    /// The last request told of, which can be held more than once.
+    @ObservationIgnored private var told: UUID?
 
-    func isRoot(on mark: Mark) { root = mark }
+    func isRoot(on mark: Mark, in outer: AppNavigator? = nil) {
+        root = mark
+        self.outer = outer
+    }
 
     func look() -> Seen? {
         let hosts = Self.hosts.compactMap(\.host)
@@ -429,11 +482,39 @@ final class AppNavigator {
         return seen
     }
 
+    /// Where a link opens over a level: from a view on it that says it's
+    /// checked, else from the level's own host. None while one there is
+    /// closing, which another beside it may not know of.
     private func host(on level: [Mark]) -> CoverHost? {
-        coverHosts.compactMap(\.host).last { host in level.contains { $0 === host } && !isClosing(host) }
+        let hosts = coverHosts.compactMap(\.host).filter { host in level.contains { $0 === host } }
+        guard !hosts.contains(where: isClosing) else { return nil }
+        return hosts.last(where: \.isChecked) ?? hosts.last
     }
 
     private func isOwn(_ mark: Mark) -> Bool { sheets.contains { $0.mark === mark } }
+
+    /// By its word to this navigator, or to one whose book this one is in. A
+    /// book's reader knows nothing of the sheet the book shows it in.
+    private func isChecked(_ mark: Mark) -> Bool {
+        guard let host = mark as? CoverHost, host.isChecked, let asked = host.navigator else { return false }
+        return sequence(first: self, next: \.outer).contains { $0 === asked }
+    }
+
+    /// Whether a level may be closed for a link.
+    private func mayClose(_ level: [Mark]) -> Bool { level.contains { isOwn($0) || isChecked($0) } }
+
+    /// Whether a level goes with this navigator's sheets, its cover and every
+    /// page but `pages`, for a writing opened as a page. What a view shows over
+    /// a page that stays, or over a tab, stays too, and would cover it.
+    private func goes(_ level: [Mark], keeping pages: [Screen]) -> Bool {
+        level.contains { mark in
+            if isOwn(mark) { return true }
+            guard isChecked(mark), let position = (mark as? CoverHost)?.position else { return false }
+            // With no page kept, a book's reader shows its own sheet in place of this one, or none.
+            guard position.navigator === self else { return pages.isEmpty }
+            return position.sheet != nil || position.cover != nil || position.page.map { path.contains($0) && !pages.contains($0) } == true
+        }
+    }
 
     /// Looks again while a request is held, or a sheet asked for isn't up,
     /// and the window is in front. `ContentView` asks as it comes back.
@@ -500,7 +581,8 @@ final class AppNavigator {
     /// again.
     @discardableResult
     func settle() -> Bool {
-        if let seen = look() {
+        let seen = look()
+        if let seen {
             for sheet in sheets {
                 let isMissing = !seen.isMoving && seen.level(of: sheet.mark) == nil
                 sheet.mark.misses = isMissing ? sheet.mark.misses + 1 : 0
@@ -508,7 +590,20 @@ final class AppNavigator {
             }
         }
         if let held { followHeld(held) }
+        if let seen { tellOfWait(seen) }
         return isWaiting
+    }
+
+    /// Once for each request, and never of a wait that ends by itself: for
+    /// what slides, for a sheet on its way up, or for a form that is saving.
+    private func tellOfWait(_ seen: Seen) {
+        guard let held, !held.isOpen, told != held.request.id, !isChanging(seen),
+              !unsavedForms.contains(where: { $0.isSaving && isLive($0) }) else { return }
+        let id = held.request.id
+        told = id
+        tell { [weak self] in
+            if self?.held?.request.id == id { self?.held = nil }
+        }
     }
 
     private func withdraw(_ sheet: Presentation) {
@@ -526,10 +621,9 @@ final class AppNavigator {
             if case .wait = step(from: look()) { return }
             self.held = nil
             show(item, for: held.request)
-        case .screen(let screen):
-            guard canReplacePages else { return }
+        case .page(let screen):
+            guard replacePages(with: screen) else { return }
             self.held = nil
-            push(screen)
         case .writing(let asScreen, _):
             if let writing = held.writing,
                case .wait = step(to: writing, opensAssistant: held.opensAssistant, asScreen: asScreen) { return }
@@ -631,38 +725,48 @@ final class AppNavigator {
         if case .writing(let writing) = screen {
             open(writing, for: Request(wanted: .writing(asScreen: true, load: { writing.linked }), origin: front))
         } else {
-            push(screen)
+            openPage(screen)
         }
     }
 
-    /// A passage from outside Lamp. It takes the place of every page and
-    /// sheet, so it waits while a form in one has something unsaved.
-    func openFromOutside(_ screen: Screen) {
-        giveUpLink()
-        if canReplacePages { push(screen) } else { hold(Request(wanted: .screen(screen))) }
+    private func openPage(_ screen: Screen?) {
+        if !replacePages(with: screen) { hold(Request(wanted: .page(screen))) }
     }
 
-    /// A form half pulled down says it is leaving, and can still stay.
-    private var canReplacePages: Bool { liveForms.isEmpty && look()?.isMoving != true }
+    /// The pages that stay under a new one, or under none.
+    private func pages(under screen: Screen?) -> [Screen] {
+        guard let screen else { return Array(path.prefix(1)) }
+        if case .passage = screen { return [] }
+        return pages(under: screen.place, isItem: screen.isItem)
+    }
 
-    private func push(_ screen: Screen) {
+    private func pages(under place: LampLibraryPlace?, isItem: Bool) -> [Screen] {
+        guard let start = path.firstIndex(where: { $0.place == place }) else { return path }
+        return Array(path.prefix(isItem && !path[start].isItem ? start + 1 : start))
+    }
+
+    /// Takes every page and sheet in its way with it, whoever asks and from
+    /// wherever, but nothing unsaved. False where it can't yet.
+    private func replacePages(with screen: Screen?) -> Bool {
+        guard canReplacePages else { return false }
         closeSheets()
         cover = nil
         if screen == .chats && !aiEnabled() {
             redirectDisabledChats()
-            return
+            return true
         }
+        path = pages(under: screen) + (screen.map { [$0] } ?? [])
         if case .passage(let passage) = screen {
-            path = [screen]
             chapterName = "Reader"
             if let verse = passage.verseID { updatePassage(at: verse) }
-        } else {
-            var next = path
-            if let start = next.firstIndex(where: { $0.place == screen.place }) {
-                next.removeSubrange((screen.isItem && !next[start].isItem ? start + 1 : start)...)
-            }
-            path = next + [screen]
         }
+        return true
+    }
+
+    /// Whether no form holds something unsaved. One half pulled down says it
+    /// is leaving, and can still stay. With none there is nothing to look at.
+    private var canReplacePages: Bool {
+        unsavedForms.allSatisfy { $0.form == nil } || liveForms.isEmpty && look()?.isMoving != true
     }
 
     /// A link or notification from outside Lamp.
@@ -714,7 +818,8 @@ final class AppNavigator {
         switch step {
         case .none: return
         case .wait: return hold(request, linked)
-        case .page: push(.writing(writing))
+        case .page:
+            guard replacePages(with: .writing(writing)) else { return hold(request, linked) }
         case .sheet(let host, let replacesLast): present(.writing(linked), on: host, replacesLast: replacesLast, for: request)
         case .back(let place, let kept, let toForm):
             while sheets.count > kept { closeSheet() }
@@ -769,22 +874,18 @@ final class AppNavigator {
 
     /// Opening something new, over what `seen` has in front.
     private func step(from seen: Seen?, asScreen: Bool = false) -> Step {
+        if asScreen, !canReplacePages { return .wait }
         // A page can be there before its window is.
         guard let seen else { return asScreen ? .page : .wait }
         guard !isChanging(seen), let top = seen.levels.last else { return .wait }
         if asScreen {
-            // It closes this navigator's sheets and cover, and what is on them.
-            let closes = seen.levels.dropFirst().allSatisfy { level in
-                level.contains { mark in
-                    if isOwn(mark) { return true }
-                    guard let position = (mark as? CoverHost)?.position, position.navigator === self else { return false }
-                    return position.sheet != nil || position.cover != nil
-                }
-            }
-            let losesTyping = liveForms.contains { (seen.level(of: $0.form) ?? 0) > 0 }
-            return closes && !losesTyping ? .page : .wait
+            let kept = pages(under: .writing, isItem: true)
+            return seen.levels.dropFirst().allSatisfy { goes($0, keeping: kept) } ? .page : .wait
         }
-        if let host = host(on: top) { return .sheet(on: host.id, replacesLast: false) }
+        if let host = host(on: top) {
+            guard host.isChecked || !seen.sheetsHide else { return .wait }
+            return .sheet(on: host.id, replacesLast: false)
+        }
         if seen.levels.count == 1 { return .sheet(on: nil, replacesLast: false) }
         // The chats, references and decks it shows itself give way to the next.
         if let presented, top.contains(where: { $0 === presented.mark }), !top.contains(where: { $0 is CoverHost }) {
@@ -826,19 +927,25 @@ final class AppNavigator {
 
     /// The forms that hold something unsaved, not those on their way out.
     private var liveForms: [(form: Form, position: Position)] {
-        unsavedForms.compactMap { unsaved in
-            guard let form = unsaved.form, !form.isLeaving, !isGone(unsaved.position) else { return nil }
-            return (form, unsaved.position)
-        }
+        unsavedForms.filter(isLive).compactMap { unsaved in unsaved.form.map { ($0, unsaved.position) } }
+    }
+
+    private func isLive(_ unsaved: UnsavedForm) -> Bool {
+        unsaved.form.map { !$0.isLeaving && !isGone(unsaved.position) } == true
     }
 
     /// Goes to a writing already open here, as it stands: what is over it
     /// closes, down to a form with something unsaved in it, which stays in
     /// front. Anything over it that doesn't say it can close is waited for.
+    /// What the writing's own view has unsaved is under all that, and stays.
     private func back(to place: Place, from seen: Seen?) -> Step {
         let kept = if case .sheets(let kept) = place.place { kept } else { 0 }
-        // How many sheets are up to and under each form.
-        let forms = liveForms.map { form, position in
+        func isWritings(_ form: Form, _ position: Position) -> Bool {
+            guard let seen, let host = place.host else { return false }
+            return position.isSame(as: host.position) && seen.level(of: form) == seen.level(of: host)
+        }
+        // How many sheets are up to and under each form over it.
+        let forms = liveForms.filter { !isWritings($0.form, $0.position) }.map { form, position in
             (form: form, under: sheets.firstIndex { $0.id == position.sheet }.map { $0 + 1 } ?? 0)
         }
         let front = forms.filter { $0.under >= kept }.max { $0.under < $1.under }
@@ -848,7 +955,7 @@ final class AppNavigator {
             let stays: Mark? = front?.form ?? place.host
             // A page under another is on none.
             let level = stays.flatMap(seen.level) ?? (keeping > 0 ? seen.level(of: sheets[keeping - 1].mark) : nil) ?? 0
-            guard seen.levels.dropFirst(level + 1).allSatisfy({ $0.contains { isOwn($0) || $0 is CoverHost } }) else { return .wait }
+            guard seen.levels.dropFirst(level + 1).allSatisfy(mayClose) else { return .wait }
         }
         return .back(place, keeping: keeping, toForm: front != nil)
     }
@@ -997,9 +1104,7 @@ final class AppNavigator {
     func openReader() {
         guard case .passage = path.first else { return open(.passage(.init())) }
         giveUpLink()
-        closeSheets()
-        cover = nil
-        path = Array(path.prefix(1))
+        openPage(nil)
     }
 }
 
@@ -1025,35 +1130,28 @@ extension View {
         }
     }
 
-    /// Keeps this form where a link opens over it, and while something in it
-    /// is unsaved, where a link goes back to an open writing.
-    func staysForLinks(whileUnsaved isUnsaved: Bool = true) -> some View {
-        notesUnsaved(isUnsaved).opensLinksOver()
+    /// For a form that fills a sheet and is filled in once: links open over
+    /// it, and while something in it is unsaved, none closes it.
+    func staysForLinks(whileUnsaved isUnsaved: Bool = true, isSaving: Bool = false) -> some View {
+        notesUnsaved(isUnsaved, isSaving: isSaving).opensLinksOver()
     }
 
-    /// Notes something unsaved on a page of a sheet that opens links over it.
-    func notesUnsaved(_ isUnsaved: Bool) -> some View {
-        modifier(NotesUnsaved(isUnsaved: isUnsaved))
+    /// Notes something unsaved, which nothing closes for a link. The person
+    /// isn't told of a link that waits for it while it is being saved, or
+    /// while this view asks them about it.
+    func notesUnsaved(_ isUnsaved: Bool, isSaving: Bool = false) -> some View {
+        modifier(NotesUnsaved(isUnsaved: isUnsaved, isSaving: isSaving))
+    }
+
+    /// As `notesUnsaved`, for a form that already has its mark.
+    func notes(_ form: AppNavigator.Form, isUnsaved: Bool, isSaving: Bool) -> some View {
+        modifier(NotesForm(form: form, isUnsaved: isUnsaved, isSaving: isSaving))
     }
 
     /// Fills a form in once, however often it appears: what fills the screen
     /// over it hides it, and it appears again, with what was typed, after.
     func onFirstAppear(perform load: @escaping () -> Void) -> some View {
         modifier(FirstAppearance(load: load))
-    }
-
-    /// Opens the window's links over this sheet. The view that presents it
-    /// would close it to open one.
-    func opensLinksOver() -> some View {
-        modifier(OpensLinksOver())
-    }
-}
-
-private struct OpensLinksOver: ViewModifier {
-    @Environment(\.positions) private var positions
-
-    func body(content: Content) -> some View {
-        content.background { LinkedSheetHost().environment(positions.first?.navigator) }
     }
 }
 
@@ -1072,14 +1170,27 @@ private struct FirstAppearance: ViewModifier {
 
 private struct NotesUnsaved: ViewModifier {
     let isUnsaved: Bool
-    @Environment(\.positions) private var positions
+    let isSaving: Bool
     @State private var form = AppNavigator.Form()
 
     func body(content: Content) -> some View {
         content
             .background { Marker(mark: form) }
-            .onChange(of: isUnsaved, initial: true) { _, isUnsaved in
-                for position in positions { position.navigator?.note(form, isUnsaved: isUnsaved, at: position) }
+            .notes(form, isUnsaved: isUnsaved, isSaving: isSaving)
+    }
+}
+
+private struct NotesForm: ViewModifier {
+    let form: AppNavigator.Form
+    let isUnsaved: Bool
+    let isSaving: Bool
+    @Environment(\.positions) private var positions
+
+    func body(content: Content) -> some View {
+        content.onChange(of: [isUnsaved, isSaving], initial: true) {
+            for position in positions {
+                position.navigator?.note(form, isUnsaved: isUnsaved, isSaving: isSaving, at: position)
             }
+        }
     }
 }

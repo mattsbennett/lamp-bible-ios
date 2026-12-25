@@ -24,7 +24,7 @@ extension View {
         _ place: Binding<DictionaryArticlePlace?>, translationID: String? = nil,
         readerTranslationID: String? = nil, onNavigateToVerse: ((Int) -> Void)? = nil
     ) -> some View {
-        sheet(item: place) { root in
+        lampSheet(item: place) { root in
             LinkedReferenceSheet { reader in
                 DictionaryArticleSheet(
                     root: .article(root), translationID: translationID ?? reader,
@@ -97,13 +97,13 @@ struct DictionaryArticleSheet: View {
                 revision &+= 1
             }
         }
-        .sheet(item: $preview) { _ in
+        .lampSheet(item: $preview) { _ in
             PreviewSheet(
                 state: $preview, translationId: translationID,
                 onNavigateToVerse: navigate, namedByLamp: true, readerTranslationId: readerTranslationID
             )
         }
-        .sheet(item: $lookup) { item in
+        .lampSheet(item: $lookup) { item in
             LexiconSheetView(
                 lookup: item, translationId: translationID, onNavigateToVerse: navigate,
                 readerTranslationId: PreviewSheet.departureTranslation(
@@ -114,7 +114,7 @@ struct DictionaryArticleSheet: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(item: $commentary) { page in
+        .lampSheet(item: $commentary) { page in
             CommentaryLinkSheet(
                 root: page, translationID: translationID, readerTranslationID: readerTranslationID, onNavigateToVerse: navigate
             )
@@ -123,7 +123,7 @@ struct DictionaryArticleSheet: View {
                 if !inline { dismiss() }
             })
         }
-        .fullScreenCover(item: $linkedBook) { book in
+        .lampCover(item: $linkedBook) { book in
             BookModuleView(moduleId: book.moduleID, initialPlace: book.place)
                 .environment(\.leaveStudySheet, leaveStudySheet ?? StudySheetExit {
                     linkedBook = nil
@@ -583,7 +583,7 @@ struct DictionaryArticlePageView: View {
 
 extension View {
     func dictionaryBrowseSheet(_ module: Binding<DisplayModule?>) -> some View {
-        sheet(item: module) { dictionary in
+        lampSheet(item: module) { dictionary in
             LinkedReferenceSheet { reader in
                 DictionaryArticleSheet(root: .browse(dictionary), translationID: reader)
             }

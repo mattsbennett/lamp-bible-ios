@@ -147,7 +147,7 @@ struct BiblesView: View {
             self.infoID = nil
             info = module
         }
-        .sheet(item: $info) { ModuleInfoSheet(module: $0) }
+        .lampSheet(item: $info) { ModuleInfoSheet(module: $0) }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in reload() }
         .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in reload() }
         // Asked beside the list, which never waits for the App Store.

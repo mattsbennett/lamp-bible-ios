@@ -244,18 +244,22 @@ final class ReaderPlacesTests: XCTestCase {
         XCTAssertEqual(SearchView.readerTranslation(standalone: false, shown: nil, searched: "KJV", hostReader: nil), "KJV")
     }
 
-    /// A writing in a sheet with no reader of its host's to move opens a
-    /// verse as a link to it, the sheet closed first so the reader isn't
-    /// left under it (found by Codex).
+    /// A writing in a sheet opens a verse where it is itself, the sheet
+    /// closed first so the reader isn't left under it (found by Codex).
     @MainActor
-    func testAWritingsSheetClosesBeforeItsVerseOpens() throws {
-        var steps: [String] = []
-        let url = try XCTUnwrap(URL(string: "lampbible://verse/19003000"))
-        DevotionalView.openThroughLink(url, closingHost: { steps.append("close") }) { steps.append("open \($0.absoluteString)") }
-        XCTAssertEqual(steps, ["close", "open lampbible://verse/19003000"])
-        steps = []
-        DevotionalView.openThroughLink(url, closingHost: nil) { steps.append("open \($0.absoluteString)") }
-        XCTAssertEqual(steps, ["open lampbible://verse/19003000"])
+    func testAWritingsSheetClosesBeforeItsVerseOpens() async throws {
+        for (named, opened) in [(nil, nil), (bundledID("ASV"), bundledID("ASV")), ("not here", nil)] {
+            let navigator = AppNavigator.seeing()
+            var closed = 0
+            await DevotionalView.openReader(at: 19_003_000, translationID: named, in: navigator) {
+                XCTAssertTrue(navigator.path.isEmpty)
+                closed += 1
+            }.value
+            XCTAssertEqual(closed, 1)
+            guard case .passage(let passage) = navigator.path.last else { return XCTFail("No reader opened") }
+            XCTAssertEqual(passage.verseID, 19_003_000)
+            XCTAssertEqual(passage.translationID, opened.map(LampExactID.init))
+        }
     }
 
     /// A verse a translation holds opens in that translation's reader as it

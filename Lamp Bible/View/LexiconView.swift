@@ -868,7 +868,7 @@ struct DictionaryDefinitionView: View {
                     }
                 )
                 // Only show sheet locally if not using shared state
-                .sheet(item: sharedSheetState == nil ? $localSheetState : .constant(nil)) { state in
+                .lampSheet(item: sharedSheetState == nil ? $localSheetState : .constant(nil)) { state in
                     annotatedSheetContent(state: state)
                         .presentationDetents([.fraction(0.3), .medium, .large])
                         .presentationDragIndicator(.visible)
@@ -1156,7 +1156,7 @@ struct LinkedDefinitionText: View {
                 }
             )
             // Only show sheet locally if not using shared state
-            .sheet(item: sharedSheetState == nil ? $localSheetState : .constant(nil)) { state in
+            .lampSheet(item: sharedSheetState == nil ? $localSheetState : .constant(nil)) { state in
                 sheetContent(state: state)
                     .presentationDetents([.fraction(0.3), .medium, .large])
                     .presentationDragIndicator(.visible)
@@ -3258,7 +3258,7 @@ struct LexiconPageView: View {
                 proxy.scrollTo(sense, anchor: .top)
             }
         }
-        .sheet(item: $sheetState) { state in
+        .lampSheet(item: $sheetState) { state in
             sheetContent(state: state)
                 .presentationDetents([.fraction(0.4), .medium, .large])
                 .presentationDragIndicator(.visible)
@@ -3324,7 +3324,7 @@ struct LexiconPageView: View {
                 }
             }
         }
-        .sheet(item: $sheetState) { state in
+        .lampSheet(item: $sheetState) { state in
             sheetContent(state: state)
                 .presentationDetents([.fraction(0.4), .medium, .large])
                 .presentationDragIndicator(.visible)
@@ -4109,7 +4109,7 @@ struct LexiconSheetView: View {
                 currentPage = index
                 settledPage = index
             }
-            .sheet(item: $searchItem) { item in
+            .lampSheet(item: $searchItem) { item in
                 LexiconSearchSheet(
                     strongsNum: item.strongsNum,
                     translationId: translationId,
@@ -4119,7 +4119,7 @@ struct LexiconSheetView: View {
                 )
                 .environment(\.leaveStudySheet, sheetExit(for: $searchItem))
             }
-            .sheet(item: $analysisItem) { item in
+            .lampSheet(item: $analysisItem) { item in
                 StrongsAnalysisSheet(
                     key: item.key,
                     translationId: translationId,

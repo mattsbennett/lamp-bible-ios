@@ -167,7 +167,7 @@ struct CommentariesView: View {
                 LampHeaderTitle(LampLibraryPlace.commentaries.displayName).minimumScaleFactor(0.75)
             } actions: { EmptyView() }
         }
-        .sheet(item: $info) { ModuleInfoSheet(module: $0) }
+        .lampSheet(item: $info) { ModuleInfoSheet(module: $0) }
         .alert("Couldn’t Open Commentary", isPresented: $openFailed) { Button("OK", role: .cancel) {} }
         .task(id: selection?.id) {
             guard let selection else { return }

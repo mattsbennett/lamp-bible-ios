@@ -396,7 +396,7 @@ struct SettingsView: View {
                 Text(WipeLeftovers.warning(leaving: syncBackend, keeping: wipeKeeps))
             }
             // Migration progress sheet
-            .sheet(isPresented: $isMigrating) {
+            .lampSheet(isPresented: $isMigrating) {
                 MigrationProgressView(
                     progress: nil,
                     result: switchEnding?.result,
@@ -416,7 +416,7 @@ struct SettingsView: View {
                 .interactiveDismissDisabled(switchEnding == nil)
             }
             // WebDAV setup sheet
-            .sheet(isPresented: $showingWebDAVSetup, onDismiss: {
+            .lampSheet(isPresented: $showingWebDAVSetup, onDismiss: {
                 // The switch starts once the sheet is gone, so its progress
                 // sheet can show. Swiped away with no choice is a cancel.
                 if let choice = webDAVSetupChoice {
@@ -446,7 +446,7 @@ struct SettingsView: View {
                 )
             }
             // WebDAV configuration sheet (for editing existing config)
-            .sheet(isPresented: $showingWebDAVConfig) {
+            .lampSheet(isPresented: $showingWebDAVConfig) {
                 WebDAVConfigSheet(
                     server: savedServer,
                     onDone: { success in
@@ -459,10 +459,10 @@ struct SettingsView: View {
                     }
                 )
             }
-            .sheet(isPresented: $showingNoteConflicts) {
+            .lampSheet(isPresented: $showingNoteConflicts) {
                 NoteConflictView()
             }
-            .sheet(isPresented: $showingDevotionalConflicts) {
+            .lampSheet(isPresented: $showingDevotionalConflicts) {
                 DevotionalConflictView()
             }
         }
@@ -1430,9 +1430,11 @@ struct WebDAVConfigSheet: View {
     @ObservedObject private var syncCoordinator = SyncCoordinator.shared
     @State private var isSaving = false
     @State private var draft: WebDAVDraft
+    private let saved: WebDAVServer
 
     init(server: WebDAVServer, onDone: @escaping (Bool) -> Void) {
         self.onDone = onDone
+        saved = server
         _draft = State(initialValue: WebDAVDraft(server))
     }
 
@@ -1525,6 +1527,7 @@ struct WebDAVConfigSheet: View {
                 }
             }
         }
+        .staysForLinks(whileUnsaved: isSaving || draft.server != saved, isSaving: isSaving)
     }
 
     private func saveSettings() async {
@@ -1559,6 +1562,8 @@ struct WebDAVSetupSheet: View {
     let onMigrate: (WebDAVServer) -> Void
 
     @State private var draft: WebDAVDraft
+    /// The server as the sheet opened.
+    @State private var saved: WebDAVServer
     @State private var showingWipeConfirmation: Bool = false
 
     init(
@@ -1572,6 +1577,7 @@ struct WebDAVSetupSheet: View {
         self.onSwitchOnly = onSwitchOnly
         self.onMigrate = onMigrate
         _draft = State(initialValue: draft)
+        _saved = State(initialValue: draft.server)
     }
 
     var body: some View {
@@ -1593,6 +1599,7 @@ struct WebDAVSetupSheet: View {
                 }
             }
         }
+        .staysForLinks(whileUnsaved: draft.server != saved)
     }
 
     // MARK: - Configure Step
@@ -1813,7 +1820,7 @@ private struct ReadAloudSettingsSection: View {
                     }
                     // On the note, not the section: a section's modifiers go
                     // to each of its rows.
-                    .sheet(isPresented: $isShowingBetterVoices) {
+                    .lampSheet(isPresented: $isShowingBetterVoices) {
                         BetterVoicesSheet()
                     }
                 }

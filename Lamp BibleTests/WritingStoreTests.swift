@@ -197,12 +197,19 @@ final class Hosted {
 
     /// The view of a type that a sheet was given to show.
     func shown<V>(_ type: V.Type, in controller: UIViewController?) -> V? {
-        func look(_ value: Any, _ depth: Int) -> V? {
-            if let found = value as? V { return found }
-            guard depth > 0 else { return nil }
-            return Mirror(reflecting: value).children.lazy.compactMap { look($0.value, depth - 1) }.first
+        var level: [Any] = controller.map { [$0] } ?? [], met: Set<ObjectIdentifier> = []
+        // Nearest first, and no object twice: they lead back to each other.
+        for _ in 0..<24 {
+            var next: [Any] = []
+            for value in level {
+                if let found = value as? V { return found }
+                let mirror = Mirror(reflecting: value)
+                if mirror.displayStyle == .class, !met.insert(ObjectIdentifier(value as AnyObject)).inserted { continue }
+                next += mirror.children.map(\.value)
+            }
+            level = next
         }
-        return controller.flatMap { look($0, 14) }
+        return nil
     }
 
     func says(_ words: String) -> Bool { spoken.contains { $0.accessibilityLabel?.contains(words) == true } }
@@ -3472,12 +3479,14 @@ final class WritingStoreTests: XCTestCase {
     // MARK: The writing's own view, on a store of its own
 
     @MainActor private func openHeld(
-        _ store: WritingStore, unstored: WritingSaveLine.Unstored? = nil, in shown: HeldHost.Shown? = nil
+        _ store: WritingStore, unstored: WritingSaveLine.Unstored? = nil, in shown: HeldHost.Shown? = nil,
+        with navigator: AppNavigator? = nil
     ) async throws -> (Hosted, WritingSaveLine) {
         let entry = try await store.writing(id: "abc", in: "journal")
         let held = try XCTUnwrap(entry?.toDevotional())
         let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store, since: store.database.personalWrites.count)
-        let hosted = Hosted(HeldHost(shown: shown ?? .init(), held: held, store: store, line: line).environment(unstored ?? .init()))
+        let view = HeldHost(shown: shown ?? .init(), held: held, store: store, line: line).environment(unstored ?? .init())
+        let hosted = navigator.map { Hosted(view.navigates(with: $0)) } ?? Hosted(view)
         try await hosted.eventually("the page") { await hosted.pageText() == "Text of Held" }
         return (hosted, line)
     }
@@ -4112,8 +4121,10 @@ final class WritingStoreTests: XCTestCase {
 
     /// The writing with its page loading, which takes nothing, and `choice`
     /// chosen from what can be added.
-    @MainActor private func adding(_ choice: String, to store: WritingStore) async throws -> (Hosted, WritingSaveLine, WKWebView) {
-        let (hosted, line) = try await openHeld(store)
+    @MainActor private func adding(
+        _ choice: String, to store: WritingStore, in navigator: AppNavigator? = nil
+    ) async throws -> (Hosted, WritingSaveLine, WKWebView) {
+        let (hosted, line) = try await openHeld(store, with: navigator)
         try await startEditing(hosted, "Visual Edit")
         let web = try XCTUnwrap(hosted.find(WKWebView.self))
         _ = try await web.evaluateJavaScript(
@@ -4176,15 +4187,7 @@ final class WritingStoreTests: XCTestCase {
                 try await loadAgain(web, hosted)
                 recorder.onRecordingComplete(source)
             } else {
-                let picker = try XCTUnwrap(sheet() as? UIDocumentPickerViewController)
-                // Only a file from outside the app has access to ask for.
-                let asked = try XCTUnwrap(class_getInstanceMethod(
-                    NSURL.self, #selector(NSURL.startAccessingSecurityScopedResource)))
-                let given: @convention(block) (NSURL) -> Bool = { _ in true }
-                let before = method_setImplementation(asked, imp_implementationWithBlock(given))
-                defer { method_setImplementation(asked, before) }
-                picker.delegate?.documentPicker?(picker, didPickDocumentsAt: [source])
-                picker.dismiss(animated: true)
+                try pick(source, in: sheet())
                 try await hosted.eventually("what happened, \(choice)") { hosted.alert?.title == "Recording Not Added" }
                 try await loadAgain(web, hosted)
                 try await hosted.choose("Try Again")
@@ -4193,6 +4196,60 @@ final class WritingStoreTests: XCTestCase {
             XCTAssertNil(sheet(), choice)
             await line.drained()
         }
+    }
+
+    @MainActor private func pick(_ file: URL, in sheet: UIViewController?) throws {
+        let picker = try XCTUnwrap(sheet as? UIDocumentPickerViewController)
+        // Only a file from outside the app has access to ask for.
+        let asked = try XCTUnwrap(class_getInstanceMethod(
+            NSURL.self, #selector(NSURL.startAccessingSecurityScopedResource)))
+        let given: @convention(block) (NSURL) -> Bool = { _ in true }
+        let before = method_setImplementation(asked, imp_implementationWithBlock(given))
+        defer { method_setImplementation(asked, before) }
+        picker.delegate?.documentPicker?(picker, didPickDocumentsAt: [file])
+        picker.dismiss(animated: true)
+    }
+
+    /// Chosen from Files, its picker gone, and nowhere but here until the page
+    /// has it.
+    @MainActor func testARecordingBeingAddedHoldsAPageAndNotALinkToItsWriting() async throws {
+        let store = try await claimedStore(), navigator = AppNavigator.untelling()
+        navigator.seen = { marks in
+            .init(levels: [marks.filter { $0 is AppNavigator.Form || ($0 as? AppNavigator.CoverHost)?.position.navigator != nil }])
+        }
+        var told = 0
+        navigator.tell = { _ in told += 1 }
+        let (hosted, line, web) = try await adding("Import Audio", to: store, in: navigator)
+        defer { hosted.close() }
+        // Only now: choosing from the menus presses Back too.
+        let writing = LinkedWriting(devotional: draft(id: "abc"), moduleId: "journal")
+        navigator.open(.writing(.init(linked: writing)))
+        let page = navigator.path
+        /// Whether a page asked for now waits, with nothing told.
+        func holds() -> Bool {
+            navigator.open(.search)
+            navigator.settle()
+            return navigator.path == page
+        }
+        try pick(recording(), in: hosted.window.rootViewController?.presentedViewController)
+        try await hosted.eventually("the recording to count") {
+            navigator.look()?.levels.joined().contains { $0 is AppNavigator.Form } == true
+        }
+        XCTAssertNil(hosted.alert, "It counts only once it is refused")
+        XCTAssertTrue(holds(), "The recording went with its writing")
+        let last = navigator.returned
+        await navigator.openWriting { writing }.value
+        XCTAssertNotEqual(navigator.returned, last, "The link to its writing did nothing")
+
+        try await hosted.eventually("what happened") { hosted.alert?.title == "Recording Not Added" }
+        XCTAssertTrue(holds(), "The recording went with its alert")
+        XCTAssertEqual(told, 0, "The alert asks already")
+        try await loadAgain(web, hosted)
+        try await hosted.choose("Try Again")
+        try await hosted.eventually("the save") { try await self.text(store)?.contains("](media/") == true }
+        try await hosted.eventually("the page asked for") { navigator.settle(); return navigator.path.last == .search }
+        XCTAssertEqual(told, 0)
+        await line.drained()
     }
 
     @MainActor func testTheRecordersButtonsAreOffWhileARecordingIsAdded() async throws {
@@ -4547,7 +4604,7 @@ final class WritingStoreTests: XCTestCase {
         var body: some View {
             Text("Words")
                 .holdsOpenFiles { [line] in line.openFiles }
-                .sheet(isPresented: $sheet.isUp) { FilesHost(shown: shown, store: store, line: line) }
+                .lampSheet(isPresented: $sheet.isUp) { FilesHost(shown: shown, store: store, line: line) }
         }
     }
     @MainActor private final class Presented: ObservableObject { @Published var isUp = true }
@@ -4582,11 +4639,15 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertTrue(try store.database.roots.documentStore.write(
             Data("First".utf8), writingID: "over", name: "outline.md", replacing: nil))
         let navigator = AppNavigator(), over = ShownWriting("over")
+        var told = 0
+        navigator.tell = { _ in told += 1 }
         // Files is over the page, and each sheet is up as soon as asked for.
         navigator.seen = { [weak navigator] marks in
             guard let navigator else { return nil }
+            // An editor closing over Files is a level of its own.
             let files = marks.filter { mark in
-                (mark as? AppNavigator.CoverHost).map { $0.position.navigator === navigator } ?? (mark is AppNavigator.Form)
+                !sequence(first: mark.view as UIResponder?, next: { $0?.next }).contains { ($0 as? UIViewController)?.isBeingDismissed == true }
+                    && ((mark as? AppNavigator.CoverHost).map { $0.position.navigator === navigator } ?? (mark is AppNavigator.Form))
             }
             return .init(levels: [[]] + (files.isEmpty ? [] : [files]) + navigator.sheets.map { [$0.mark] })
         }
@@ -4606,6 +4667,13 @@ final class WritingStoreTests: XCTestCase {
             XCTAssertNil(navigator.presented)
             return navigator.returned != last
         }
+        /// Whether the person is told of a page that waits for Files.
+        func tells() -> Bool {
+            let last = told
+            navigator.open(.search)
+            navigator.settle()
+            return told > last
+        }
         try await shown.eventually("the list") { shown.fileRows == 2 }
         XCTAssertTrue(closes())
         try shown.pickFileRow(1)
@@ -4622,6 +4690,7 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertTrue(closes(), "It is only read")
         try await shown.press("Edit")
         try await shown.eventually("editing to count") { !closes() }
+        XCTAssertTrue(tells(), "Editing ends only when the writer ends it")
         try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
         try await shown.typeOnPage(1, reported: false)
         XCTAssertFalse(closes())
@@ -4637,6 +4706,7 @@ final class WritingStoreTests: XCTestCase {
         store.database.personalWrites.leaveUnfinished()
         try await shown.typeOnPage(2)
         try await shown.eventually("the refusal") { shown.alert?.title == "Can’t Save" }
+        XCTAssertFalse(tells(), "It says so itself")
         over.canEdit = false
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertFalse(closes(), "What was typed is stored nowhere")

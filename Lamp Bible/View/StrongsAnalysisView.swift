@@ -300,7 +300,7 @@ struct StrongsAnalysisView: View {
             }
         }
         .task(id: LoadRequest(key: key, bookRange: bookRange)) { await load() }
-        .sheet(item: $previewReference) { preview in
+        .lampSheet(item: $previewReference) { preview in
             VersePreviewSheet(
                 title: Self.referenceTitle(
                     preview.id,
@@ -313,7 +313,7 @@ struct StrongsAnalysisView: View {
                 reader: reader
             )
         }
-        .sheet(item: $septuagintPreview) { preview in
+        .lampSheet(item: $septuagintPreview) { preview in
             VersePreviewSheet(
                 title: Self.referenceTitle(preview.id, bookNames: [:]),
                 verseId: preview.id,
@@ -526,7 +526,7 @@ struct StrongsAnalysisView: View {
             septuagint.readsSeptuagintInEnglish = now
             septuagint.forgetVerses()
         }
-        .sheet(isPresented: $isChoosingCardSlots) {
+        .lampSheet(isPresented: $isChoosingCardSlots) {
             StrongsCardSlotsSheet(
                 available: LampStrongsCardChoice.available(for: analysis),
                 charts: LampStrongsGrouping.allCases.filter { $0.canDraw(analysis) },

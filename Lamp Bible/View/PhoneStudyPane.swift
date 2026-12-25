@@ -409,7 +409,7 @@ struct StudyHeader: View {
         .onReceive(NotificationCenter.default.publisher(for: LampRecentPins.didChange)) { _ in
             recent = pane.recent.entries
         }
-        .sheet(isPresented: $choosingWriting, onDismiss: { candidate = nil }) {
+        .lampSheet(isPresented: $choosingWriting, onDismiss: { candidate = nil }) {
             NavigationStack {
                 DevotionalPickerView(initialModuleId: writingID, onSelect: { candidate = $0 },
                                      onBack: { choosingWriting = false })
@@ -696,15 +696,15 @@ struct PhonePinnedWriting: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .fullScreenCover(item: $image) { picture in
+        .lampCover(item: $image) { picture in
             FullScreenImageView(image: picture.image, caption: picture.caption,
                                 isPresented: Binding(get: { image != nil }, set: { if !$0 { image = nil } }))
         }
-        .sheet(item: $preview) { state in
+        .lampSheet(item: $preview) { state in
             PreviewSheet(state: $preview, translationId: state.currentItem.translationId ?? translationID,
                          onNavigateToVerse: onNavigateToVerse, namedByLamp: true)
         }
-        .sheet(item: $sheetWord) { lookup in
+        .lampSheet(item: $sheetWord) { lookup in
             lookup.view(translationID: translationID, navigate: onNavigateToVerse)
         }
         .dictionaryArticleSheet($lexicon, translationID: translationID, onNavigateToVerse: onNavigateToVerse)

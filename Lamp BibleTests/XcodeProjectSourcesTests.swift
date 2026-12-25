@@ -116,6 +116,17 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    /// A server being typed in isn't closed for a link.
+    func testTheServerFormsStayForLinks() throws {
+        let source = try strippingTrivia(viewSource("SettingsView")).filter { !$0.isWhitespace }
+        for form in ["WebDAVConfigSheet", "WebDAVSetupSheet"] {
+            let body = try XCTUnwrap(source.components(separatedBy: "struct\(form):View{").dropFirst().first)
+                .components(separatedBy: ":View{")[0]
+            XCTAssertTrue(body.contains("draft.server!=saved") && body.contains(".staysForLinks(whileUnsaved:"), form)
+            XCTAssertEqual(body.contains("isSaving=true"), body.contains("isSaving:isSaving)"), form)
+        }
+    }
+
     /// A link back to a writing closes what the writing shows over itself.
     /// A form always counts as unsaved, or is closed too.
     func testEverySheetOfAWritingClosesForALinkBackOrStays() throws {
@@ -124,7 +135,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             .components(separatedBy: "\nstruct ")[0]
         let comeBack = try XCTUnwrap(view.components(separatedBy: "func comeBack(").dropFirst().first)
             .components(separatedBy: "\n    }\n")[0]
-        let sheets = try NSRegularExpression(pattern: #"\.(?:sheet|fullScreenCover)\s*\(\s*(?:isPresented|item):\s*\$(\w+)"#)
+        let sheets = try NSRegularExpression(pattern: #"\.(?:lampSheet|lampCover)\s*\(\s*(?:isPresented|item):\s*\$(\w+)"#)
         let text = view as NSString
         let found = sheets.matches(in: view, range: NSRange(location: 0, length: text.length))
         XCTAssertGreaterThan(found.count, 10)
@@ -133,8 +144,43 @@ final class XcodeProjectSourcesTests: XCTestCase {
             let end = found.dropFirst(index + 1).first?.range.location ?? text.length
             let shown = text.substring(with: NSRange(location: start, length: end - start))
             let closes = comeBack.contains("\(name) = false") || comeBack.contains("\(name) = nil")
-            XCTAssertTrue(closes || shown.contains(".staysForLinks()"), name)
+            XCTAssertTrue(closes || shown.contains(".staysForLinks()") || shown.contains(".staysForLinks(isSaving:"), name)
+            // Waiting for the page to answer is no reason to tell the person.
+            let own = shown.components(separatedBy: "\n        }\n")[0]
+            XCTAssertEqual(own.contains("insertion = nil"), own.contains(".staysForLinks(isSaving: insertion != nil)"), name)
         }
+    }
+
+    private func rawSheets(in code: String) throws -> Int {
+        // An enum's case of the same name takes no such label.
+        try capture(#"\b(?:sheet|fullScreenCover)\s*\(\s*(?:isPresented|item)\s*:"#, in: strippingTrivia(code)).count
+    }
+
+    /// One shown any other way has no host, so a link waits for it to close.
+    func testEverySheetHasAHostForLinks() throws {
+        for raw in [
+            "Text(a).sheet(isPresented: $isUp) {}", ".sheet(item: $item) { _ in }", ".fullScreenCover(isPresented: $isUp) {}",
+            ".sheet(\n    isPresented: Binding(get: { a }, set: { _ in })\n) {}", ".fullScreenCover (item : $item, onDismiss: {}) { _ in }",
+            "sheet(item: $item) { _ in }",
+        ] { XCTAssertEqual(try rawSheets(in: raw), 1, raw) }
+        for other in [
+            ".lampSheet(isPresented: $isUp) {}", ".lampCover(item: $item) { _ in }", "return .sheet(on: nil, replacesLast: false)",
+            "// Text(a).sheet(isPresented: $isUp) {}", "nav.sheet(on: id)",
+        ] { XCTAssertEqual(try rawSheets(in: other), 0, other) }
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let count = try rawSheets(in: String(contentsOf: file, encoding: .utf8))
+            // Its four, and the sheet a link opens.
+            XCTAssertEqual(count, file.lastPathComponent == "LampSheet.swift" ? 5 : 0, "\(file.lastPathComponent): use lampSheet or lampCover")
+        }
+    }
+
+    /// A sheet put on outside the window's navigator isn't told of it.
+    func testTheWindowsOwnSheetsAreInsideItsNavigator() throws {
+        let code = try strippingTrivia(viewSource("ContentView")).filter { !$0.isWhitespace }
+        let parts = code.components(separatedBy: ".navigates(with:navigator)")
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts[0].components(separatedBy: ".lampSheet(").count, 3)
+        XCTAssertFalse(parts[1].contains(".lampSheet("))
     }
 
     func testAQuotationReadsNoDatabaseOnTheMainThread() throws {

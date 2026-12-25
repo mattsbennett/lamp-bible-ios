@@ -119,7 +119,7 @@ struct ImagePickerSheet: View {
                 loadImage(from: item)
             }
         }
-        .fullScreenCover(isPresented: $showCamera) {
+        .lampCover(isPresented: $showCamera) {
             CameraImagePicker { image in
                 print("[ImagePickerSheet] Camera captured image: \(image.size)")
                 onImageSelected(image)

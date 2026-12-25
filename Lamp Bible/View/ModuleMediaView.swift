@@ -103,7 +103,7 @@ struct ModuleMediaView: View {
                 audioView
             }
         }
-        .fullScreenCover(isPresented: $showFullScreen) {
+        .lampCover(isPresented: $showFullScreen) {
             if let image = imageState.image(for: imageID) {
                 ModuleFullScreenImageView(image: image, caption: caption, isPresented: $showFullScreen)
             }

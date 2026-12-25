@@ -132,7 +132,7 @@ class DeepLinkManager: ObservableObject {
         switch takeArrival(for: navigator) {
         case .reader:
             guard let verse = pendingVerseId else { return }
-            navigator.openFromOutside(ContentView.reader(verseID: verse, translationID: pendingTranslationId, planMode: pendingPlanMode))
+            navigator.open(ContentView.reader(verseID: verse, translationID: pendingTranslationId, planMode: pendingPlanMode))
             clearPending()
         case .writing(let id, let opensAssistant):
             navigator.openWriting(id: id, opensAssistant: opensAssistant)
@@ -160,7 +160,7 @@ class DeepLinkManager: ObservableObject {
         return arrival.wanted
     }
 
-    static func linkedTranslation(_ id: String, in database: TranslationDatabase) -> String? {
+    nonisolated static func linkedTranslation(_ id: String, in database: TranslationDatabase) -> String? {
         do { return try database.getTranslation(id: id)?.id }
         catch { return id }
     }
@@ -1158,13 +1158,13 @@ private struct StudyUITestReader: View {
                 }
             }
         }
-        .fullScreenCover(isPresented: $showingBook) { BookModuleView(moduleId: "guide") }
+        .lampCover(isPresented: $showingBook) { BookModuleView(moduleId: "guide") }
         .navigates(with: navigator)
         .defaultAppStorage(StudyUITestLibrary.preferences)
         .onOpenURL { url in
             switch LampbibleURL.parse(url) {
             case .verse(let verse, _, let translation):
-                navigator.openFromOutside(ContentView.reader(verseID: verse, translationID: translation, planMode: false))
+                navigator.open(ContentView.reader(verseID: verse, translationID: translation, planMode: false))
             case .writing(let id):
                 navigator.openWriting(id: id)
             default: break

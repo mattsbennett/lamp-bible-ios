@@ -3409,34 +3409,34 @@ struct ToolPanelView: View {
             commentaryNumberingGeneration += 1
             settingsRevision &+= 1
         }
-        .sheet(item: $sheetWord, content: wordSheet)
-        .sheet(isPresented: Binding(get: { isMaximized }, set: { isMaximized = $0 })) {
+        .lampSheet(item: $sheetWord, content: wordSheet)
+        .lampSheet(isPresented: Binding(get: { isMaximized }, set: { isMaximized = $0 })) {
             maximizedNotesSheet
-                .sheet(item: $maximizedWord, content: wordSheet)
+                .lampSheet(item: $maximizedWord, content: wordSheet)
                 .dictionaryArticleSheet($maximizedArticle, translationID: panelTranslation,
                                         readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse)
                 .environment(\.leaveStudySheet, StudySheetExit { isMaximized = false })
         }
-        .sheet(isPresented: Binding(
+        .lampSheet(isPresented: Binding(
             get: { !isMaximized && showingAddVerseSheet },
             set: { showingAddVerseSheet = $0 }
         )) {
             addVerseSheet
         }
-        .sheet(item: Binding(
+        .lampSheet(item: Binding(
             get: { isMaximized ? nil : editingSection },
             set: { editingSection = $0 }
         )) { _ in
             editVerseSheet
         }
-        .sheet(isPresented: Binding(
+        .lampSheet(isPresented: Binding(
             get: { !isMaximized && showingFootnoteEditor },
             set: { showingFootnoteEditor = $0 }
         )) {
             footnoteEditorSheet
         }
         // The picture picker, as the maximized notes present their own.
-        .sheet(isPresented: Binding(
+        .lampSheet(isPresented: Binding(
             get: { !isMaximized && showingNotePicturePicker },
             set: { showingNotePicturePicker = $0 }
         ), onDismiss: {
@@ -3444,10 +3444,10 @@ struct ToolPanelView: View {
         }) {
             notePicturePicker
         }
-        .sheet(isPresented: $showingConflictSheet) {
+        .lampSheet(isPresented: $showingConflictSheet) {
             NoteConflictView()
         }
-        .sheet(item: Binding(
+        .lampSheet(item: Binding(
             get: { isMaximized ? nil : passagePreview },
             set: { passagePreview = $0 }
         ), onDismiss: {
@@ -3652,21 +3652,21 @@ struct ToolPanelView: View {
                         .accessibilityIdentifier("lamp.study.minimize")
                     }
                 }
-                .sheet(isPresented: $showingAddVerseSheet) {
+                .lampSheet(isPresented: $showingAddVerseSheet) {
                     addVerseSheet
                 }
-                .sheet(item: $passagePreview, onDismiss: {
+                .lampSheet(item: $passagePreview, onDismiss: {
                     if editingNoteSectionId != nil { noteEditor.resumeTyping() }
                 }) { _ in
                     notePassageSheet
                 }
-                .sheet(item: $editingSection) { _ in
+                .lampSheet(item: $editingSection) { _ in
                     editVerseSheet
                 }
-                .sheet(isPresented: $showingFootnoteEditor) {
+                .lampSheet(isPresented: $showingFootnoteEditor) {
                     footnoteEditorSheet
                 }
-                .sheet(isPresented: $showingNotePicturePicker, onDismiss: {
+                .lampSheet(isPresented: $showingNotePicturePicker, onDismiss: {
                     // Put in, the picture left the caret after it; only a
                     // sheet closed without one goes back to where it was.
                     if !pictureInserted, editingNoteSectionId != nil { noteEditor.resumeTyping() }
@@ -3861,7 +3861,7 @@ struct ToolPanelView: View {
             await loadCommentaryContent(currentCommentaryNumbering == nil ? nil : commentaryRequest)
         }
         .task(id: commentaryFrontMatterEntryRequest) { await loadCommentaryFrontMatterEntry(commentaryFrontMatterEntryRequest) }
-        .sheet(item: $commentaryPreviewState) { _ in
+        .lampSheet(item: $commentaryPreviewState) { _ in
             PreviewSheet(
                 state: $commentaryPreviewState,
                 translationId: panelTranslation,
@@ -3872,9 +3872,9 @@ struct ToolPanelView: View {
                 readerTranslationId: readerTranslationId
             )
         }
-        .sheet(item: $commentaryFootnote) { footnote in
+        .lampSheet(item: $commentaryFootnote) { footnote in
             commentaryFootnoteSheetContent(footnote: footnote)
-                .sheet(item: $footnoteWord, content: wordSheet)
+                .lampSheet(item: $footnoteWord, content: wordSheet)
                 .environment(\.leaveStudySheet, StudySheetExit { commentaryFootnote = nil })
         }
         .onChange(of: commentaryRequest) { commentaryPlaces.cancelDictionary() }
@@ -3883,7 +3883,7 @@ struct ToolPanelView: View {
             $commentaryArticle, translationID: panelTranslation,
             readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse
         )
-        .sheet(item: $commentaryLinkPage) { page in
+        .lampSheet(item: $commentaryLinkPage) { page in
             CommentaryLinkSheet(
                 root: page,
                 translationID: panelTranslation,
@@ -3893,7 +3893,7 @@ struct ToolPanelView: View {
             .environment(\.leaveStudySheet, StudySheetExit { commentaryLinkPage = nil })
         }
         // As the library opens a book.
-        .fullScreenCover(item: $commentaryLinkedBook) { linked in
+        .lampCover(item: $commentaryLinkedBook) { linked in
             BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
                 .environment(\.leaveStudySheet, StudySheetExit { commentaryLinkedBook = nil })
         }
@@ -6251,7 +6251,7 @@ struct InteractiveNoteContentView: View {
                 }
             }
         )
-        .sheet(item: $previewState) { _ in
+        .lampSheet(item: $previewState) { _ in
             PreviewSheet(
                 state: $previewState,
                 translationId: translationId,

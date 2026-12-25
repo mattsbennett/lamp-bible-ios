@@ -326,7 +326,7 @@ struct AgentRemotePanel: View {
             // In the reader only: a sheet makes room for the keyboard itself.
             if writing == nil { NoteEditorFocus.shared.isEditing = focused }
         }
-        .sheet(isPresented: $showingScanner) { scannerSheet }
+        .lampSheet(isPresented: $showingScanner) { scannerSheet }
     }
 
     @ViewBuilder
@@ -809,7 +809,7 @@ struct AgentRemotePanel: View {
             }
             // Says so to the reader's split, which makes room for the card.
             .preference(key: AgentRequestWaitingKey.self, value: !chat.approvals.isEmpty)
-            .sheet(isPresented: $showingApprovalSheet) { approvalSheet }
+            .lampSheet(isPresented: $showingApprovalSheet) { approvalSheet }
             .onChange(of: chat.approvals.isEmpty) { _, empty in
                 if empty { showingApprovalSheet = false }
             }

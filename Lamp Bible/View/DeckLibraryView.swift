@@ -74,7 +74,7 @@ struct DeckLibraryView: View {
         }
         .background(LampTheme.groupedBackground.ignoresSafeArea())
         // Full screen: the remote is the one thing in use while presenting.
-        .fullScreenCover(isPresented: $showingRemote) {
+        .lampCover(isPresented: $showingRemote) {
             PresentationRemoteView()
         }
         .task {
@@ -220,7 +220,7 @@ struct DeckLibraryView: View {
             guard sync.settings.backend != .none else { return await reload() }
             do { try await sync.syncAll(waiting: false) } catch { await reload() }
         }
-        .fullScreenCover(
+        .lampCover(
             isPresented: Binding(
                 get: { pendingDeckID != nil },
                 set: { if !$0 { pendingDeckID = nil } }

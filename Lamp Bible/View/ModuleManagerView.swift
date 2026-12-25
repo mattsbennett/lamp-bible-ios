@@ -959,7 +959,7 @@ struct ModuleManagerView: View {
                 handleMarkdownExportResult(result)
             }
             // Import module sheet
-            .sheet(isPresented: $showingImportSheet, onDismiss: {
+            .lampSheet(isPresented: $showingImportSheet, onDismiss: {
                 if pendingLampImport || pendingBibleImport {
                     importingBible = pendingBibleImport
                     pendingLampImport = false
@@ -1012,7 +1012,7 @@ struct ModuleManagerView: View {
                     handleLampImport(result)
                 }
             }
-            .sheet(item: $pendingTranslationImport) { pending in
+            .lampSheet(item: $pendingTranslationImport) { pending in
                 TranslationImportView(pending: pending) { destination, name, abbreviation, language in
                     importBible(pending, into: destination, name: name, abbreviation: abbreviation, language: language)
                 }
@@ -1049,7 +1049,7 @@ struct ModuleManagerView: View {
                 }
             }
             // Create new module
-            .sheet(isPresented: $showingCreateModule) {
+            .lampSheet(isPresented: $showingCreateModule) {
                 CreateModuleView(
                     onCreate: { newModule, since in
                         Task {
@@ -1406,21 +1406,21 @@ struct ModuleManagerView: View {
         .listStyle(.plain)
         // Pulling asks the library for what other devices changed first.
         .refreshableBySync { await loadModules() }
-        .sheet(item: $selectedCommentarySeries) { series in
+        .lampSheet(item: $selectedCommentarySeries) { series in
             CommentarySeriesDetailView(series: series, onDelete: series.isBundled ? nil : { book in
                 delete([series.deletion(for: book, since: seriesSince)])
             })
         }
-        .sheet(item: $selectedDictionarySeries) { series in
+        .lampSheet(item: $selectedDictionarySeries) { series in
             DictionarySeriesDetailView(series: series, onDelete: { module in
                 if let target = module.deletion(since: seriesSince) { delete([target]) }
             })
         }
-        .sheet(item: $selectedQuiz) { item in
+        .lampSheet(item: $selectedQuiz) { item in
             QuizDetailView(quiz: item.quiz, isBundled: item.isBundled)
         }
         .dictionaryBrowseSheet($selectedDictionary)
-        .sheet(item: $moduleToEdit) { edit in
+        .lampSheet(item: $moduleToEdit) { edit in
             ModuleEditSheet(module: edit.module) { updatedModule in
                 Task { await saveModuleMetadata(updatedModule, edit) }
             }
@@ -2252,7 +2252,7 @@ struct ModuleRow: View {
             .buttonStyle(.borderless)
         }
         .padding(.vertical, 4)
-        .sheet(isPresented: $showingInfo) {
+        .lampSheet(isPresented: $showingInfo) {
             ModuleInfoSheet(module: module)
         }
         .confirmationDialog(
@@ -3711,7 +3711,7 @@ struct ImportModuleSheet: View {
             ) { result in
                 handleMarkdownImport(result)
             }
-            .sheet(isPresented: $showingModuleSelector) {
+            .lampSheet(isPresented: $showingModuleSelector) {
                 MarkdownImportModuleSelectorView(
                     markdownContent: pendingMarkdownContent,
                     modules: importType == .notes ? notesModules : devotionalModules,

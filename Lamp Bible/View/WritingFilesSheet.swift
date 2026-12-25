@@ -774,7 +774,7 @@ struct WritingFilesSheet: View {
         }
         .onChange(of: showsMarks) { Task { await reload() } }
         .opensLinksOver()
-        .sheet(item: $editing) { editing in
+        .lampSheet(item: $editing) { editing in
             let current = files.first { $0.id == editing.document?.name }
             WritingDocumentEditor(editing: editing, current: current, store: store, line: line) {
                 Task { await reload() }
@@ -950,6 +950,7 @@ struct WritingDocumentPage: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.positions) private var positions
+    @SceneStorage("readerTranslationId") private var readerTranslation = ""
     private let store: WritingStore
     private let line: WritingSaveLine?
     @StateObject private var review: WritingReviewSession
@@ -1046,7 +1047,15 @@ struct WritingDocumentPage: View {
     /// While it's edited the page can hold typing it has yet to report, and
     /// what is being saved or kept can still be refused.
     private var holdsTyping: Bool {
-        editing || leaving || saving || keeping || takingIncoming || restoreBase != nil || holdsUnsaved
+        editing || isSaving || holdsUnsaved
+    }
+
+    private var isSaving: Bool { leaving || saving || keeping || takingIncoming || restoreBase != nil }
+
+    /// Whether a question or notice of its own is up, or going back may yet
+    /// ask one.
+    private var isAsking: Bool {
+        asksOnLeaving || alerted
     }
 
     /// Words here that are stored nowhere, though the writing may have
@@ -1077,7 +1086,7 @@ struct WritingDocumentPage: View {
         // nowhere to ask what to keep.
         .navigationBarBackButtonHidden(true)
         .interactiveDismissDisabled(true)
-        .notesUnsaved(holdsTyping)
+        .notesUnsaved(holdsTyping, isSaving: isSaving || isAsking)
         .keepsUp(alerts, while: alerted)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -1118,7 +1127,7 @@ struct WritingDocumentPage: View {
                 ToolbarItem(placement: .bottomBar) { reviewMenu }
             }
         }
-        .sheet(item: $editingSource, onDismiss: {
+        .lampSheet(item: $editingSource, onDismiss: {
             // The file can have gone while that was open.
             Task { await leftTheList() }
         }) { editing in
@@ -1234,12 +1243,24 @@ struct WritingDocumentPage: View {
         )
     }
 
-    /// A link to a writing opens in this window, as one in a writing does.
-    static func follow(_ url: URL, in navigator: AppNavigator?, orOpen open: (URL) -> Void) {
-        if let navigator, case .writing(let id) = LampbibleURL.parse(url) {
-            navigator.openWriting { await LinkedWriting.load(id: id) }
-        } else {
+    /// A link into Lamp opens in this window, as one in a writing does: a
+    /// verse in the reader the writing is over, which can be a book's own.
+    @discardableResult
+    static func follow(
+        _ url: URL, in positions: [AppNavigator.Position], readerTranslation: String = "", orOpen open: (URL) -> Void
+    ) -> Task<Void, Never>? {
+        guard let window = positions.first?.navigator, LampApplicationLink.isLampLink(url) else {
             open(url)
+            return nil
+        }
+        switch LampbibleURL.parse(url) {
+        case .writing(let id):
+            return window.openWriting { await LinkedWriting.load(id: id) }
+        case .verse(let verse, _, let translation):
+            return DevotionalView.openReader(at: verse, translationID: translation, in: positions.last?.navigator)
+        default:
+            DeepLinkManager.shared.handleURL(url, scene: window.scene, readerTranslationID: readerTranslation)
+            return nil
         }
     }
 
@@ -1277,7 +1298,7 @@ struct WritingDocumentPage: View {
         }
         coordinator.onLinkTapped = { address in
             guard let url = URL(string: address) else { return }
-            Self.follow(url, in: positions.first?.navigator) { UIApplication.shared.open($0) }
+            Self.follow(url, in: positions, readerTranslation: readerTranslation) { UIApplication.shared.open($0) }
         }
         coordinator.onFootnoteTapped = { [weak coordinator] id in coordinator?.scrollToFootnote(id) }
         coordinator.onReviewMarksRejected = { [weak review] in review?.marksRejected() }
@@ -1874,7 +1895,7 @@ struct WritingFileView: View {
         .onReceive(NotificationCenter.default.publisher(for: .writingReviewsDidChange)) { _ in
             Task { await reloadMarks() }
         }
-        .sheet(item: $chosen) { chosen in
+        .lampSheet(item: $chosen) { chosen in
             WritingMarkSheet(
                 change: chosen.change,
                 verbatim: chosen.verbatim,
@@ -2571,6 +2592,8 @@ struct WritingDocumentEditor: View {
 
     private var isNew: Bool { editing.document == nil }
 
+    private var isAsking: Bool { confirmingDelete || changedMeanwhile || leftBehind || leavingUnsaved || discarding }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -2637,7 +2660,7 @@ struct WritingDocumentEditor: View {
             .discardChangesAlert(alerts.up($discarding)) { dismiss() }
         }
         .interactiveDismissDisabled(isEdited)
-        .keepsUp(alerts, while: confirmingDelete || changedMeanwhile || leftBehind || leavingUnsaved || discarding)
+        .keepsUp(alerts, while: isAsking)
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
             text = ""
             changedMeanwhile = false
@@ -2645,7 +2668,7 @@ struct WritingDocumentEditor: View {
             discarding = false
             dismiss()
         }
-        .staysForLinks(whileUnsaved: isEdited)
+        .staysForLinks(whileUnsaved: isEdited, isSaving: working || isAsking)
         .onFirstAppear { text = editing.source?.text ?? "" }
         .onChange(of: current?.document.data) { _, _ in
             guard !isNew, let current, current.contents.decoded == nil else { return }
