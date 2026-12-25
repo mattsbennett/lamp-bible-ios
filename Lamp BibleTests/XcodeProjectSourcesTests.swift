@@ -1242,6 +1242,24 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    /// A reader lays itself out round typing in its own notes and Chat: each
+    /// takes the focus that reader watches, not the one kept for the rest.
+    func testAReadersNotesAndChatShareItsOwnFocus() throws {
+        let reader = try strippingTrivia(viewSource("SplitReaderView"))
+        XCTAssertTrue(reader.contains("@StateObject private var noteEditorFocus = NoteEditorFocus()"))
+        XCTAssertTrue(reader.contains("noteEditorFocus: noteEditorFocus"))
+        let panel = try strippingTrivia(viewSource("ToolPanelView"))
+        XCTAssertTrue(panel.contains("focus: noteEditorFocus,"))
+        var shared: [String: Int] = [:]
+        for file in try swiftFiles(under: "Lamp Bible") {
+            let count = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+                .components(separatedBy: "NoteEditorFocus.shared").count - 1
+            if count > 0 { shared[file.lastPathComponent] = count }
+        }
+        // What each has unless given one.
+        XCTAssertEqual(shared, ["ToolPanelView.swift": 1, "TipTapPage.swift": 1, "AgentRemotePanel.swift": 1])
+    }
+
     /// Highlights are one reader's, and each `SplitReaderView` is a reader. A
     /// second made for part of one would draw, or mark, another set.
     func testOnlyASplitReaderMakesAReadersHighlights() throws {

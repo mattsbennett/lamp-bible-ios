@@ -3592,6 +3592,7 @@ struct ToolPanelView: View {
             referenceLabel: "\(bookName) \(chapter):\(max(currentVerse, 1))",
             toolText: toolText,
             bottomObstruction: chatBottomObscured,
+            focus: noteEditorFocus,
             besideReader: hideHeader,
             backLabel: pane.chatBackLabel,
             back: { pane.apply(.closeChat) }

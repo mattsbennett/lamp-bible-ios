@@ -1403,6 +1403,39 @@ final class VerseListFocusTests: XCTestCase {
         }
     }
 
+    /// Typing in Chat, or in its pairing code, takes the space above the
+    /// keyboard in the window it is in, and in no other.
+    func testTypingInChatReachesItsOwnWindow() async throws {
+        let demo = UserDefaults.standard.string(forKey: "AgentRemoteDemo")
+        defer {
+            UserDefaults.standard.set(demo, forKey: "AgentRemoteDemo")
+            NotificationCenter.default.post(name: .userDatabaseDidChange, object: nil)
+        }
+        for name in ["chat", "pair"] {
+            UserDefaults.standard.set(name, forKey: "AgentRemoteDemo")
+            NotificationCenter.default.post(name: .userDatabaseDidChange, object: nil)
+            let suite = TemporaryDefaults()
+            defer { withExtendedLifetime(suite) {} }
+            let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
+            tools.showChat()
+            let database = try UserModulesFixture.empty(in: self)
+            let notes = Notes(NotesStore(database: database, manager: FixtureManager(database: database)))
+            (notes.asked, notes.focus) = (nil, NoteEditorFocus())
+            let shown = Hosted(Panel(notes: notes, tools: tools))
+            defer { close(shown) }
+            func field() -> UIView? {
+                seen(UITextField.self, in: shown.window).first ?? seen(UITextView.self, in: shown.window).first { $0.isEditable }
+            }
+            try await shown.eventually("the field, \(name)") { field() != nil }
+            XCTAssertFalse(notes.focus.isEditing)
+            field()?.becomeFirstResponder()
+            try await shown.eventually("typing there, \(name)") { notes.focus.isEditing }
+            XCTAssertFalse(NoteEditorFocus.shared.isEditing, name)
+            field()?.resignFirstResponder()
+            try await shown.eventually("no typing there, \(name)") { !notes.focus.isEditing }
+        }
+    }
+
     /// Two windows on one chapter: a note typed in and closed in the first
     /// is typed in again in the second, which had read the chapter before.
     func testTypingInANoteAnotherWindowHasChanged() async throws {

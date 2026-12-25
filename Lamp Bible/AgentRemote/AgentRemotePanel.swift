@@ -231,6 +231,8 @@ struct AgentRemotePanel: View {
     /// What covers the panel's bottom: the reader's bottom bar, and the home
     /// indicator.
     var bottomObstruction: CGFloat = 0
+    /// The window's, for the reader to lay itself out round typing here.
+    var focus = NoteEditorFocus.shared
     /// Beside the reader, where nothing lifts the panel for the keyboard:
     /// the composer makes room for it itself.
     var besideReader = false
@@ -309,7 +311,7 @@ struct AgentRemotePanel: View {
             openWritingChat()
         }
         .onDisappear {
-            if writing == nil, composerFocused || codeFocused { NoteEditorFocus.shared.isEditing = false }
+            if writing == nil, composerFocused || codeFocused { focus.isEditing = false }
             client.panelDisappeared()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
@@ -324,7 +326,7 @@ struct AgentRemotePanel: View {
         // note being typed does: the reader lays the split out around it.
         .onChange(of: composerFocused || codeFocused) { _, focused in
             // In the reader only: a sheet makes room for the keyboard itself.
-            if writing == nil { NoteEditorFocus.shared.isEditing = focused }
+            if writing == nil { focus.isEditing = focused }
         }
         .lampSheet(isPresented: $showingScanner) { scannerSheet }
     }
