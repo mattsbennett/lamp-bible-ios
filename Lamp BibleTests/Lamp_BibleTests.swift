@@ -6742,7 +6742,7 @@ final class PersonalLibraryTests: XCTestCase {
         var status: [ModuleSyncStatus] = []
         for (id, module, stored) in [("w", WritingCollection.id, ModuleSyncStatus.synced), ("fine", WritingCollection.id, .synced),
                                      ("w", WritingCollection.id, .notAvailable), ("w", "other", .synced)] {
-            status.append(await DevotionalView.syncStatus(of: id, in: module, stored: stored, store: writings))
+            status.append(await DevotionalView.syncStatus(of: id, in: module, stored: stored, source: pass.source, store: writings, defaults: pass.defaults))
         }
         XCTAssertEqual(status, [.notSynced, .synced, .notAvailable, .synced])
         // The assistant's panel says so for this writing alone.
@@ -6767,6 +6767,209 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(checks.heldWritings, [])
         let after = await unsent("w", store, pass)
         XCTAssertFalse(after)
+    }
+
+    // MARK: A writing or a note not sent yet
+
+    /// What the cloud button says while the server has the module's file.
+    private func said(
+        _ ids: [String], in module: String = WritingCollection.id, _ store: ModuleDatabase, _ pass: LibrarySyncPass
+    ) async -> [ModuleSyncStatus] {
+        let writings = await writings(store)
+        var said: [ModuleSyncStatus] = []
+        for id in ids {
+            said.append(await DevotionalView.syncStatus(of: id, in: module, stored: .synced, source: pass.source,
+                                                        store: writings, defaults: pass.defaults))
+        }
+        return said
+    }
+
+    func testAWritingSavedHereWaitsUntilAPassHasSentIt() async throws {
+        let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
+        try await library.savePersonalDevotional(words("w", "First"))
+        try await library.savePersonalDevotional(words("other", "Other"))
+        _ = try await synced(pass)
+        let sent = await said(["w", "other"], store, pass)
+        XCTAssertEqual(sent, [.synced, .synced])
+
+        try await library.savePersonalDevotional(words("w", "Second"))
+        let edited = await said(["w", "other"], store, pass)
+        XCTAssertEqual(edited, [.notSynced, .synced])
+        let (reopened, _) = try await relaunch(store.fileURL, defaults: pass.defaults)
+        let relaunched = await said(["w", "other"], reopened, pass)
+        XCTAssertEqual(relaunched, [.notSynced, .synced])
+
+        await server.failNextWrite(of: collection)
+        do {
+            _ = try await synced(pass)
+            XCTFail("Synced")
+        } catch {}
+        let failed = await said(["w", "other"], store, pass)
+        XCTAssertEqual(failed, [.notSynced, .synced])
+
+        _ = try await synced(pass)
+        let done = await said(["w", "other"], store, pass)
+        XCTAssertEqual(done, [.synced, .synced])
+        // Neither another module's writing with its ID nor a server's own
+        // answer is changed by it.
+        try await library.savePersonalDevotional(words("w", "Third"))
+        let elsewhere = await said(["w"], in: "installed", store, pass)
+        XCTAssertEqual(elsewhere, [.synced])
+        let writings = await writings(store)
+        for stored in [ModuleSyncStatus.syncing, .notAvailable, .notSynced] {
+            let status = await DevotionalView.syncStatus(of: "w", in: WritingCollection.id, stored: stored, source: pass.source,
+                                                         store: writings, defaults: pass.defaults)
+            XCTAssertEqual(status, stored)
+        }
+    }
+
+    /// The other device's clock is days ahead of this one's.
+    func testAWritingFromAClockAheadOfThisOneIsNotSaidToWait() async throws {
+        let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
+        let (theirs, _, theirPass) = try await settledNotes()
+        let away = UserModulesFixture.otherSource
+        let there = LibrarySyncPass(storage: LibraryServerStorage(librarySource: away, server: server), source: away,
+                                    database: theirs, defaults: theirPass.defaults)
+        try await library.savePersonalDevotional(words("mine", "Mine"))
+        let ahead = ModuleDatabase.nowMilliseconds() + 10 * 86_400_000
+        try await LampLibrary.$fixedMilliseconds.withValue(ahead) {
+            _ = try await theirs.phone.library.savePersonalDevotional(words("w", "Theirs"))
+        }
+        _ = try await synced(there)
+        _ = try await synced(pass)
+        let arrived = try await library.writingDeletion(id: "w")
+        XCTAssertEqual(arrived?.presentSince, ahead)
+        let first = await said(["w", "mine"], store, pass)
+        XCTAssertEqual(first, [.synced, .synced])
+
+        // Each is told when it is edited here, by this clock or after theirs.
+        try await library.savePersonalDevotional(words("mine", "Mine again"))
+        let mine = await said(["w", "mine"], store, pass)
+        XCTAssertEqual(mine, [.synced, .notSynced])
+        try await library.savePersonalDevotional(words("w", "Theirs and mine"))
+        let both = await said(["w", "mine"], store, pass)
+        XCTAssertEqual(both, [.notSynced, .notSynced])
+        _ = try await synced(pass)
+        let done = await said(["w", "mine"], store, pass)
+        XCTAssertEqual(done, [.synced, .synced])
+    }
+
+    func testAWritingSavedWhileAPassRunsWaitsForTheNext() async throws {
+        let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
+        try await library.savePersonalDevotional(words("w", "First"))
+        let second = words("w", "Second")
+        await server.whileWriting(collection) {
+            do { try await library.savePersonalDevotional(second) } catch { XCTFail("\(error)") }
+        }
+        _ = try await synced(pass)
+        let during = await said(["w"], store, pass)
+        XCTAssertEqual(during, [.notSynced])
+        _ = try await synced(pass)
+        let after = await said(["w"], store, pass)
+        XCTAssertEqual(after, [.synced])
+    }
+
+    /// Another device's change is taken in, and what goes back is left for
+    /// the next pass, since something was saved here meanwhile.
+    func testAMergeLeftForTheNextPassLeavesItsWritingsWaiting() async throws {
+        let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
+        try await library.savePersonalDevotional(words("w", "First"))
+        _ = try await synced(pass)
+        try await library.savePersonalDevotional(words("w", "Second"))
+        try await sendElsewhere(try await library.personalDevotionals().filter { $0.id != "w" }
+            + [words("w", "First"), words("theirs", "Theirs")], server)
+        let meanwhile = words("later", "Later")
+        let left = try await LampSyncLibrarySide.$beforeMergeExport.withValue({ _ in
+            try await library.savePersonalDevotional(meanwhile)
+        }) { try await synced(pass) }
+        XCTAssertEqual(left.changedDuringPass, [collection])
+        let waiting = await said(["w", "later", "theirs"], store, pass)
+        XCTAssertEqual(Array(waiting.prefix(2)), [.notSynced, .notSynced])
+        _ = try await synced(pass)
+        let sent = await said(["w", "later", "theirs"], store, pass)
+        XCTAssertEqual(sent, [.synced, .synced, .synced])
+    }
+
+    /// After an update, or at a server just chosen.
+    func testUntilAPassHasNotedWhatItSentAnyUnsentChangeCounts() async throws {
+        let (store, _, pass, _) = try await heldFixture(), library = store.phone.library
+        try await library.savePersonalDevotional(words("w", "First"))
+        _ = try await synced(pass)
+        pass.defaults.removeObject(forKey: "LibrarySync.sentSaves.v1")
+        let nothing = await said(["w"], store, pass)
+        XCTAssertEqual(nothing, [.synced])
+        // Later than everything the pass saw, or the change stamp stays put.
+        try await LampLibrary.$fixedMilliseconds.withValue(ModuleDatabase.nowMilliseconds() + 5_000) {
+            _ = try await library.savePersonalDevotional(words("w", "Second"))
+        }
+        let changed = await said(["w"], store, pass)
+        XCTAssertEqual(changed, [.notSynced])
+        _ = try await synced(pass)
+        let sent = await said(["w"], store, pass)
+        XCTAssertEqual(sent, [.synced])
+    }
+
+    func testBeforeTheLibraryHoldsSyncTheServersAnswerStands() async throws {
+        for claimed in [false, true] {
+            let (store, server, pass) = try await UserModulesFixture.agreedPersonal(
+                in: self, myNotesOnly: true, claimingWriting: true)
+            if claimed { try await claimKinds(store, server, pass) }
+            let library = store.phone.library
+            try await library.savePersonalDevotional(words("w", "First"))
+            try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine")
+            XCTAssertEqual(store.isClaimed(.devotional), claimed)
+            XCTAssertFalse(store.isSyncClaimed)
+            let writing = await said(["w"], store, pass)
+            XCTAssertEqual(writing, [.synced], "claimed: \(claimed)")
+            let notes = await LibrarySyncPass.hasUnsentNotes(inModule: "notes", source: pass.source, database: store,
+                                                             defaults: pass.defaults)
+            XCTAssertFalse(notes, "claimed: \(claimed)")
+        }
+    }
+
+    func testNotesSavedOrDeletedHereWaitUntilAPassHasSentThem() async throws {
+        let (store, _, pass, _) = try await heldFixture(), library = store.phone.library
+        try await library.createEditableModule(kind: .notes, name: "Study", id: "study")
+        try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine")
+        try await library.setPersonalVerseNote(reference: 1_001_005, moduleID: "study", content: "Study")
+        _ = try await synced(pass)
+        struct Server: ModuleStorage {
+            func isAvailable() async -> Bool { true }
+            func directoryURL(for type: ModuleType) -> URL? { nil }
+            func getSyncStatus(type: ModuleType, fileName: String) async -> ModuleSyncStatus { .synced }
+            func readFile(path: String) async throws -> Data { throw ModuleStorageError.fileNotFound(path) }
+        }
+        func said(_ modules: [String] = ["notes", "study"]) async -> [String] {
+            var said: [String] = []
+            for module in modules {
+                let notes = NotesSyncStatus()
+                notes.use(.webdav)
+                notes.show(module)
+                await notes.check(storage: { Server() }, source: { _ in pass.source }, unsent: {
+                    await LibrarySyncPass.hasUnsentNotes(inModule: $0, source: $1, database: store, defaults: pass.defaults)
+                })
+                said.append(notes.state.text)
+            }
+            return said
+        }
+        let synced = "Synced to WebDAV", waiting = "Waiting to sync"
+        let sent = await said()
+        XCTAssertEqual(sent, [synced, synced])
+        try await library.setPersonalVerseNote(reference: 1_001_005, content: "Mine again")
+        let mine = await said()
+        XCTAssertEqual(mine, [waiting, synced])
+        _ = try await self.synced(pass)
+        let again = await said()
+        XCTAssertEqual(again, [synced, synced])
+        try await library.setPersonalVerseNote(reference: 1_001_005, moduleID: "study", content: "")
+        // The last asked about, so its answer from before was kept.
+        let deleted = await said(["study"]), beside = await said(["notes"])
+        XCTAssertEqual(deleted + beside, [waiting, synced])
+        try await library.savePersonalDevotional(words("w", "First"))
+        _ = try await self.synced(pass)
+        try await library.savePersonalDevotional(words("w", "Second"))
+        let writing = await said()
+        XCTAssertEqual(writing, [synced, synced])
     }
 
     func testHeldWritingsGoWithTheirServerAndWithAWipe() async throws {
@@ -6809,7 +7012,7 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertTrue(waiting)
         // Nothing is said of it, and the writing still isn't called synced.
         let writings = await writings(store)
-        let status = await DevotionalView.syncStatus(of: "w", in: WritingCollection.id, stored: .synced, store: writings)
+        let status = await DevotionalView.syncStatus(of: "w", in: WritingCollection.id, stored: .synced, source: pass.source, store: writings, defaults: pass.defaults)
         XCTAssertEqual(status, .notSynced)
 
         let settings = UserSettingsSyncManager.shared, now = ContinuousClock.now
@@ -6826,7 +7029,7 @@ final class PersonalLibraryTests: XCTestCase {
         _ = try await synced(pass)
         let sent = await unsent("w", store, pass)
         XCTAssertFalse(sent)
-        let gone = await DevotionalView.syncStatus(of: "w", in: WritingCollection.id, stored: .synced, store: writings)
+        let gone = await DevotionalView.syncStatus(of: "w", in: WritingCollection.id, stored: .synced, source: pass.source, store: writings, defaults: pass.defaults)
         XCTAssertEqual(gone, .synced)
         XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
     }
@@ -10226,6 +10429,16 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     private func claimEverything(_ store: ModuleDatabase, _ server: LibraryServer, _ pass: LibrarySyncPass) async throws {
+        let suite = try await claimKinds(store, server, pass)
+        try await attemptRecordsMove(store, source: pass.source, suite: suite)
+        XCTAssertTrue(store.isSyncClaimed)
+    }
+
+    /// The library holds every kind, and not yet sync.
+    @discardableResult
+    private func claimKinds(
+        _ store: ModuleDatabase, _ server: LibraryServer, _ pass: LibrarySyncPass
+    ) async throws -> TemporaryDefaults {
         let suite = TemporaryDefaults()
         let job = LibraryConversion(database: store, phone: store.phone,
                                     support: store.documentsURL.appendingPathComponent("Support"),
@@ -10233,8 +10446,7 @@ final class PersonalLibraryTests: XCTestCase {
         let file = await server.file(LampSyncSettingsStore.path)
         let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(file).data).manifest
         await job.synced(source: pass.source, storage: pass.storage, manifest: manifest)
-        try await attemptRecordsMove(store, source: pass.source, suite: suite)
-        XCTAssertTrue(store.isSyncClaimed)
+        return suite
     }
 
     private let myNotes = "Notes/notes.lamp"

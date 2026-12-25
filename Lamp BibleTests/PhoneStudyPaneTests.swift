@@ -66,7 +66,7 @@ final class PhoneStudyPaneTests: XCTestCase {
         notes.use(.webdav)
         XCTAssertEqual(notes.state.text, "Checking sync…")
         XCTAssertFalse(notes.state.needsAttention)
-        await notes.check(storage: { Server { _ in .synced } }, source: { _ in "nas" })
+        await notes.check(storage: { Server { _ in .synced } }, source: { _ in "nas" }, unsent: { _, _ in false })
         XCTAssertEqual(notes.state.text, "Synced to WebDAV")
         notes.follow(.error(.incomplete))
         XCTAssertEqual(notes.state.text, "The last sync failed")
@@ -96,11 +96,11 @@ final class PhoneStudyPaneTests: XCTestCase {
             for await _ in gate.stream {}
             return .notAvailable
         }
-        let late = Task { await notes.check(storage: { slow }, source: { _ in "nas" }) }
+        let late = Task { await notes.check(storage: { slow }, source: { _ in "nas" }, unsent: { _, _ in false }) }
         for await _ in asked.stream {}
         notes.show("second")
         XCTAssertEqual(notes.state.text, "Checking sync…", "The first module's status is not the second's")
-        await notes.check(storage: { Server { $0 == "second.lamp" ? .synced : .notAvailable } }, source: { _ in "nas" })
+        await notes.check(storage: { Server { $0 == "second.lamp" ? .synced : .notAvailable } }, source: { _ in "nas" }, unsent: { _, _ in false })
         gate.continuation.finish()
         await late.value
         XCTAssertEqual(notes.state.text, "Synced to WebDAV")
@@ -113,7 +113,7 @@ final class PhoneStudyPaneTests: XCTestCase {
             for await _ in moved.stream {}
             return .notAvailable
         }
-        let earlier = Task { await notes.check(storage: { old }, source: { _ in server }) }
+        let earlier = Task { await notes.check(storage: { old }, source: { _ in server }, unsent: { _, _ in false }) }
         for await _ in reached.stream {}
         server = "office"
         moved.continuation.finish()

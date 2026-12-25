@@ -904,12 +904,139 @@ extension LibrarySyncPass {
         return (defaults.dictionary(forKey: Self.marksKey)?[source] as? [String: Int64]) != marks
     }
 
-    static let personalStampsKey = "LibrarySync.personalStamps.v1"
+    nonisolated static let personalStampsKey = "LibrarySync.personalStamps.v1"
 
     func hasPersonalWork() async -> Bool {
+        await Self.hasPersonalWork(source: source, database: database, defaults: defaults)
+    }
+
+    @concurrent nonisolated private static func hasPersonalWork(
+        source: String, database: ModuleDatabase, defaults: UserDefaults
+    ) async -> Bool {
         guard !database.claimedKinds.isDisjoint(with: PersonalConversionPreflight.kinds) else { return false }
         guard let stamp = try? await database.phone.library.personalChangeStamp() else { return true }
-        return (defaults.dictionary(forKey: Self.personalStampsKey)?[source] as? NSNumber)?.int64Value != stamp
+        return (defaults.dictionary(forKey: personalStampsKey)?[source] as? NSNumber)?.int64Value != stamp
+    }
+
+    /// The saves and deletions of notes and writings that had reached a
+    /// server by the end of the last good pass there, as its bundle's ledger
+    /// has them. A pass reads that ledger after joining the server's to it
+    /// and before it gathers its files, so an edit made while it ran isn't
+    /// in it, and another device's save is, whatever that device's clock said.
+    nonisolated struct SentSaves: Codable, Equatable, Sendable {
+        /// Everything stamped before this had gone. It is a day before the
+        /// pass, so that a clock set back a little since hides no edit.
+        private let since: Int64
+        /// The time each later one was stamped with, by kind and item.
+        private let later: [String: [String: Int64]]
+
+        init(_ ledger: LampPersonalDeletionLedger, began: Int64) {
+            let since = began - 86_400_000
+            self.since = since
+            later = Dictionary(uniqueKeysWithValues: [LampPersonalItemKind.note, .devotional].map { kind in
+                (kind.rawValue, ledger.entries(of: kind).compactMapValues { entry in
+                    Self.time(entry).flatMap { $0 < since ? nil : $0 }
+                })
+            })
+        }
+
+        /// Whether what the ledger here says of an item had gone.
+        func has(_ entry: LampPersonalDeletionLedger.Entry, _ kind: LampPersonalItemKind, _ key: String) -> Bool {
+            guard let time = Self.time(entry), time >= since else { return true }
+            return later[kind.rawValue]?[key] == time
+        }
+
+        private static func time(_ entry: LampPersonalDeletionLedger.Entry) -> Int64? {
+            [entry.presentSince, entry.deletedAt].compactMap(\.self).max()
+        }
+    }
+
+    nonisolated private static let sentSavesKey = "LibrarySync.sentSaves.v1"
+
+    nonisolated private static func sentSaves(source: String, defaults: UserDefaults) -> SentSaves? {
+        (defaults.dictionary(forKey: sentSavesKey)?[source] as? Data)
+            .flatMap { try? JSONDecoder().decode(SentSaves.self, from: $0) }
+    }
+
+    /// Notes what a good pass had sent. One that left a merge for the next
+    /// pass has a save in its ledger that no file it sent has.
+    private func noteSentSaves(_ written: LampSyncSettingsStore.Snapshot, leaving left: [String], began: Int64) {
+        guard !left.contains(where: { [.notes, .devotional].contains(Self.moduleType(of: $0)) }),
+              let ledger = try? written.bundle.personalDeletions.map(LampPersonalDeletionLedger.decode) ?? .init(),
+              let data = try? JSONEncoder().encode(SentSaves(ledger, began: began)) else { return }
+        var bySource = defaults.dictionary(forKey: Self.sentSavesKey) ?? [:]
+        bySource[source] = data
+        defaults.set(bySource, forKey: Self.sentSavesKey)
+    }
+
+    /// Whether a writing was saved here since the last good pass at `source`,
+    /// or a document beside it was. It reads one row, for a status asked over
+    /// and over, and says nothing of words a pass kept back
+    /// (`WritingStore.isWaiting`). Until a pass has noted what it sent, any
+    /// change the poll would send counts as this writing's.
+    @concurrent nonisolated static func hasUnsentSave(
+        ofWriting id: String, inModule moduleID: String, source: String,
+        database: ModuleDatabase = .shared, defaults: UserDefaults = .standard
+    ) async -> Bool {
+        guard database.isSyncClaimed, database.isClaimed(.devotional) else { return false }
+        let library = database.phone.library
+        do {
+            guard let entry = try await library.writingDeletion(id: id), entry.presentSince != nil else { return false }
+            if let sent = sentSaves(source: source, defaults: defaults) {
+                if sent.has(entry, .devotional, id) { return false }
+            } else if await !hasPersonalWork(source: source, database: database, defaults: defaults) {
+                return false
+            }
+            // An installed module's writing can have the ID of one kept here.
+            if LampExactID.same(moduleID, WritingCollection.id) { return true }
+            return try await library.editableModule(id: moduleID)?.kind == .devotional
+        } catch { return false }
+    }
+
+    /// The last answer about notes, good until one of them is saved or
+    /// deleted, or a pass notes what it sent.
+    nonisolated private struct NotesAnswer: Sendable {
+        let library: URL
+        let module: String
+        let revision: LampLibrary.PersonalRevision
+        let sent: SentSaves
+        let isUnsent: Bool
+    }
+
+    nonisolated private static let notesAnswer = OSAllocatedUnfairLock<NotesAnswer?>(initialState: nil)
+
+    /// The same for the notes of a module, a deleted one among them. It reads
+    /// the whole ledger, once after each change.
+    @concurrent nonisolated static func hasUnsentNotes(
+        inModule moduleID: String, source: String,
+        database: ModuleDatabase = .shared, defaults: UserDefaults = .standard
+    ) async -> Bool {
+        guard database.isSyncClaimed, database.isClaimed(.notes) else { return false }
+        func owner(_ id: String) -> String { NoteMedia.isKeptByVerse(id) ? LampPersonalModule.notes.id : id }
+        /// An ID with no module in it is one of My Notes'.
+        func module(ofNote key: String) -> String {
+            guard let colon = key.lastIndex(of: ":"), Int(key[key.index(after: colon)...]) != nil
+            else { return LampPersonalModule.notes.id }
+            return owner(String(key[..<colon]))
+        }
+        let library = database.phone.library, shown = owner(moduleID)
+        let sent = sentSaves(source: source, defaults: defaults)
+        if sent == nil, await !hasPersonalWork(source: source, database: database, defaults: defaults) { return false }
+        do {
+            // Read before the ledger, so a save between the two is asked about again.
+            let revision = try await library.personalRevision(of: .note)
+            if let sent, let last = notesAnswer.withLock({ $0 }), last.library == library.rootURL,
+               LampExactID.same(last.module, shown), last.revision == revision, last.sent == sent { return last.isUnsent }
+            let isUnsent = try await library.personalDeletionLedger().entries(of: .note).contains { key, entry in
+                LampExactID.same(module(ofNote: key), shown) && sent?.has(entry, .note, key) != true
+            }
+            if let sent {
+                notesAnswer.withLock {
+                    $0 = .init(library: library.rootURL, module: shown, revision: revision, sent: sent, isUnsent: isUnsent)
+                }
+            }
+            return isUnsent
+        } catch { return false }
     }
 
     /// A module waiting to go up, a membership change, or a writing's
@@ -1284,6 +1411,7 @@ extension LibrarySyncPass {
         // Before the deletions this pass takes in are weighed against them.
         await database.unrecordedDocumentSaves.retry(through: database.personalWrites)
         let library = database.phone.library
+        let began = ModuleDatabase.nowMilliseconds()
         let stamp = try await library.personalChangeStamp()
         let marks = await localMarks()
         let translations = database.phone.translationFiles
@@ -1387,6 +1515,7 @@ extension LibrarySyncPass {
         var bySource = defaults.dictionary(forKey: Self.marksKey) ?? [:]
         bySource[source] = marks
         defaults.set(bySource, forKey: Self.marksKey)
+        noteSentSaves(written, leaving: outcome.changedDuringPass, began: began)
         return .synced(bundleRevision: written.revision, report: report)
     }
 

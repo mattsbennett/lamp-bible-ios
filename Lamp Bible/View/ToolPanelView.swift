@@ -1424,7 +1424,10 @@ final class NotesSyncStatus {
 
     func check(
         storage: @MainActor () -> ModuleStorage? = { SyncCoordinator.shared.activeStorage },
-        source: @MainActor (ModuleStorage) -> String? = { librarySource(for: $0) }
+        source: @MainActor (ModuleStorage) -> String? = { librarySource(for: $0) },
+        unsent: @MainActor (_ module: String, _ source: String) async -> Bool = {
+            await LibrarySyncPass.hasUnsentNotes(inModule: $0, source: $1)
+        }
     ) async {
         guard !place.module.string.isEmpty else { return }
         let server = storage()
@@ -1435,7 +1438,9 @@ final class NotesSyncStatus {
         }
         asked += 1
         let ask = asked
-        let answer = await server?.getSyncStatus(type: .notes, fileName: "\(current.module.string).lamp") ?? .notAvailable
+        var answer = await server?.getSyncStatus(type: .notes, fileName: "\(current.module.string).lamp") ?? .notAvailable
+        // The server can have the file without the last edits to it.
+        if answer == .synced, let source = current.source, await unsent(current.module.string, source) { answer = .notSynced }
         guard place == current, storage().flatMap(source) == current.source, ask > answered else { return }
         answered = ask
         if status != answer { status = answer }

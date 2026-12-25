@@ -4175,12 +4175,18 @@ struct DevotionalView: View {
 
     // MARK: - Sync Status
 
-    /// The module's file can be on the server without this writing's words,
-    /// whatever the last pass said or whether one has run since launch.
+    /// The module's file can be on the server without this writing's words:
+    /// kept back by the last pass, or saved since it, before this launch or
+    /// after. `source` names the server.
     static func syncStatus(
-        of id: String, in moduleId: String, stored: ModuleSyncStatus, store: WritingStore = .shared
+        of id: String, in moduleId: String, stored: ModuleSyncStatus, source: String?,
+        store: WritingStore = .shared, defaults: UserDefaults = .standard
     ) async -> ModuleSyncStatus {
-        guard stored == .synced, await store.isWaiting(writingId: id, moduleId: moduleId) else { return stored }
+        guard stored == .synced else { return stored }
+        if await store.isWaiting(writingId: id, moduleId: moduleId) { return .notSynced }
+        guard let source, await LibrarySyncPass.hasUnsentSave(
+            ofWriting: id, inModule: moduleId, source: source, database: store.database, defaults: defaults
+        ) else { return stored }
         return .notSynced
     }
 
@@ -4190,7 +4196,8 @@ struct DevotionalView: View {
         if let storage = SyncCoordinator.shared.activeStorage {
             syncIsOff = false
             let stored = await storage.getSyncStatus(type: .devotional, fileName: fileName)
-            syncStatus = await Self.syncStatus(of: devotional.meta.id, in: moduleId, stored: stored)
+            syncStatus = await Self.syncStatus(of: devotional.meta.id, in: moduleId, stored: stored,
+                                               source: librarySource(for: storage), store: store)
         } else {
             syncIsOff = true
             syncStatus = .notAvailable
