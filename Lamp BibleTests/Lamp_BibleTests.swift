@@ -8351,6 +8351,8 @@ final class PersonalLibraryTests: XCTestCase {
     private func userDatabase(_ store: ModuleDatabase, unsafe: Bool = false) throws -> DatabaseQueue {
         var configuration = Configuration()
         configuration.allowsUnsafeTransactions = unsafe
+        // A write of the library's own may still be ending: wait for it.
+        configuration.busyMode = .timeout(30)
         return try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path,
                                  configuration: configuration)
     }
