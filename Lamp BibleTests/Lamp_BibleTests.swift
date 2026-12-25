@@ -17099,6 +17099,50 @@ final class NoteEditorPageTests: XCTestCase {
         }
     }
 
+    /// A page too busy to say what was typed last keeps no save waiting for
+    /// long. Nothing is let go, and what it says at last is saved too.
+    func testNothingIsDiscardedWhileThePageDoesNotAnswer() async throws {
+        for closesMeanwhile in [false, true] {
+            let (pane, plain) = try await pane([.verse(3, content: "Old")])
+            var store = plain
+            let fails = OSAllocatedUnfairLock(initialState: true)
+            store.beforeWrite = { if fails.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) } }
+            pane.debounce = { try await Task.sleep(for: .seconds(60)) }
+            var texts: [String] = [], discard: [@MainActor () -> Void] = []
+            let ask: (NotesPane.Unstored) -> Void = { texts.append($0.text); discard.append($0.discard) }
+            pane.appeared(asking: ask)
+            let view = try await openEditor(on: "v3", of: pane, store)
+            run("insertFootnoteRef('9')", on: view)
+            await eventually("the edit") { pane.sections[0].content.contains("[^9]") }
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            XCTAssertEqual(discard.count, 1)
+            pane.appeared(asking: ask)
+            run("insertFootnoteRef('8'); { const until = performance.now() + 5000; while (performance.now() < until) {} }", on: view)
+            let start = Date()
+            discard[0]()
+            if closesMeanwhile {
+                try await Task.sleep(for: .milliseconds(200))
+                pane.closed(store: store)
+            }
+            await pane.waitForSaves()
+            XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+            XCTAssertTrue(pane.sections[0].content.contains("[^9]"))
+            XCTAssertTrue(pane.hasUnsavedNotes)
+            // Asked about again, as nothing came of the answer.
+            if !closesMeanwhile { pane.closed(store: store) }
+            await eventually("the question again") { texts.count == 2 }
+            pane.appeared(asking: ask)
+            await eventually("the page's answer") { pane.sections[0].content.contains("[^8]") }
+            view.detach()
+            await settle()
+            fails.withLock { $0 = false }
+            let rows = try await saved(pane, store)
+            XCTAssertEqual(rows, [pane.sections[0].content])
+            XCTAssertTrue(rows[0].contains("[^9]") && rows[0].contains("[^8]"), "\(rows)")
+        }
+    }
+
     func testADeletedNotesTextDoesNotReturnWhenItsPlaceIsOpenedAgain() async throws {
         for section in [NoteSection.general(content: "Old"), .verse(3, content: "Old")] {
             let (pane, store) = try await pane([section])

@@ -476,24 +476,57 @@ final class NotesStoreTests: XCTestCase {
 
     /// One under way as its panel closes can fail: its words are tried again.
     @MainActor func testASaveThatFailsAsItsPanelClosesIsTriedAgain() async throws {
-        let store = try await claimedNotes()
-        try await store.saveChapter([.verse(1, content: "Here")], base: [], in: scope)
-        var failing = store
-        let tries = OSAllocatedUnfairLock(initialState: 0)
-        failing.beforeWrite = {
-            if tries.withLock({ $0 += 1; return $0 }) == 1 { throw CocoaError(.fileWriteUnknown) }
+        let ways: [(String, isAsked: Bool, stored: String)] = [
+            ("stored", false, "Kept"), ("failed", true, "Here"), ("newer words stored", false, "Kept and more"),
+            ("closed twice", true, "Here"), ("shown again", true, "Here")
+        ]
+        for (way, isAsked, expected) in ways {
+            let store = try await claimedNotes()
+            try await store.saveChapter([.verse(1, content: "Here")], base: [], in: scope)
+            var failing = store
+            // The try under way, and how many may end.
+            let state = OSAllocatedUnfairLock(initialState: (tries: 0, ended: 0))
+            failing.beforeWrite = {
+                let number = state.withLock { $0.tries += 1; return $0.tries }
+                while state.withLock({ $0.ended }) < number { try await Task.sleep(for: .milliseconds(10)) }
+                if number == 1 || isAsked || way == "newer words stored" && number == 2 { throw CocoaError(.fileWriteUnknown) }
+            }
+            @MainActor func reach(_ number: Int) async throws {
+                let deadline = Date().addingTimeInterval(60)
+                while state.withLock({ $0.tries }) < number, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+                XCTAssertEqual(state.withLock { $0.tries }, number, way)
+            }
+            let pane = await panel(on: store), asked = Asked(pane), editor = pane.editing(pane.sections[0], store: failing)
+            editor.wrote("Kept")
+            pane.flushNotes(store: failing)
+            XCTAssertTrue(pane.isSaving)
+            pane.closed(store: failing)
+            var again: Asked?
+            if way.hasPrefix("closed") || way.hasPrefix("shown") { again = Asked(pane) }
+            if way == "closed twice" { pane.closed(store: failing) }
+            try await reach(1)
+            state.withLock { $0.ended = 1 }
+            if way == "shown again" {
+                await pane.waitForSaves()
+                try await Task.sleep(for: .milliseconds(100))
+                XCTAssertTrue(pane.hasUnsavedNotes)
+                XCTAssertEqual(again?.texts, [], "The words are on screen")
+                pane.closed(store: failing)
+            }
+            try await reach(2)
+            XCTAssertEqual(asked.texts + (again?.texts ?? []), [], "A try is under way, \(way)")
+            if way == "newer words stored" { editor.wrote("Kept and more") }
+            state.withLock { $0.ended = 10 }
+            await pane.waitForSaves()
+            try await Task.sleep(for: .milliseconds(200))
+            await pane.waitForSaves()
+            XCTAssertEqual(asked.texts + (again?.texts ?? []), isAsked ? ["Kept"] : [], way)
+            // What is stored is published too, which counts as one more.
+            XCTAssertEqual(state.withLock { $0.tries }, isAsked ? 2 : way == "stored" ? 3 : 4, way)
+            XCTAssertEqual(pane.hasUnsavedNotes, isAsked, way)
+            let stored = try await store.all(moduleId: "notes").map(\.content)
+            XCTAssertEqual(stored, [expected], way)
         }
-        let pane = await panel(on: store)
-        type("Kept", in: pane, to: failing)
-        pane.flushNotes(store: failing)
-        XCTAssertTrue(pane.isSaving)
-        pane.closed(store: failing)
-        let deadline = Date().addingTimeInterval(60)
-        while tries.withLock({ $0 }) < 2, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        await pane.waitForSaves()
-        XCTAssertFalse(pane.hasUnsavedNotes)
-        let stored = try await store.all(moduleId: "notes").map(\.content)
-        XCTAssertEqual(stored, ["Kept"])
     }
 
     /// A save that fails tells no other pane. As its own closes the words are
@@ -2106,6 +2139,7 @@ final class NotesStoreTests: XCTestCase {
             let deadline = Date().addingTimeInterval(10)
             while texts.count < count, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
             XCTAssertEqual(texts.count, count, what, line: line)
+            guard texts.count == count else { throw CancellationError() }
         }
     }
 
@@ -2493,23 +2527,84 @@ final class NotesStoreTests: XCTestCase {
         }
     }
 
-    /// Answered with that save not yet over, and another try to come or not.
+    /// Answered with that save not yet over, or a while later, by when saves
+    /// work again.
     @MainActor func testWordsDiscardedAsASaveFailsAreNotTriedAgain() async throws {
-        for isUnderWay in [true, false] {
+        for (isUnderWay, isAtOnce) in [(true, true), (true, false), (false, true), (false, false)] {
+            let name = "under way \(isUnderWay), at once \(isAtOnce)"
             let (pane, store, fails) = try await failingPanel()
             let asked = Asked(pane)
-            asked.discardsAtOnce = true
+            asked.discardsAtOnce = isAtOnce
             type("Kept", in: pane, to: store)
             if isUnderWay { pane.flushNotes(store: store) }
             pane.closed(store: store)
-            try await asked.wait(for: 1, "the save, under way \(isUnderWay)")
+            try await asked.wait(for: 1, "the save, \(name)")
             fails.withLock { $0 = false }
-            try await Task.sleep(for: .milliseconds(200))
+            try await Task.sleep(for: .milliseconds(300))
+            if !isAtOnce { asked.discard[0]() }
             await pane.waitForSaves()
-            XCTAssertFalse(pane.hasUnsavedNotes)
-            XCTAssertEqual(pane.sections.map(\.content), ["Here"])
+            XCTAssertFalse(pane.hasUnsavedNotes, name)
+            XCTAssertEqual(pane.sections.map(\.content), ["Here"], name)
             let rows = try await stored(in: store)
-            XCTAssertEqual(rows, ["1 Here"])
+            XCTAssertEqual(rows, ["1 Here"], name)
+            XCTAssertEqual(asked.texts, ["Kept"], name)
+        }
+    }
+
+    /// Another panel can have them tried again under the question. Stored by
+    /// that try they stay; if it fails they go, with no second question.
+    @MainActor func testWordsDiscardedDuringAnotherTry() async throws {
+        for isStored in [true, false] {
+            let (pane, store, _) = try await failingPanel()
+            let asked = Asked(pane)
+            type("Kept", in: pane, to: store)
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            XCTAssertEqual(asked.texts, ["Kept"])
+            let state = OSAllocatedUnfairLock(initialState: (isUnderWay: false, isHeld: true))
+            var slow = store
+            slow.beforeWrite = {
+                state.withLock { $0.isUnderWay = true }
+                while state.withLock({ $0.isHeld }) { try await Task.sleep(for: .milliseconds(10)) }
+                if !isStored { throw CocoaError(.fileWriteUnknown) }
+            }
+            pane.flushNotes(store: slow)
+            let deadline = Date().addingTimeInterval(60)
+            while !state.withLock({ $0.isUnderWay }), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            asked.discard[0]()
+            state.withLock { $0.isHeld = false }
+            await pane.waitForSaves()
+            XCTAssertEqual(asked.texts, ["Kept"])
+            XCTAssertFalse(pane.hasUnsavedNotes)
+            XCTAssertEqual(pane.sections.map(\.content), [isStored ? "Kept" : "Here"])
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, [isStored ? "1 Kept" : "1 Here"])
+        }
+    }
+
+    /// A note is stored at its first verse alone, so one whose verses take in
+    /// another's leaves that one its place.
+    @MainActor func testANoteDiscardedBesideOneOverItsVersesIsLetGo() async throws {
+        for index in [0, 1] {
+            var store = try await claimedNotes()
+            try await store.saveChapter(
+                [.verseRange(start: 3, end: 7, content: "Range"), .verse(5, content: "Five")], base: [], in: scope
+            )
+            let fails = OSAllocatedUnfairLock(initialState: true)
+            store.beforeWrite = { if fails.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) } }
+            let pane = await panel(on: store), asked = Asked(pane)
+            XCTAssertEqual(pane.sections.map(\.content), ["Range", "Five"])
+            pane.editing(pane.sections[index], store: store).wrote("Kept")
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            asked.discard[0]()
+            await pane.waitForSaves()
+            XCTAssertEqual(pane.sections.map(\.content), ["Range", "Five"])
+            XCTAssertFalse(pane.hasUnsavedNotes)
+            fails.withLock { $0 = false }
+            _ = try await reopen(pane, another: true, on: store)
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, ["3 Range", "5 Five"])
         }
     }
 
@@ -2661,6 +2756,12 @@ final class NotesStoreTests: XCTestCase {
             XCTAssertEqual(asked.texts, ["Here"])
             if newer { pane.sections.insert(.verse(1, content: "Newer"), at: 0) }
             asked.discard[0]()
+            if newer {
+                // Nothing came of the answer, so they are asked about again.
+                pane.flushNotes(store: store)
+                await pane.waitForSaves()
+                XCTAssertEqual(asked.texts, ["Here", "v. 1\n\nNewer\n\nv. 3\n\nHere"])
+            }
             fails.withLock { $0 = false }
             _ = try await reopen(pane, another: true, on: store)
             let rows = try await stored(in: store)

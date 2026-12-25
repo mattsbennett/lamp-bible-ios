@@ -2057,6 +2057,14 @@ final class NotesPane {
     /// The panel has gone, and its place may be another's: anything still
     /// handed back is saved at once, and what can't be is asked about.
     @ObservationIgnored private(set) var isClosed = false
+    /// How often the panel was shown or closed.
+    @ObservationIgnored private var closings = 0
+    /// Closed with a save under way, it has one more try to come: until that
+    /// fails there is nothing to ask.
+    @ObservationIgnored private var triesAgain = false
+    /// The last save begun of all the notes here. It has the words of any
+    /// before it.
+    @ObservationIgnored private var lastSave = 0
     /// The module chosen was deleted here, and stays chosen while the pane
     /// holds words typed in it.
     private(set) var pickerWaits = false
@@ -2146,7 +2154,8 @@ final class NotesPane {
     /// Puts the notes discarded back as they were read, those still as they
     /// were asked about. The store has them so, or newer: a note that is as it
     /// was read is never written, and the panel reads the chapter again.
-    /// Where the store can't be read they stay as typed.
+    /// Where the store can't be read, the page doesn't answer, or another note
+    /// has the place, they stay as typed, and can be asked about again.
     private func dropDiscarded(store: NotesStore) async {
         // Once the panel is shown again, the same words are typed anew. Those
         // of an earlier load can still only be handed back late.
@@ -2170,7 +2179,10 @@ final class NotesPane {
             }
         }
         // Typed since the editor's last report: newer than the question.
-        if !isClosed { await TipTapPagePool.shared.reportTyping { $0.hasPrefix(scope.editorKeyPrefix) } }
+        if !isClosed, await !TipTapPagePool.shared.reportTyping(where: { $0.hasPrefix(scope.editorKeyPrefix) }) {
+            questions.removeAll { $0.isDiscarded && $0.draft == draft }
+            return
+        }
         guard load.scope == scope, load.number == draft.load else { return }
         let gone = dropped(), leaving = Set(noteFingerprint(gone))
         guard !gone.isEmpty else { return }
@@ -2181,13 +2193,14 @@ final class NotesPane {
         let rows = load.savedSections.filter {
             verses.contains($0.verseStart ?? 0) && !held.contains(noteFingerprint([$0])[0])
         }
-        func span(_ note: NoteSection) -> ClosedRange<Int> {
-            let start = note.verseStart ?? 0
-            return start...max(start, note.verseEnd ?? start)
+        // With another note in a row's place, which is its first verse, saving
+        // that one would take the row, and only the note asked about still has
+        // the words of it.
+        let taken = Set(kept.map { $0.verseStart ?? 0 })
+        guard !rows.contains(where: { taken.contains($0.verseStart ?? 0) }) else {
+            questions.removeAll { $0.isDiscarded && $0.draft == draft }
+            return
         }
-        // With another note in a row's place, saving that one would take the
-        // row, which only the note asked about still has the words of.
-        guard !rows.contains(where: { row in kept.contains { span($0).overlaps(span(row)) } }) else { return }
         let left = (kept + rows).sorted { ($0.verseStart ?? 0) < ($1.verseStart ?? 0) }
         sections = left.isEmpty ? [.general(content: "")] : left
         hasUnsavedNotes = hasEditsNotYetStored
@@ -2197,6 +2210,7 @@ final class NotesPane {
     func appeared(asking: @escaping (Unstored) -> Void) {
         ask = asking
         isClosed = false
+        closings += 1
         if !isSaving { questions.removeAll { $0.isDiscarded && $0.draft.load == load.number } }
     }
 
@@ -2205,13 +2219,17 @@ final class NotesPane {
     /// once more, then asked about.
     func closed(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
         isClosed = true
-        let isWaiting = isSaving
-        flushNotes(store: store, didSave: didSave)
+        closings += 1
+        let closing = closings
         // One under way can still fail.
-        guard isWaiting else { return }
+        triesAgain = isSaving
+        flushNotes(store: store, didSave: didSave)
+        guard triesAgain else { return }
         Task {
             await waitForSaves()
-            guard isClosed else { return }
+            // Shown again since, or closed again, which tries for itself.
+            guard closing == closings else { return }
+            triesAgain = false
             flushNotes(store: store, didSave: didSave)
         }
     }
@@ -2635,6 +2653,7 @@ final class NotesPane {
     ) -> Task<Void, Never> {
         revision &+= 1
         let ticket = revision
+        if lateEdit == nil { lastSave = ticket }
         // Another pane's too: this one must know what that one stores.
         let earlier = ([self] + others(on: store)).compactMap(\.tail)
         let files = OpenFiles.Hold(notes: scope)
@@ -2734,7 +2753,7 @@ final class NotesPane {
                 } else if scope == load.scope {
                     hasUnsavedNotes = true
                     if isDeleted { stopForDeletion() }
-                    if isClosed {
+                    if isClosed, !triesAgain, ticket == lastSave {
                         askAbout(sections, over: base, in: scope, source: source, since: since, load: load.number,
                                  store: store, after: error)
                     }

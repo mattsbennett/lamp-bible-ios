@@ -462,12 +462,28 @@ final class TipTapPagePool {
     }
 
     /// Has the editors open on these sections report what was typed in the
-    /// last moment.
-    func reportTyping(where isAsked: (String) -> Bool) async {
-        for page in live.allObjects {
-            guard let key = page.documentKey, isAsked(key),
-                  let editor = page.webView.superview as? NoteEditorHostView else { continue }
-            await withCheckedContinuation { done in editor.reportTyping { done.resume() } }
+    /// last moment. False where a page hasn't answered in a second: what it
+    /// says later is reported all the same.
+    func reportTyping(where isAsked: (String) -> Bool) async -> Bool {
+        let editors = live.allObjects.compactMap { page -> NoteEditorHostView? in
+            guard let key = page.documentKey, isAsked(key) else { return nil }
+            return page.webView.superview as? NoteEditorHostView
+        }
+        guard !editors.isEmpty else { return true }
+        return await withCheckedContinuation { done in
+            var waiting = editors.count, isOver = false
+            func end(_ answered: Bool) {
+                guard !isOver else { return }
+                isOver = true
+                done.resume(returning: answered)
+            }
+            for editor in editors {
+                editor.reportTyping {
+                    waiting -= 1
+                    if waiting == 0 { end(true) }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { end(false) }
         }
     }
 
