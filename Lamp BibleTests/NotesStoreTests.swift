@@ -2124,13 +2124,16 @@ final class NotesStoreTests: XCTestCase {
         private(set) var messages: [String] = []
         /// What "Discard" does in each.
         private(set) var discard: [@MainActor () -> Void] = []
+        private(set) var copied: [@MainActor () -> Void] = []
         /// Answered so as soon as it is asked.
         var discardsAtOnce = false
-        init(_ pane: NotesPane) {
-            pane.appeared { [unowned self] in
+        init(_ pane: NotesPane, noting: ((Bool, Bool) -> Void)? = nil) {
+            pane.appeared(noting: noting) { [weak self] in
+                guard let self else { return }
                 texts.append($0.text)
                 messages.append($0.message)
                 discard.append($0.discard)
+                copied.append($0.copied)
                 if discardsAtOnce { $0.discard() }
             }
         }
@@ -2379,6 +2382,210 @@ final class NotesStoreTests: XCTestCase {
             XCTAssertEqual(UIPasteboard.general.string ?? "", way == "wiped" ? "" : "The words typed last", way)
             try await Task.sleep(for: .milliseconds(300))
             XCTAssertNil(shown.alertOverAll, "Asked once, \(way)")
+        }
+    }
+
+    // MARK: Links that wait for notes
+
+    /// A plan over the reader, with the notes of `panes` on it, and a link
+    /// to Search waiting for them.
+    @MainActor private final class Waiting {
+        let nav = AppNavigator.seeing()
+        private(set) var told = 0
+        private(set) var asked: [Asked] = []
+        /// How often notes were let go of, and still were a turn later: a
+        /// save that is due ends as the one that is made begins.
+        private(set) var releases = 0
+        private var isUnsaved = false
+        init(_ panes: NotesPane...) {
+            nav.tell = { [weak self] answered in self?.told += 1; answered(true) }
+            nav.open(.passage(.init(verseID: 1_001_001)))
+            nav.open(.plans)
+            var position = AppNavigator.Position(nav)
+            position.page = .plans
+            for pane in panes {
+                asked.append(Asked(pane) { [weak self, nav, form = pane.form] in
+                    self?.isUnsaved = $0
+                    if !$0 { Task { if self?.isUnsaved == false { self?.releases += 1 } } }
+                    nav.note(form, isUnsaved: $0, isSaving: $1, at: position)
+                })
+            }
+        }
+        /// Whether it has opened, a few looks later.
+        func opens() async -> Bool {
+            await nav.looksAgain(3)
+            return nav.path.last == .search
+        }
+        func toOpen(_ what: String, line: UInt = #line) async throws {
+            let deadline = Date().addingTimeInterval(10)
+            while await !opens(), Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertEqual(nav.path.last, .search, what, line: line)
+        }
+    }
+
+    /// While a try is to come it waits and nothing is said. Once asked, the
+    /// person is to answer, and it waits for that, whatever the answer.
+    @MainActor func testALinkWaitsForNotesUntilTheyAreStoredOrAnsweredFor() async throws {
+        for way in ["stored", "discarded", "copied"] {
+            let (pane, failing, fails) = try await failingPanel()
+            var store = failing
+            let isHeld = OSAllocatedUnfairLock(initialState: true)
+            store.beforeWrite = {
+                while isHeld.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+                if fails.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) }
+            }
+            let link = Waiting(pane), asked = link.asked[0]
+            type("Kept", in: pane, to: store)
+            link.nav.open(.search)
+            var opens = await link.opens()
+            XCTAssertFalse(opens, "A save is due, \(way)")
+            pane.flushNotes(store: store)
+            opens = await link.opens()
+            XCTAssertFalse(opens, "A save is under way, \(way)")
+            pane.closed(store: store)
+            opens = await link.opens()
+            XCTAssertFalse(opens, "A try is to come, \(way)")
+            XCTAssertEqual(link.told, 0, way)
+            if way == "stored" { fails.withLock { $0 = false } }
+            isHeld.withLock { $0 = false }
+            if way == "stored" {
+                await pane.waitForSaves()
+            } else {
+                try await asked.wait(for: 1, way)
+                await pane.waitForSaves()
+                opens = await link.opens()
+                XCTAssertFalse(opens, "The question is to be answered, \(way)")
+                XCTAssertEqual(link.releases, 0, "Let go of between tries, \(way)")
+                XCTAssertEqual(link.told, 1, way)
+                if way == "copied" { asked.copied[0]() } else { asked.discard[0]() }
+                await pane.waitForSaves()
+            }
+            try await link.toOpen(way)
+            XCTAssertEqual(link.told, way == "stored" ? 0 : 1, way)
+            XCTAssertEqual(pane.sections.map(\.content), [way == "discarded" ? "Here" : "Kept"], way)
+        }
+    }
+
+    /// The panel is open, so the words are there to save again or copy.
+    @MainActor func testALinkIsToldOfNotesOnScreenThatCouldNotBeSaved() async throws {
+        let (pane, store, fails) = try await failingPanel(), link = Waiting(pane)
+        type("Kept", in: pane, to: store)
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        link.nav.open(.search)
+        let opens = await link.opens()
+        XCTAssertFalse(opens)
+        XCTAssertEqual(link.told, 1)
+        XCTAssertEqual(link.asked[0].texts, [])
+        fails.withLock { $0 = false }
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        try await link.toOpen("They are stored")
+    }
+
+    @MainActor func testALinkWaitsForTheQuestionsOfEveryPanel() async throws {
+        for first in [0, 1] {
+            let (a, storeA, _) = try await failingPanel(), (b, storeB, _) = try await failingPanel(), link = Waiting(a, b)
+            for (pane, store) in [(a, storeA), (b, storeB)] {
+                type("Kept", in: pane, to: store)
+                pane.closed(store: store)
+            }
+            for asked in link.asked { try await asked.wait(for: 1, "its question") }
+            link.nav.open(.search)
+            for (answered, index) in [first, 1 - first].enumerated() {
+                let opens = await link.opens()
+                XCTAssertFalse(opens, "\(answered) answered")
+                link.asked[index].discard[0]()
+                await a.waitForSaves()
+                await b.waitForSaves()
+            }
+            try await link.toOpen("Both are answered")
+        }
+    }
+
+    /// Back asks nothing, and a link after it waits for nothing. The words
+    /// are still tried again, and asked about.
+    @MainActor func testNotesLeftByGoingBackAreStillAskedAbout() async throws {
+        let (pane, store, _) = try await failingPanel(), link = Waiting(pane)
+        type("Kept", in: pane, to: store)
+        pane.flushNotes(store: store)
+        link.nav.stack = Array(link.nav.path.dropLast())
+        pane.closed(store: store)
+        link.nav.open(.search)
+        XCTAssertEqual(link.nav.path.last, .search)
+        try await link.asked[0].wait(for: 1, "the question")
+        XCTAssertEqual(link.asked[0].texts, ["Kept"])
+    }
+
+    /// Nothing but the question has the pane by then.
+    @MainActor func testAQuestionKeepsItsNotesUntilItIsAnsweredOrTheyAreWiped() async throws {
+        @MainActor func ask() async throws -> (() -> NotesPane?, NotesStore) {
+            let (pane, store, _) = try await failingPanel(), door = store.database.personalWrites
+            pane.appeared { $0.ask(through: door) }
+            type("Kept", in: pane, to: store)
+            pane.closed(store: store)
+            await pane.waitForSaves()
+            return ({ [weak pane] in pane }, store)
+        }
+        let shown = Hosted(Text("Under"))
+        defer { shown.close() }
+        for way in ["Copy Text", "Discard", "wiped"] {
+            UIPasteboard.general.string = ""
+            let (pane, store) = try await ask()
+            try await shown.eventually("the question, \(way)") { shown.alertOverAll != nil }
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(pane()?.sections.map(\.content), ["Kept"], way)
+            if way == "wiped" {
+                store.database.personalWrites.commit()
+                NotificationCenter.default.post(name: .personalDataWiped, object: store.database)
+                try await shown.eventually("the pane to go, \(way)") { pane() == nil }
+                XCTAssertNotNil(shown.alertOverAll)
+            }
+            try await shown.choose(way == "wiped" ? "Copy Text" : way)
+            try await shown.eventually("the pane to go, \(way)") { pane() == nil }
+            XCTAssertEqual(UIPasteboard.general.string ?? "", way == "Copy Text" ? "Kept" : "", way)
+        }
+    }
+
+    /// The panel itself, on a page a link takes: a save due in a minute is
+    /// made at once, and one that fails is asked about over everything.
+    @MainActor func testALinkTakesTheReadersPageOnceItsNotesAreSettled() async throws {
+        for isStored in [true, false] {
+            let suite = TemporaryDefaults()
+            defer { withExtendedLifetime(suite) {} }
+            let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+            tools.mode = .notes
+            let (_, store, fails) = try await failingPanel()
+            if isStored { fails.withLock { $0 = false } }
+            let reader = Reader(store, tools: tools), pane = reader.pane, nav = AppNavigator()
+            reader.module = scope.moduleId
+            pane.debounce = { try await Task.sleep(for: .seconds(60)) }
+            var told = 0
+            nav.tell = { answered in told += 1; answered(true) }
+            let shown = Hosted(ReaderView(reader: reader).navigates(with: nav))
+            defer { shown.close() }
+            try await shown.eventually("the notes") { pane.load.scope == scope && nav.look()?.levels.count == 1 }
+            nav.open(.plans)
+            type("Kept", in: pane, to: store)
+            nav.open(.search)
+            XCTAssertEqual(nav.path, [.plans])
+            if isStored {
+                try await shown.eventually("the link") { nav.path.last == .search }
+                XCTAssertEqual(told, 0)
+            } else {
+                try await shown.eventually("the notice") { told == 1 }
+                reader.isOpen = false
+                try await shown.eventually("the question") { shown.alertOverAll != nil }
+                nav.open(.search)
+                try await Task.sleep(for: .seconds(1))
+                XCTAssertEqual(nav.path, [.plans])
+                XCTAssertEqual(told, 1, "The question is up")
+                try await shown.choose("Discard")
+                try await shown.eventually("the link") { nav.path.last == .search }
+                XCTAssertEqual(told, 1)
+            }
+            let rows = try await stored(in: store)
+            XCTAssertEqual(rows, [isStored ? "1 Kept" : "1 Here"])
         }
     }
 

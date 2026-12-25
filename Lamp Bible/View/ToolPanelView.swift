@@ -7,6 +7,7 @@
 
 // A verse preview shows no text when its passage can’t be read, as in SearchView.
 
+import Combine
 import Foundation
 import GRDB
 import SwiftUI
@@ -1881,10 +1882,33 @@ final class NotesPane {
     private var tail: Task<Void, Never>?
     private var revision = 0
     var isSaving: Bool { tail != nil }
-    private(set) var saveTask: Task<Void, Never>?
+    private(set) var saveTask: Task<Void, Never>? { didSet { noteUnsaved() } }
     /// The rest an edit waits for before it is saved.
     @ObservationIgnored var debounce: () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }
-    private(set) var hasUnsavedNotes = false
+    private(set) var hasUnsavedNotes = false { didSet { noteUnsaved() } }
+
+    /// What a link asks about before it takes the reader's page. No view has
+    /// it: what is unsaved here can outlive the panel, and the pane with it.
+    @ObservationIgnored let form = AppNavigator.Form()
+    @ObservationIgnored private var note: ((_ isUnsaved: Bool, _ isSaving: Bool) -> Void)?
+    @ObservationIgnored private var noted = (isUnsaved: false, isSaving: false)
+    /// Saves begun that haven't landed, and answers to discard words that
+    /// aren't carried out yet.
+    @ObservationIgnored private var underWay = 0 { didSet { noteUnsaved() } }
+
+    /// Words here are unsaved until their save has landed. It is on its way
+    /// while one is due, running or to be tried again; not once it's for the
+    /// person to answer, or to try again. Once the panel has closed, only a
+    /// question still to be answered is theirs to settle.
+    private func noteUnsaved() {
+        let isSaving = underWay > 0 || saveTask != nil || triesAgain
+        let isAsking = questions.contains { !$0.isAnswered && !$0.notes.isEmpty }
+        let holds = isSaving || isAsking || !isClosed && (hasUnsavedNotes || !pendingEditorEdits.isEmpty)
+        guard noted != (holds, isSaving) else { return }
+        noted = (holds, isSaving)
+        note?(holds, isSaving)
+    }
+
     /// Counts saves that left the store with a note this pane hasn't shown,
     /// its own or another window's, for the view to read the chapter again.
     private(set) var unseenNotes = 0
@@ -2026,13 +2050,37 @@ final class NotesPane {
         let since: Int
         /// Lets go of these words for good.
         let discard: @MainActor () -> Void
+        /// They were copied: no longer a question, though not let go of.
+        let copied: @MainActor () -> Void
 
         /// Nothing is copied once a wipe has taken what they were typed in.
         @MainActor func ask(through door: PersonalWriteDoor) {
+            let asked = Asked(self)
             TopAlert(title: "Notes Couldn’t Be Saved", message: message, buttons: [
-                ("Copy Text", .default, { if door.count == since { UIPasteboard.general.string = text } }),
-                ("Discard", .destructive, discard)
+                ("Copy Text", .default, {
+                    guard let words = asked.words else { return }
+                    if door.count == words.since { UIPasteboard.general.string = words.text }
+                    words.copied()
+                }),
+                ("Discard", .destructive, { asked.words?.discard() })
             ]).show()
+        }
+
+        /// What the alert holds of them, and so of their pane: nothing after
+        /// a wipe, though it stays up until it's answered.
+        @MainActor private final class Asked {
+            private(set) var words: Unstored?
+            private var wiped: AnyCancellable?
+
+            init(_ words: Unstored) {
+                self.words = words
+                wiped = NotificationCenter.default.publisher(for: .personalDataWiped).sink { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.words?.copied()
+                        self?.words = nil
+                    }
+                }
+            }
         }
     }
     @ObservationIgnored private var ask: ((Unstored) -> Void)?
@@ -2052,16 +2100,17 @@ final class NotesPane {
         /// Those not stored since.
         var notes: Set<LampExactID>
         var isDiscarded = false
+        var isAnswered = false
     }
-    @ObservationIgnored private var questions: [Question] = []
+    @ObservationIgnored private var questions: [Question] = [] { didSet { noteUnsaved() } }
     /// The panel has gone, and its place may be another's: anything still
     /// handed back is saved at once, and what can't be is asked about.
-    @ObservationIgnored private(set) var isClosed = false
+    @ObservationIgnored private(set) var isClosed = false { didSet { noteUnsaved() } }
     /// How often the panel was shown or closed.
     @ObservationIgnored private var closings = 0
     /// Closed with a save under way, it has one more try to come: until that
     /// fails there is nothing to ask.
-    @ObservationIgnored private var triesAgain = false
+    @ObservationIgnored private var triesAgain = false { didSet { noteUnsaved() } }
     /// The last save begun of all the notes here. It has the words of any
     /// before it.
     @ObservationIgnored private var lastSave = 0
@@ -2126,17 +2175,28 @@ final class NotesPane {
         } else {
             "Your last changes couldn’t be saved."
         }
-        let question = Question(draft: asked, notes: Set(noteFingerprint(typed)))
+        let question = Question(draft: asked, notes: Set(noteFingerprint(typed)), isAnswered: ask == nil)
         questions.append(question)
-        ask?(.init(message: "\(why) You can still copy your text.", text: Self.text(of: typed), since: since) { [weak self] in
-            self?.discard(question.id, store: store)
-        })
+        // The question holds the pane, and so the words, until it's answered:
+        // the panel may have gone, and another there be opened on them.
+        ask?(.init(message: "\(why) You can still copy your text.", text: Self.text(of: typed), since: since, discard: {
+            self.discard(question.id, store: store)
+        }, copied: {
+            self.answered(question.id)
+        }))
+    }
+
+    private func answered(_ question: UUID) {
+        guard let index = questions.firstIndex(where: { $0.id == question }) else { return }
+        questions[index].isAnswered = true
     }
 
     /// In turn with the saves, so none begun after it takes the words.
     private func discard(_ question: UUID, store: NotesStore) {
         guard let index = questions.firstIndex(where: { $0.id == question }) else { return }
+        underWay += 1
         questions[index].isDiscarded = true
+        questions[index].isAnswered = true
         revision &+= 1
         let ticket = revision
         let earlier = ([self] + others(on: store)).compactMap(\.tail)
@@ -2144,6 +2204,7 @@ final class NotesPane {
             for save in earlier { await save.value }
             await dropDiscarded(store: store)
             if ticket == revision { tail = nil }
+            underWay -= 1
         }
     }
 
@@ -2207,8 +2268,12 @@ final class NotesPane {
         unseenNotes += 1
     }
 
-    func appeared(asking: @escaping (Unstored) -> Void) {
+    /// `noting` hears whether something here is unsaved, and whether it is
+    /// being saved, for as long as the pane is kept.
+    func appeared(noting: ((Bool, Bool) -> Void)? = nil, asking: @escaping (Unstored) -> Void) {
         ask = asking
+        note = noting
+        noting?(noted.isUnsaved, noted.isSaving)
         isClosed = false
         closings += 1
         if !isSaving { questions.removeAll { $0.isDiscarded && $0.draft.load == load.number } }
@@ -2541,7 +2606,7 @@ final class NotesPane {
         let load: Int
         let since: Int
     }
-    private(set) var pendingEditorEdits: [PendingEditorEdit] = []
+    private(set) var pendingEditorEdits: [PendingEditorEdit] = [] { didSet { noteUnsaved() } }
 
     /// What a section's editor is given: the chapter it writes to, whose
     /// files it holds, and where its text goes.
@@ -2657,8 +2722,18 @@ final class NotesPane {
         // Another pane's too: this one must know what that one stores.
         let earlier = ([self] + others(on: store)).compactMap(\.tail)
         let files = OpenFiles.Hold(notes: scope)
+        underWay += 1
         let task = Task {
-            defer { files.end() }
+            var isUnderWay = true
+            /// Stored, or not to be: publishing it is no longer the words' wait.
+            @MainActor func landed() {
+                if isUnderWay { underWay -= 1 }
+                isUnderWay = false
+            }
+            defer {
+                landed()
+                files.end()
+            }
             for save in earlier { await save.value }
             defer { if ticket == revision { tail = nil } }
             let source = lateEdit == nil ? load.source : heldSource
@@ -2763,6 +2838,7 @@ final class NotesPane {
             }
             // Stored. The pass that publishing asks for can take what a
             // deleted note left.
+            landed()
             files.end()
             do {
                 try await store.publish(moduleId: scope.moduleId)
@@ -3307,6 +3383,7 @@ struct ToolPanelView: View {
 
     var pane = PhoneStudyPane.shared
     @Environment(\.readerLexicon) private var readerLexicon
+    @Environment(\.positions) private var positions
     @State private var sheetWord: PhoneWordLookup?
     @State private var maximizedWord: PhoneWordLookup?
     @State private var footnoteWord: PhoneWordLookup?
@@ -3607,7 +3684,16 @@ struct ToolPanelView: View {
                 Task { await takeInSyncedNotes() }
             }
             .onAppear {
-                notesPane.appeared { [door = notesStore.database.personalWrites] in $0.ask(through: door) }
+                notesPane.form.save = { [weak notesPane, notesStore] in
+                    if notesPane?.isClosed == false { notesPane?.flushNotes(store: notesStore) }
+                }
+                notesPane.appeared { [positions, form = notesPane.form] isUnsaved, isSaving in
+                    for position in positions {
+                        position.navigator?.note(form, isUnsaved: isUnsaved, isSaving: isSaving, at: position)
+                    }
+                } asking: { [door = notesStore.database.personalWrites] in
+                    $0.ask(through: door)
+                }
             }
             .onDisappear { notesPane.closed(store: notesStore, didSave: notesDidSave) }
     }

@@ -361,8 +361,12 @@ final class AppNavigator {
 
     private(set) var returned: Return?
 
-    /// A form, for as long as its view is kept.
-    final class Form: Mark {}
+    /// A form, for as long as its view is kept, or whatever else holds what
+    /// was typed in it.
+    final class Form: Mark {
+        /// Saves at once what is due to be saved later, for a link that waits.
+        var save: (@MainActor () -> Void)?
+    }
 
     private struct UnsavedForm {
         weak var form: Form?
@@ -649,6 +653,7 @@ final class AppNavigator {
 
     private func hold(_ request: Request, _ writing: LinkedWriting? = nil, isOpen: Bool = false) {
         held = Held(request: request, writing: writing?.open, opensAssistant: writing?.opensAssistant ?? false, isOpen: isOpen)
+        for (form, _) in liveForms { form.save?() }
         keepLooking()
     }
 
@@ -970,8 +975,9 @@ final class AppNavigator {
             guard let seen, let host = place.host else { return false }
             return position.isSame(as: host.position) && seen.level(of: form) == seen.level(of: host)
         }
-        // How many sheets are up to and under each form over it.
-        let forms = liveForms.filter { !isWritings($0.form, $0.position) }.map { form, position in
+        // How many sheets are up to and under each form over it. One with no
+        // view is nowhere to stop at, and saves or asks by itself.
+        let forms = liveForms.filter { $0.form.view != nil && !isWritings($0.form, $0.position) }.map { form, position in
             (form: form, under: sheets.firstIndex { $0.id == position.sheet }.map { $0 + 1 } ?? 0)
         }
         let front = forms.filter { $0.under >= kept }.max { $0.under < $1.under }

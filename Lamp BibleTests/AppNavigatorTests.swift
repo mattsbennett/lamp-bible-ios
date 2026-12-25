@@ -25,7 +25,7 @@ final class ScriptedLevels {
     /// The sheets that UIKit doesn't show.
     var missing: (AppNavigator.Presentation) -> Bool = { _ in false }
     private(set) var looks = 0
-    fileprivate var forms: [(form: () -> AppNavigator.Form?, position: AppNavigator.Position)] = []
+    fileprivate var forms: [(form: () -> AppNavigator.Form?, position: AppNavigator.Position, view: UIView)] = []
 
     fileprivate func seen(_ marks: [AppNavigator.Mark], in nav: AppNavigator) -> AppNavigator.Seen {
         looks += 1
@@ -709,8 +709,58 @@ final class AppNavigatorTests: XCTestCase {
         _ form: AppNavigator.Form, isUnsaved: Bool, at position: AppNavigator.Position, in nav: AppNavigator, _ levels: ScriptedLevels
     ) {
         levels.forms.removeAll { $0.form() === form }
-        levels.forms.append(({ [weak form] in form }, position))
+        let view = UIView()
+        form.view = view
+        levels.forms.append(({ [weak form] in form }, position, view))
         nav.note(form, isUnsaved: isUnsaved, at: position)
+    }
+
+    /// Notes beside the reader, or beside the writing itself: their panel may
+    /// have closed, and there is nothing to stop at.
+    func testALinkBackDoesNotStopAtAFormWithNoView() async throws {
+        let a = linked("a")
+        for isOver in [true, false] {
+            let nav = AppNavigator.seeing(), form = AppNavigator.Form()
+            nav.open(.writing(.init(linked: a)))
+            let host = show(a, in: nav), path = nav.path
+            var position = host.position
+            nav.open(.plans)
+            if isOver { position.page = .plans }
+            nav.note(form, isUnsaved: true, at: position)
+            await nav.openWriting { a }.value
+            XCTAssertEqual(nav.path, path, "over \(isOver)")
+            XCTAssertEqual(nav.returned?.writing, a.open)
+            XCTAssertFalse(nav.settle())
+        }
+    }
+
+    /// Once for each link that waits, not at every look, and only where the
+    /// form still is.
+    func testALinkThatWaitsHasWhatIsDueSaved() async throws {
+        for route in Self.routes {
+            let nav = AppNavigator.seeing(), form = AppNavigator.Form(), gone = AppNavigator.Form()
+            nav.open(.passage(.init(verseID: 43_003_016)))
+            nav.open(.plans)
+            var position = AppNavigator.Position(nav), saves = 0
+            position.page = .books
+            gone.save = { XCTFail("Its page has gone") }
+            nav.note(gone, isUnsaved: true, at: position)
+            position.page = .plans
+            form.save = { saves += 1 }
+            nav.note(form, isUnsaved: true, at: position)
+            let before = nav.path
+            for count in 1...2 {
+                route(nav)
+                await nav.looksAgain(3)
+                XCTAssertEqual(saves, count)
+            }
+            XCTAssertEqual(nav.path, before)
+            form.save = { saves += 1; nav.note(form, isUnsaved: false, at: position) }
+            route(nav)
+            await nav.looksAgain()
+            XCTAssertEqual(saves, 3)
+            XCTAssertNotEqual(nav.path, before)
+        }
     }
 
     /// The writing being gone back to stays under a form that would lose its
@@ -852,10 +902,12 @@ final class AppNavigatorTests: XCTestCase {
     func testAnUnsavedFormInAnotherWindowStaysThere() async throws {
         let here = AppNavigator.seeing(), there = AppNavigator.seeing(), form = AppNavigator.Form()
         let a = linked("a")
+        let view = UIView()
         var brought = 0
         there.belongs { _ in brought += 1; return true }
         there.open(.writing(.init(linked: a)))
         let host = show(a, in: there)
+        form.view = view
         there.note(form, isUnsaved: true, at: host.position)
         for asScreen in [true, false] {
             await here.openWriting(asScreen: asScreen) { a }.value
@@ -864,6 +916,7 @@ final class AppNavigatorTests: XCTestCase {
             XCTAssertTrue(here.path.isEmpty, "A second copy opened")
         }
         XCTAssertEqual(brought, 2)
+        withExtendedLifetime(view) {}
     }
 
     /// Continue and a pin open a writing as a page, and look for it as links do.
