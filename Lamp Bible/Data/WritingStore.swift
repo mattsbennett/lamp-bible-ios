@@ -29,6 +29,13 @@ actor WritingChangeLine {
     }
 }
 
+extension Sequence where Element == LampWritingPictureFault {
+    /// Why the last pass kept this writing back, if it did.
+    func fault(of writingId: String, in moduleId: String) -> LampWritingPictureFault? {
+        first { LampExactID.same($0.id, writingId) && LampExactID.same($0.moduleID, WritingStore.libraryID(moduleId)) }
+    }
+}
+
 struct WritingStore {
     let database: ModuleDatabase
     let manager: ModuleSyncManager
@@ -77,6 +84,20 @@ struct WritingStore {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    /// What a file of this writing goes without. Nil too before the library
+    /// holds writing, and for an installed module's.
+    @concurrent func pictureFault(writingId: String, moduleId: String) async throws -> LampWritingPictureFault? {
+        guard usesLibrary else { return nil }
+        return try await library.pictureFault(ofWriting: writingId, inModule: Self.libraryID(moduleId))
+    }
+
+    /// Whether sync kept this writing's words here and the server hasn't got
+    /// them since. It knows nothing of words saved after the last pass.
+    @concurrent func isWaiting(writingId: String, moduleId: String) async -> Bool {
+        guard usesLibrary else { return false }
+        return (try? await library.isWritingWaiting(writingId, inModule: Self.libraryID(moduleId))) == true
+    }
+
     func saveImage(
         _ image: UIImage, id: String, writingId: String, moduleId: String, in write: PersonalWriteDoor.Entry
     ) throws -> DevotionalMediaReference {
@@ -101,8 +122,10 @@ struct WritingStore {
         let old = media.mediaDirectory(devotionalId: writing.id, moduleId: moduleId)
         let files = FileManager.default
         guard database.mayCopyOldPictures, files.fileExists(atPath: old.path) else { return }
-        let listed = try LampPortableDevotionalMedia.filenames(in: writing.mediaJSON)
-        let linked = try LampPortableDevotionalMedia.references(in: writing.content, devotionalID: writing.id)
+        // Its own files alone. A link or a list nothing can follow has no
+        // file to bring, and must not stop the words being saved.
+        let listed = LampPortableDevotionalMedia.usableFilenames(in: writing.mediaJSON)
+        let linked = LampPortableDevotionalMedia.ownReferences(in: writing.content, devotionalID: writing.id)
         for name in listed + linked.map(\.filename) {
             let source = old.appendingPathComponent(name)
             let target = folder.appendingPathComponent(name)
@@ -121,15 +144,41 @@ struct WritingStore {
         return folder
     }
 
-    private func prepared(_ draft: Devotional, moduleId: String, editor: Bool) throws -> LampDevotional {
+    private func prepared(_ draft: Devotional, moduleId: String, editor: Bool) async throws -> LampDevotional {
         var writing = Self.libraryWriting(draft, moduleId: moduleId, moduleName: moduleId)
         // Core keeps the stored media for nil (a Markdown import).
         if editor, writing.mediaJSON == nil { writing.mediaJSON = "[]" }
         try copyEarlierMedia(writing, moduleId: moduleId)
+        let left = try await entriesToLeaveOut(of: draft, moduleId: moduleId)
+        if !left.isEmpty { writing.mediaJSON = StoredJSON.string((draft.media ?? []).filter { !left.contains($0) }) }
         return writing
     }
 
-    private static func libraryID(_ moduleId: String) -> String {
+    /// Entries reading made for a link whose file isn't here. Listed, one
+    /// would hold the writing back even with the link taken out, so none is
+    /// added. The file can still be on its way, or on the device that listed
+    /// it, so one the stored list has goes only if the last pass found it
+    /// nowhere. With no stored list to go by, every entry stays. Called in
+    /// the save's own turn, and the save gives way to a copy newer than the
+    /// one its editor had.
+    private func entriesToLeaveOut(of draft: Devotional, moduleId: String) async throws -> [DevotionalMediaReference] {
+        // A name no file can have is no reason to refuse the words.
+        let made = (draft.media ?? []).filter {
+            (try? mediaURL(for: $0, writingId: draft.id, moduleId: moduleId)) == nil && draft.isAddedForLink($0)
+        }
+        let module = Self.libraryID(moduleId)
+        guard !made.isEmpty, let stored = try await library.heldWriting(id: draft.id),
+              LampExactID.same(stored.moduleID, module),
+              let entries = try? JSONSerialization.jsonObject(with: Data((stored.mediaJSON ?? "[]").utf8)) as? [[String: Any]]
+        else { return [] }
+        let listed = Set(entries.compactMap { $0["id"] as? String }.map(LampExactID.init))
+        return made.filter {
+            !listed.contains(LampExactID($0.id))
+                || database.lostPictures.contains(.init(module: module, writing: draft.id, file: $0.filename))
+        }
+    }
+
+    static func libraryID(_ moduleId: String) -> String {
         LampExactID.same(moduleId, WritingCollection.id) ? LampPersonalModule.writing.id : moduleId
     }
 
@@ -452,7 +501,7 @@ struct WritingStore {
             return saved
         } claimed: {
             let saved = try await database.writingChanges.run {
-                let writing = try prepared(devotional, moduleId: moduleId, editor: false)
+                let writing = try await prepared(devotional, moduleId: moduleId, editor: false)
                 return try await library.savePersonalDevotional(writing)
             }
             if publishing { await manager.scheduleLibraryPass() }
@@ -470,7 +519,7 @@ struct WritingStore {
             return stored
         } claimed: {
             let result = try await database.writingChanges.run {
-                let writing = try prepared(devotional, moduleId: moduleId, editor: true)
+                let writing = try await prepared(devotional, moduleId: moduleId, editor: true)
                 return try await library.savePersonalDevotional(writing, overCopySavedAt: Self.revision(second))
             }
             guard case .saved(let saved) = result else { return nil }
@@ -504,7 +553,7 @@ struct WritingStore {
     private func saveLibraryEdit(
         _ draft: Devotional, moduleId: String, over base: Int?
     ) async throws -> ModuleDatabase.HeldWritingSave {
-        let writing = try prepared(draft, moduleId: moduleId, editor: true)
+        let writing = try await prepared(draft, moduleId: moduleId, editor: true)
         let revision = Self.revision(base ?? 0)
         switch try await library.savePersonalDevotional(writing, overCopySavedAt: revision) {
         case .saved(let saved): return .saved(Self.second(saved))
@@ -542,7 +591,7 @@ struct WritingStore {
                 try await noteDeletedHere(draft, moduleId: moduleId)
                 return .notStored
             }
-            let writing = try prepared(draft, moduleId: moduleId, editor: true)
+            let writing = try await prepared(draft, moduleId: moduleId, editor: true)
             await beforePutBack()
             switch try await library.putBackWriting(writing, heldAt: Self.revision(base ?? 0)) {
             case .saved(let saved): return .putBack(Self.second(saved))
@@ -610,7 +659,7 @@ struct WritingStore {
                 guard base == nil else { throw error }
                 return nil
             }
-            let writing = try prepared(draft, moduleId: moduleId, editor: true)
+            let writing = try await prepared(draft, moduleId: moduleId, editor: true)
             await beforePutBack()
             if let recovered = try await library.recoverWriting(
                 writing, savedAt: base.map(Self.revision), reserving: reserve

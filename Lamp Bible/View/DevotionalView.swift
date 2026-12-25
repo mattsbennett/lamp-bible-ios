@@ -4119,12 +4119,22 @@ struct DevotionalView: View {
 
     // MARK: - Sync Status
 
+    /// The module's file can be on the server without this writing's words,
+    /// whatever the last pass said or whether one has run since launch.
+    static func syncStatus(
+        of id: String, in moduleId: String, stored: ModuleSyncStatus, store: WritingStore = .shared
+    ) async -> ModuleSyncStatus {
+        guard stored == .synced, await store.isWaiting(writingId: id, moduleId: moduleId) else { return stored }
+        return .notSynced
+    }
+
     @MainActor
     private func checkSyncStatus() async {
         let fileName = "\(moduleId).lamp"
         if let storage = SyncCoordinator.shared.activeStorage {
             syncIsOff = false
-            syncStatus = await storage.getSyncStatus(type: .devotional, fileName: fileName)
+            let stored = await storage.getSyncStatus(type: .devotional, fileName: fileName)
+            syncStatus = await Self.syncStatus(of: devotional.meta.id, in: moduleId, stored: stored)
         } else {
             syncIsOff = true
             syncStatus = .notAvailable

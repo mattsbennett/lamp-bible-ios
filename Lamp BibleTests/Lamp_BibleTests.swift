@@ -5479,6 +5479,13 @@ actor LibraryServer {
         if unansweredRevisions.remove(path) != nil { throw URLError(.timedOut) }
     }
 
+    /// Files listed here that no read ever brings.
+    private var stuck: Set<String> = []
+    func neverHandsOver(_ path: String) { stuck.insert(path) }
+    func answerRead(_ path: String) throws {
+        if stuck.contains(path) { throw URLError(.resourceUnavailable) }
+    }
+
     /// Paths whose next removal fails, as one cut off partway would.
     private var failingDeletes: Set<String> = []
     func failNextDelete(of path: String) { failingDeletes.insert(path) }
@@ -5555,7 +5562,10 @@ struct LibraryServerStorage: LibraryEndpoint {
 
     func isAvailable() async -> Bool { true }
     func list(directory: String) async throws -> [LampSyncRemoteEntry]? { try await server.remoteListing(directory) }
-    func read(path: String) async throws -> LampSyncRemoteFile? { await server.fetch(path) }
+    func read(path: String) async throws -> LampSyncRemoteFile? {
+        try await server.answerRead(path)
+        return await server.fetch(path)
+    }
     func revision(path: String) async throws -> String? {
         try await server.answerRevision(path)
         return await server.revision(path)
@@ -6672,6 +6682,944 @@ final class PersonalLibraryTests: XCTestCase {
         _ = try workspace(store, "evening")
         let gone = await waiting()
         XCTAssertFalse(gone)
+    }
+
+    // MARK: A writing held over a picture link
+
+    private func words(
+        _ id: String, _ text: String, media: String? = nil, in module: String = LampPersonalModule.writing.id,
+        at second: Int = 1_730_000_010
+    ) -> LampDevotional {
+        LampDevotional(
+            id: id, moduleID: module, moduleName: "", title: id, content: text, mediaJSON: media,
+            created: Date(timeIntervalSince1970: 1_730_000_000), lastModified: Date(timeIntervalSince1970: TimeInterval(second))
+        )
+    }
+
+    private let collection = "Writing/writing.lamp"
+    private let foreign = "Words ![Sun](lamp-media://other/sun.png) after"
+
+    /// The collection as another device sends it, picture links as written.
+    private func sendElsewhere(_ writings: [LampDevotional], _ server: LibraryServer) async throws {
+        let rows = try writings.map { try LampPersonalWritingFile.row(for: $0, moduleID: "writing") }
+        try await put(try LampPersonalWritingFile.archive(rows: rows, moduleID: "writing", name: "My Writing"),
+                      at: collection, on: server)
+    }
+
+    private func heldFixture() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass, SyncCoordinator) {
+        var (store, server, pass) = try await settledNotes()
+        let checks = try await provider(store, defaults: pass.defaults)
+        pass.coordinator = checks
+        return (store, server, pass, checks)
+    }
+
+    private func unsent(_ id: String, _ store: ModuleDatabase, _ pass: LibrarySyncPass) async -> Bool {
+        await LibrarySyncPass.hasUnsentWriting(id, inModule: WritingCollection.id, source: pass.source, database: store)
+    }
+
+    func testAWritingHeldOverAPictureLinkIsSaidUntilItIsMended() async throws {
+        let (store, server, pass, checks) = try await heldFixture(), library = store.phone.library
+        try await library.savePersonalDevotional(words("w", foreign))
+        try await library.savePersonalDevotional(words("fine", "Fine"))
+        let document = try workspace(store, "w").document
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings.map(\.id), ["w"])
+        XCTAssertEqual(checks.unsuppliedAttachments, [])
+        let said = try XCTUnwrap(LampWritingPictureFault.waitingLines(checks.heldWritings).first)
+        XCTAssertTrue(said.hasPrefix("“w” is waiting to sync."), said)
+        // Its documents go without it, and the other writings aren't held.
+        let sent = try await isMember(document, on: server)
+        XCTAssertEqual(sent, true)
+        let held = await unsent("w", store, pass), fine = await unsent("fine", store, pass)
+        XCTAssertTrue(held)
+        XCTAssertFalse(fine)
+        // It's no work for the poll, which would make a pass each time.
+        let work = await pass.hasLocalWork()
+        XCTAssertFalse(work)
+        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(7_200)))
+        let writings = await writings(store)
+        var status: [ModuleSyncStatus] = []
+        for (id, module, stored) in [("w", WritingCollection.id, ModuleSyncStatus.synced), ("fine", WritingCollection.id, .synced),
+                                     ("w", WritingCollection.id, .notAvailable), ("w", "other", .synced)] {
+            status.append(await DevotionalView.syncStatus(of: id, in: module, stored: stored, store: writings))
+        }
+        XCTAssertEqual(status, [.notSynced, .synced, .notAvailable, .synced])
+        // The assistant's panel says so for this writing alone.
+        func panel(_ id: String, _ module: String = WritingCollection.id) -> String? {
+            AgentRemoteWriting(id: id, moduleID: module, title: id).keptBack(in: checks.heldWritings)
+        }
+        XCTAssertEqual(panel("w"), checks.heldWritings.first?.waitingToSync)
+        XCTAssertEqual([panel("fine"), panel("W"), panel("w", "other")], [nil, nil, nil])
+
+        // A pass that fails knows nothing new.
+        let kept = await server.file(LampSyncSettingsStore.path), bundle = try XCTUnwrap(kept)
+        await server.seed(LampSyncSettingsStore.path, Data("not a bundle".utf8))
+        do {
+            _ = try await synced(pass)
+            XCTFail("Synced")
+        } catch {}
+        XCTAssertEqual(checks.heldWritings.map(\.id), ["w"])
+        await server.restore(LampSyncSettingsStore.path, bundle)
+
+        try await library.savePersonalDevotional(words("w", "Words after"))
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings, [])
+        let after = await unsent("w", store, pass)
+        XCTAssertFalse(after)
+    }
+
+    func testHeldWritingsGoWithTheirServerAndWithAWipe() async throws {
+        for wipes in [false, true] {
+            let (store, _, pass, checks) = try await heldFixture()
+            try await store.phone.library.savePersonalDevotional(words("w", foreign))
+            _ = try await synced(pass)
+            let held = checks.heldWritings
+            XCTAssertEqual(held.map(\.id), ["w"])
+            let picture = LostPictures.Picture(module: LampPersonalModule.writing.id, writing: "w", file: "sun.png")
+            let unsupplied = ["NoteMedia/notes/1/map.png"]
+            checks.passFinished(at: pass.source, held: held, lost: [picture], unsupplied: unsupplied, needsAnotherPass: true)
+            // What a pass at another server ends with isn't this one's.
+            checks.passFinished(at: UserModulesFixture.otherSource, held: [], unsupplied: ["NoteMedia/notes/2/sun.png"],
+                                needsAnotherPass: false)
+            XCTAssertEqual(checks.heldWritings, held)
+            XCTAssertEqual(checks.unsuppliedAttachments, unsupplied)
+            XCTAssertTrue(store.lostPictures.contains(picture))
+            if wipes {
+                SyncCoordinator.commitWipe(of: store, manager: ModuleSyncManager.forPass(in: store))
+            } else {
+                try await leave(.address, checks)
+            }
+            XCTAssertEqual(checks.heldWritings, [], "wipes: \(wipes)")
+            XCTAssertFalse(store.lostPictures.contains(picture), "wipes: \(wipes)")
+            XCTAssertEqual(checks.unsuppliedAttachments, [], "wipes: \(wipes)")
+            XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(7_200)), "wipes: \(wipes)")
+        }
+    }
+
+    /// The server has the picture and this device hasn't, so the words wait
+    /// for the pass after the one that brings it.
+    func testAPictureThatComesAsksForAnotherPassWithNothingSaid() async throws {
+        let (store, server, pass, checks) = try await heldFixture()
+        try await put(Data([7]), at: "WritingMedia/writing/w/sun.png", on: server)
+        try await store.phone.library.savePersonalDevotional(words("w", "Words ![Sun](lamp-media://w/sun.png) after"))
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings, [])
+        let waiting = await unsent("w", store, pass)
+        XCTAssertTrue(waiting)
+        // Nothing is said of it, and the writing still isn't called synced.
+        let writings = await writings(store)
+        let status = await DevotionalView.syncStatus(of: "w", in: WritingCollection.id, stored: .synced, store: writings)
+        XCTAssertEqual(status, .notSynced)
+
+        let settings = UserSettingsSyncManager.shared, now = ContinuousClock.now
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        LibrarySyncPass.remember(try XCTUnwrap(bundle).revision, for: pass.source, defaults: pass.defaults)
+        settings.resetListingForTesting()
+        defer { settings.resetListingForTesting() }
+        func due(_ seconds: Int) async -> Bool {
+            await settings.pollDue(at: LibraryServerStorage(server: server), database: store, checks: checks,
+                                   now: now + .seconds(seconds), hasLocalWork: { _ in false })
+        }
+        let early = await due(60), then = await due(130), again = await due(160)
+        XCTAssertEqual([early, then, again], [false, true, false])
+        _ = try await synced(pass)
+        let sent = await unsent("w", store, pass)
+        XCTAssertFalse(sent)
+        let gone = await DevotionalView.syncStatus(of: "w", in: WritingCollection.id, stored: .synced, store: writings)
+        XCTAssertEqual(gone, .synced)
+        XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
+    }
+
+    func testAnotherPassWaitsTwiceAsLongEachTimeUpToHalfAnHour() async throws {
+        let (_, _, pass, checks) = try await heldFixture()
+        var now = ContinuousClock.now
+        checks.passFinished(at: pass.source, held: [], needsAnotherPass: true, now: now)
+        for wait in [120, 240, 480, 960, 1_800, 1_800] {
+            XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(wait - 1)), "\(wait)")
+            now += .seconds(wait)
+            XCTAssertTrue(checks.claimAnotherPass(at: now), "\(wait)")
+            // The pass that was made for it, needing one more.
+            checks.passFinished(at: pass.source, held: [], needsAnotherPass: true, now: now)
+        }
+        checks.passFinished(at: pass.source, held: [], needsAnotherPass: false, now: now)
+        XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
+        checks.passFinished(at: pass.source, held: [], needsAnotherPass: true, now: now)
+        XCTAssertTrue(checks.claimAnotherPass(at: now + .seconds(120)), "It begins again")
+    }
+
+    /// Nothing here waits, so nothing is said and the assistant isn't held up.
+    func testAWritingThatCameWithABadLinkIsNotSaidOrUnsent() async throws {
+        let (store, server, pass, checks) = try await heldFixture()
+        try await sendElsewhere([words("w", foreign), words("bare", "Words ![Sun](lamp-media://bare/sun.png) after")], server)
+        _ = try await synced(pass)
+        try await store.phone.library.savePersonalDevotional(words("mine", "Mine"))
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings, [])
+        XCTAssertEqual(checks.unsuppliedAttachments, [])
+        for id in ["w", "bare", "mine"] {
+            let here = try await store.phone.library.heldWriting(id: id)
+            XCTAssertNotNil(here, id)
+            let waits = await unsent(id, store, pass)
+            XCTAssertFalse(waits, id)
+        }
+    }
+
+    func testAHeldWritingSavedLaterElsewhereIsAChoiceOfBoth() async throws {
+        for choice in [DevotionalConflictResolution.keepLocal, .keepCloud] {
+            let (store, server, pass, checks) = try await heldFixture(), library = store.phone.library
+            try await library.savePersonalDevotional(words("w", "First"))
+            _ = try await synced(pass)
+            try await library.savePersonalDevotional(words("w", foreign))
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings.map(\.onServer), [.earlier])
+            let later = Int(Date().timeIntervalSince1970) + 600
+            try await sendElsewhere([words("w", "Theirs", at: later)], server)
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings.map(\.onServer), [.later])
+
+            let writings = await writings(store), manager = writings.manager
+            try await manager.reloadPendingModuleConflicts()
+            let conflict = try XCTUnwrap(manager.pendingDevotionalConflicts.first)
+            XCTAssertEqual(manager.pendingDevotionalConflicts.count, 1)
+            XCTAssertEqual(conflict.localEntry.markdownContent, foreign)
+            XCTAssertEqual(conflict.cloudEntry.markdownContent, "Theirs")
+            _ = try await writings.resolve(conflict, in: WritingCollection.id, keeping: choice,
+                                           since: store.personalWrites.count)
+            let row = try await library.heldWriting(id: "w")
+            XCTAssertEqual(row?.content, choice == .keepLocal ? foreign : "Theirs")
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings.map(\.id), choice == .keepLocal ? ["w"] : [])
+            guard choice == .keepLocal else { continue }
+            try await library.savePersonalDevotional(words("w", "Mended"))
+            _ = try await synced(pass)
+            let done = await unsent("w", store, pass)
+            XCTAssertFalse(done)
+            XCTAssertEqual(checks.heldWritings, [])
+        }
+    }
+
+    /// Another device saves later and syncs before this one's first pass over
+    /// its own words. Repeating that row makes the server's file to the byte.
+    /// Mending the words first keeps the other copy to choose.
+    func testWordsHeldOverALaterCopyAlreadySentAreAChoiceOfBoth() async throws {
+        for choice in [DevotionalConflictResolution.keepLocal, .keepCloud] {
+            let (store, server, pass, checks) = try await heldFixture(), library = store.phone.library
+            // The other device joins this server as one it hasn't met.
+            let (theirs, _, theirPass) = try await settledNotes()
+            let away = UserModulesFixture.otherSource
+            let there = LibrarySyncPass(storage: LibraryServerStorage(librarySource: away, server: server), source: away,
+                                        database: theirs, defaults: theirPass.defaults)
+            try await library.savePersonalDevotional(words("w", "First"))
+            _ = try await synced(pass)
+            _ = try await synced(there)
+            let arrived = try await theirs.phone.library.heldWriting(id: "w")
+            XCTAssertEqual(arrived?.content, "First")
+            // Takes the other device's times for the writings both began with.
+            _ = try await synced(pass)
+
+            try await library.savePersonalDevotional(words("w", foreign))
+            try await Task.sleep(for: .milliseconds(1_100))
+            try await theirs.phone.library.savePersonalDevotional(words("w", "Theirs"))
+            _ = try await synced(there)
+
+            let writings = await writings(store), manager = writings.manager
+            let held = try await library.personalDevotionals(), root = library.rootURL
+            let url = store.documentsURL.appendingPathComponent("published.lamp")
+            func published() async throws -> (data: Data, rows: [LampExactID: LampPersonalWritingFile.Row]) {
+                let file = await server.file(collection), data = try XCTUnwrap(file).data
+                try data.write(to: url)
+                return (data, try LampPersonalWritingFile.rows(inFileAt: url, for: Set(held.map { LampExactID($0.id) })))
+            }
+            // What this device will send: its own rows, and theirs for the
+            // words it keeps back.
+            let sent = try await published()
+            let mine = try held.map { writing in
+                try (try? LampPersonalWritingFile.row(for: writing, moduleID: "writing", normalizingMediaIn: root))
+                    ?? XCTUnwrap(sent.rows[LampExactID(writing.id)])
+            }
+            let repeated = try LampPersonalWritingFile.archive(rows: mine, moduleID: "writing")
+            XCTAssertTrue(repeated == sent.data, "The two files have to be the same for this to test anything")
+
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings.map(\.onServer), [.later])
+            func pending() async throws -> [[String?]] {
+                try await manager.reloadPendingModuleConflicts()
+                return manager.pendingDevotionalConflicts.map { [$0.localEntry.markdownContent, $0.cloudEntry.markdownContent] }
+            }
+            let before = try await pending()
+            XCTAssertEqual(before, [[foreign, "Theirs"]])
+            try await save(page("w", writings), saying: "Mended", writings)
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings, [])
+            let after = try await pending()
+            XCTAssertEqual(after, [["Mended", "Theirs"]])
+
+            let conflict = try XCTUnwrap(manager.pendingDevotionalConflicts.first)
+            _ = try await writings.resolve(conflict, in: WritingCollection.id, keeping: choice,
+                                           since: store.personalWrites.count)
+            _ = try await synced(pass)
+            let kept = choice == .keepLocal ? "Mended" : "Theirs"
+            let here = try await library.heldWriting(id: "w")
+            XCTAssertEqual(here?.content, kept)
+            let row = try await published().rows[LampExactID("w")]
+            XCTAssertEqual(row.map { LampPersonalWritingFile.writing(from: $0).content }, kept)
+        }
+    }
+
+    /// Mended from its open view, with a document saved beside it meanwhile.
+    func testAHeldWritingDeletedElsewhereStaysAndGoesBackOnceMended() async throws {
+        let (store, server, pass, checks) = try await heldFixture(), library = store.phone.library
+        try await library.savePersonalDevotional(words("w", "First"))
+        let path = try workspace(store, "w").document
+        _ = try await synced(pass)
+        try await library.savePersonalDevotional(words("w", foreign))
+        _ = try await synced(pass)
+        let writings = await writings(store)
+        let (view, line) = try await hosting("w", writings)
+        defer { view.close() }
+        try await deleteElsewhere("w", pass)
+        _ = try await synced(pass)
+        let here = try await library.heldWriting(id: "w")
+        XCTAssertEqual(here?.content, foreign)
+        XCTAssertEqual(checks.heldWritings.map(\.id), ["w"])
+
+        try await saveDocument("More", beside: "w", line, writings)
+        _ = try await synced(pass)
+        XCTAssertEqual(try documentTexts("w", store), ["More"])
+        XCTAssertFalse(line.access.isStopped)
+
+        let base = try await writings.storedSecond(id: "w")
+        let draft = Devotional(meta: DevotionalMeta(id: "w", title: "w", created: 1, lastModified: 1_730_000_010),
+                               markdownContent: "Mended")
+        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base,
+                                                since: store.personalWrites.count)
+        guard case .saved = saved else { return XCTFail("\(saved)") }
+        _ = try await synced(pass)
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings, [])
+        let after = await unsent("w", store, pass)
+        XCTAssertFalse(after)
+        let member = try await isMember(path, on: server)
+        XCTAssertEqual(member, true)
+        let sent = await server.file(path)
+        XCTAssertEqual(sent?.data, Data("More".utf8))
+        let kept = try await library.heldWriting(id: "w")
+        XCTAssertEqual(kept?.content, "Mended")
+    }
+
+    /// Each reason, mended on the phone's own page as core says to.
+    func testCoresAdviceWorksOnThePhonesPage() async throws {
+        let listed = #"[{"id":"pic","type":"image","filename":"sun.png","mimeType":"image/png"}]"#
+        let cases: [(name: String, text: String, media: String?, reason: LampWritingPictureFault.Reason, mends: Bool)] = [
+            ("another", foreign, nil, .anotherWriting, true),
+            ("broken", "Words\n\n![Sun](lamp-media://w/a/sun.png)\n\nafter", nil, .brokenLink, true),
+            ("titled", "Words\n\n![Sun](lamp-media://w/here.png \"Dawn\")\n\nafter", nil, .titledLink, true),
+            ("linked", "Words\n\n![Sun](lamp-media://w/sun.png)\n\nafter", nil, .missingFile, true),
+            // Core says to copy its words instead: this one stays listed.
+            ("listed", "Words\n\n![Sun](media/pic)\n\nafter", listed, .missingFile, false),
+        ]
+        for step in cases {
+            let (store, _, pass, checks) = try await heldFixture(), library = store.phone.library
+            let folder = library.rootURL.appendingPathComponent("Media/Devotionals/w")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data([1]).write(to: folder.appendingPathComponent("here.png"))
+            try await library.savePersonalDevotional(words("w", step.text, media: step.media))
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings.map(\.reason), [step.reason], step.name)
+            let writings = await writings(store)
+            let (view, _) = try await hosting("w", writings, mode: .edit)
+            defer { view.close() }
+            let page = try XCTUnwrap(view.find(WKWebView.self))
+            try await view.eventually("the picture, \(step.name)") {
+                (try await page.evaluateJavaScript("document.querySelectorAll('figure.image-block').length") as? Int) == 1
+            }
+            // Backspace after the picture, once to choose it and once to take it out.
+            for _ in 0..<2 {
+                _ = try await page.evaluateJavaScript("""
+                    (() => {
+                      const root = document.querySelector('.ProseMirror')
+                      root.focus()
+                      const after = [...root.querySelectorAll('p')].find(p => p.textContent.includes('after'))
+                      if (!root.querySelector('.ProseMirror-selectednode')) {
+                        getSelection().collapse(after.firstChild, 0)
+                        document.dispatchEvent(new Event('selectionchange'))
+                      }
+                      root.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', keyCode: 8, bubbles: true, cancelable: true }))
+                    })(); true
+                    """)
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let text = await view.pageText()
+            XCTAssertEqual(text?.contains("Sun"), false, "\(step.name): \(text ?? "no page")")
+            try await view.eventually("the save, \(step.name)") {
+                try await library.heldWriting(id: "w")?.content.contains("Sun") == false
+            }
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings.map(\.waitingToSync), step.mends ? [] : checks.heldWritings.map(\.waitingToSync), step.name)
+            XCTAssertEqual(checks.heldWritings.isEmpty, step.mends, step.name)
+            guard step.mends else { continue }
+
+            // And the picture added again.
+            let write = try await store.personalWrites.entry(since: store.personalWrites.count)
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { $0.fill(CGRect(x: 0, y: 0, width: 8, height: 8)) }
+            let ref = try writings.saveImage(image, id: "new", writingId: "w", moduleId: WritingCollection.id, in: write)
+            write.end()
+            let stored = try await writings.writing(id: "w", in: WritingCollection.id)
+            var draft = try XCTUnwrap(stored?.toDevotional())
+            draft.markdownContent = (draft.markdownContent ?? "") + "\n\n![New](media/\(ref.id))"
+            draft.media = (draft.media ?? []) + [ref]
+            let base = try await writings.storedSecond(id: "w")
+            _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, since: store.personalWrites.count)
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings, [], step.name)
+            let sent = await unsent("w", store, pass)
+            XCTAssertFalse(sent, step.name)
+        }
+    }
+
+    /// Saves the writing as the phone reads it, with more words.
+    private func saveAgain(_ id: String, _ writings: WritingStore, adding more: String = " More") async throws -> Devotional {
+        let stored = try await writings.writing(id: id, in: WritingCollection.id)
+        var draft = try XCTUnwrap(stored?.toDevotional())
+        draft.markdownContent = (draft.markdownContent ?? "") + more
+        let base = try await writings.storedSecond(id: id)
+        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base,
+                                                since: writings.database.personalWrites.count)
+        guard case .saved = saved else { XCTFail("\(saved)"); return draft }
+        return draft
+    }
+
+    private func listed(_ id: String, _ store: ModuleDatabase) async throws -> [String] {
+        let row = try await store.phone.library.heldWriting(id: id)
+        return LampMediaReference.list(fromJSON: row?.mediaJSON).map(\.id)
+    }
+
+    private func list(_ files: [(id: String, name: String)]) -> String? {
+        StoredJSON.string(files.map { ["id": $0.id, "type": "image", "filename": $0.name, "mimeType": "image/png"] })
+    }
+
+    /// Saves the page's draft with other words, its list as the page holds it.
+    @discardableResult
+    private func save(_ draft: Devotional, saying text: String, _ writings: WritingStore) async throws -> ModuleDatabase.HeldWritingSave {
+        var draft = draft
+        draft.markdownContent = text
+        let base = try await writings.storedSecond(id: draft.id)
+        return try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base,
+                                           since: writings.database.personalWrites.count)
+    }
+
+    private func page(_ id: String, _ writings: WritingStore) async throws -> Devotional {
+        let stored = try await writings.writing(id: id, in: WritingCollection.id)
+        return try XCTUnwrap(stored?.toDevotional())
+    }
+
+    /// Another device listed it, and its file is late: not sent yet, or on
+    /// the server and not down. Taking the link out here isn't a word on
+    /// anyone else's list, whichever device first made the entry.
+    func testAPictureStillOnItsWayStaysListed() async throws {
+        for (id, link) in [("lamp-media://w/sun.png", "lamp-media://w/sun.png"), ("pic", "media/pic")] {
+            for onServer in [false, true] {
+                let (store, server, pass, checks) = try await heldFixture()
+                let writings = await writings(store), note = "\(id), on the server: \(onServer)"
+                let path = "WritingMedia/writing/w/sun.png"
+                if onServer {
+                    try await put(Data([7]), at: path, on: server)
+                    await server.neverHandsOver(path)
+                }
+                func syncWithoutIt() async throws {
+                    do { _ = try await synced(pass) } catch { XCTAssertTrue(onServer, "\(error), \(note)") }
+                }
+                try await sendElsewhere([words("w", "Words ![Sun](\(link)) after", media: list([(id, "sun.png")]))], server)
+                try await syncWithoutIt()
+                let before = try await listed("w", store)
+                XCTAssertEqual(before, [id], note)
+                let open = try await page("w", writings)
+                XCTAssertNil(try writings.mediaURL(for: XCTUnwrap(open.media?.first), writingId: "w", moduleId: WritingCollection.id), note)
+
+                try await save(open, saying: "Words ![Sun](\(link)) after more", writings)
+                let edited = try await listed("w", store)
+                XCTAssertEqual(edited, [id], note)
+                if onServer {
+                    // Kept back here meanwhile, though not for want of a file.
+                    try await syncWithoutIt()
+                    XCTAssertEqual(checks.heldWritings, [], note)
+                }
+                try await save(open, saying: "Words after more", writings)
+                let without = try await listed("w", store)
+                XCTAssertEqual(without, [id], note)
+            }
+        }
+    }
+
+    /// The phone made the entry, with the file here. Another device has both
+    /// and sent the writing back, and the file has since gone from here.
+    func testAnEntryMadeHereAndSentBackStaysListed() async throws {
+        let (store, server, pass, _) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store), link = "lamp-media://w/sun.png"
+        let folder = library.rootURL.appendingPathComponent("Media/Devotionals/w")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([7]).write(to: folder.appendingPathComponent("sun.png"))
+        try await library.savePersonalDevotional(words("w", "Words ![Sun](\(link)) after"))
+        try await save(page("w", writings), saying: "Words ![Sun](\(link)) after more", writings)
+        _ = try await synced(pass)
+        let row = try await library.heldWriting(id: "w"), sent = try XCTUnwrap(row)
+        XCTAssertEqual(LampMediaReference.list(fromJSON: sent.mediaJSON).map(\.id), [link])
+        let later = Int(Date().timeIntervalSince1970) + 600
+        try await sendElsewhere([words("w", "Theirs ![Sun](\(link))", media: sent.mediaJSON, at: later)], server)
+        _ = try await synced(pass)
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("sun.png"))
+        let open = try await page("w", writings)
+        XCTAssertEqual(open.markdownContent, "Theirs ![Sun](\(link))")
+        for text in ["Mine ![Sun](\(link))", "Mine"] {
+            try await save(open, saying: text, writings)
+            let ids = try await listed("w", store)
+            XCTAssertEqual(ids, [link], text)
+        }
+    }
+
+    /// Held over another writing's link, a writing's missing files can be
+    /// ones the server has.
+    func testOnlyAPictureFoundNowhereLeavesTheList() async throws {
+        let (store, server, pass, checks) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store), path = "WritingMedia/writing/w/late.png"
+        let lost = "lamp-media://w/lost.png", late = "lamp-media://w/late.png"
+        try await put(Data([7]), at: path, on: server)
+        await server.neverHandsOver(path)
+        let text = "\(foreign) ![Lost](\(lost)) ![Late](\(late))"
+        try await library.savePersonalDevotional(words("w", text, media: list([(lost, "lost.png"), (late, "late.png")])))
+        do { _ = try await synced(pass) } catch {}
+        XCTAssertEqual(checks.heldWritings.map(\.reason), [.anotherWriting])
+        XCTAssertEqual(checks.heldWritings.first.map { Set($0.missingFiles) }, ["lost.png", "late.png"])
+        let folder = library.rootURL.appendingPathComponent("Media/Devotionals/w")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("late.png").path))
+        try await save(page("w", writings), saying: "Words", writings)
+        let ids = try await listed("w", store)
+        XCTAssertEqual(ids, [late])
+    }
+
+    /// The page goes on holding the entry it was opened with.
+    func testTypingOnAfterTakingALostPictureOutDoesNotListItAgain() async throws {
+        let (store, _, pass, checks) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store), link = "lamp-media://w/sun.png"
+        try await library.savePersonalDevotional(words("w", "Words ![Sun](\(link)) after", media: list([(link, "sun.png")])))
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings.map(\.isListed), [true])
+        let open = try await page("w", writings)
+        for text in ["Words after", "Words after that"] {
+            try await save(open, saying: text, writings)
+            let ids = try await listed("w", store)
+            XCTAssertEqual(ids, [], text)
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings, [], text)
+            let waits = await unsent("w", store, pass)
+            XCTAssertFalse(waits, text)
+        }
+    }
+
+    /// The page's list can be the last there is, whatever the pass found.
+    func testWithNoStoredListThePagesIsKeptWhole() async throws {
+        let (store, _, pass, checks) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store), link = "lamp-media://w/sun.png"
+        var draft = Devotional(meta: DevotionalMeta(id: "w", title: "w", created: 1, lastModified: 1), markdownContent: "Words")
+        var made = DevotionalMediaReference(id: link, type: .image, filename: "sun.png", mimeType: "image/png")
+        made.created = nil
+        draft.media = [made]
+        checks.passFinished(at: pass.source, held: [], lost: [
+            .init(module: LampPersonalModule.writing.id, writing: "w", file: "sun.png")
+        ], needsAnotherPass: false)
+        // Deleted elsewhere since the page opened, so the save puts it back.
+        let put = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: 1_730_000_010,
+                                              since: store.personalWrites.count)
+        guard case .putBack = put else { return XCTFail("\(put)") }
+        let back = try await listed("w", store)
+        XCTAssertEqual(back, [link])
+        // A copy or an import, under an ID nothing has.
+        var copy = draft
+        copy.giveCopyIdentity("copy")
+        _ = try await writings.saveNew(copy, moduleId: WritingCollection.id, since: store.personalWrites.count)
+        let copied = try await listed("copy", store)
+        XCTAssertEqual(copied, ["lamp-media://copy/sun.png"])
+        // A stored list that can't be read may name it.
+        try await library.savePersonalDevotional(words("w", "Words", media: #"{"pic":"sun.png"}"#))
+        try await save(draft, saying: "Words more", writings)
+        let unread = try await listed("w", store)
+        XCTAssertEqual(unread, [link])
+    }
+
+    /// An edit elsewhere that came while the page was open is judged by
+    /// neither list: the save gives way to it.
+    func testASaveOverANewerCopyLeavesItsListAlone() async throws {
+        let (store, _, pass, checks) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store), link = "lamp-media://w/sun.png"
+        try await library.savePersonalDevotional(words("w", "Words ![Sun](\(link))"), preserveLastModified: true)
+        let open = try await page("w", writings), base = try await writings.storedSecond(id: "w")
+        checks.passFinished(at: pass.source, held: [], lost: [
+            .init(module: LampPersonalModule.writing.id, writing: "w", file: "sun.png")
+        ], needsAnotherPass: false)
+        try await library.savePersonalDevotional(
+            words("w", "Theirs ![Sun](\(link))", media: list([(link, "sun.png")]), at: 1_730_000_020), preserveLastModified: true)
+        var draft = open
+        draft.markdownContent = "Words"
+        let saved = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, since: store.personalWrites.count)
+        guard case .newer = saved else { return XCTFail("\(saved)") }
+        let ids = try await listed("w", store)
+        XCTAssertEqual(ids, [link])
+    }
+
+    /// Core lists the words' pictures as the writing goes out, so nothing
+    /// reads a row whose words name one its list doesn't.
+    func testWhatIsPublishedListsEveryPictureInTheWords() async throws {
+        let (store, server, pass, checks) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store)
+        let lost = "lamp-media://w/lost.png", here = "lamp-media://w/here.png"
+        let folder = library.rootURL.appendingPathComponent("Media/Devotionals/w")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([1]).write(to: folder.appendingPathComponent("here.png"))
+        func published() async throws -> LampPersonalWritingFile.Row? {
+            let file = await server.file(collection), url = store.documentsURL.appendingPathComponent("published.lamp")
+            try XCTUnwrap(file).data.write(to: url)
+            return try LampPersonalWritingFile.rows(inFileAt: url, for: [LampExactID("w")])[LampExactID("w")]
+        }
+        func names(_ json: String?) -> Set<String> { Set(LampMediaReference.list(fromJSON: json).map(\.id)) }
+        try await library.savePersonalDevotional(words("w", "Words ![Lost](\(lost)) ![Here](\(here))"))
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings.map(\.id), ["w"])
+        let open = try await page("w", writings), text = "More ![Lost](\(lost)) ![Here](\(here))"
+        try await save(open, saying: text, writings)
+        let stored = try await library.heldWriting(id: "w")
+        XCTAssertEqual(names(stored?.mediaJSON), [here])
+        _ = try await synced(pass)
+        let kept = try await published()
+        XCTAssertNil(kept, "Not sent while it's held")
+
+        // The file comes after all, with no save here since.
+        try Data([2]).write(to: folder.appendingPathComponent("lost.png"))
+        _ = try await synced(pass)
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings, [])
+        let row = try await published()
+        XCTAssertEqual(row.map { names($0.mediaJSON) }, [lost, here])
+        XCTAssertTrue(row?.contentJSON.contains(lost) == true)
+
+        // A shared file is made from the page's list, which has them all too.
+        let shared = try await page("w", writings)
+        XCTAssertEqual(Set((shared.media ?? []).map(\.id)), [lost, here])
+    }
+
+    /// Saved while a picture was away, the stored list lacks it. The server
+    /// has the full one once the words go, and gives it back when another
+    /// device changes another writing. That is no other version of this one.
+    func testTheListAsPublishedIsNoConflictWithAShorterOneHere() async throws {
+        for others in [[], ["here"]] {
+            let (store, server, pass, checks) = try await heldFixture(), library = store.phone.library
+            let writings = await writings(store), note = "with \(others)"
+            let folder = library.rootURL.appendingPathComponent("Media/Devotionals/w")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for name in others { try Data([1]).write(to: folder.appendingPathComponent("\(name).png")) }
+            let text = (["lost"] + others).map { "![A](lamp-media://w/\($0).png)" }.joined(separator: " ")
+            try await library.savePersonalDevotional(words("w", "Words \(text)"))
+            try await library.savePersonalDevotional(words("other", "Before"))
+            try await save(page("w", writings), saying: "More \(text)", writings)
+            let mine = try await library.heldWriting(id: "w")
+            XCTAssertEqual(LampMediaReference.list(fromJSON: mine?.mediaJSON).map(\.filename), others.map { "\($0).png" }, note)
+
+            try Data([2]).write(to: folder.appendingPathComponent("lost.png"))
+            _ = try await synced(pass)
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings, [], note)
+            let file = await server.file(collection), url = store.documentsURL.appendingPathComponent("published.lamp")
+            try XCTUnwrap(file).data.write(to: url)
+            var rows = try LampPersonalWritingFile.rows(inFileAt: url, for: [LampExactID("w"), LampExactID("other")])
+            XCTAssertEqual(LampMediaReference.list(fromJSON: rows[LampExactID("w")]?.mediaJSON).count, others.count + 1, note)
+            rows[LampExactID("other")]?.contentJSON = "After"
+            rows[LampExactID("other")]?.lastModified = Int(Date().timeIntervalSince1970) + 600
+            try await put(LampPersonalWritingFile.archive(rows: Array(rows.values), moduleID: "writing", name: "My Writing"),
+                          at: collection, on: server)
+            _ = try await synced(pass)
+
+            let theirs = try await library.heldWriting(id: "other")
+            XCTAssertEqual(theirs?.content, "After", note)
+            try await writings.manager.reloadPendingModuleConflicts()
+            XCTAssertEqual(writings.manager.pendingDevotionalConflicts.map(\.id), [], note)
+            let after = try await library.heldWriting(id: "w")
+            XCTAssertEqual(after?.content, mine?.content, note)
+            XCTAssertEqual(after?.lastModified, mine?.lastModified, note)
+            XCTAssertEqual(after?.mediaJSON, mine?.mediaJSON, note)
+            let shown = try await page("w", writings)
+            XCTAssertEqual(Set((shown.media ?? []).map(\.filename)), Set((["lost"] + others).map { "\($0).png" }), note)
+        }
+    }
+
+    /// Core reads the sync file again when it changed under a pass, so what
+    /// the pass goes by has the other device's picture.
+    func testAPictureSentWhileAPassRunsIsNotLost() async throws {
+        let (store, server, pass, checks) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store), link = "lamp-media://w/sun.png", path = "WritingMedia/writing/w/sun.png"
+        try await library.savePersonalDevotional(words("w", "Words ![Sun](\(link)) after", media: list([(link, "sun.png")])))
+        try await library.savePersonalDevotional(words("fine", "Fine"))
+        await server.whileWriting(collection) {
+            let revision = await server.seed(path, Data([7]))
+            _ = try? await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
+                bundle.manifest = try bundle.manifest.recordingWrite(
+                    path, revision: revision, replacing: nil, at: ModuleDatabase.nowMilliseconds()
+                )
+            }
+        }
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings.map(\.missingFiles), [["sun.png"]])
+        let sent = try await isMember(path, on: server)
+        XCTAssertEqual(sent, true)
+        try await save(page("w", writings), saying: "Words after", writings)
+        let ids = try await listed("w", store)
+        XCTAssertEqual(ids, [link])
+    }
+
+    /// A media type from a later Lamp, beside a picture this one knows.
+    func testAnEntryThatCantBeReadCostsNoOther() async throws {
+        let (store, _, _, _) = try await heldFixture(), writings = await writings(store)
+        let media = #"[{"id":"clip","type":"hologram","filename":"clip.mov","mimeType":"video/quicktime"},"#
+            + #"{"id":"pic","type":"image","filename":"sun.png","mimeType":"image/png"}]"#
+        try await store.phone.library.savePersonalDevotional(words("w", "Words ![Sun](media/pic)", media: media))
+        let open = try await page("w", writings)
+        XCTAssertEqual(open.media?.map(\.id), ["pic"])
+        try await save(open, saying: "More ![Sun](media/pic)", writings)
+        let ids = try await listed("w", store)
+        XCTAssertEqual(ids, ["pic"])
+    }
+
+    func testAnEntryThatIsNoObjectLeavesTheOthers() async throws {
+        let (store, _, _, _) = try await heldFixture(), writings = await writings(store)
+        let good = #"{"id":"pic","type":"image","filename":"moon.png","mimeType":"image/png"}"#
+        for (media, ids) in [("[\"sun.png\",\(good)]", ["pic"]), ("[null]", [])] {
+            try await store.phone.library.savePersonalDevotional(words("w", "Words ![Moon](media/pic)", media: media))
+            let open = try await page("w", writings)
+            XCTAssertEqual((open.media ?? []).map(\.id), ids, media)
+            try await save(open, saying: "More ![Moon](media/pic)", writings)
+            let kept = try await listed("w", store)
+            XCTAssertEqual(kept, ids, media)
+        }
+    }
+
+    func testAListedNameNoFileCanHaveDoesNotStopASave() async throws {
+        let (store, _, _, _) = try await heldFixture(), writings = await writings(store)
+        try await store.phone.library.savePersonalDevotional(words("w", "Words", media: list([("pic", "../sun.png")])))
+        try await save(page("w", writings), saying: "Words and more", writings)
+        let row = try await store.phone.library.heldWriting(id: "w")
+        XCTAssertEqual(row?.content, "Words and more")
+        let ids = try await listed("w", store)
+        XCTAssertEqual(ids, ["pic"])
+    }
+
+    private final class KeptBack: ObservableObject {
+        @Published var words: String? = "Kept back"
+        var sends = 0, appeared = false
+    }
+
+    private struct KeptBackPanel: View {
+        @ObservedObject var state: KeptBack
+        var body: some View {
+            Text("Panel").modifier(SendsOnceMended(keptBack: state.words) { state.sends += 1 })
+                .onAppear { state.appeared = true }
+        }
+    }
+
+    @MainActor func testEditsAreSentAgainOnceTheWritingIsMended() async throws {
+        let state = KeptBack(), shown = Hosted(KeptBackPanel(state: state))
+        defer { shown.close() }
+        try await shown.eventually("the panel") { state.appeared }
+        XCTAssertEqual(state.sends, 0)
+        for times in [1, 2] {
+            state.words = nil
+            try await shown.eventually("the edits, \(times)") { state.sends == times }
+            state.words = "Kept back again"
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(state.sends, times)
+        }
+    }
+
+    /// Reading adds a list entry for a link. It is stored only with its file
+    /// here, so the link stays as easy to mend as before the phone's save.
+    func testALinkWithNoFileIsListedOnlyOnceItsFileComes() async throws {
+        let (store, _, pass, checks) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store), link = "lamp-media://w/sun.png"
+        try await library.savePersonalDevotional(words("w", "Words ![Sun](\(link)) after"))
+        let draft = try await saveAgain("w", writings)
+        let missing = try await library.heldWriting(id: "w")
+        XCTAssertEqual(LampMediaReference.list(fromJSON: missing?.mediaJSON), [])
+        XCTAssertTrue(missing?.content.contains(link) == true)
+        let again = try await writings.writing(id: "w", in: WritingCollection.id)?.toDevotional()
+        XCTAssertEqual(again?.media, draft.media)
+        XCTAssertEqual(again?.media?.map(\.id), [link])
+        XCTAssertEqual(again?.markdownContent, draft.markdownContent)
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings.map(\.isListed), [false])
+        XCTAssertTrue(checks.heldWritings.first?.waitingToSync.contains("Take it out, and add it again if you have it.") == true)
+
+        let folder = library.rootURL.appendingPathComponent("Media/Devotionals/w")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([1]).write(to: folder.appendingPathComponent("sun.png"))
+        let ref = try XCTUnwrap(again?.media?.first)
+        XCTAssertNotNil(try writings.mediaURL(for: ref, writingId: "w", moduleId: WritingCollection.id))
+        _ = try await saveAgain("w", writings)
+        let here = try await library.heldWriting(id: "w")
+        XCTAssertEqual(LampMediaReference.list(fromJSON: here?.mediaJSON), [ref])
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings, [])
+    }
+
+    /// Everything the text can't give back stays in the list, file or none,
+    /// and whether or not the text still has the picture.
+    func testTheListKeepsWhatTheTextCannotGiveBack() async throws {
+        let (store, _, _, _) = try await heldFixture(), library = store.phone.library
+        let writings = await writings(store)
+        try await library.savePersonalDevotional(words("w", "Words"))
+        func entry(_ name: String, id: String? = nil, _ change: (inout DevotionalMediaReference) -> Void = { _ in }) -> DevotionalMediaReference {
+            var ref = DevotionalMediaReference(id: id ?? "lamp-media://w/\(name)", type: .image, filename: name, mimeType: "image/png")
+            ref.created = nil
+            change(&ref)
+            return ref
+        }
+        let kept = [
+            entry("real.png", id: "pic"), entry("alt.png") { $0.alt = "Dawn" }, entry("size.png") { $0.size = 3 },
+            entry("width.png") { $0.width = 3 }, entry("height.png") { $0.height = 3 }, entry("date.png") { $0.created = 5 },
+            entry("said.png") { $0.transcription = "Said" }, entry("long.png") { $0.duration = 2 },
+            entry("wave.png") { $0.waveform = [1] }, entry("mime.png") { $0.mimeType = "image/x-odd" },
+            entry("file.png", id: "lamp-media://w/other.png"), entry("theirs.png", id: "lamp-media://other/theirs.png"),
+        ]
+        let plain = entry("plain.png"), sound = entry("sound.png") { $0.type = .audio }
+        func stored(_ text: String, _ media: [DevotionalMediaReference]) async throws -> String? {
+            let base = try await writings.storedSecond(id: "w")
+            var draft = Devotional(meta: DevotionalMeta(id: "w", title: "w", created: 1, lastModified: 1), markdownContent: text)
+            draft.media = media
+            _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, since: store.personalWrites.count)
+            return try await library.heldWriting(id: "w")?.mediaJSON
+        }
+        let links = kept.map { "![](\($0.id.hasPrefix("lamp-media") ? $0.id : "media/\($0.id)"))" }.joined(separator: "\n\n")
+        for text in ["No pictures", links + "\n\n![](\(plain.id))\n\n[](\(sound.id))"] {
+            let json = try await stored(text, kept + [plain, sound])
+            XCTAssertEqual(json, StoredJSON.string(kept), text)
+        }
+        // Named in some other way than by a link, or as the other type.
+        for text in ["See \(plain.id).", "[](\(plain.id))"] {
+            let json = try await stored(text, [plain])
+            XCTAssertEqual(json, StoredJSON.string([plain]), text)
+        }
+        // With every file here, the list is stored as it was read.
+        let folder = library.rootURL.appendingPathComponent("Media/Devotionals/w")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for ref in kept + [plain, sound] { try Data([1]).write(to: folder.appendingPathComponent(ref.filename)) }
+        for text in ["No pictures", links] {
+            let json = try await stored(text, kept + [plain, sound])
+            XCTAssertEqual(json, StoredJSON.string(kept + [plain, sound]), text)
+        }
+    }
+
+    /// The phone can't read such a list, so its next save writes one it can.
+    func testAnEditHereMendsAListThatCantBeRead() async throws {
+        let (store, _, pass, checks) = try await heldFixture(), library = store.phone.library
+        try await library.savePersonalDevotional(words("w", "Words", media: #"{"pic":"sun.png"}"#))
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings.map(\.reason), [.unreadableList])
+        let writings = await writings(store)
+        let stored = try await writings.writing(id: "w", in: WritingCollection.id)
+        var draft = try XCTUnwrap(stored?.toDevotional())
+        draft.markdownContent = "Words and more"
+        let base = try await writings.storedSecond(id: "w")
+        _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: base, since: store.personalWrites.count)
+        _ = try await synced(pass)
+        XCTAssertEqual(checks.heldWritings, [])
+    }
+
+    /// Pictures from before the claim are brought over as a writing is saved.
+    /// Another writing's link has none to bring, and the words still save.
+    func testAWritingWithABadLinkStillSavesOverPicturesFromBefore() async throws {
+        let (store, _, _, _) = try await heldFixture()
+        let old = DevotionalMediaStorage(writingDocuments: store.documentsURL)
+            .mediaDirectory(devotionalId: "w", moduleId: WritingCollection.id)
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try XCTSkipUnless(store.mayCopyOldPictures, "Nothing is brought over here")
+        let writings = await writings(store)
+        let draft = Devotional(meta: DevotionalMeta(id: "w", title: "w", created: 1, lastModified: 1), markdownContent: foreign)
+        _ = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: nil, since: store.personalWrites.count)
+        let row = try await store.phone.library.heldWriting(id: "w")
+        XCTAssertEqual(row?.content, foreign)
+    }
+
+    // MARK: What it looks like
+
+    private func keep(_ name: String, _ shown: Hosted) {
+        let windows = (shown.window.windowScene?.windows ?? [shown.window]).filter { !$0.isHidden }
+        let image = UIGraphicsImageRenderer(bounds: shown.window.bounds).image { _ in
+            for window in windows { window.drawHierarchy(in: window.frame, afterScreenUpdates: true) }
+        }
+        let shot = XCTAttachment(image: image)
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    func testHeldWritingsAreShownInCoresWords() async throws {
+        let (store, _, pass, checks) = try await heldFixture()
+        let titles = ["Morning by the lake", "On forgiveness", "Advent", "Psalm 23", "A letter home"]
+        for count in [1, 2, 5] {
+            for title in titles.prefix(count) {
+                let text = title == "On forgiveness" ? "Words ![Sun](lamp-media://\(title)/sun.png) after" : foreign
+                try await store.phone.library.savePersonalDevotional(words(title, text))
+            }
+            _ = try await synced(pass)
+            XCTAssertEqual(checks.heldWritings.count, count)
+            let lines = LampWritingPictureFault.waitingLines(checks.heldWritings)
+            XCTAssertEqual(lines.count, min(count, 4))
+            let shown = Hosted(Form { Section { HeldWritingsNotice(held: checks.heldWritings) } header: { Text("Sync") } })
+            defer { shown.close() }
+            try await shown.eventually("the words, \(count)") { lines.allSatisfy(shown.says) }
+            XCTAssertEqual(shown.says(lines.joined(separator: " ")), count == 1, "a line each")
+            keep("held-\(count)", shown)
+        }
+        // The same words in the assistant's panel, above a composer that sends.
+        let line = try XCTUnwrap(checks.heldWritings.first?.waitingToSync)
+        let panel = Hosted(VStack { Spacer(); WritingKeptBackLine(words: line) })
+        defer { panel.close() }
+        try await panel.eventually("the panel's line") { panel.says(line) }
+        keep("assistant-kept-back", panel)
+        let none = Hosted(Form { Section { HeldWritingsNotice(held: []) } })
+        defer { none.close() }
+        XCTAssertFalse(none.says("waiting to sync"))
+    }
+
+    @MainActor func testMissingNotePicturesAreSaidToBeTheNotes() async throws {
+        let shown = Hosted(Form { Section { UnsuppliedPicturesNotice(paths: ["NoteMedia/notes/1/map.png", "NoteMedia/notes/2/sun.png"]) } })
+        defer { shown.close() }
+        let line = "Your notes refer to pictures that aren't on this device or the server: map.png, sun.png. Other devices show them as missing until they're added back here."
+        try await shown.eventually("the words") { shown.says(line) }
+        keep("missing-note-pictures", shown)
+        let none = Hosted(Form { Section { UnsuppliedPicturesNotice(paths: []) } })
+        defer { none.close() }
+        XCTAssertFalse(none.says("Your notes refer"))
+    }
+
+    func testASharedWritingSaysWhichPictureItGoesWithout() async throws {
+        let (store, _, _) = try await settledNotes(), library = store.phone.library
+        let writings = await writings(store), sharing = DevotionalSharingManager()
+        try await library.savePersonalDevotional(words("w", "Words ![Sun](lamp-media://w/sun.png) after"))
+        try await library.savePersonalDevotional(words("fine", "Fine"))
+        try await library.createEditableModule(kind: .devotional, name: "Retreat", id: "retreat")
+        try await library.savePersonalDevotional(words("d", foreign, in: "retreat"))
+
+        let fine = await sharing.leftOut(of: "fine", moduleId: WritingCollection.id, store: writings)
+        XCTAssertNil(fine)
+        let other = await sharing.leftOut(of: "d", moduleId: "retreat", store: writings)
+        XCTAssertEqual(other, "“d” was included, but it links to another writing’s picture, “sun.png”.")
+        let left = await sharing.leftOut(of: "w", moduleId: WritingCollection.id, store: writings)
+        let line = try XCTUnwrap(left)
+        XCTAssertEqual(line, "“w” was included, but its file “sun.png” can’t be found.")
+
+        let shown = Hosted(Color(.systemBackground))
+        defer { shown.close() }
+        shown.window.rootViewController?.present(DevotionalSharingManager.leftOutAlert(line), animated: false)
+        try await shown.eventually("the words") { shown.alert?.message == line }
+        try await Task.sleep(for: .milliseconds(500))
+        keep("left-out", shown)
     }
 
     func testInstalledWritingWaitsForItsDocumentAndQueuedRemoval() async throws {
@@ -26108,6 +27056,8 @@ final class LibraryPassControllerTests: XCTestCase {
 
     func testUnsuppliedNotePictureClearsWhenItArrives() async throws {
         let f = try await checkedFixture()
+        // What a pass at some other server ends with isn't taken.
+        f.pass.coordinator?.moveSource.withLock { $0 = source }
         let path = "NoteMedia/notes/1001001/map.png"
         try await f.library.setPersonalVerseNote(
             reference: 1_001_001, content: "Map",

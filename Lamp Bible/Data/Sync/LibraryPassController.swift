@@ -951,7 +951,9 @@ extension LibrarySyncPass {
     /// the records say was sent there or taken from there, or was sent but
     /// isn't yet in a bundle the other devices read. Judged at that endpoint,
     /// so a collection sent only to an earlier server, or a picture whose
-    /// upload failed in a pass that sent the rest, still is.
+    /// upload failed in a pass that sent the rest, still is. A writing held
+    /// over a picture link is unsent and the others in its collection aren't,
+    /// once a pass has run; until then each of them reads as unsent.
     @concurrent nonisolated static func hasUnsentWriting(
         _ writingID: String, inModule moduleID: String, source: String,
         database: ModuleDatabase = .shared
@@ -988,24 +990,24 @@ extension LibrarySyncPass {
         let collection = "\(ModuleType.devotional.libraryFolder)/\(moduleID).lamp"
         if claimed {
             // The stamp covers other kinds too, and can advance even on
-            // a failed upload. Check the actual cached export against this
-            // source, and use the stamp to catch an edit during that read.
+            // a failed upload. Core compares what a pass would send with
+            // this source's copy, and the stamp catches an edit meanwhile.
             let library = database.phone.library
             do {
                 let before = try await library.personalChangeStamp()
-                let data: Data
-                if LampExactID.same(moduleID, WritingCollection.id) {
-                    data = try await library.personalArchive(.writing, moduleID: moduleID)
-                } else if try await library.editableModule(id: moduleID)?.kind == .devotional {
-                    data = try await library.editableModuleArchive(id: moduleID)
-                } else {
+                if !LampExactID.same(moduleID, WritingCollection.id),
+                   try await library.editableModule(id: moduleID)?.kind != .devotional {
                     guard try await library.installedModules().contains(where: {
                         $0.kind == .devotional && LampExactID.same($0.id, moduleID)
                     }) else { return false }
                     return unsentDocuments()
                 }
+                let record = records.record(collection, in: source)
+                if try await library.isWritingUnsent(
+                    writingID, inModule: moduleID, agreedDigest: record?.uploadedDigest
+                ) { return true }
                 guard try await library.personalChangeStamp() == before,
-                      !unsent(collection, digest: LampSyncContentRevision.digest(for: data)) else { return true }
+                      record?.pendingRevision == nil, !unlisted.contains(collection) else { return true }
             } catch { return true }
         } else {
             guard let exported = exportDigest(ofCollection: moduleID), !unsent(collection, digest: exported)
@@ -1024,7 +1026,8 @@ extension LibrarySyncPass {
                 let media = LampSyncLocalFiles.devotionalMedia(
                     for: [writing], remoteModuleID: moduleID, inLibraryAt: library.rootURL, members: Set(known)
                 )
-                if !media.missing.isEmpty { return true }
+                // A picture that isn't here is none of this device's to send,
+                // and where it holds the writing back, that is asked above.
                 for file in media.candidates {
                     if unsent(file.path, digest: try LampSyncContentRevision.digest(forFileAt: file.url)) { return true }
                 }
@@ -1254,6 +1257,20 @@ extension LibrarySyncPass {
         }
     }
 
+    /// The files of a held writing that aren't here, without those the server
+    /// has: held over some other link, it can name one that didn't download.
+    private static func lostPictures(in result: LampSyncLibraryPass.Result) -> Set<LostPictures.Picture> {
+        Set(result.heldWritings.flatMap { writing in
+            let mine = LampExactID.same(writing.moduleID, LampPersonalModule.writing.id)
+            return writing.missingFiles.filter { file in
+                guard let path = try? LampPortableDevotionalMedia.iOSRemotePath(
+                    moduleID: mine ? WritingCollection.id : writing.moduleID, devotionalID: writing.id, filename: file
+                ) else { return false }
+                return result.manifest.entry(at: path)?.isMember != true
+            }.map { LostPictures.Picture(module: writing.moduleID, writing: writing.id, file: $0) }
+        })
+    }
+
     func runCore(started: ContinuousClock.Instant = .now) async throws -> Outcome {
         // Before the deletions this pass takes in are weighed against them.
         await database.unrecordedDocumentSaves.retry(through: database.personalWrites)
@@ -1337,10 +1354,16 @@ extension LibrarySyncPass {
         if let checks {
             checks.recordMissingModules(report.missing, source: source, checked: result.refusals.isEmpty)
             if await olderDeviceIsWriting() { checks.olderDeviceSyncing = true }
-            checks.unsuppliedAttachments = result.gaps.map(\.path).filter {
-                let kind = LampSyncFolderLayout.kind(of: $0)
-                return (kind == .noteMedia || kind == .devotionalMedia) && result.manifest.entry(at: $0)?.isMember != true
+            // Notes' alone: a writing's are in the two lists below.
+            let unsupplied = result.gaps.map(\.path).filter {
+                LampSyncFolderLayout.kind(of: $0) == .noteMedia && result.manifest.entry(at: $0)?.isMember != true
             }.sorted()
+            // What came from the server with such a link (`passedOnWritings`)
+            // isn't said: nothing here waits, and the device it was written
+            // on is the one that can mend it.
+            checks.passFinished(at: source, held: result.heldWritings, lost: Self.lostPictures(in: result),
+                                unsupplied: unsupplied,
+                                needsAnotherPass: result.needsAnotherPass || !outcome.deferred.isEmpty)
         }
         try await part.finish()
         var failures = outcome.failures

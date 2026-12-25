@@ -115,10 +115,51 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
-    /// Attachments the writings name that neither this device nor the server
-    /// holds, by library path. Their writings sync all the same; on other
-    /// devices these show as missing until the file is back here.
-    @Published var unsuppliedAttachments: [String] = []
+    /// Pictures the notes name that neither this device nor the server holds,
+    /// by library path. The notes sync all the same; on other devices these
+    /// show as missing until the file is back here.
+    @Published private(set) var unsuppliedAttachments: [String] = []
+    /// Writings whose words here the last pass couldn't send, each over a
+    /// picture link or list (core's `heldWritings`). A pass that doesn't
+    /// finish leaves them, and a change of server or a wipe takes them away.
+    @Published private(set) var heldWritings: [LampWritingPictureFault] = []
+    private var anotherPass: (until: ContinuousClock.Instant, wait: Duration)?
+
+    /// Takes what a pass at `source` left waiting. Work that needs another
+    /// pass is no failure: the poll makes one after two minutes, then waits
+    /// twice as long each time, up to half an hour. The poll stops while Lamp
+    /// is in the background, so this never wakes it there.
+    func passFinished(at source: String, held: [LampWritingPictureFault], lost: Set<LostPictures.Picture> = [],
+                      unsupplied: [String] = [], needsAnotherPass: Bool, now: ContinuousClock.Instant = .now) {
+        // One that ended as the server changed says nothing of the new one.
+        guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
+        if heldWritings != held { heldWritings = held }
+        if unsuppliedAttachments != unsupplied { unsuppliedAttachments = unsupplied }
+        database.lostPictures.replace(with: lost)
+        if !needsAnotherPass {
+            anotherPass = nil
+        } else if anotherPass == nil {
+            anotherPass = (now + .seconds(120), .seconds(120))
+        }
+    }
+
+    /// Whether the poll should make that other pass now, and if so takes it:
+    /// the longer wait starts here, so a pass that fails doesn't repeat at
+    /// every poll.
+    func claimAnotherPass(at now: ContinuousClock.Instant = .now) -> Bool {
+        guard let due = anotherPass, now >= due.until else { return false }
+        let wait = min(.seconds(LampSyncFilePlan.probeRetryInterval), due.wait * 2)
+        anotherPass = (now + wait, wait)
+        return true
+    }
+
+    private func forgetLastPass() {
+        if !heldWritings.isEmpty { heldWritings = [] }
+        database.lostPictures.replace(with: [])
+        if !unsuppliedAttachments.isEmpty { unsuppliedAttachments = [] }
+        anotherPass = nil
+    }
+
     /// Modules this device holds that the last pass to reach each library
     /// did not find there, by library source and then path, with why (core's
     /// `LampSyncFilePlan.missing`). The Module Manager marks them; nothing
@@ -157,6 +198,7 @@ class SyncCoordinator: ObservableObject {
             if changed {
                 copyRetry = nil
                 copyPause = nil
+                forgetLastPass()
                 setMove(database.isSyncClaimed ? nil : .due, source: nil)
                 libraryMoveAsked = false
             }
@@ -209,6 +251,7 @@ class SyncCoordinator: ObservableObject {
     @TaskLocal nonisolated static var wipeReached: (@Sendable (ModuleDatabase.WipeStep) async throws -> Void)?
     #endif
     private(set) var launchTask: Task<Void, Never>?
+    private var wiped: AnyCancellable?
 
     // MARK: - Initialization
 
@@ -222,6 +265,9 @@ class SyncCoordinator: ObservableObject {
         self.userDatabase = userDatabase
         settings = .default
         setMove(database.isSyncClaimed ? nil : .due, source: nil)
+        wiped = NotificationCenter.default.publisher(for: .personalDataWiped, object: database).sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.forgetLastPass() }
+        }
         launchTask = Task { await loadProvider() }
     }
 

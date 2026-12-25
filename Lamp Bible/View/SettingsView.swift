@@ -12,6 +12,44 @@ import AVFoundation
 import LampCore
 import LampModuleKit
 
+/// Pictures the notes name that no device can get.
+struct UnsuppliedPicturesNotice: View {
+    let paths: [String]
+
+    var body: some View {
+        if !paths.isEmpty {
+            let names = paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
+            Label(
+                "Your notes refer to pictures that aren't on this device or the server: \(names). Other devices show them as missing until they're added back here.",
+                systemImage: "paperclip"
+            )
+            .font(.footnote)
+            .foregroundStyle(.orange)
+        }
+    }
+}
+
+/// The writings sync left on this device over a picture, in core's words,
+/// each on a line of its own.
+struct HeldWritingsNotice: View {
+    let held: [LampWritingPictureFault]
+
+    var body: some View {
+        let lines = LampWritingPictureFault.waitingLines(held)
+        if !lines.isEmpty {
+            Label {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(lines.indices, id: \.self) { Text(lines[$0]) }
+                }
+            } icon: {
+                Image(systemName: "exclamationmark.icloud")
+            }
+            .font(.footnote)
+            .foregroundStyle(.orange)
+        }
+    }
+}
+
 struct SettingsPageTitle: View {
     let title: String
     init(_ title: String) { self.title = title }
@@ -644,17 +682,8 @@ struct SettingsView: View {
                             .foregroundStyle(.orange)
                         }
 
-                        if !syncCoordinator.unsuppliedAttachments.isEmpty {
-                            let names = syncCoordinator.unsuppliedAttachments
-                                .map { ($0 as NSString).lastPathComponent }
-                                .joined(separator: ", ")
-                            Label(
-                                "Your writings refer to attachments that aren't on this device or the server: \(names). Other devices show them as missing until they're added back here.",
-                                systemImage: "paperclip"
-                            )
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                        }
+                        UnsuppliedPicturesNotice(paths: syncCoordinator.unsuppliedAttachments)
+                        HeldWritingsNotice(held: syncCoordinator.heldWritings)
                     }
                 } header: {
                     Text("Sync").lampSectionHeader()

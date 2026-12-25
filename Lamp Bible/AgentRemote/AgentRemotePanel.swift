@@ -41,6 +41,44 @@ extension AgentRemoteWriting {
         let source = endpoint.librarySource
         return await LibrarySyncPass.hasUnsentWriting(id, inModule: module, source: source)
     }
+
+    /// Core's words for a writing the last pass kept back over a picture.
+    /// The Mac has an earlier copy, or none.
+    func keptBack(in held: [LampWritingPictureFault]) -> String? {
+        held.fault(of: id, in: moduleID)?.waitingToSync
+    }
+}
+
+/// Sends a writing's edits once it is no longer kept back: until they've
+/// gone, the Mac hasn't the words a message would be about.
+struct SendsOnceMended: ViewModifier {
+    let keptBack: String?
+    let send: () async -> Void
+    @State private var sending: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: keptBack == nil) { _, mended in
+                if mended { sending = Task { await send() } }
+            }
+            .onDisappear { sending?.cancel() }
+    }
+}
+
+/// Said above the composer, and holding nothing.
+struct WritingKeptBackLine: View {
+    let words: String
+
+    var body: some View {
+        Label(words, systemImage: "exclamationmark.icloud")
+            .font(.footnote)
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(.bar)
+    }
 }
 
 /// The writing's chat with the assistant, over the writing it's about.
@@ -48,8 +86,12 @@ struct AskAssistantSheet: View {
     let writing: AgentRemoteWriting
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var client = AgentRemoteClient.shared
+    @ObservedObject private var sync = SyncCoordinator.shared
     /// Why sending waits, while the writing's sync is waited on.
     @State private var syncHeld: String?
+    @State private var isSendingEdits = false
+    /// Why the writing can't go up, however long it's waited on.
+    private var keptBack: String? { writing.keptBack(in: sync.heldWritings) }
 
     @ObservedObject private var aiFeatures = AIFeatures.shared
 
@@ -60,12 +102,14 @@ struct AskAssistantSheet: View {
                 referenceLabel: writing.title,
                 toolText: .current,
                 writing: writing,
-                sendingHeld: syncHeld
+                sendingHeld: keptBack == nil ? syncHeld : nil,
+                keptBack: keptBack
             )
             .task {
                 guard writing.syncFirst else { return }
                 await sendEdits()
             }
+            .modifier(SendsOnceMended(keptBack: keptBack, send: sendEdits))
             // One glass bar, the chat scrolling under it, as the reader's
             // header is: the writing and who's answering, in the title.
             .titled(writing.title, subtitle: answeringName ?? "Ask the Assistant")
@@ -95,7 +139,10 @@ struct AskAssistantSheet: View {
     /// revision itself, pulls if it's behind, and says so if it still is.
     private func sendEdits() async {
         guard ModuleDatabase.shared.isSyncClaimed, SyncCoordinator.shared.settings.backend != .none else { return }
-        defer { syncHeld = nil }
+        // No pass sends one kept back over a picture, so none is waited on.
+        guard keptBack == nil, !isSendingEdits else { return }
+        isSendingEdits = true
+        defer { (syncHeld, isSendingEdits) = (nil, false) }
         // One deadline for all of it: best effort, the Mac checking the
         // revision it's sent in any case.
         let deadline = ContinuousClock.now + .seconds(120)
@@ -123,7 +170,7 @@ struct AskAssistantSheet: View {
         // fail elsewhere in the library with this sent. A pass still running
         // with its records unsaved is asked to be followed by another.
         var passes = 0
-        while passes < 3, inTime() {
+        while passes < 3, inTime(), keptBack == nil {
             guard await writing.isWaitingToGoUp() else { return }
             syncHeld = AgentRemoteWritingSync.held(savedHere: writing.savedHere, judged: judged())
             do {
@@ -193,6 +240,8 @@ struct AgentRemotePanel: View {
     var writing: AgentRemoteWriting?
     /// Why nothing can be sent yet, said above the composer.
     var sendingHeld: String?
+    /// Why the Mac won't have the writing's latest words. Sending goes on.
+    var keptBack: String?
     /// Tries again what holds sending, when it failed.
     var onRetryHeld: (() -> Void)?
 
@@ -1048,6 +1097,7 @@ struct AgentRemotePanel: View {
     /// what holds sending, if anything.
     @ViewBuilder
     private var selectionLine: some View {
+        if let keptBack { WritingKeptBackLine(words: keptBack) }
         if let sendingHeld {
             HStack(spacing: 8) {
                 if onRetryHeld == nil {

@@ -513,6 +513,28 @@ struct Devotional: Codable, Identifiable, Equatable, Hashable {
         }
     }
 
+    /// The list entry reading a writing adds for a link its list lacks.
+    static func entry(for link: LampPortableDevotionalMedia.Reference) -> DevotionalMediaReference {
+        var ref = DevotionalMediaReference(id: link.id, type: link.kind == .image ? .image : .audio,
+                                           filename: link.filename, mimeType: link.mimeType)
+        ref.created = nil
+        return ref
+    }
+
+    /// Whether an entry is only what reading added for a link: one still in
+    /// the text, which adds it again, or one since taken out. An entry that
+    /// says anything more, or that the text names some other way, isn't.
+    func isAddedForLink(_ ref: DevotionalMediaReference) -> Bool {
+        guard ref.id.hasPrefix("lamp-media://"), let markdownContent else { return false }
+        if let link = Self.portableReferences(in: markdownContent, owner: id).first(where: { LampExactID.same($0.id, ref.id) }) {
+            return ref == Self.entry(for: link)
+        }
+        guard !markdownContent.contains(ref.id) else { return false }
+        return ["!", ""].contains { mark in
+            Self.portableReferences(in: "\(mark)[](\(ref.id))", owner: id).first.map(Self.entry) == ref
+        }
+    }
+
     /// A portable picture names its owner both in the body and in its
     /// media ID. When the files travel with a copy, change both together.
     mutating func giveCopyIdentity(_ newID: String) {
@@ -1266,8 +1288,13 @@ struct DevotionalEntry: Codable, FetchableRecord, PersistableRecord, Identifiabl
         let (footnotes, footnotesText) = footnotesJson.flatMap(Devotional.footnotesText(fromStoredJSON:))
             .map { Devotional.reading(footnotesText: $0, body: body) } ?? (Devotional.reading(list: list, body: body), nil)
 
+        // An entry this version can't read costs its own picture and no
+        // others on the page. The next save here writes the list without it,
+        // for every device. A list with nothing it can read is none at all.
         var media: [DevotionalMediaReference]? = mediaJson.flatMap { json in
-            try? JSONDecoder().decode([DevotionalMediaReference].self, from: Data(json.utf8))
+            let read = DevotionalMediaReference.list(fromJSON: json)
+            guard read.isEmpty else { return read }
+            return try? JSONDecoder().decode([DevotionalMediaReference].self, from: Data(json.utf8))
         }
 
         // A Mac writing can name a picture only in Markdown. Use the
@@ -1277,11 +1304,8 @@ struct DevotionalEntry: Codable, FetchableRecord, PersistableRecord, Identifiabl
             var listed = Set((media ?? []).map { LampExactID($0.id) })
             for link in Devotional.portableReferences(in: markdownContent, owner: id)
             where listed.insert(LampExactID(link.id)).inserted {
-                var ref = DevotionalMediaReference(id: link.id, type: link.kind == .image ? .image : .audio,
-                                                   filename: link.filename, mimeType: link.mimeType)
-                ref.created = nil
                 if media == nil { media = [] }
-                media?.append(ref)
+                media?.append(Devotional.entry(for: link))
             }
         }
 

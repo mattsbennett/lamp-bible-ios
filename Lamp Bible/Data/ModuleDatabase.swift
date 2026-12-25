@@ -250,6 +250,20 @@ extension ModuleDatabase {
     }
 }
 
+/// The pictures the last pass found neither here nor on the server, of the
+/// writings it kept back. Saves read it off the main actor.
+final class LostPictures: Sendable {
+    struct Picture: Hashable, Sendable {
+        let module, writing, file: LampExactID
+        init(module: String, writing: String, file: String) {
+            (self.module, self.writing, self.file) = (.init(module), .init(writing), .init(file))
+        }
+    }
+    private let pictures = OSAllocatedUnfairLock(initialState: Set<Picture>())
+    func contains(_ picture: Picture) -> Bool { pictures.withLock { $0.contains(picture) } }
+    func replace(with found: Set<Picture>) { pictures.withLock { $0 = found } }
+}
+
 class ModuleDatabase {
     var registry: ModuleRegistry { ModuleRegistry(database: self) }
 
@@ -601,6 +615,7 @@ class ModuleDatabase {
     /// The way in for every write of notes, writing and highlights outside a pass.
     let personalWrites = PersonalWriteDoor()
     let unrecordedDocumentSaves = UnrecordedDocumentSaves()
+    let lostPictures = LostPictures()
 
     func wasDeletedHere(_ id: String, over second: Int) -> Bool {
         writingsDeletedHere.withLock { $0[LampExactID(id)].map { second <= $0 } ?? false }

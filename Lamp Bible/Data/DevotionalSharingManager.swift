@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import LampCore
 import LampModuleKit
 import UIKit
 import UniformTypeIdentifiers
@@ -154,11 +155,47 @@ class DevotionalSharingManager {
             let summary = createTextSummary(devotional)
             items.append(summary)
 
-            present(UIActivityViewController(activityItems: items, applicationActivities: nil),
-                    from: viewController, sourceView: sourceView)
+            let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
+            sayWhatIsLeftOut(of: devotional.meta.id, moduleId: moduleId, after: sheet, from: viewController)
+            present(sheet, from: viewController, sourceView: sourceView)
         } catch {
             print("[DevotionalSharingManager] Export failed: \(error)")
         }
+    }
+
+    // MARK: What a shared writing goes without
+
+    /// Said once the file has gone, as the Mac says it after an export. Its
+    /// words are all in the file, so there is nothing to ask first.
+    private func sayWhatIsLeftOut(
+        of writingId: String, moduleId: String, after sheet: UIActivityViewController, from viewController: UIViewController?
+    ) {
+        sheet.completionWithItemsHandler = { [weak self] _, completed, _, _ in
+            guard completed else { return }
+            Task { @MainActor in
+                guard let self, let words = await self.leftOut(of: writingId, moduleId: moduleId),
+                      let presenter = viewController ?? ModuleSharePresenter.topViewController() else { return }
+                presenter.present(Self.leftOutAlert(words), animated: true)
+            }
+        }
+    }
+
+    /// Core's sentence for a picture whoever opens the file won't find. Nil
+    /// too where that can't be told: the file has gone by then.
+    func leftOut(of writingId: String, moduleId: String, store: WritingStore = .shared) async -> String? {
+        do {
+            let fault = try await store.pictureFault(writingId: writingId, moduleId: moduleId)
+            return fault?.leftOut
+        } catch {
+            WritingStore.logger.error("Shared writing not checked: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            return nil
+        }
+    }
+
+    @MainActor static func leftOutAlert(_ words: String) -> UIAlertController {
+        let alert = UIAlertController(title: nil, message: words, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        return alert
     }
 
     /// Share a writing's text as Markdown, as the share sheet's text.

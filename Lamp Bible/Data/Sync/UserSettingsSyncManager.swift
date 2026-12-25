@@ -210,7 +210,7 @@ class UserSettingsSyncManager {
         else { return checks.shouldTryFirstPass }
         let localWork = await hasLocalWork(endpoint)
         guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint, checks: checks) else { return false }
-        if localWork || PresentationDeckSync.claimRetry() { return true }
+        if localWork || PresentationDeckSync.claimRetry() || checks.claimAnotherPass(at: now) { return true }
         let changed = (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true
         // The probe can outlast a change of server.
         guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint, checks: checks) else { return false }

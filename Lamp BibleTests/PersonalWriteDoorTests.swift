@@ -277,12 +277,12 @@ final class PersonalWriteDoorTests: XCTestCase {
     /// is one that nobody has said is a write or not.
     func testEveryCallToTheLibraryIsKnownToWriteOrNot() throws {
         let reads: Set<String> = [
-            "devotional", "devotionals", "editableModule", "editableModuleArchive", "editableModules", "exportModule",
+            "devotional", "devotionals", "editableModule", "editableModules", "exportModule",
             "heldWriting", "heldWritingModificationDates", "heldWritingSavedAt", "heldWritingTitles", "highlightColorsInUse",
             "highlightPassage", "highlightSets", "highlightThemes", "installedDatabaseURL", "installedModuleFiles",
-            "installedModules", "itemsHeldElsewhere", "moduleVerseNotes", "notesAndHighlights", "pendingErasure",
+            "installedModules", "isWritingUnsent", "isWritingWaiting", "itemsHeldElsewhere", "moduleVerseNotes", "notesAndHighlights", "pendingErasure",
             "pendingRescueNotices", "pendingSyncConflictPairs", "pendingSyncConflicts", "personalArchive",
-            "personalChangeStamp", "personalHighlightsDocument", "searchDatabases", "syncConflictCopies", "verseHighlights",
+            "personalChangeStamp", "personalHighlightsDocument", "pictureFault", "searchDatabases", "syncConflictCopies", "verseHighlights",
             "verseNotes", "writingImportStore",
             // Of the app's own that share the name: the quizzes, a
             // translation's file, the module list.
