@@ -1847,6 +1847,9 @@ final class NotesStoreTests: XCTestCase {
             pane.sections[0].content = "The words typed last"
             pane.scheduleSave(store: store)
             try await deleteStudy(in: store)
+            // Said for the app's own library alone, and the panel's picker follows it.
+            NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+                                            userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
             try await shown.eventually("why, \(way)") { shown.says("This module was deleted here.") }
             XCTAssertEqual(reader.module, "class")
             UIPasteboard.general.string = ""

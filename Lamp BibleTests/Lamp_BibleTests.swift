@@ -9347,8 +9347,13 @@ final class PersonalLibraryTests: XCTestCase {
     /// back, beside what was noted since.
     func testAWipeTakesTheNoteOfFilesTakenAlong() async throws {
         let store = try await markedWriting(claimed: true), writings = await writings(store)
-        func note(_ name: String) { TakenAlongFiles.note(name, Data("Draft".utf8), from: "old", to: "new", in: writings) }
+        func note(_ name: String, from old: String = "old") {
+            TakenAlongFiles.note(name, Data("Draft".utf8), from: old, to: "new", in: writings)
+        }
         note("a.md")
+        // One that went nowhere is no line.
+        note("a.md", from: "new")
+        XCTAssertEqual(try takenAlong(store).map(\.old_id), ["old"])
         try await prepareSwitch(in: store)
         do {
             try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { _ in
@@ -9488,6 +9493,247 @@ final class PersonalLibraryTests: XCTestCase {
         try await shown.eventually("the list") { shown.find(WKWebView.self) == nil }
     }
 
+    /// The writing stops taking them before they're saved, and then a newer
+    /// copy comes in.
+    func testWordsThatCantBeSavedAreNotReplacedUnasked() async throws {
+        enum Typed: CaseIterable { case reported, unreported, nothing }
+        for typed in Typed.allCases {
+            let (store, _, _) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("open"))
+            _ = try workspace(store, "open")
+            let documents = store.readRoots.documentStore, writing = ShownWriting("open")
+            let shown = Hosted(FilesHost(shown: writing, store: await writings(store)))
+            defer { shown.close() }
+            try await shown.openFile(0, of: 1)
+            try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+            try await shown.press("Edit")
+            try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+            if typed != .nothing { try await shown.typeOnPage(9, reported: typed == .reported) }
+            if typed == .reported { try await Task.sleep(for: .milliseconds(500)) }
+            writing.canEdit = false
+            try await shown.eventually("reading") { await shown.pageTakesTyping() == false }
+            XCTAssertEqual(try documentTexts("open", store), ["Draft"], "Saved before it stopped")
+            XCTAssertTrue(try documents.write(Data("Theirs".utf8), writingID: "open", name: "outline.md", replacing: Data("Draft".utf8)))
+            NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
+            if typed == .nothing {
+                try await shown.eventually("the newer copy") { await shown.pageText()?.contains("Theirs") == true }
+                try await shown.tap("Files")
+            } else {
+                try await Task.sleep(for: .seconds(2))
+                let text = await shown.pageText()
+                XCTAssertEqual(text?.contains("[^9]"), true, "\(typed)")
+                // The autosave, begun while it could still be edited, says so.
+                XCTAssertEqual(shown.alert?.title, typed == .reported ? "Changed on Another Device" : nil)
+                try await shown.tap("Files")
+                if typed == .reported {
+                    // Back just as it came up leaves it be.
+                    try await Task.sleep(for: .seconds(1))
+                    XCTAssertEqual(shown.alert?.title, "Changed on Another Device")
+                    // It can't be, and that is asked at once.
+                    try await shown.answer("Keep Mine as a Copy")
+                }
+                try await shown.eventually("the question, \(typed)") { shown.alert?.title == "File Couldn’t Be Saved" }
+                try await shown.answer("Discard")
+            }
+            try await shown.eventually("the list, \(typed)") { shown.find(WKWebView.self) == nil }
+            XCTAssertEqual(try documentTexts("open", store), ["Theirs"])
+        }
+    }
+
+    /// UIKit takes no more alerts until this ends, as when it's asked for one
+    /// while something is closing. SwiftUI goes on as if it had come up.
+    @MainActor private final class AlertsRefused {
+        private(set) var count = 0
+        private let method: Method, present: IMP
+        private var ended = false
+
+        init() throws {
+            let selector = #selector(UIViewController.present(_:animated:completion:))
+            method = try XCTUnwrap(class_getInstanceMethod(UIViewController.self, selector))
+            present = method_getImplementation(method)
+            typealias Done = @convention(block) () -> Void
+            typealias Present = @convention(c) (UIViewController, Selector, UIViewController, Bool, Done?) -> Void
+            let real = unsafeBitCast(present, to: Present.self)
+            let refusing: @convention(block) (UIViewController, UIViewController, Bool, Done?) -> Void = { [weak self] host, shown, animated, done in
+                if shown is UIAlertController { self?.count += 1 } else { real(host, selector, shown, animated, done) }
+            }
+            method_setImplementation(method, imp_implementationWithBlock(refusing))
+        }
+
+        func end() {
+            if !ended { method_setImplementation(method, present) }
+            ended = true
+        }
+    }
+
+    /// Its flag stays set with nothing on screen. It comes up by itself once
+    /// it can, in a sheet as elsewhere, and its buttons work.
+    func testAnAlertThatNeverCameUpComesUpLater() async throws {
+        enum Dropped: CaseIterable { case changed, deleted, foundDeleted, refused, unsaved, leftBehind }
+        for dropped in Dropped.allCases {
+            let (store, server, pass) = try await settledNotes()
+            try await store.phone.library.savePersonalDevotional(writing("Paged", in: "journal"))
+            _ = try workspace(store, "Paged")
+            _ = try await synced(pass)
+            let writings = await writings(store), documents = store.readRoots.documentStore
+            let (view, line) = try await hosting("Paged", in: "journal", writings)
+            defer { view.close() }
+            let writing = ShownWriting("Paged"), putBack = try XCTUnwrap(line.putBack)
+            line.putBack = { id, write in
+                let outcome = await putBack(id, write)
+                _ = try? self.block(line.home(of: "Paged"), store)
+                writing.id = line.home(of: "Paged")
+                return outcome
+            }
+            let files = FilesHost(shown: writing, store: writings, line: line, since: line.since)
+            let shown = Hosted(Color.clear.sheet(isPresented: .constant(true)) { files })
+            defer { shown.close() }
+            try await shown.openFile(0, of: 1)
+            try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+            try await shown.press("Edit")
+            try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+            defer { store.personalWrites.reopen() }
+            func refuse() async throws {
+                try await store.personalWrites.close()
+                store.personalWrites.leaveUnfinished()
+            }
+            if dropped == .unsaved {
+                try await refuse()
+                try await shown.typeOnPage(9)
+                try await shown.eventually("the refusal") { shown.alert?.title == "Can’t Save" }
+                try await shown.answer("OK")
+                try await shown.eventually("the answer") { shown.alert == nil }
+            }
+            let alerts = try AlertsRefused()
+            defer { alerts.end() }
+            var asks = "File Couldn’t Be Saved"
+            switch dropped {
+            case .changed:
+                XCTAssertTrue(try documents.write(Data("Theirs".utf8), writingID: "Paged", name: "outline.md", replacing: Data("Draft".utf8)))
+                try await shown.typeOnPage(9)
+                asks = "Changed on Another Device"
+            case .foundDeleted:
+                // Only the save finds it gone.
+                try FileManager.default.removeItem(at: outline(store, "Paged"))
+                try await shown.typeOnPage(9)
+                asks = "Deleted on Another Device"
+            case .deleted:
+                try await shown.typeOnPage(9)
+                fallthrough
+            case .unsaved:
+                try FileManager.default.removeItem(at: outline(store, "Paged"))
+                NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
+                if dropped == .deleted { asks = "Deleted on Another Device" }
+            case .refused:
+                try await refuse()
+                try await shown.typeOnPage(9)
+            case .leftBehind:
+                try await moduleGone("Paged", server, pass)
+                try await shown.typeOnPage(9)
+                asks = "File Not Saved"
+            }
+            // The save waits a second after the typing.
+            try await shown.eventually("the alert to be refused, \(dropped)") { alerts.count > 0 }
+            alerts.end()
+            if dropped == .refused {
+                try await shown.eventually("the refusal") { shown.alert?.title == "Can’t Save" }
+                try await shown.answer("OK")
+                try await shown.eventually("the answer") { shown.alert == nil }
+                try await shown.tap("Files")
+            }
+            try await shown.eventually("the question, \(dropped)") { shown.alert != nil }
+            XCTAssertEqual(shown.alert?.title, asks, "\(dropped)")
+            let text = await shown.pageText()
+            XCTAssertEqual(text?.contains("[^9]"), true, "\(dropped)")
+            // And its buttons do what they say.
+            switch dropped {
+            case .changed:
+                try await shown.answer("Use the Other Version")
+                try await shown.eventually("the other version") { await shown.pageText()?.contains("Theirs") == true }
+            case .deleted, .foundDeleted, .refused, .unsaved:
+                try await shown.answer(asks == "Deleted on Another Device" ? "Discard Mine" : "Discard")
+                try await shown.eventually("the list, \(dropped)") { shown.find(WKWebView.self) == nil }
+            case .leftBehind:
+                try await shown.answer("Keep Mine as a Copy")
+                try await shown.eventually("the copy refused") { shown.alert?.title == "Can’t Save" }
+            }
+        }
+    }
+
+    /// The same over the file's Markdown.
+    func testTheSourceSheetsAlertComesUpLater() async throws {
+        let (store, _, _) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("open"))
+        _ = try workspace(store, "open")
+        let shown = Hosted(FilesHost(shown: ShownWriting("open"), store: await writings(store)))
+        defer { shown.close() }
+        try await shown.openFile(0, of: 1)
+        try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+        try await shown.modeChoice("Edit Markdown Source").performWithSender(nil, target: nil)
+        var source: UIViewController? { shown.window.rootViewController?.presentedViewController }
+        try await shown.eventually("the source") { source.flatMap { shown.find(UITextView.self, in: $0.view) } != nil }
+        let field = try XCTUnwrap(source.flatMap { shown.find(UITextView.self, in: $0.view) })
+        field.becomeFirstResponder()
+        field.insertText(" Mine")
+        XCTAssertTrue(try store.readRoots.documentStore.write(
+            Data("Theirs".utf8), writingID: "open", name: "outline.md", replacing: Data("Draft".utf8)
+        ))
+        let alerts = try AlertsRefused()
+        defer { alerts.end() }
+        try await shown.press("Save", in: source?.view)
+        try await shown.eventually("the alert to be refused") { alerts.count > 0 }
+        alerts.end()
+        try await shown.eventually("the question") { shown.alert?.title == "Changed on Another Device" }
+        try await shown.answer("Keep Mine as a Copy")
+        try await shown.eventually("the copy") { try documentTexts("open", store).contains { $0?.contains(" Mine") == true } }
+    }
+
+    /// The new writing's form asks again too, for a refused save as for Cancel.
+    func testTheNewWritingFormsAlertsComeUpLater() async throws {
+        let (store, _, _) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("w", in: "journal"))
+        let form = DevotionalEditorSheet(moduleId: "journal", moduleName: "Journal", store: await writings(store)) { _ in XCTFail("Saved") }
+        let shown = Hosted(form)
+        defer { shown.close() }
+        try await shown.eventually("the form") { shown.find(UITextField.self, in: shown.window) != nil }
+        let title = try XCTUnwrap(shown.find(UITextField.self, in: shown.window))
+        title.text = "Mine"
+        title.sendActions(for: .editingChanged)
+        try await ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal").perform(in: store, removed: { _ in })
+        for (button, question, answer) in [("Create", "Couldn’t Save Writing", "OK"), ("Cancel", "Discard your changes?", "Keep Editing")] {
+            let alerts = try AlertsRefused()
+            defer { alerts.end() }
+            try await shown.press(button)
+            try await shown.eventually("\(question) to be refused") { alerts.count > 0 }
+            alerts.end()
+            try await shown.eventually(question) { shown.alert?.title == question }
+            try await shown.answer(answer)
+            try await shown.eventually("\(question) to go") { shown.alert == nil }
+            XCTAssertEqual(title.text, "Mine")
+        }
+    }
+
+    /// The sheet a page is in doesn't cover it. What is over that does, but
+    /// nothing in another window.
+    func testWhatCoversAPageIsInItsOwnWindow() async throws {
+        let alerts = AlertsKeptUp()
+        let shown = Hosted(Color.clear.sheet(isPresented: .constant(true)) { Color.clear.keepsUp(alerts, while: false) })
+        defer { shown.close() }
+        var sheet: UIViewController? { shown.window.rootViewController?.presentedViewController }
+        try await shown.eventually("the sheet") { sheet?.isBeingPresented == false && alerts.view?.window === shown.window }
+        XCTAssertNil(alerts.cover)
+        let elsewhere = Hosted(Color.clear), other = UIAlertController(title: "Other", message: nil, preferredStyle: .alert)
+        defer { elsewhere.close() }
+        elsewhere.window.rootViewController?.present(other, animated: false)
+        try await shown.eventually("the other window's") { other.viewIfLoaded?.window === elsewhere.window }
+        XCTAssertNil(alerts.cover)
+        let own = UIAlertController(title: "Own", message: nil, preferredStyle: .alert)
+        sheet?.present(own, animated: false)
+        try await shown.eventually("its own") { own.viewIfLoaded?.window != nil }
+        XCTAssertTrue(alerts.view?.window === shown.window)
+        XCTAssertTrue(alerts.cover === own)
+    }
+
     /// Typed, then refused, so the words are on the page and nowhere else.
     func testAPageThatCannotSaveAsksBeforeItCloses() async throws {
         // Or going back at once, before the refusal has been said.
@@ -9507,19 +9753,27 @@ final class PersonalLibraryTests: XCTestCase {
             try await shown.typeOnPage(9)
             if !atOnce {
                 try await shown.eventually("the refusal") { shown.alert?.title == "Can’t Save" }
-                try await shown.choose("OK")
+                try await shown.answer("OK")
             }
             if gone {
                 try FileManager.default.removeItem(at: outline(store, "open"))
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             } else { try await shown.tap("Files") }
             try await shown.eventually("the question, gone \(gone), at once \(atOnce)") { shown.alert?.title == "File Couldn’t Be Saved" }
-            try await shown.choose("Cancel")
+            // SwiftUI drops some of those set just as another goes.
+            for round in 1...10 {
+                try await shown.answer("Cancel")
+                // Gone, or on its way.
+                while let alert = shown.alert, round % 2 == 0 || !alert.isBeingDismissed { await Task.yield() }
+                try await shown.tap("Files")
+                try await shown.eventually("the question again, \(round)") { shown.alert?.isBeingDismissed == false }
+            }
+            try await shown.answer("Cancel")
             try await shown.eventually("no other") { shown.alert == nil }
             let text = await shown.pageText()
             XCTAssertEqual(text?.contains("[^9]"), true)
             try await shown.tap("Files")
-            try await shown.choose("Copy Text")
+            try await shown.answer("Copy Text")
             try await shown.eventually("the list") { shown.find(WKWebView.self) == nil }
         }
     }
@@ -9544,17 +9798,18 @@ final class PersonalLibraryTests: XCTestCase {
             defer { try? allow(true) }
             try await shown.typeOnPage(9)
             try await shown.eventually("the failure, \(way)") { shown.alert?.title == "Can’t Save" }
-            try await shown.choose("OK")
+            try await shown.answer("OK")
+            try await shown.eventually("the answer, \(way)") { shown.alert == nil }
             try await shown.tap("Files")
             try await shown.eventually("the question, \(way)") { shown.alert?.title == "File Couldn’t Be Saved" }
-            try await shown.choose("Cancel")
+            try await shown.answer("Cancel")
             try await shown.eventually("editing still, \(way)") { await shown.pageTakesTyping() == true }
             let text = await shown.pageText()
             XCTAssertEqual(text?.contains("[^9]"), true, way)
             UIPasteboard.general.string = ""
             if way == "saved" { try allow(true) }
             try await shown.tap("Files")
-            if way != "saved" { try await shown.choose(way) }
+            if way != "saved" { try await shown.answer(way) }
             try await shown.eventually("the list, \(way)") { shown.find(WKWebView.self) == nil }
             XCTAssertNil(shown.alert, way)
             let stored = try String(contentsOf: outline(store, "open"), encoding: .utf8)

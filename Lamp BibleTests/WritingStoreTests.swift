@@ -32,8 +32,10 @@ final class Hosted {
         return (view as? V) ?? view.subviews.lazy.compactMap { self.find(type, in: $0) }.first
     }
 
+    /// Long, as a page can be slow to load on a busy Mac. It costs only a
+    /// test that fails.
     func eventually(_ what: String, _ condition: () async throws -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(60)
         while try await !condition() {
             guard Date() < deadline else {
                 XCTFail("timed out waiting for \(what)")
@@ -124,6 +126,16 @@ final class Hosted {
         try await justBefore()
         shown.dismiss(animated: false)
         try Self.press(title, in: shown)
+    }
+
+    /// The same, pressed as VoiceOver does. UIKit then closes the alert and
+    /// runs the action as it does for a tap.
+    func answer(_ title: String) async throws {
+        try await eventually("an alert offering \(title)") {
+            guard let alert, !alert.isBeingPresented, !alert.isBeingDismissed else { return false }
+            return alert.actions.contains { $0.title == title }
+                && spoken.contains { $0.accessibilityLabel == title && $0.accessibilityActivate() }
+        }
     }
 
     static func press(_ title: String, in alert: UIAlertController) throws {

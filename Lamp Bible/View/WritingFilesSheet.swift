@@ -466,7 +466,7 @@ nonisolated enum TakenAlongFiles {
     /// Called with the file safely at its new home, as part of the write that
     /// put it there. Failing takes nothing from that write.
     static func note(_ name: String, _ bytes: Data, from old: String, to new: String, in store: WritingStore) {
-        guard store.usesLibrary else { return }
+        guard store.usesLibrary, !LampExactID.same(old, new) else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         do {
@@ -987,6 +987,7 @@ struct WritingDocumentPage: View {
     @State private var asksNext = false
     @State private var problem: String?
     @State private var confirmingDelete = false
+    @StateObject private var alerts = AlertsKeptUp()
     /// The file's Markdown opened as written, for what the visual editor
     /// doesn't keep (an HTML comment, say), which a visual edit would drop.
     @State private var editingSource: WritingDocumentEditing?
@@ -1077,6 +1078,7 @@ struct WritingDocumentPage: View {
         .navigationBarBackButtonHidden(true)
         .interactiveDismissDisabled(true)
         .notesUnsaved(holdsTyping)
+        .keepsUp(alerts, while: alerted)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button { Task { await leave() } } label: {
@@ -1156,28 +1158,28 @@ struct WritingDocumentPage: View {
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in letGo() }
         .onAppear { SwipeBack.holds += 1 }
         .onDisappear { SwipeBack.holds = max(0, SwipeBack.holds - 1) }
-        .confirmationDialog("Delete \(name)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+        .confirmationDialog("Delete \(name)?", isPresented: alerts.up($confirmingDelete), titleVisibility: .visible) {
             Button("Delete File", role: .destructive) { Task { await delete() } }
         } message: {
             Text("It's deleted on your other devices too.")
         }
-        .alert("Changed on Another Device", isPresented: $changedMeanwhile) {
+        .alert("Changed on Another Device", isPresented: alerts.up($changedMeanwhile)) {
             Button("Keep Mine as a Copy") { Task { await keepAsCopy() } }
             Button("Use the Other Version", role: .destructive) { Task { await takeStored() } }
         } message: {
             Text("This file changed elsewhere while you were editing it. Your text can be kept beside it as a copy.")
         }
-        .alert("Deleted on Another Device", isPresented: $deletedWhileEdited) {
+        .alert("Deleted on Another Device", isPresented: alerts.up($deletedWhileEdited)) {
             Button("Keep Mine as a Copy") { Task { await keepAsCopy() } }
             Button("Discard Mine", role: .destructive) { dismiss() }
         } message: {
             Text("This file was deleted elsewhere while you were editing it. Your text can be kept as a copy.")
         }
-        .leftBehindAlert($leftBehind) { Task { await keepAsCopy() } }
-        .leavingUnsavedAlert($leavingUnsaved, name: name, text: text) { dismiss() }
+        .leftBehindAlert(alerts.up($leftBehind)) { Task { await keepAsCopy() } }
+        .leavingUnsavedAlert(alerts.up($leavingUnsaved), name: name, text: text) { dismiss() }
         .alert(
             "Can’t Save",
-            isPresented: Binding(get: { problem != nil }, set: { if !$0 { problemAnswered() } })
+            isPresented: alerts.up(Binding(get: { problem != nil }, set: { if !$0 { problemAnswered() } }))
         ) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -1185,13 +1187,13 @@ struct WritingDocumentPage: View {
         }
         .alert(
             "Can’t Restore Original Wording",
-            isPresented: Binding(get: { review.restoreRefusal != nil }, set: { if !$0 { review.restoreRefusal = nil } })
+            isPresented: alerts.up(Binding(get: { review.restoreRefusal != nil }, set: { if !$0 { review.restoreRefusal = nil } }))
         ) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(review.restoreRefusal ?? "")
         }
-        .alert("Restore Not Saved", isPresented: $review.restoreUnsaved) {
+        .alert("Restore Not Saved", isPresented: alerts.up($review.restoreUnsaved)) {
             Button("OK", role: .cancel) {}
         } message: {
             Text("The original wording is back on the page, but the file couldn’t be saved with it. Undo it, or edit and it will be saved.")
@@ -1389,6 +1391,8 @@ struct WritingDocumentPage: View {
                 // The list's copy too, so the file opened again is this.
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
                 if isEdit(text) { scheduleSave() }
+            } else if await WritingDocuments.hasGone(name, from: writingID, beside: line, store: store) {
+                deletedWhileEdited = true
             } else {
                 changedMeanwhile = true
             }
@@ -1476,17 +1480,30 @@ struct WritingDocumentPage: View {
         asksOnLeaving = true
         failedOnLeaving = false
         defer { asksOnLeaving = false }
+        // One that is up asks for itself.
+        await alerts.settled { alerted }
+        guard !alerted else { return }
         // It may never save, and this is the only way out.
         guard await stopEditingAndSave() || failedOnLeaving else { return }
         await dismissOrAsk()
     }
 
-    /// Asks first if this closes on words that can't be saved any more.
-    private func dismissOrAsk() async {
+    private var alerted: Bool {
+        problem != nil || leavingUnsaved || changedMeanwhile || deletedWhileEdited || leftBehind || confirmingDelete
+            || review.restoreRefusal != nil || review.restoreUnsaved
+    }
+
+    /// What was typed last, on a page that no longer reports it as an edit.
+    private func readLastTyped() async {
         if !editable, baseline != nil, let coordinator, let live = await TipTapEditorCoordinator.answer(within: 1, coordinator.getContent),
            let live, live != text {
             text = live
         }
+    }
+
+    /// Asks first if this closes on words that can't be saved any more.
+    private func dismissOrAsk() async {
+        await readLastTyped()
         guard ended != .wiped, holdsUnsaved else { return dismiss() }
         // Not over another that is up. Those that ask what to keep are
         // answer enough; after one that only says so, this asks.
@@ -1580,6 +1597,9 @@ struct WritingDocumentPage: View {
         while restoreBase != nil || saving { try? await Task.sleep(for: .milliseconds(50)) }
         guard stored.bytes != opened else { return }
         guard let coordinator, editable else {
+            await readLastTyped()
+            // Words that can't be saved any more are asked about on leaving.
+            guard !holdsUnsaved else { return }
             await take(stored)
             return
         }
@@ -1643,7 +1663,9 @@ struct WritingDocumentPage: View {
     }
 
     private func keepAsCopy() async {
-        guard editable, !keeping, let source = held?.decoded else { return }
+        guard !keeping, let source = held?.decoded else { return }
+        // No copy can be kept any more either: the words can still be copied.
+        guard editable else { return await dismissOrAsk() }
         keeping = true
         defer { keeping = false }
         // Read after the typing stops, for what the page had yet to report.
@@ -2437,6 +2459,74 @@ extension View {
     }
 }
 
+/// SwiftUI drops an alert that is set just as another leaves the screen. Its
+/// flag stays set, nothing shows, and nobody is asked. This raises it again.
+@MainActor
+final class AlertsKeptUp: ObservableObject {
+    /// Every flag is seen as down for a moment, to be seen going up.
+    @Published private var lowered = false
+    fileprivate(set) weak var view: UIView?
+
+    func up(_ flag: Binding<Bool>) -> Binding<Bool> {
+        Binding(get: { flag.wrappedValue && !self.lowered }, set: { if !self.lowered { flag.wrappedValue = $0 } })
+    }
+
+    /// What is over everything else in the view's own window.
+    private var top: UIViewController? {
+        var top = view?.window?.rootViewController
+        while let next = top?.presentedViewController { top = next }
+        return top
+    }
+
+    /// What covers the view: an alert, coming up and closing included, or a
+    /// sheet. A sheet the view is itself in doesn't.
+    var cover: UIViewController? {
+        guard let view, let top else { return nil }
+        return view.isDescendant(of: top.view) ? nil : top
+    }
+
+    /// Waits until an alert that was asked for is up, or was answered. One
+    /// just answered is off the screen a moment before its flag is down.
+    func settled(_ asking: () -> Bool) async {
+        while view?.window != nil, cover?.isBeingDismissed ?? asking() { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
+    /// For as long as an alert is asked for.
+    fileprivate func watch() async {
+        var missing = 0
+        while (try? await Task.sleep(for: .milliseconds(100))) != nil {
+            // SwiftUI itself holds an alert back while a sheet is moving.
+            if let top, cover == nil, top.transitionCoordinator == nil { missing += 1 } else { missing = 0 }
+            // Twice, as one just answered may not have its flag down yet.
+            guard missing == 2 else { continue }
+            lowered = true
+            try? await Task.sleep(for: .milliseconds(50))
+            lowered = false
+            missing = 0
+        }
+    }
+}
+
+private struct AlertsView: UIViewRepresentable {
+    let alerts: AlertsKeptUp
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        alerts.view = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
+}
+
+extension View {
+    /// Goes on the view whose alerts are bound through `alerts.up`.
+    func keepsUp(_ alerts: AlertsKeptUp, while asking: Bool) -> some View {
+        background { AlertsView(alerts: alerts) }.task(id: asking) { if asking { await alerts.watch() } }
+    }
+}
+
 /// What the editor sheet is opened on: a file of the writing's, or a new one.
 struct WritingDocumentEditing: Identifiable {
     let id = UUID()
@@ -2477,6 +2567,7 @@ struct WritingDocumentEditor: View {
     @State private var notSaved = false
     @State private var leavingUnsaved = false
     @State private var discarding = false
+    @StateObject private var alerts = AlertsKeptUp()
 
     private var isNew: Bool { editing.document == nil }
 
@@ -2527,24 +2618,25 @@ struct WritingDocumentEditor: View {
             }
             .confirmationDialog(
                 "Delete \(editing.document?.name ?? "this file")?",
-                isPresented: $confirmingDelete, titleVisibility: .visible
+                isPresented: alerts.up($confirmingDelete), titleVisibility: .visible
             ) {
                 Button("Delete File", role: .destructive) { Task { await delete() } }
             } message: {
                 Text("It's deleted on your other devices too.")
             }
-            .alert("Changed on Another Device", isPresented: $changedMeanwhile) {
+            .alert("Changed on Another Device", isPresented: alerts.up($changedMeanwhile)) {
                 Button("Keep Mine as a Copy") { Task { await keepAsCopy() } }
                 Button("Discard Mine", role: .destructive) { onChange(); dismiss() }
                 Button("Keep Editing", role: .cancel) {}
             } message: {
                 Text("This file changed while you were editing it. Your text can be kept beside it as a copy.")
             }
-            .leftBehindAlert($leftBehind) { Task { await keepAsCopy() } }
-            .leavingUnsavedAlert($leavingUnsaved, name: editing.document?.name ?? name, text: text) { dismiss() }
-            .discardChangesAlert($discarding) { dismiss() }
+            .leftBehindAlert(alerts.up($leftBehind)) { Task { await keepAsCopy() } }
+            .leavingUnsavedAlert(alerts.up($leavingUnsaved), name: editing.document?.name ?? name, text: text) { dismiss() }
+            .discardChangesAlert(alerts.up($discarding)) { dismiss() }
         }
         .interactiveDismissDisabled(isEdited)
+        .keepsUp(alerts, while: confirmingDelete || changedMeanwhile || leftBehind || leavingUnsaved || discarding)
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
             text = ""
             changedMeanwhile = false

@@ -1133,7 +1133,7 @@ struct DevotionalView: View {
     @ViewBuilder private var accessMessage: some View {
         if let message = accessNotice {
             HStack {
-                Text(message).font(.footnote)
+                Text(message)
                     .fixedSize(horizontal: false, vertical: true)
                 if saysNotSaved {
                     Button("Try Again") { Task { await saveNow() } }
@@ -1143,6 +1143,7 @@ struct DevotionalView: View {
                         .fixedSize()
                 }
             }
+            .font(.footnote)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal)
             .padding(.vertical, 8)

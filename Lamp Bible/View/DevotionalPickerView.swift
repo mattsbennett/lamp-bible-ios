@@ -1291,6 +1291,7 @@ struct DevotionalEditorSheet: View {
     @State private var category: String = "Devotional"
     @State private var tagsText: String = ""
     @State private var discarding = false
+    @StateObject private var alerts = AlertsKeptUp()
     private var isTyped: Bool { !(title + subtitle + author + tagsText).isEmpty }
 
     var body: some View {
@@ -1310,10 +1311,10 @@ struct DevotionalEditorSheet: View {
                 }
             }
             .navigationTitle("New Writing")
-            .alert("Couldn’t Save Writing", isPresented: Binding(
+            .alert("Couldn’t Save Writing", isPresented: alerts.up(Binding(
                 get: { saveFailure != nil }, set: { if !$0 { saveFailure = nil } }
-            )) { Button("OK", role: .cancel) {} } message: { Text(saveFailure ?? "") }
-            .discardChangesAlert($discarding) { dismiss() }
+            ))) { Button("OK", role: .cancel) {} } message: { Text(saveFailure ?? "") }
+            .discardChangesAlert(alerts.up($discarding)) { dismiss() }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1329,6 +1330,7 @@ struct DevotionalEditorSheet: View {
                 }
             }
         }
+        .keepsUp(alerts, while: saveFailure != nil || discarding)
         .interactiveDismissDisabled(isTyped)
         .staysForLinks(whileUnsaved: isTyped)
     }
