@@ -2096,7 +2096,6 @@ final class AppNavigatorTests: XCTestCase {
         }
     }
 
-    /// Nothing but the looks says that a save has failed.
     /// Notes that couldn't be saved are asked about in a window of its own,
     /// which no look at this one sees.
     func testNothingIsToldUnderAnAlertInAWindowOfItsOwn() async throws {
@@ -2119,6 +2118,7 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertEqual(told, 1)
     }
 
+    /// Nothing but the looks says that a save has failed.
     func testASaveThatFailsIsToldOfByTheNextLook() async throws {
         let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels), form = AppNavigator.Form()
         nav.open(.plans)

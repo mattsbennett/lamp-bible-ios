@@ -2462,7 +2462,13 @@ final class NotesStoreTests: XCTestCase {
                 XCTAssertFalse(opens, "The question is to be answered, \(way)")
                 XCTAssertEqual(link.releases, 0, "Let go of between tries, \(way)")
                 XCTAssertEqual(link.told, 1, way)
-                if way == "copied" { asked.copied[0]() } else { asked.discard[0]() }
+                if way == "copied" {
+                    asked.copied[0]()
+                } else {
+                    asked.discard[0]()
+                    opens = await link.opens()
+                    XCTAssertFalse(opens, "The words are still being dropped")
+                }
                 await pane.waitForSaves()
             }
             try await link.toOpen(way)
@@ -2515,6 +2521,27 @@ final class NotesStoreTests: XCTestCase {
         fails.withLock { $0 = false }
         pane.flushNotes(store: store)
         await pane.waitForSaves()
+        try await link.toOpen("They are stored")
+    }
+
+    /// An editor's last words, kept while the deletion of their module can
+    /// still fail.
+    @MainActor func testALinkWaitsForWordsKeptForADeletionUnderWay() async throws {
+        let (pane, store) = try await openStudy()
+        let link = Waiting(pane), held = pane.load.savedSections[0]
+        store.database.beginModuleDeletion("class")
+        try await store.database.phone.library.deleteEditableModule(id: "class")
+        await pane.save(in: installedScope, store: store, lateEdit: (held, "Late"), heldSource: pane.load.source,
+                        since: pane.load.since).value
+        XCTAssertEqual(pane.pendingEditorEdits.map(\.content), ["Late"])
+        XCTAssertFalse(pane.hasUnsavedNotes)
+        link.nav.open(.search)
+        let opens = await link.opens()
+        XCTAssertFalse(opens)
+        store.database.finishModuleDeletion("class", succeeded: false)
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        XCTAssertEqual(link.asked[0].texts, [])
         try await link.toOpen("They are stored")
     }
 
@@ -2611,6 +2638,8 @@ final class NotesStoreTests: XCTestCase {
                 try await shown.eventually("the notice") { told == 1 }
                 reader.isOpen = false
                 try await shown.eventually("the question") { shown.alertOverAll != nil }
+                // The words are asked about by now, and no link stores them.
+                fails.withLock { $0 = false }
                 nav.open(.search)
                 try await Task.sleep(for: .seconds(1))
                 XCTAssertEqual(nav.path, [.plans])
