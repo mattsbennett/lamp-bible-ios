@@ -348,7 +348,7 @@ enum TipTapKeyboard {
 /// that one view that answers `inputAccessoryView`: every other web view
 /// keeps WebKit's bar. If the content view is not where WebKit keeps it, or
 /// not a plain WebKit class, nothing is changed and the bar shows in the note.
-/// It shows there too while no keyboard is on the screen (`NoteKeyboard`).
+/// It shows there too while no keyboard is docked on the screen (`NoteKeyboard`).
 @MainActor
 enum NoteKeyboardBar {
     static let height: CGFloat = 46
@@ -400,74 +400,58 @@ private final class BarHolder: UIInputView {
 }
 
 /// Whether a note is typed on the on-screen keyboard, which has the note's
-/// formatting bar on it, or on a hardware one, which leaves the bar nothing
-/// to stand on: at the foot of the screen it lay over the passage.
+/// formatting bar on it, or on a hardware one or a floating one, which leave
+/// the bar nothing to stand on: at the foot of the screen it lay over the
+/// passage. One answer for every window, since only one has the keyboard.
 @MainActor
 final class NoteKeyboard: NSObject, ObservableObject {
     static let shared = NoteKeyboard()
 
-    /// As the last note was typed, so the next opens as it will stay.
-    @Published private(set) var isOnScreen = true
+    /// As the last note was typed, so the next opens as it will stay. An
+    /// iPad's first has the bar in it until a keyboard is seen: UIKit can end
+    /// the app where a note closes just after its bar went on a hardware one.
+    @Published private(set) var isOnScreen = UIDevice.current.userInterfaceIdiom == .phone
     /// The text of every note page.
     fileprivate let texts = NSHashTable<UIView>.weakObjects()
-    /// Where the keyboard says it is, if that's a whole one.
-    private var whole: CGRect?
-    /// Where it said it was after it had gone from there, which it can say
-    /// again each time the bar is taken off it.
-    private var disproved: CGRect?
-    /// Counts the keyboard's moves, so only the last is judged.
-    private var moves = 0
 
     private override init() {
         super.init()
-        for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(keyboardMoved(_:)), name: name, object: nil)
-        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardMoved(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil
+        )
     }
 
     @objc private func keyboardMoved(_ note: Notification) {
-        let screen = (note.object as? UIScreen ?? .main).bounds
-        let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
-        whole = nil
-        if note.name == UIResponder.keyboardWillChangeFrameNotification, let frame, frame != disproved,
-           Self.isWhole(min(frame.height, screen.maxY - frame.minY) - NoteKeyboardBar.height) {
-            whole = frame
-            disproved = nil
-            show(onScreen: true)
-        }
+        // Not for another app's, beside this one.
+        guard note.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool != false else { return }
         judge()
     }
 
-    /// Once all is still, by where the bar stands: a keyboard hidden to its
-    /// short bar can still say it is whole, and one that leaves only the
-    /// note's bar says nothing.
+    /// Once the window knows of the move. The move's own frame isn't gone by:
+    /// a keyboard hidden to its short bar still gives its whole one.
     fileprivate func judge() {
-        moves += 1
-        let move = moves
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
-            // Gone with its note, which is no longer typed in.
-            guard move == moves, UIApplication.shared.applicationState == .active,
-                  let text = texts.allObjects.first(where: \.isFirstResponder) else { return }
-            guard let bar = text.inputAccessoryView, let window = bar.window else { return show(onScreen: whole != nil) }
-            let screen = window.screen
-            let foot = bar.convert(bar.bounds, to: screen.coordinateSpace).maxY
-            let isWhole = Self.isWhole(screen.bounds.maxY - foot)
-            if !isWhole { disproved = whole }
-            show(onScreen: isWhole)
+        DispatchQueue.main.async { [self] in
+            guard let window = texts.allObjects.first(where: { $0.isFirstResponder && $0.window?.isKeyWindow == true })?.window,
+                  let top = Self.top(in: window) else { return }
+            let isWhole = Self.isWhole(window.bounds.maxY - top)
+            guard isWhole != isOnScreen else { return }
+            isOnScreen = isWhole
+            for text in texts.allObjects where text.isFirstResponder { text.reloadInputViews() }
         }
     }
 
-    /// Whether this much of a keyboard is one to type on. A hardware one
-    /// leaves only the system's short bar, or nothing.
-    static func isWhole(_ height: CGFloat) -> Bool { height >= 120 }
+    /// Whether this much of a window's foot is a keyboard to type on. The
+    /// short bar a hardware one leaves is 76 points, or 122 with the note's
+    /// bar on it; the least whole one, a phone's on its side, is 162.
+    static func isWhole(_ height: CGFloat) -> Bool { height >= 140 }
 
-    private func show(onScreen: Bool) {
-        guard isOnScreen != onScreen else { return }
-        isOnScreen = onScreen
-        // Not from within the keyboard's own move.
-        DispatchQueue.main.async { [self] in
-            texts.allObjects.first(where: \.isFirstResponder)?.reloadInputViews()
-        }
+    /// Where the keyboard docked at a window's foot begins, with the bars on
+    /// it: the foot of the safe area where there is none, or it floats.
+    static func top(in window: UIWindow) -> CGFloat? {
+        // A full-screen cover takes what is under it out of the window.
+        var shown = window.rootViewController
+        while let under = shown, under.viewIfLoaded?.window !== window { shown = under.presentedViewController }
+        return shown.map { $0.view.convert($0.view.keyboardLayoutGuide.layoutFrame, to: nil).minY }
     }
 }
 
@@ -691,7 +675,6 @@ final class NoteEditorHostView: UIView {
     private weak var handle: NoteEditorHandle?
     /// SwiftUI has taken this down for good.
     fileprivate var isDropped = false
-    private static var keyboardFrame: CGRect = .null
 
     var onContent: ((String) -> Void)?
     /// On the files of the note this edits, until its last words are handed
@@ -990,11 +973,6 @@ final class NoteEditorHostView: UIView {
     // MARK: Keeping the caret in sight
 
     @objc private func keyboardChanged(_ note: Notification) {
-        if note.name == UIResponder.keyboardWillHideNotification {
-            Self.keyboardFrame = .null
-        } else if let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
-            Self.keyboardFrame = frame
-        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.keepCaretInSight() }
     }
 
@@ -1022,10 +1000,8 @@ final class NoteEditorHostView: UIView {
         let inList = convert(caret, to: list)
         let top = list.adjustedContentInset.top
         var height = list.bounds.height
-        // Hidden to its short bar, a keyboard can still give its whole frame.
-        if !Self.keyboardFrame.isNull, NoteKeyboard.shared.isOnScreen || !NoteKeyboard.isWhole(Self.keyboardFrame.height) {
-            let keyboard = list.convert(window.convert(Self.keyboardFrame, from: nil), from: nil)
-            height = max(0, min(list.bounds.maxY, keyboard.minY) - list.bounds.minY)
+        if let keyboard = NoteKeyboard.top(in: window) {
+            height = max(0, min(list.bounds.maxY, list.convert(CGPoint(x: 0, y: keyboard), from: nil).y) - list.bounds.minY)
         }
         let margin: CGFloat = 12
         // The offsets that show the caret, between the header and the keyboard.

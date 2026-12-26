@@ -1450,11 +1450,7 @@ final class Lamp_BibleUITests: XCTestCase {
 
             // Twice, since a keyboard shown again comes back to a place it left.
             for time in ["", "-again"] {
-                app.buttons["Keyboard"].firstMatch.tap()
-                let show = app.buttons["Show Keyboard"].firstMatch
-                XCTAssertTrue(show.waitForExistence(timeout: 5))
-                show.tap()
-                XCTAssertTrue(hide.wait(for: \.isHittable, toEqual: true, timeout: 10))
+                showKeyboard(in: app)
                 RunLoop.current.run(until: Date().addingTimeInterval(1.5))
                 keepScreenshot("note-buttons-\(orientation)-keyboard\(time)")
                 XCTAssertEqual(app.buttons.matching(identifier: "Bold").count, 1)
@@ -1465,12 +1461,23 @@ final class Lamp_BibleUITests: XCTestCase {
                 XCTAssertEqual(page.frame, place, "The words moved")
             }
             page.typeText(" three")
+            showKeyboard(in: app)
             let words = NSPredicate(format: "label CONTAINS 'one two three' OR value CONTAINS 'one two three'")
             app.buttons["Dismiss keyboard"].firstMatch.tap()
             XCTAssertTrue(page.waitForNonExistence(timeout: 10))
             XCTAssertTrue(app.descendants(matching: .any).matching(words).firstMatch.waitForExistence(timeout: 10), "The caret moved")
             app.terminate()
         }
+    }
+
+    /// Brings an iPad's own keyboard back from the short bar it was hidden
+    /// to. A simulator keeps it hidden for the next test otherwise.
+    @MainActor private func showKeyboard(in app: XCUIApplication) {
+        app.buttons["Keyboard"].firstMatch.tap()
+        let show = app.buttons["Show Keyboard"].firstMatch
+        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        show.tap()
+        XCTAssertTrue(app.buttons["Hide keyboard"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 10))
     }
 
     /// More is the reader's when the notes stand beside it.

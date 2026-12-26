@@ -17807,6 +17807,16 @@ final class NoteEditorKeyboardTests: XCTestCase {
         _ = WKWebView(frame: .zero)
         XCTAssertTrue(TipTapKeyboard.isAvailable, "a note would again need a second tap to raise the keyboard")
     }
+
+    /// With the note's bar on it or not, a phone's short keyboard on its side
+    /// is one to type on, and what a hardware keyboard leaves isn't.
+    @MainActor
+    func testAShortKeyboardIsOneToTypeOnAndAHardwareOnesBarIsNot() {
+        for bar in [0, NoteKeyboardBar.height] {
+            XCTAssertTrue(NoteKeyboard.isWhole(162 + bar), "\(bar)")
+            XCTAssertFalse(NoteKeyboard.isWhole(76 + bar), "\(bar)")
+        }
+    }
 }
 
 /// The catalog the notes editor finds verse references by is the one the
