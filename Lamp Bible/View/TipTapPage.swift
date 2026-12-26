@@ -414,6 +414,10 @@ final class NoteKeyboard: NSObject, ObservableObject {
     /// The text of every note page.
     fileprivate let texts = NSHashTable<UIView>.weakObjects()
 
+    #if DEBUG
+    func setOnScreenForTesting(_ isOnScreen: Bool) { self.isOnScreen = isOnScreen }
+    #endif
+
     private override init() {
         super.init()
         NotificationCenter.default.addObserver(
@@ -467,6 +471,16 @@ final class NoteKeyboard: NSObject, ObservableObject {
         var shown = window.rootViewController
         while let under = shown, under.viewIfLoaded?.window !== window { shown = under.presentedViewController }
         return shown.map { $0.view.convert($0.view.keyboardLayoutGuide.layoutFrame, to: nil).minY }
+    }
+
+    /// Has the guides `top` goes by made ahead of the keyboard. On iOS 18 one
+    /// first asked for with a keyboard up has none until that next moves.
+    static func makeGuides(in window: UIWindow) {
+        var next = window.rootViewController
+        while let controller = next {
+            if controller.viewIfLoaded?.window === window { _ = controller.view.keyboardLayoutGuide }
+            next = controller.presentedViewController
+        }
     }
 }
 
@@ -803,6 +817,11 @@ final class NoteEditorHostView: UIView {
         pointToFocus = point
         guard point != nil, bounds.width == 0 else { return takeFocus() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.takeFocus() }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if let window { NoteKeyboard.makeGuides(in: window) }
     }
 
     override func layoutSubviews() {

@@ -17233,6 +17233,34 @@ final class NoteEditorPageTests: XCTestCase {
         view.detach()
     }
 
+    /// With a note in its window, a keyboard is known of when another field
+    /// brings it up, and has the note's buttons on it once the note takes it.
+    func testANoteTakingAnotherFieldsKeyboardHasItsButtonsOnIt() async throws {
+        let controller = UIViewController(), field = UITextField(frame: CGRect(x: 0, y: 300, width: 200, height: 40))
+        window.frame = window.screen.bounds
+        window.rootViewController = controller
+        let view = NoteEditorHostView(frame: CGRect(x: 0, y: 0, width: 360, height: 200))
+        controller.view.addSubview(view)
+        controller.view.addSubview(field)
+        func isWhole() throws -> Bool {
+            NoteKeyboard.isWhole(NoteKeyboard.height(from: try XCTUnwrap(NoteKeyboard.top(in: window)), in: window))
+        }
+        field.becomeFirstResponder()
+        try await Task.sleep(for: .seconds(2))
+        let wasWhole = try isWhole()
+        NoteKeyboard.shared.setOnScreenForTesting(false)
+        view.attach(key: "test|taken over", markdown: "Words", fontSize: 16, focusAt: CGPoint(x: 20, y: 20))
+        await eventually("the note") { isEditing(view) }
+        try await Task.sleep(for: .seconds(1))
+        try XCTSkipUnless(try isWhole(), "The simulator has a hardware keyboard")
+        XCTAssertTrue(wasWhole, "The field's keyboard wasn't known of")
+        XCTAssertTrue(NoteKeyboard.shared.isOnScreen)
+        run("blur()", on: view)
+        try await Task.sleep(for: .milliseconds(100))
+        view.detach()
+        view.removeFromSuperview()
+    }
+
     // MARK: Notes another app wrote its own way
 
     /// Markdown the editor writes back otherwise, as the Mac may store it.

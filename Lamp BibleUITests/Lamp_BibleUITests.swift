@@ -1424,7 +1424,7 @@ final class Lamp_BibleUITests: XCTestCase {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "An iPad's keyboard can be shown and hidden")
         // The next test has the keyboard back, whatever fails here.
         addTeardownBlock { @MainActor in
-            let app = XCUIApplication()
+            let app = lampApplication()
             if app.state == .runningForeground, app.buttons["Keyboard"].firstMatch.exists { self.showKeyboard(in: app) }
         }
         for orientation in ["right", "bottom"] {
