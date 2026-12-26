@@ -578,6 +578,7 @@ private struct ContentBootstrapView: View {
             _ = PhoneLibrary.launchTask
             _ = LibraryConversionPreflight.launchTask
             Task.detached(priority: .utility) { ICloudModuleStorage.noteIdentity() }
+            Task(priority: .utility) { await PhoneLibrary.shared.removeTakenAlongNote() }
             if !LibraryConversion.enabledKinds.isEmpty { _ = LibraryConversion.launchTask }
 
             // The note editor's page, loaded once the app is up rather than

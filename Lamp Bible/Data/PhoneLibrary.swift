@@ -12,6 +12,10 @@ final class PhoneLibrary: Sendable {
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "PhoneLibrary")
 
     let library: LampLibrary
+    /// Whether `library` takes a rescued or recovered writing's files to its
+    /// new ID: only once sync is claimed, since before that the documents and
+    /// marks aren't in the library's folder.
+    let movesWritingFiles: Bool
     let planMetadata: PlanMetaDataCache
     // Packing on this actor must never queue a reader behind the conversion.
     let conversionLibrary: LampLibrary
@@ -42,10 +46,15 @@ final class PhoneLibrary: Sendable {
          onNotesWait: @escaping @Sendable () -> Void = {},
          isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) {
         precondition(capacity > 0)
-        let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil, fileManager: fileManager)
+        conversionLibrary = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
+        let root = conversionLibrary.rootURL
+        // Decided once, so a claim made in this run counts from the next launch.
+        movesWritingFiles = LibraryRecordsMove.isMarked(libraryAt: root, isApp: rootURL == nil)
+        let library = LampLibrary(
+            rootURL: root, bundledModulesArchiveURL: nil, fileManager: fileManager, movesWritingFiles: movesWritingFiles
+        )
         self.library = library
         planMetadata = rootURL == nil ? .shared : PlanMetaDataCache()
-        conversionLibrary = LampLibrary(rootURL: library.rootURL, bundledModulesArchiveURL: nil)
         self.probe = { try probe(library, $0) }
         self.capacity = capacity
         self.preparations = preparations
@@ -54,6 +63,12 @@ final class PhoneLibrary: Sendable {
         self.loadNotes = loadNotes ?? { try await library.editableModules(kind: .notes) }
         self.onNotesWait = onNotesWait
         self.isMainThread = isMainThread
+    }
+
+    /// An earlier build noted here which files had gone with a recovered
+    /// writing. Core tells by their bytes.
+    @concurrent func removeTakenAlongNote() async {
+        try? FileManager.default.removeItem(at: library.rootURL.appendingPathComponent(".lamp-files-taken-along.jsonl"))
     }
 
     private struct Location: Sendable {

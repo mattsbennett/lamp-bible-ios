@@ -800,13 +800,17 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "staticfuncatLaunch()async{guardenabled,!ModuleDatabase.shared.isSyncClaimedelse{return}"
         ))
         let app = try compact("LampBibleApp.swift")
+        XCTAssertTrue(app.contains("Task(priority:.utility){awaitPhoneLibrary.shared.removeTakenAlongNote()}"))
         XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitSelf.realmMigration.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
         let conversion = try compact("Data/LibraryConversion.swift")
         XCTAssertTrue(conversion.contains("guard!database.isSyncClaimed,database.claimedKinds.isSuperset"))
         XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))
         let database = try compact("Data/ModuleDatabase.swift")
         XCTAssertTrue(database.contains("if!readOnly,syncClaimed,LibraryRecordsMove.enabled||!isAppDatabase{repairSyncMarker()}"))
-        XCTAssertTrue(database.contains("privatevarisMarked:Bool{(LibraryRecordsMove.enabled||!isAppDatabase)&&"))
+        XCTAssertTrue(database.contains(
+            "privatevarisMarked:Bool{LibraryRecordsMove.isMarked(libraryAt:phone.library.rootURL,isApp:isAppDatabase)}"
+        ))
+        XCTAssertTrue(code.contains("(enabled || !isApp) && FileManager.default.fileExists(atPath: marker(in: root).path)"))
         XCTAssertTrue(database.contains("privatefuncopenRetired()throws->Bool{guardmigrate==nil,isMarkedelse{returnfalse}"))
         // One made anew at every launch must not set the app's preferences again.
         XCTAssertTrue(database.contains("letupdatePreferences=isAppDatabase&&!isRetired"))

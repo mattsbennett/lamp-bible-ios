@@ -205,26 +205,71 @@ final class WritingSaveLine {
 
     /// The ID `writingID` is saved under now. A recovery gives this line's
     /// writing another.
-    func home(of writingID: String) -> String {
-        guard let documentsHome, LampExactID.same(writingID, self.writingID ?? "") else { return writingID }
-        return documentsHome
+    func home(of writingID: String) -> String { links(from: writingID)?.new ?? writingID }
+
+    /// How a document beside `writingID` goes with it to its new ID. Nil if a
+    /// recovery hasn't given it one.
+    func links(from writingID: String) -> LampDocumentLinks? {
+        documentLinks.flatMap { LampExactID.same(writingID, $0.old) ? $0 : nil }
     }
 
     /// Set before `recovery`, as soon as the writing is there. A document
     /// saved while others are still being taken along goes straight to it.
     /// The rest waits for `recovery`, which the view follows as it's set.
-    private var documentsHome: String?
-    /// Those the person has saved there.
+    /// The same for every document, until `renewLinks`.
+    private var documentLinks: LampDocumentLinks?
+
+    /// Not on the main thread: it copies pictures.
+    private static func makeLinks(from old: String, to new: String, store: WritingStore) async -> LampDocumentLinks {
+        await Task.detached(priority: .userInitiated) {
+            LampDocumentLinks(
+                from: old, to: new, inLibraryAt: store.database.phone.library.rootURL,
+                documents: store.database.roots.documentStore
+            )
+        }.value
+    }
+
+    /// Makes them again, once `links` didn't fit what's at the new writing. A
+    /// move may have copied a picture there since, under another name than
+    /// they give it. Call it inside a write, so that a wipe waits for it.
+    func renewLinks(_ links: LampDocumentLinks, store: WritingStore) async {
+        guard documentLinks === links else { return }
+        let made = await Self.makeLinks(from: links.old, to: links.new, store: store)
+        if documentLinks === links { documentLinks = made }
+    }
+
+    /// The writing this line's own view is counted open as.
+    var countedAs: LampExactID?
+
+    /// Whether a document taken along leaves nothing behind. Another window
+    /// with the writing open still shows the old one, and would say it was
+    /// deleted on another device.
+    func takesOld(_ links: LampDocumentLinks) -> Bool {
+        let old = LampExactID(links.old)
+        return DevotionalView.openWritings[old, default: 0] <= (countedAs == old ? 1 : 0)
+    }
+
+    /// Those the person has saved or taken there. One missing since was
+    /// deleted there.
     private var savedAtHome: Set<String> = []
 
     func saved(document name: String, beside id: String) {
-        if let documentsHome, LampExactID.same(id, documentsHome) { savedAtHome.insert(name) }
+        if let documentLinks, LampExactID.same(id, documentLinks.new) { savedAtHome.insert(name) }
     }
+
+    func hasSavedAtHome(document name: String) -> Bool { savedAtHome.contains(name) }
 
     /// The documents being saved beside the writing. If it's recovered
     /// meanwhile they go with it, and the others can't.
     private var savingDocuments: [String: Int] = [:]
-    private(set) var leftDocuments = false
+    private(set) var leftDocuments: LeftDocuments?
+
+    enum LeftDocuments {
+        /// They follow as sync next runs with the old writing closed.
+        case follow
+        case stay
+    }
+
     /// Those saved while the writing couldn't be put back, or the library
     /// told. A recovery takes them along too.
     private var waitingDocuments: Set<String> = []
@@ -244,7 +289,7 @@ final class WritingSaveLine {
     func end() {
         access.end()
         recovery = nil
-        documentsHome = nil
+        documentLinks = nil
         keptCopy = nil
         keptText = nil
     }
@@ -516,7 +561,7 @@ final class WritingSaveLine {
     /// The writing this line saves, under the ID its next save takes, and
     /// one a recovery is saving it under now.
     var openFiles: OpenFiles.Held {
-        let ids = [recovery?.writing.id ?? writingID, reservation?.string, documentsHome]
+        let ids = [recovery?.writing.id ?? writingID, reservation?.string, documentLinks?.new]
         return .init(writings: Set(ids.compactMap { $0 }))
     }
 
@@ -553,11 +598,9 @@ final class WritingSaveLine {
         recovery?.updatingLinks(in: text) ?? text
     }
 
-    /// The same for a document of the writing.
-    func documentText(_ text: String) -> String {
-        guard let writingID, let documentsHome else { return text }
-        return WritingDocuments.relinked(text, from: writingID, to: documentsHome)
-    }
+    /// The same for a document of the writing, which can use a picture that
+    /// the writing's own text doesn't.
+    func documentText(_ text: String) -> String { documentLinks?.relinked(text) ?? text }
 
     /// A snapshot can already be queued when recovery changes the ID.
     func followingRecovery(_ edit: Edit) -> Edit {
@@ -626,22 +669,23 @@ final class WritingSaveLine {
                 discardedEmptyDraft = true
                 return .notStored
             }
-            let old = draft.id
+            let links = await Self.makeLinks(from: draft.id, to: saved.writing.id, store: store)
             var going = Set(savingDocuments.keys)
-            documentsHome = saved.writing.id
+            documentLinks = links
             savedAtHome = []
             // One being saved goes as its save ends. One saved at its new
             // home meanwhile has newer words there than this would take, or
             // has been deleted there since.
             for name in waitingDocuments.subtracting(going) {
                 if !savedAtHome.contains(name),
-                   await !WritingDocuments.takeAlong(name, from: old, to: saved.writing.id, store: store, since: since),
+                   await !WritingDocuments.takeAlong(name, from: links.old, self, store: store, since: since),
                    !savedAtHome.contains(name), !isSaving(document: name) { continue }
                 going.insert(name)
             }
-            leftDocuments = await Task.detached { [going] in
-                let documents = try? store.database.readRoots.documentStore.documents(writingID: old)
-                return documents?.contains { !going.contains($0.name) } ?? false
+            leftDocuments = await Task.detached { [going] () -> LeftDocuments? in
+                let documents = try? store.database.readRoots.documentStore.documents(writingID: links.old)
+                guard documents?.contains(where: { !going.contains($0.name) }) == true else { return nil }
+                return store.movesDocuments ? .follow : .stay
             }.value
             waitingDocuments = []
             recoverySnapshot = snapshot
@@ -3114,6 +3158,7 @@ struct DevotionalView: View {
             Self.openWritings[id] = remaining > 0 ? remaining : nil
         }
         countedID = next
+        saveLine.countedAs = next
         if let next { Self.openWritings[next, default: 0] += 1 }
     }
 
@@ -3149,7 +3194,7 @@ struct DevotionalView: View {
     }
 
     static func sayRecovery(
-        _ recovery: LampWritingRecovery?, moduleName: String, id: String, leftDocuments: Bool = false
+        _ recovery: LampWritingRecovery?, moduleName: String, id: String, leftDocuments: WritingSaveLine.LeftDocuments? = nil
     ) {
         var message: String
         if let recovery {
@@ -3163,7 +3208,11 @@ struct DevotionalView: View {
                 message = "\(moduleName) was deleted. Your edits to “\(title)” were saved as a new item beside the rescued copy in My Writing."
             }
             if recovery.droppedPictures { message += " Its pictures and recordings could not be kept." }
-            if leftDocuments { message += " Its other files could not come with it." }
+            switch leftDocuments {
+            case .follow: message += " Its other files follow at the next sync."
+            case .stay: message += " Its other files could not come with it."
+            case nil: break
+            }
         } else {
             message = "\(moduleName) was deleted, so the empty draft was discarded."
         }

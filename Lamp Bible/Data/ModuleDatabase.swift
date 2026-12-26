@@ -767,8 +767,7 @@ class ModuleDatabase {
     }
 
     private var isMarked: Bool {
-        (LibraryRecordsMove.enabled || !isAppDatabase)
-            && FileManager.default.fileExists(atPath: LibraryRecordsMove.marker(in: phone.library.rootURL).path)
+        LibraryRecordsMove.isMarked(libraryAt: phone.library.rootURL, isApp: isAppDatabase)
     }
 
     /// The marker follows the sync claim, which follows every kind's.
@@ -4892,7 +4891,6 @@ class ModuleDatabase {
             try await phone.library.erasePersonalData(
                 kinds: [.highlights, .notes, .writing], includingLedger: true, keepingModules: false
             )
-            try? FileManager.default.removeItem(at: TakenAlongFiles.url(inLibraryAt: phone.library.rootURL))
         } catch {
             personalWrites.reopen()
             throw error

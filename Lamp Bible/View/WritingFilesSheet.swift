@@ -1,7 +1,6 @@
 import LampCore
 import LampModuleKit
 import SwiftUI
-import os
 
 typealias WritingDocument = LampWritingDocumentStore.Document
 
@@ -10,11 +9,12 @@ typealias WritingDocument = LampWritingDocumentStore.Document
 struct WritingDocumentContents: Sendable {
     let bytes: Data
     let decoded: LampWritingDocumentText?
-    /// The writing it was saved beside, for one just saved.
-    fileprivate(set) var savedBeside: String?
+    /// The writing it was read or saved beside.
+    let beside: String?
 
-    init(_ bytes: Data) {
+    init(_ bytes: Data, beside writingID: String? = nil) {
         self.bytes = bytes
+        beside = writingID
         decoded = LampWritingDocumentText(opening: bytes)
     }
 
@@ -24,15 +24,6 @@ struct WritingDocumentContents: Sendable {
     }
 
     func editable(canEdit: Bool) -> Bool { canEdit && decoded != nil }
-
-    /// With its links to its writing's pictures under the ID the writing has
-    /// now (`WritingDocuments.relinked`).
-    fileprivate func relinked(from old: String, to new: String) -> WritingDocumentContents {
-        guard let decoded else { return self }
-        let text = WritingDocuments.relinked(decoded.text, from: old, to: new)
-        guard text != decoded.text, let bytes = try? decoded.encode(text) else { return self }
-        return WritingDocumentContents(bytes)
-    }
 
     /// Neither the file as stored nor the editor's spelling of it. With
     /// neither available, even an empty page would otherwise look edited.
@@ -47,9 +38,9 @@ struct WritingFile: Identifiable, Sendable {
     let contents: WritingDocumentContents
     var id: String { document.name }
 
-    init(_ document: WritingDocument) {
+    init(_ document: WritingDocument, beside writingID: String? = nil) {
         self.document = document
-        contents = WritingDocumentContents(document.data)
+        contents = WritingDocumentContents(document.data, beside: writingID)
     }
 }
 
@@ -62,7 +53,9 @@ enum WritingDocuments {
     @MainActor
     static func load(writingID: String, store: WritingStore = .shared) async -> [WritingFile] {
         let files = await Task.detached(priority: .userInitiated) {
-            (try? store.database.readRoots.documentStore.documents(writingID: writingID).map(WritingFile.init)) ?? []
+            (try? store.database.readRoots.documentStore.documents(writingID: writingID).map {
+                WritingFile($0, beside: writingID)
+            }) ?? []
         }.value
         for file in files {
             if let text = file.contents.decoded?.text {
@@ -82,14 +75,12 @@ enum WritingDocuments {
     /// `line` is the open writing's, which alone can put the writing back if
     /// another device deleted it. So for each of the person's saves here.
     /// Where that gives the writing another ID, what's saved goes with it.
-    ///
-    /// `home` is the writing it was opened beside, if not `writingID`.
     @MainActor
     static func save(
-        _ text: String, writingID: String, name: String, opened: WritingDocumentContents?, openedBeside home: String? = nil,
-        store: WritingStore = .shared, beside line: WritingSaveLine?, since: Int
+        _ text: String, writingID: String, name: String, opened: WritingDocumentContents?,
+        store: WritingStore = .shared, beside line: WritingSaveLine?, since: Int, renewed: Bool = false
     ) async throws -> WritingDocumentContents? {
-        let opener = home ?? writingID
+        let opener = opened?.beside ?? writingID
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
         let source = try opened?.editableText(named: name)
@@ -101,9 +92,11 @@ enum WritingDocuments {
         // Recovered since it was opened, so it isn't there yet, unless
         // another view of it saved it there.
         let writingID = line?.home(of: writingID) ?? writingID
-        let text = line?.documentText(text) ?? text
-        let moved = source != nil && !LampExactID.same(writingID, opener)
+        let taking = source == nil ? nil : takingAlong(name, from: opener, line)
+        // The links are core's to change then, as they were opened.
+        let typed = text, text = line?.documentText(text) ?? text
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
+            + (taking.map { WritingReviewTexts.shared.known(for: opener, document: name).map($0.links.relinked) } ?? [])
         let ((saved, carried), home): ((WritingDocumentContents?, Bool), String) = try await saving(
             name, beside: writingID, line, store: store, in: write
         ) {
@@ -111,27 +104,30 @@ enum WritingDocuments {
             // download in under: a body sync put in between would have its
             // marks carried onto text that's no longer the document's.
             try LibrarySyncPass.documentChanges.withLock {
-                let bytes = try LampWritingDocumentText.encode(text, keepingSignature: source?.hasSignature == true)
-                let writing = { (expected: Data?) in
-                    try put(bytes, writingID: writingID, name: name, replacing: expected, store: store, in: write)
-                }
-                // Taken along since, it has the links of its new home.
-                let there = moved ? opened?.relinked(from: opener, to: writingID).bytes : source?.bytes
-                guard let outcome = try (moved ? writing(nil) : nil) ?? writing(there)
-                else { return ((nil, false), .nothingToRecord) }
-                if moved, let opened { TakenAlongFiles.note(name, opened.bytes, from: opener, to: writingID, in: store) }
+                let bytes = try LampWritingDocumentText.encode(
+                    taking == nil ? text : typed, keepingSignature: source?.hasSignature == true
+                )
+                guard let (stored, outcome) = try put(
+                    bytes, writingID: writingID, name: name, replacing: source?.bytes, taking, store: store, in: write
+                ) else { return ((nil, false), .nothingToRecord) }
                 let carried = (try? LampWritingDocumentReview.carry(
                     text, ofDocument: name, writingID: writingID, from: known, in: store.database.roots.reviewStore
                 )) ?? false
-                return ((WritingDocumentContents(bytes), carried), outcome)
+                return ((WritingDocumentContents(stored, beside: writingID), carried), outcome)
             }
         }
-        guard var written = saved else { return nil }
-        if moved { store.database.unrecordedDocumentSaves.forget(opener, movedWith: name) }
-        if !LampExactID.same(home, writingID) {
-            written = await Task.detached { [written] in written.relinked(from: writingID, to: home) }.value
+        guard let saved else {
+            guard source != nil, !renewed, await fits(taking, from: opener, line, store: store), let inside = write.handOn()
+            else { return nil }
+            return try await store.database.personalWrites.run(as: inside) {
+                try await save(
+                    typed, writingID: writingID, name: name, opened: opened, store: store, beside: line, since: since,
+                    renewed: taking != nil
+                )
+            }
         }
-        written.savedBeside = home
+        if taking != nil { store.database.unrecordedDocumentSaves.forget(opener, movedWith: name) }
+        let written = await following(saved, to: home, line)
         WritingReviewTexts.shared.remember(line?.documentText(text) ?? text, for: home, document: name)
         if carried { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
         await store.manager.scheduleLibraryPass()
@@ -141,31 +137,40 @@ enum WritingDocuments {
     /// A restore the page made, written over the file as it was stored
     /// (`opened`) and recorded with it, under the lock a pass takes a
     /// download in under, the file's other marks carried onto it as a save
-    /// carries them. Returns nil if the file changed meanwhile.
+    /// carries them. Returns nil if the file changed meanwhile. It goes with
+    /// a recovered writing as `save` does.
     @MainActor
     static func saveRestored(
         _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
         plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore = .shared,
-        beside line: WritingSaveLine?, since: Int
+        beside line: WritingSaveLine?, since: Int, renewed: Bool = false
     ) async throws -> WritingDocumentContents? {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
         let write = try await store.database.personalWrites.entry(since: since)
         defer { write.end() }
+        let opener = opened.beside ?? writingID, writingID = line?.home(of: writingID) ?? writingID
+        let taking = takingAlong(name, from: opener, line)
         let (saved, home): (WritingDocumentContents?, String) = try await saving(
             name, beside: writingID, line, store: store, in: write
         ) {
-            guard let (bytes, outcome) = try writeRestored(
+            guard let (stored, outcome) = try writeRestored(
                 restored, writingID: writingID, name: name, opened: opened,
-                plan: plan, base: base, known: known, store: store, in: write
+                plan: plan, base: base, known: known, taking, store: store, in: write
             ) else { return (nil, .nothingToRecord) }
-            return (WritingDocumentContents(bytes), outcome)
+            return (WritingDocumentContents(stored, beside: writingID), outcome)
         }
-        guard var written = saved else { return nil }
-        if !LampExactID.same(home, writingID) {
-            written = await Task.detached { [written] in written.relinked(from: writingID, to: home) }.value
+        guard let saved else {
+            guard !renewed, await fits(taking, from: opener, line, store: store), let inside = write.handOn() else { return nil }
+            return try await store.database.personalWrites.run(as: inside) {
+                try await saveRestored(
+                    restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: known,
+                    store: store, beside: line, since: since, renewed: taking != nil
+                )
+            }
         }
-        written.savedBeside = home
+        if taking != nil { store.database.unrecordedDocumentSaves.forget(opener, movedWith: name) }
+        let written = await following(saved, to: home, line)
         WritingReviewTexts.shared.remember(line?.documentText(restored) ?? restored, for: home, document: name)
         NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
         await store.manager.scheduleLibraryPass()
@@ -173,17 +178,18 @@ enum WritingDocuments {
     }
 
     /// Both views put back the exact file they opened if recording fails.
-    /// The plain view also reports the error to the writer.
+    /// The plain view also reports the error to the writer. `restored` and
+    /// the rest have the links they were opened with.
     fileprivate static func writeRestored(
         _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
-        plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore,
+        plan: LampWritingReview.RestorePlan, base: String, known: [String], _ taking: TakingAlong?, store: WritingStore,
         in write: PersonalWriteDoor.Entry
-    ) throws -> (bytes: Data, outcome: LampDocumentSaveOutcome)? {
+    ) throws -> (stored: Data, outcome: LampDocumentSaveOutcome)? {
         let reviews = store.database.roots.reviewStore
         return try LibrarySyncPass.documentChanges.withLock {
             let bytes = try opened.editableText(named: name).encode(restored)
-            guard let outcome = try put(
-                bytes, writingID: writingID, name: name, replacing: opened.bytes, store: store, in: write
+            guard let (stored, outcome) = try put(
+                bytes, writingID: writingID, name: name, replacing: opened.bytes, taking, store: store, in: write
             ) else { return nil }
             do {
                 _ = try reviews.update(writingID: writingID, document: name) {
@@ -192,14 +198,16 @@ enum WritingDocuments {
             } catch {
                 // Not the person's save: nobody chose these bytes again.
                 _ = try? store.database.roots.documentStore.write(
-                    opened.bytes, writingID: writingID, name: name, replacing: bytes
+                    taking?.links.relinked(opened.bytes) ?? opened.bytes, writingID: writingID, name: name, replacing: stored
                 )
                 throw error
             }
+            var from = known + [base]
+            if let links = taking?.links { from += from.map(links.relinked) + [restored] }
             _ = try? LampWritingDocumentReview.carry(
-                restored, ofDocument: name, writingID: writingID, from: known + [base], in: reviews
+                taking?.links.relinked(restored) ?? restored, ofDocument: name, writingID: writingID, from: from, in: reviews
             )
-            return (bytes, outcome)
+            return (stored, outcome)
         }
     }
 
@@ -226,7 +234,7 @@ enum WritingDocuments {
         }.value
         _ = try await saving(copy, beside: writingID, line, store: store, in: write) {
             // A name taken in the moment since it was chosen: nothing written.
-            guard let outcome = try put(
+            guard let (_, outcome) = try put(
                 source.encode(text), writingID: writingID, name: copy, replacing: nil, store: store, in: write
             ) else { throw CocoaError(.fileWriteFileExists) }
             return ((), outcome)
@@ -237,19 +245,74 @@ enum WritingDocuments {
     /// Writes a document as the person's own save, which core records against
     /// a deletion of its writing made earlier on another device. Nil if the
     /// file changed meanwhile. Before the library holds writing there is
-    /// nowhere to record it.
+    /// nowhere to record it. Gives what's stored, which has other links than
+    /// `data` where it was `taking` it along.
     nonisolated private static func put(
-        _ data: Data, writingID: String, name: String, replacing expected: Data?, store: WritingStore,
-        in write: PersonalWriteDoor.Entry
-    ) throws -> LampDocumentSaveOutcome? {
+        _ data: Data, writingID: String, name: String, replacing expected: Data?, _ taking: TakingAlong? = nil,
+        store: WritingStore, in write: PersonalWriteDoor.Entry
+    ) throws -> (stored: Data, outcome: LampDocumentSaveOutcome)? {
         let documents = store.database.roots.documentStore
+        if let taking, let expected {
+            guard !taking.wasDeleted(name, documents) else { return nil }
+            return try documents.takeAlong(name, taking.links, saving: data, over: expected, takingOld: taking.old)
+                .map { ($0.data, $0.outcome) }
+        }
         guard store.usesLibrary else {
-            return try documents.write(data, writingID: writingID, name: name, replacing: expected) ? .nothingToRecord : nil
+            return try documents.write(data, writingID: writingID, name: name, replacing: expected)
+                ? (data, .nothingToRecord) : nil
         }
         return try documents.write(
             data, writingID: writingID, name: name, replacing: expected,
             savedBy: .person(writingID: writingID, inLibraryAt: store.database.phone.library.rootURL)
-        )
+        ).map { (data, $0) }
+    }
+
+    /// How a document opened before its writing was recovered goes with it.
+    fileprivate struct TakingAlong: Sendable {
+        let links: LampDocumentLinks
+        /// Whether the old file goes too.
+        let old: Bool
+        /// It has been at the new writing.
+        let wasThere: Bool
+
+        /// Core can't tell one that has yet to go there from one deleted
+        /// there since, and would put it back unasked.
+        func wasDeleted(_ name: String, _ documents: LampWritingDocumentStore) -> Bool {
+            func isThere(_ id: String) -> Bool {
+                FileManager.default.fileExists(atPath: documents.folderURL(writingID: id).appendingPathComponent(name).path)
+            }
+            // The old one first: one taken along is there before that goes.
+            let isLeft = isThere(links.old)
+            return !isThere(links.new) && (wasThere || !isLeft)
+        }
+    }
+
+    @MainActor
+    fileprivate static func takingAlong(_ name: String, from opener: String, _ line: WritingSaveLine?) -> TakingAlong? {
+        guard let line, let links = line.links(from: opener) else { return nil }
+        return .init(links: links, old: line.takesOld(links), wasThere: line.hasSavedAtHome(document: name))
+    }
+
+    /// Whether a save refused is worth another try: the document went with
+    /// its writing meanwhile, or the links it was `taking` are made again.
+    @MainActor
+    fileprivate static func fits(
+        _ taking: TakingAlong?, from opener: String, _ line: WritingSaveLine?, store: WritingStore
+    ) async -> Bool {
+        guard let taking else { return line?.links(from: opener) != nil }
+        await line?.renewLinks(taking.links, store: store)
+        return true
+    }
+
+    /// What was just saved, as it is beside its writing now. Never read back
+    /// from there: another view's words can stand there, and a page that held
+    /// those as its own would save over them unasked.
+    @MainActor
+    private static func following(
+        _ saved: WritingDocumentContents, to home: String, _ line: WritingSaveLine?
+    ) async -> WritingDocumentContents {
+        guard let beside = saved.beside, let links = line?.links(from: beside), LampExactID.same(home, links.new) else { return saved }
+        return await Task.detached { WritingDocumentContents(links.relinked(saved.bytes), beside: links.new) }.value
     }
 
     /// Runs one of the person's saves of `name` off the main thread, then does
@@ -301,14 +364,14 @@ enum WritingDocuments {
         } catch { NSLog("%@", "[Writing] A document couldn't go with its writing: \(error)") }
     }
 
-    /// Writes a document just saved beside its writing's new ID too, if a
-    /// recovery gave it one meanwhile. The old folder is left as it is.
+    /// Takes a document just saved to its writing's new ID, if a recovery
+    /// gave it one meanwhile.
     @MainActor
     private static func follow(
         _ name: String, from writingID: String, _ line: WritingSaveLine?, store: WritingStore, in write: PersonalWriteDoor.Entry
     ) async throws -> String {
-        guard let home = line?.home(of: writingID), !LampExactID.same(home, writingID) else { return writingID }
-        guard await copy(name, from: writingID, to: home, line, store: store, in: write)
+        guard let line, let home = line.links(from: writingID)?.new else { return writingID }
+        guard await take(name, from: writingID, line, store: store, in: write)
         else { throw WritingDocumentProblem.leftBehind }
         return home
     }
@@ -316,67 +379,71 @@ enum WritingDocuments {
     /// Takes a document saved earlier with its writing, as that is recovered.
     @MainActor
     static func takeAlong(
-        _ name: String, from writingID: String, to home: String, store: WritingStore, since: Int
+        _ name: String, from writingID: String, _ line: WritingSaveLine, store: WritingStore, since: Int
     ) async -> Bool {
         guard let write = try? await store.database.personalWrites.entry(since: since) else { return false }
         defer { write.end() }
-        return await copy(name, from: writingID, to: home, nil, store: store, in: write)
+        return await take(name, from: writingID, line, store: store, in: write)
     }
 
     /// False if it couldn't be, or another file has its name there.
     @MainActor
-    private static func copy(
-        _ name: String, from writingID: String, to home: String, _ line: WritingSaveLine?, store: WritingStore,
-        in write: PersonalWriteDoor.Entry
+    private static func take(
+        _ name: String, from old: String, _ line: WritingSaveLine, store: WritingStore, in write: PersonalWriteDoor.Entry
     ) async -> Bool {
-        let files = OpenFiles.Hold(writing: home)
-        defer { files.end() }
-        let turn = store.database.unrecordedDocumentSaves.begin()
-        let outcome = try? await Task.detached(priority: .userInitiated) { () -> LampDocumentSaveOutcome? in
-            let documents = store.database.roots.documentStore
-            let file = documents.folderURL(writingID: writingID).appendingPathComponent(name)
-            let old = try Data(contentsOf: file), data = WritingDocumentContents(old).relinked(from: writingID, to: home).bytes
-            if let outcome = try put(data, writingID: home, name: name, replacing: nil, store: store, in: write) {
-                TakenAlongFiles.note(name, old, from: writingID, to: home, in: store)
-                return outcome
+        enum Took {
+            case taken(LampDocumentSaveOutcome), already, refused, gone
+        }
+        for isLast in [false, true] {
+            guard let links = line.links(from: old) else { return false }
+            let files = OpenFiles.Hold(writing: links.new), takingOld = line.takesOld(links)
+            defer { files.end() }
+            let turn = store.database.unrecordedDocumentSaves.begin()
+            let took = try? await Task.detached(priority: .userInitiated) { () -> Took? in
+                let documents = store.database.roots.documentStore
+                do {
+                    return try documents.takeAlong(name, links, takingOld: takingOld).map { .taken($0.outcome) } ?? .refused
+                } catch CocoaError.fileReadNoSuchFile {
+                    // Another save of it, or a pass, took it already. Its words
+                    // there may differ, and arrive as any others do.
+                    let there = documents.folderURL(writingID: links.new).appendingPathComponent(name)
+                    return FileManager.default.fileExists(atPath: there.path) ? .already : .gone
+                }
+            }.value
+            switch took {
+            case nil: return false
+            case .refused, .gone:
+                await line.renewLinks(links, store: store)
+                if case .refused = took, !isLast { continue }
+                return false
+            case .already: await line.renewLinks(links, store: store)
+            case .taken: break
             }
-            // Taken along already.
-            let there = try? Data(contentsOf: documents.folderURL(writingID: home).appendingPathComponent(name))
-            return there == data ? .nothingToRecord : nil
-        }.value
-        guard let outcome else { return false }
-        store.database.unrecordedDocumentSaves.forget(writingID, movedWith: name)
-        if case .notRecorded(let save) = outcome {
-            store.database.unrecordedDocumentSaves.keep(
-                save, of: name, beside: home, line, store: store, since: write.count, turn: turn
-            )
+            line.saved(document: name, beside: links.new)
+            store.database.unrecordedDocumentSaves.forget(links.old, movedWith: name)
+            if case .taken(.notRecorded(let save)) = took {
+                store.database.unrecordedDocumentSaves.keep(
+                    save, of: name, beside: links.new, line, store: store, since: write.count, turn: turn
+                )
+            }
+            return true
         }
-        return true
-    }
-
-    /// A document's links to its writing's own pictures, under the ID the
-    /// writing has now. Only the ID changes, as core changes it when it moves
-    /// the file: it knows the two for one by their bytes. The recovery's
-    /// `updatingLinks` takes out a link to a picture the writing's own text
-    /// doesn't use, which a document's can be.
-    nonisolated static func relinked(_ text: String, from old: String, to new: String) -> String {
-        let key = LampBookMediaFiles.fileSystemKey(old)
-        return text.replacing(#/lamp-media:\/\/([^\/)\u{0}-\u{20}]+)\//#.matchingSemantics(.unicodeScalar)) { match in
-            let id = String(match.1)
-            guard LampBookMediaFiles.fileSystemKey(id.removingPercentEncoding ?? id) == key else { return String(match.0) }
-            return "lamp-media://\(new)/"
-        }
+        return false
     }
 
     /// Whether a file no longer listed has really gone from its writing: one
     /// being saved as the writing is recovered is on its way there.
     @MainActor
-    fileprivate static func hasGone(
+    static func hasGone(
         _ name: String, from writingID: String, beside line: WritingSaveLine?, store: WritingStore
     ) async -> Bool {
-        while line?.isSaving(document: name) == true { try? await Task.sleep(for: .milliseconds(50)) }
-        let home = line?.home(of: writingID) ?? writingID
-        return await !load(writingID: home, store: store).contains { $0.id == name }
+        while true {
+            while line?.isSaving(document: name) == true { try? await Task.sleep(for: .milliseconds(50)) }
+            let home = line?.home(of: writingID) ?? writingID
+            if await load(writingID: home, store: store).contains(where: { $0.id == name }) { return false }
+            // It can have gone to a home it was given as the old one was read.
+            if line?.isSaving(document: name) != true, LampExactID.same(line?.home(of: writingID) ?? writingID, home) { return true }
+        }
     }
 
     /// Removes a file everywhere, as the writer saw it (`seen`): here, and
@@ -387,24 +454,40 @@ enum WritingDocuments {
     static func delete(
         writingID: String, name: String, seen: Data, store: WritingStore = .shared, beside line: WritingSaveLine?, since: Int
     ) async throws -> String? {
-        // The file may have gone with its writing since it was opened.
-        let home = line?.home(of: writingID) ?? writingID
-        let there = LampExactID.same(home, writingID) ? [] : await load(writingID: home, store: store)
-        let hasMoved = there.contains { $0.id == name }
-        let old = writingID, writingID = hasMoved ? home : writingID
-        let files = OpenFiles.Hold(writing: writingID)
+        let files = OpenFiles.Hold(writing: line?.home(of: writingID) ?? writingID)
         defer { files.end() }
         let write = try await store.database.personalWrites.entry(since: since)
         defer { write.end() }
         let source = libraryEndpoint(for: store.manager.getStorage())?.librarySource
         let device = LibrarySyncPass.deviceName
-        let kept = try await Task.detached(priority: .userInitiated) {
-            let seen = hasMoved ? WritingDocumentContents(seen).relinked(from: old, to: home).bytes : seen
-            return try LibrarySyncPass.deleteDocument(
-                writingID: writingID, name: name, seen: seen, source: source, device: device, database: store.database,
-                in: write
-            )
-        }.value
+        // The file may have gone with its writing since it was opened.
+        func look() async -> (writingID: String, seen: Data, isSeen: Bool) {
+            guard let links = line?.links(from: writingID) else { return (writingID, seen, true) }
+            return await Task.detached(priority: .userInitiated) {
+                let documents = try? store.database.readRoots.documentStore.documents(writingID: links.new)
+                guard let there = documents?.first(where: { $0.name == name })?.data else { return (links.old, seen, true) }
+                let relinked = links.relinked(seen)
+                return (links.new, relinked, there == relinked)
+            }.value
+        }
+        var kept: String?
+        while true {
+            var place = await look()
+            if !place.isSeen, let links = line?.links(from: writingID) {
+                await line?.renewLinks(links, store: store)
+                place = await look()
+            }
+            let copy = try await Task.detached(priority: .userInitiated) { [place] in
+                try LibrarySyncPass.deleteDocument(
+                    writingID: place.writingID, name: name, seen: place.seen, source: source, device: device,
+                    database: store.database, in: write
+                )
+            }.value
+            kept = copy ?? kept
+            // A pass can take it to the new writing just before that.
+            guard let links = line?.links(from: writingID), LampExactID.same(place.writingID, links.old),
+                  await !LampExactID.same(look().writingID, links.old) else { break }
+        }
         await store.manager.scheduleLibraryPass()
         return kept
     }
@@ -437,54 +520,6 @@ enum WritingDocumentProblem: LocalizedError {
         switch self {
         case .stopped(let why): why
         case .leftBehind: "This writing’s module was deleted on another device, so the writing was saved in My Writing. This file couldn’t be saved there with it."
-        }
-    }
-}
-
-/// The documents that went with a recovered writing to its new ID, for core
-/// once it moves a writing's files itself: it can't tell one changed or
-/// deleted there since from one that never went. Nothing reads this yet.
-///
-/// One file at the library's root, on this device only. A wipe takes it with
-/// the writings' files (`SyncCoordinator`). Each line is a JSON object, the
-/// digest being the SHA-256 of the old file's bytes in hex:
-///
-///     {"digest":"…","name":"outline.md","new_id":"…","old_id":"…"}
-///
-/// A line can be there twice. An empty one, or one cut short, means nothing.
-nonisolated enum TakenAlongFiles {
-    struct Line: Codable, Equatable {
-        let old_id: String, new_id: String, name: String, digest: String
-    }
-
-    private static let lock = OSAllocatedUnfairLock()
-
-    static func url(inLibraryAt root: URL) -> URL {
-        root.appendingPathComponent(".lamp-files-taken-along.jsonl")
-    }
-
-    /// Called with the file safely at its new home, as part of the write that
-    /// put it there. Failing takes nothing from that write.
-    static func note(_ name: String, _ bytes: Data, from old: String, to new: String, in store: WritingStore) {
-        guard store.usesLibrary, !LampExactID.same(old, new) else { return }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        do {
-            let line = Line(old_id: old, new_id: new, name: name, digest: LampSyncContentRevision.digest(for: bytes))
-            try append(encoder.encode(line), to: url(inLibraryAt: store.database.phone.library.rootURL))
-        } catch {
-            NSLog("%@", "[Writing] A file taken along wasn't noted (\(PhoneLibrary.errorCase(error)))")
-        }
-    }
-
-    /// Begins a line of its own, whatever a write cut short left before it.
-    static func append(_ lines: Data, to url: URL) throws {
-        try lock.withLock {
-            if !FileManager.default.fileExists(atPath: url.path) { try Data().write(to: url, options: .withoutOverwriting) }
-            let file = try FileHandle(forWritingTo: url)
-            defer { try? file.close() }
-            try file.seekToEnd()
-            try file.write(contentsOf: [UInt8(ascii: "\n")] + lines)
         }
     }
 }
@@ -549,7 +584,7 @@ final class UnrecordedDocumentSaves {
         if let other = kept[id], other.turn <= turn { kept[id] = nil }
     }
 
-    /// The file has gone with its recovered writing, whose own save of it
+    /// The file is beside its recovered writing now, whose own save of it
     /// stands for this one. Tried again, this would copy it there again,
     /// deleted there since or not.
     func forget(_ writingID: String, movedWith name: String) {
@@ -1027,7 +1062,7 @@ struct WritingDocumentPage: View {
         // since the page isn't there to appear until they are.
         _text = State(initialValue: file?.contents.decoded?.text ?? "")
         _held = State(initialValue: file?.contents)
-        _heldBeside = State(initialValue: writingID)
+        _heldBeside = State(initialValue: file?.contents.beside ?? writingID)
     }
 
     /// What the marks are followed for.
@@ -1393,7 +1428,7 @@ struct WritingDocumentPage: View {
         defer { saving = false }
         do {
             if let stored = try await WritingDocuments.save(
-                writing, writingID: writingID, name: name, opened: opened, openedBeside: heldBeside, store: store,
+                writing, writingID: writingID, name: name, opened: opened, store: store,
                 beside: line, since: since
             ) {
                 hold(stored)
@@ -1433,7 +1468,7 @@ struct WritingDocumentPage: View {
 
     private func hold(_ stored: WritingDocumentContents) {
         held = stored
-        heldBeside = stored.savedBeside ?? home
+        heldBeside = stored.beside ?? home
     }
 
     /// The file isn't among the writing's any more. An edit of one the
@@ -1635,7 +1670,9 @@ struct WritingDocumentPage: View {
             accept(stored, baseline: loaded)
         } else {
             if let live = await pageText() { text = live }
-            guard await isOwnTakenAlong(stored) else { return changedMeanwhile = true }
+            let isOwn = await isOwnTakenAlong(stored)
+            guard ended != .wiped else { return }
+            guard isOwn else { return changedMeanwhile = true }
             hold(stored)
             scheduleSave()
         }
@@ -1643,9 +1680,16 @@ struct WritingDocumentPage: View {
 
     /// The copy held here, taken to the writing's new ID with its links.
     private func isOwnTakenAlong(_ stored: WritingDocumentContents) async -> Bool {
-        guard let held, !LampExactID.same(heldBeside, home) else { return false }
-        let there = await Task.detached { [heldBeside, home] in held.relinked(from: heldBeside, to: home).bytes }.value
-        return there == stored.bytes && self.held?.bytes == held.bytes
+        guard let held else { return false }
+        for isLast in [false, true] {
+            guard let line, let links = line.links(from: heldBeside) else { return false }
+            let there = await Task.detached { links.relinked(held.bytes) }.value
+            if there == stored.bytes { return self.held?.bytes == held.bytes }
+            guard !isLast, let write = try? await store.database.personalWrites.entry(since: since) else { return false }
+            await line.renewLinks(links, store: store)
+            write.end()
+        }
+        return false
     }
 
     private func accept(_ stored: WritingDocumentContents, baseline: String?) {
@@ -2015,14 +2059,25 @@ struct WritingFileView: View {
         // The marks it named, in the text it was drawn in, if the document
         // is still that.
         guard let change = chosen.change else { return }
-        guard editable, let opened = file?.contents, let text, chosen.text == text else {
+        guard editable, let opened = file?.contents, chosen.text == text else {
             refusal = WritingRestoreRefusal.moved
             return
         }
-        let writingID = writingID
+        await restore(change, of: opened, as: chosen.text)
+    }
+
+    private func restore(
+        _ change: LampWritingReview.Change, of opened: WritingDocumentContents, as text: String, renewed: Bool = false
+    ) async {
+        let opener = opened.beside ?? writingID, writingID = line?.home(of: writingID) ?? writingID
+        let taking = WritingDocuments.takingAlong(name, from: opener, line)
         let name = name
         let wanted = LampWritingReview.Change.marks(in: change.id)
-        let known = WritingReviewTexts.shared.known(for: writingID, document: name)
+        var known = WritingReviewTexts.shared.known(for: writingID, document: name)
+        if let links = taking?.links {
+            let before = WritingReviewTexts.shared.known(for: links.old, document: name)
+            known += before + before.map(links.relinked)
+        }
         working = true
         defer { working = false }
         let files = OpenFiles.Hold(writing: writingID)
@@ -2036,10 +2091,14 @@ struct WritingFileView: View {
         do {
             let (restored, home) = try await WritingDocuments.saving(
                 name, beside: writingID, line, store: store, in: write
-            ) { [store] in
+            ) { [store, known] in
                 let reviews = store.database.roots.reviewStore
-                guard let review = try? reviews.review(writingID: writingID, document: name) else {
+                guard var review = try? reviews.review(writingID: taking?.links.old ?? writingID, document: name) else {
                     throw RestoreRefused(why: WritingRestoreRefusal.moved)
+                }
+                // A pass takes a file's marks with it.
+                if taking != nil, review.isEmpty, let there = try? reviews.review(writingID: writingID, document: name) {
+                    review = there
                 }
                 let plan: LampWritingReview.RestorePlan
                 switch review.carryingToText(text, from: known).restoring(marks: wanted, in: text) {
@@ -2050,14 +2109,21 @@ struct WritingFileView: View {
                 let restored = plan.applied(to: text)
                 guard let (_, outcome) = try WritingDocuments.writeRestored(
                     restored, writingID: writingID, name: name, opened: opened,
-                    plan: plan, base: text, known: known, store: store, in: write
+                    plan: plan, base: text, known: known, taking, store: store, in: write
                 ) else { throw RestoreRefused(why: WritingRestoreRefusal.moved) }
                 return (restored, outcome)
             }
-            WritingReviewTexts.shared.remember(restored, for: home, document: name)
+            if taking != nil { store.database.unrecordedDocumentSaves.forget(opener, movedWith: name) }
+            WritingReviewTexts.shared.remember(line?.documentText(restored) ?? restored, for: home, document: name)
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             WritingReviewMarks.marksChanged(store.manager)
         } catch {
+            if error is RestoreRefused, !renewed, await WritingDocuments.fits(taking, from: opener, line, store: store),
+               let inside = write.handOn() {
+                return await store.database.personalWrites.run(as: inside) {
+                    await restore(change, of: opened, as: text, renewed: taking != nil)
+                }
+            }
             refusal = (error as? RestoreRefused)?.why ?? error.localizedDescription
         }
     }

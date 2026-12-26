@@ -368,8 +368,7 @@ class SyncCoordinator: ObservableObject {
         root.appendingPathComponent(".lamp-wipe-set-aside", isDirectory: true)
     }
 
-    /// A folder of the writings' files, or the note of those that went with a
-    /// recovered writing (`TakenAlongFiles`), set aside while a switch that
+    /// A folder of the writings' files, set aside while a switch that
     /// discards them commits: put back if it didn't, removed once it did. A
     /// pass looks only in the live folders, so none goes up to the new
     /// endpoint meanwhile.
@@ -391,18 +390,14 @@ class SyncCoordinator: ObservableObject {
                 .appendingPathComponent("WritingWorkspaces-discarding", isDirectory: true)
             return [WritingFolder(live: documents, setAside: beside) { try mergeDocuments($0, into: documents) }]
         }
-        let root = database.phone.library.rootURL, place = wipeSetAside(inLibraryAt: root)
-        let note = TakenAlongFiles.url(inLibraryAt: root)
+        let place = wipeSetAside(inLibraryAt: database.phone.library.rootURL)
         return [
             WritingFolder(live: documents, setAside: place.appendingPathComponent("WritingWorkspaces", isDirectory: true)) {
                 try mergeDocuments($0, into: documents)
             },
             WritingFolder(
                 live: reviews.directoryURL, setAside: place.appendingPathComponent("WritingReview", isDirectory: true)
-            ) { try mergeReviews($0, into: reviews) },
-            WritingFolder(live: note, setAside: place.appendingPathComponent(note.lastPathComponent)) {
-                try TakenAlongFiles.append(Data(contentsOf: $0), to: note)
-            }
+            ) { try mergeReviews($0, into: reviews) }
         ]
     }
 

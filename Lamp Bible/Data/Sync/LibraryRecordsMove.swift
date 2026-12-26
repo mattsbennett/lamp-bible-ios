@@ -302,6 +302,12 @@ enum LibraryRecordsMove {
 
     static func marker(in root: URL) -> URL { root.appendingPathComponent(".lamp-phone-library") }
 
+    /// Whether the library's sync was claimed, as its files say. The app's own
+    /// never is under tests, which share its container.
+    static func isMarked(libraryAt root: URL, isApp: Bool) -> Bool {
+        (enabled || !isApp) && FileManager.default.fileExists(atPath: marker(in: root).path)
+    }
+
     /// The caller owns the launch gate until the cached claim agrees with
     /// SQLite. Only fixtures can exercise the move while it is disabled.
     @discardableResult

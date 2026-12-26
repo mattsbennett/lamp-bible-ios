@@ -2509,7 +2509,7 @@ final class WritingStoreTests: XCTestCase {
             .markingAssistantChange(from: "One day.", to: text))
 
         let canEdit = try await store.canEdit(moduleId: "journal")
-        let file = try XCTUnwrap(documents.documents(writingID: id).first.map(WritingFile.init))
+        let file = try XCTUnwrap(documents.documents(writingID: id).first.map { WritingFile($0) })
         let page = WritingDocumentPage(writingID: id, name: name, file: file,
                                        canEdit: canEdit, showsMarks: true, fontSize: 18, store: store, line: nil, since: 0)
         XCTAssertTrue(page.marksShown)

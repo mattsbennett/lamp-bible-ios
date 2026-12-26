@@ -91,6 +91,12 @@ struct WritingStore {
         return try await library.pictureFault(ofWriting: writingId, inModule: Self.libraryID(moduleId))
     }
 
+    /// Whether a document left under a recovered writing's old ID follows it.
+    /// In another folder than the library's, it isn't found.
+    nonisolated var movesDocuments: Bool {
+        database.phone.movesWritingFiles && database.readRoots.library != nil
+    }
+
     /// Whether sync kept this writing's words here and the server hasn't got
     /// them since. It knows nothing of words saved after the last pass.
     @concurrent func isWaiting(writingId: String, moduleId: String) async -> Bool {
@@ -670,7 +676,7 @@ struct WritingStore {
             let writing = try await prepared(draft, moduleId: moduleId, editor: true)
             await beforePutBack()
             if let recovered = try await library.recoverWriting(
-                writing, savedAt: base.map(Self.revision), reserving: reserve
+                writing, savedAt: base.map(Self.revision), reserving: reserve, inUse: { OpenFiles.writings }
             ) { return recovered }
             // Nothing to keep, or core knows of a deletion here that this
             // launch doesn't. Words aren't dropped without saying so.

@@ -161,9 +161,10 @@ class ModuleSyncManager: ObservableObject {
 
     // Notices link to the new copies. Only the rescue ledger maps those
     // back to the original IDs used by the phone's separate document store.
+    // Nothing stays where the library takes it along, if not yet.
     @concurrent private func phoneWorkspace(for notice: LampRescueNotice?) async throws -> UUID? {
         guard let notice, notice.kind == .devotional, !notice.workspaceStayedUnderOldID,
-              !notice.writingIDs.isEmpty else { return nil }
+              !database.phone.movesWritingFiles, !notice.writingIDs.isEmpty else { return nil }
         let file = database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
         var config = Configuration()
         config.readonly = true
