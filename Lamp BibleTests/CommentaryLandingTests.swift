@@ -1242,13 +1242,23 @@ final class VerseListFocusTests: XCTestCase {
     }
 
     /// The page still has the note closed last, and its editor is made
-    /// before it is laid out.
+    /// before it is laid out. The letter tapped is where the note reads.
     func testATapOnTheNoteClosedLastPutsTheCaretThere() async throws {
         try await typing("tapped", others: [.verse(5, content: "Oscar papa quebec romeo.")], rounds: 1) { shown, notes in
             for tap in 1...6 {
                 notes.editor.dismissKeyboard()
                 try await shown.eventually("the note to close") { seen(NoteEditorHostView.self, in: shown.window).isEmpty }
-                notes.editor.focusOnOpen = CGPoint(x: 175, y: 24)
+                var drawn: UITextView?
+                try await shown.eventually("the note to read") {
+                    drawn = seen(UITextView.self, in: shown.window).first { $0.text.hasPrefix("Oscar") }
+                    return (drawn?.bounds.width ?? 0) > 0
+                }
+                let read = try XCTUnwrap(drawn), text = read.text as NSString, letter = text.range(of: "omeo").location
+                let place = read.layoutManager.boundingRect(
+                    forGlyphRange: NSRange(location: read.layoutManager.glyphIndexForCharacter(at: letter), length: 1), in: read.textContainer
+                )
+                // The cell has the text 12 points in and 10 down.
+                notes.editor.focusOnOpen = CGPoint(x: 12 + place.minX + 2, y: 10 + place.midY)
                 notes.pane.openNoteID = "v5"
                 try await editing("the note, tap \(tap)", in: shown)
                 try await Task.sleep(for: .milliseconds(300))
@@ -1257,7 +1267,7 @@ final class VerseListFocusTests: XCTestCase {
                     const caret = getSelection();
                     return caret.anchorNode.textContent.slice(0, caret.anchorOffset);
                     """, in: nil, contentWorld: .page) as? String
-                XCTAssertEqual(before, "Oscar papa quebec r", "tap \(tap)")
+                XCTAssertEqual(before, text.substring(to: letter), "tap \(tap)")
             }
             notes.editor.dismissKeyboard()
         }
