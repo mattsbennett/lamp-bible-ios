@@ -1422,6 +1422,11 @@ final class Lamp_BibleUITests: XCTestCase {
     /// one gives way to the other.
     @MainActor func testANotesButtonsAreInItWithAHardwareKeyboard() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "An iPad's keyboard can be shown and hidden")
+        // The next test has the keyboard back, whatever fails here.
+        addTeardownBlock { @MainActor in
+            let app = XCUIApplication()
+            if app.state == .runningForeground, app.buttons["Keyboard"].firstMatch.exists { self.showKeyboard(in: app) }
+        }
         for orientation in ["right", "bottom"] {
             let study = StudyReaderUI()
             let app = study.app
@@ -1458,7 +1463,11 @@ final class Lamp_BibleUITests: XCTestCase {
                 keepScreenshot("note-buttons-\(orientation)-keyboard\(time)")
                 XCTAssertEqual(app.buttons.matching(identifier: "Bold").count, 1)
                 XCTAssertTrue((0...80).contains(app.keyboards.firstMatch.frame.minY - bold.frame.maxY), "\(bold.frame) isn't on the keyboard")
-                if orientation == "right" { XCTAssertEqual(page.frame, place, "The words moved") }
+                if orientation == "right" {
+                    XCTAssertEqual(page.frame, place, "The words moved")
+                } else {
+                    XCTAssertLessThan(page.frame.minY, 200, "The passage kept its room")
+                }
                 hide.tap()
                 areInTheNote("hidden" + time)
                 XCTAssertEqual(page.frame, place, "The words moved")

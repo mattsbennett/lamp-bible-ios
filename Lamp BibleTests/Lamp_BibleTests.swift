@@ -17863,6 +17863,25 @@ final class NoteEditorKeyboardTests: XCTestCase {
             XCTAssertEqual(NoteKeyboard.top(in: window), window.bounds.maxY - window.safeAreaInsets.bottom, "covered \(isCovered)")
         }
     }
+
+    /// Chat takes the passage's room on any keyboard, a note on the screen's
+    /// own alone, and a note's sheet keeps what the note had.
+    @MainActor
+    func testANoteTakesThePassagesRoomOnTheScreensKeyboardAlone() {
+        for isOnScreen in [true, false] {
+            let focus = NoteEditorFocus()
+            func takes(keyboardIsUp: Bool) -> Bool { focus.takesTheSpace(keyboardIsUp: keyboardIsUp, isOnScreen: isOnScreen) }
+            XCTAssertFalse(takes(keyboardIsUp: true))
+            focus.typing = .chat
+            XCTAssertEqual([true, false].map(takes), [true, false])
+            focus.typing = .note
+            XCTAssertEqual([true, false].map(takes), [isOnScreen, false])
+            focus.isAwaitingSheet = true
+            XCTAssertEqual([true, false].map(takes), [isOnScreen, isOnScreen])
+            focus.typing = nil
+            XCTAssertEqual(takes(keyboardIsUp: false), isOnScreen)
+        }
+    }
 }
 
 /// The catalog the notes editor finds verse references by is the one the

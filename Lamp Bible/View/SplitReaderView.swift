@@ -134,18 +134,8 @@ struct SplitReaderView: View {
     /// not make room for the keyboard a second time.
     private var notesTakeTheSpace: Bool {
         notesPanelVisible
-            && (typingTakesTheSpace || noteEditorFocus.isAwaitingSheet)
+            && noteEditorFocus.takesTheSpace(keyboardIsUp: keyboardHeight > 0, isOnScreen: noteKeyboard.isOnScreen)
             && effectiveOrientation != "right"
-    }
-
-    private var typingTakesTheSpace: Bool {
-        guard keyboardHeight > 0 else { return false }
-        switch noteEditorFocus.typing {
-        case .chat: return true
-        // The passage has room above the short bar of a hardware keyboard.
-        case .note: return noteKeyboard.isOnScreen
-        case nil: return false
-        }
     }
 
     private var showsRightPanel: Bool { notesPanelVisible && effectiveOrientation == "right" }

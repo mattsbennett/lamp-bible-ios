@@ -605,6 +605,13 @@ final class NoteEditorFocus: ObservableObject {
     /// A sheet opened from the note has the keyboard for now, and the note
     /// carries on when it closes: the space stays the note's meanwhile.
     @Published var isAwaitingSheet = false
+
+    /// Whether what is typed in takes the passage's room.
+    func takesTheSpace(keyboardIsUp: Bool, isOnScreen: Bool) -> Bool {
+        if typing == .chat, keyboardIsUp { return true }
+        // The passage has room above the short bar of a hardware keyboard.
+        return isOnScreen && (typing == .note && keyboardIsUp || isAwaitingSheet)
+    }
 }
 
 /// What the formatting bar shows as on, from the editor's selection.
