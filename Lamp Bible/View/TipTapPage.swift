@@ -912,7 +912,7 @@ final class NoteEditorHostView: UIView {
             max-width:min(100%,\(NotePictures.maxPixels)px);max-height:\(NotePictures.maxPixels)px}
             .tiptap figure.image-block figcaption{margin:\(points(2 * around)) 0 0;\
             font-size:\(points(caption));font-style:normal;line-height:\(points(text.uiFont(size: caption).lineHeight))}
-            .tiptap figure.image-block figcaption:empty{position:absolute;margin:0}
+            .tiptap figure.image-block figcaption:empty{display:none}
             """
     }
 

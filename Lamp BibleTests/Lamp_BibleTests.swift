@@ -17222,6 +17222,16 @@ final class NoteEditorPageTests: XCTestCase {
         }
     }
 
+    /// A picture's caption isn't written in a note, so none is offered.
+    func testAPictureWithoutACaptionOffersNone() async throws {
+        let view = host()
+        view.attach(key: "test|uncaptioned", markdown: "![](media/none)\n\n![Words](media/none)", fontSize: 16)
+        await eventually("the note") { view.isShowingDocument }
+        let shown = try await ask("return [...document.querySelectorAll('figcaption')].map(c => c.getClientRects().length)", of: view) as? [Int]
+        XCTAssertEqual(shown, [0, 1])
+        view.detach()
+    }
+
     // MARK: Notes another app wrote its own way
 
     /// Markdown the editor writes back otherwise, as the Mac may store it.
