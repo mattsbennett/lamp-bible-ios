@@ -647,10 +647,10 @@ final class ReaderLoadTests: XCTestCase {
             ask?(request.notes)
             try await settle()
             // The note loses the focus, to the sheet if there is one.
-            focus.isEditing = true
+            focus.typing = .note
             try await settle()
             focus.lastBlurredKey = scope(request.notes)?.editorKey("v5")
-            focus.isEditing = false
+            focus.typing = nil
             try await wait { editorKey(in: window) == nil }
             XCTAssertNil(editorKey(in: window), "\(name): the note is still open")
             if ask != nil {
@@ -693,10 +693,10 @@ final class ReaderLoadTests: XCTestCase {
 
     /// The note open loses the focus, which closes it.
     private func blur(_ request: Request) async throws {
-        NoteEditorFocus.shared.isEditing = true
+        NoteEditorFocus.shared.typing = .note
         try await settle()
         NoteEditorFocus.shared.lastBlurredKey = request.notes.load.scope?.editorKey("v5")
-        NoteEditorFocus.shared.isEditing = false
+        NoteEditorFocus.shared.typing = nil
     }
 
     private func isUp(_ shown: Hosted) -> Bool { shown.window.rootViewController?.presentedViewController != nil }

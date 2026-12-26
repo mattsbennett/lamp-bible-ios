@@ -1470,6 +1470,32 @@ final class Lamp_BibleUITests: XCTestCase {
         }
     }
 
+    /// Chat below the passage takes the passage's room while it is typed in,
+    /// wherever a note's buttons were last.
+    @MainActor func testChatTakesThePassagesRoomWhileItIsTypedIn() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-notesPanelOrientation", "bottom"]
+        study.launch(ai: true)
+        study.openMore()
+        study.tap("Chat")
+        let back = app.buttons["lamp.study.chatBack"].firstMatch
+        let field = app.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH 'Ask about'")).firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertGreaterThan(back.frame.minY, 250, "Chat isn't below the passage")
+        field.tap()
+
+        let end = Date().addingTimeInterval(8)
+        while back.frame.minY > 200, Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.2)) }
+        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        keepScreenshot("chat-typing")
+        XCTAssertLessThan(back.frame.minY, 200, "The passage kept its room")
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.exists)
+        XCTAssertLessThan(field.frame.maxY, keyboard.frame.minY, "The keyboard is over Chat")
+    }
+
     /// Brings an iPad's own keyboard back from the short bar it was hidden
     /// to. A simulator keeps it hidden for the next test otherwise.
     @MainActor private func showKeyboard(in app: XCUIApplication) {

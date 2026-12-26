@@ -116,9 +116,8 @@ struct SplitReaderView: View {
     @State private var dividerY: CGFloat = 0
     /// The divider is dragged far enough that letting go closes the panel.
     @State private var panelDragWouldClose = false
-    /// While a note is being typed with the keyboard up, the space above the
-    /// keyboard is too little for both panes, and the notes take it. Above the
-    /// short bar a hardware keyboard leaves there is room for both.
+    /// While a note or Chat is being typed with the keyboard up, the space
+    /// above the keyboard is too little for both panes, and the panel takes it.
     @StateObject private var noteEditorFocus = NoteEditorFocus()
     @ObservedObject private var noteKeyboard = NoteKeyboard.shared
     @State private var keyboardHeight: CGFloat = 0
@@ -135,8 +134,18 @@ struct SplitReaderView: View {
     /// not make room for the keyboard a second time.
     private var notesTakeTheSpace: Bool {
         notesPanelVisible
-            && (noteEditorFocus.isEditing && keyboardHeight > 0 && noteKeyboard.isOnScreen || noteEditorFocus.isAwaitingSheet)
+            && (typingTakesTheSpace || noteEditorFocus.isAwaitingSheet)
             && effectiveOrientation != "right"
+    }
+
+    private var typingTakesTheSpace: Bool {
+        guard keyboardHeight > 0 else { return false }
+        switch noteEditorFocus.typing {
+        case .chat: return true
+        // The passage has room above the short bar of a hardware keyboard.
+        case .note: return noteKeyboard.isOnScreen
+        case nil: return false
+        }
     }
 
     private var showsRightPanel: Bool { notesPanelVisible && effectiveOrientation == "right" }

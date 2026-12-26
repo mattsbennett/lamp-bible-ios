@@ -311,7 +311,7 @@ struct AgentRemotePanel: View {
             openWritingChat()
         }
         .onDisappear {
-            if writing == nil, composerFocused || codeFocused { focus.isEditing = false }
+            if writing == nil, composerFocused || codeFocused { focus.typing = nil }
             client.panelDisappeared()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
@@ -326,7 +326,7 @@ struct AgentRemotePanel: View {
         // note being typed does: the reader lays the split out around it.
         .onChange(of: composerFocused || codeFocused) { _, focused in
             // In the reader only: a sheet makes room for the keyboard itself.
-            if writing == nil { focus.isEditing = focused }
+            if writing == nil { focus.typing = focused ? .chat : nil }
         }
         .lampSheet(isPresented: $showingScanner) { scannerSheet }
     }

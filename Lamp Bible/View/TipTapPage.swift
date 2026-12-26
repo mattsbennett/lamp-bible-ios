@@ -575,12 +575,15 @@ final class TipTapPagePool {
 
 // MARK: - The note editor
 
-/// Whether a note is being typed in, for the layout around the panes. Each
+/// Whether a note or Chat is being typed in, for the layout around them. Each
 /// window has its own.
 @MainActor
 final class NoteEditorFocus: ObservableObject {
     static let shared = NoteEditorFocus()
-    @Published var isEditing = false
+    /// What the tool panel's keyboard types in.
+    enum Typing { case note, chat }
+    @Published var typing: Typing?
+    var isEditing: Bool { typing != nil }
     /// The note that stopped being typed in last, by its editor key, so the
     /// one closed is that one, not the one opening as it hands over.
     var lastBlurredKey: String?
@@ -925,7 +928,7 @@ final class NoteEditorHostView: UIView {
         guard handle?.focused == nil || handle?.focused === self else { return }
         let focus = handle?.focus ?? .shared
         if !hasFocus { focus.lastBlurredKey = key }
-        focus.isEditing = hasFocus
+        focus.typing = hasFocus ? .note : nil
     }
 
     private func report(_ markdown: String) {
