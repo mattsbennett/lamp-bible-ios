@@ -707,6 +707,7 @@ final class NoteEditorHostView: UIView {
     fileprivate var lastReported = ""
     fileprivate var media: NotePictureMap = [:]
     private var caret: CGRect?
+    private var fontSize: CGFloat?
     private var editorHasFocus = false
     /// Where the caret is to go, until the view has a width.
     private var pointToFocus: CGPoint?
@@ -901,6 +902,7 @@ final class NoteEditorHostView: UIView {
     /// over it, kept in one style element.
     @MainActor
     func applyToolText(fontSize: CGFloat) {
+        self.fontSize = fontSize
         let rules = Self.rules(TipTapPagePool.shared.toolText(), fontSize: CGFloat(Int(fontSize)), scale: max(traitCollection.displayScale, 1))
         page?.run("""
             (function(){var e=document.getElementById('lamp-tool-text');\
@@ -1067,6 +1069,8 @@ final class NoteEditorHostView: UIView {
             let isDark = traitCollection.userInterfaceStyle == .dark
             page?.run("window.editorAPI.setTheme(\(isDark))")
         }
+        // On another display, or in a window at last: its pictures go by it.
+        if previous?.displayScale != traitCollection.displayScale, let fontSize { applyToolText(fontSize: fontSize) }
     }
 }
 

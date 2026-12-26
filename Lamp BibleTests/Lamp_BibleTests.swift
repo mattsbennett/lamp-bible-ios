@@ -17233,6 +17233,24 @@ final class NoteEditorPageTests: XCTestCase {
         view.detach()
     }
 
+    /// The pictures' size follows the display the note is on.
+    func testANotesPicturesGoByTheDisplayTheyAreOn() async throws {
+        let view = host()
+        view.attach(key: "test|display", markdown: "![](media/none)", fontSize: 16)
+        await eventually("the note") { view.isShowingDocument }
+        func zoom() async throws -> Double {
+            let zoom = try await ask("return parseFloat(getComputedStyle(document.querySelector('figure img')).zoom)", of: view)
+            return try XCTUnwrap(zoom as? Double)
+        }
+        for scale in [view.traitCollection.displayScale, 1] {
+            view.traitOverrides.displayScale = scale
+            view.updateTraitsIfNeeded()
+            let shown = try await zoom()
+            XCTAssertEqual(shown, 1 / scale, accuracy: 0.01)
+        }
+        view.detach()
+    }
+
     /// With a note in its window, a keyboard is known of when another field
     /// brings it up, and has the note's buttons on it once the note takes it.
     func testANoteTakingAnotherFieldsKeyboardHasItsButtonsOnIt() async throws {
