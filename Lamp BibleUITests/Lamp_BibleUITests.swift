@@ -1403,6 +1403,9 @@ final class Lamp_BibleUITests: XCTestCase {
 
         // Closed, the panel follows the passage again, and the words are only
         // in the chapter they were written on.
+        // A new phone's keyboard first offers a tip, over its bar.
+        let tip = app.buttons["Continue"].firstMatch
+        if tip.exists { tip.tap() }
         app.buttons["Dismiss keyboard"].firstMatch.tap()
         XCTAssertTrue(page.waitForNonExistence(timeout: 10))
         if !isBeside { scroll(to: 19_117_001) }
