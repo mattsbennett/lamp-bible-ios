@@ -17827,6 +17827,42 @@ final class NoteEditorKeyboardTests: XCTestCase {
             XCTAssertFalse(NoteKeyboard.isWhole(76 + bar), "\(bar)")
         }
     }
+
+    @MainActor
+    private func openWindow() throws -> UIWindow {
+        let window = UIWindow(windowScene: try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene))
+        window.rootViewController = UIViewController()
+        window.isHidden = false
+        return window
+    }
+
+    /// A window beside others can end above the keyboard's foot.
+    @MainActor
+    func testAKeyboardIsAsTallAsItStandsOnTheScreen() throws {
+        let window = try openWindow()
+        defer { window.isHidden = true }
+        window.frame.size.height = window.screen.bounds.height - 200
+        let foot = window.bounds.maxY, none = window.safeAreaInsets.bottom
+        XCTAssertEqual(NoteKeyboard.height(from: foot - 100, in: window), 300)
+        XCTAssertEqual(NoteKeyboard.height(from: foot - none, in: window), none)
+    }
+
+    /// A window answers right the first time it is asked, though nothing had
+    /// its keyboard guide laid out, and from a full-screen cover too.
+    @MainActor
+    func testAWindowKnowsWhereItsKeyboardIsWhenFirstAsked() async throws {
+        for isCovered in [false, true] {
+            let window = try openWindow()
+            defer { window.isHidden = true }
+            if isCovered {
+                let root = try XCTUnwrap(window.rootViewController), cover = UIViewController()
+                cover.modalPresentationStyle = .fullScreen
+                await withCheckedContinuation { done in root.present(cover, animated: false) { done.resume() } }
+                XCTAssertNil(root.view.window, "The cover isn't over it")
+            }
+            XCTAssertEqual(NoteKeyboard.top(in: window), window.bounds.maxY - window.safeAreaInsets.bottom, "covered \(isCovered)")
+        }
+    }
 }
 
 /// The catalog the notes editor finds verse references by is the one the

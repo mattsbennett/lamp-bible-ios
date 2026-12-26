@@ -429,20 +429,35 @@ final class NoteKeyboard: NSObject, ObservableObject {
 
     /// Once the window knows of the move. The move's own frame isn't gone by:
     /// a keyboard hidden to its short bar still gives its whole one.
-    fileprivate func judge() {
+    fileprivate func judge(isSecondLook: Bool = false) {
         DispatchQueue.main.async { [self] in
             guard let window = texts.allObjects.first(where: { $0.isFirstResponder && $0.window?.isKeyWindow == true })?.window,
                   let top = Self.top(in: window) else { return }
-            let isWhole = Self.isWhole(window.bounds.maxY - top)
+            let isWhole = Self.isWhole(Self.height(from: top, in: window))
             guard isWhole != isOnScreen else { return }
+            // A phone being turned can have the bar alone for a moment. An
+            // iPad isn't waited for, with its bar on a hardware keyboard.
+            if !isWhole, !isSecondLook, UIDevice.current.userInterfaceIdiom == .phone {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.judge(isSecondLook: true) }
+                return
+            }
             isOnScreen = isWhole
             for text in texts.allObjects where text.isFirstResponder { text.reloadInputViews() }
         }
     }
 
-    /// Whether this much of a window's foot is a keyboard to type on. The
-    /// short bar a hardware one leaves is 76 points, or 122 with the note's
-    /// bar on it; the least whole one, a phone's on its side, is 162.
+    /// How tall the keyboard is that begins there: to the foot of the screen,
+    /// which a window beside others can stop short of.
+    static func height(from top: CGFloat, in window: UIWindow) -> CGFloat {
+        let overlap = window.bounds.maxY - top
+        guard overlap > window.safeAreaInsets.bottom + 1 else { return overlap }
+        let screen = window.screen
+        return screen.bounds.maxY - window.convert(CGPoint(x: 0, y: top), to: screen.coordinateSpace).y
+    }
+
+    /// Whether a keyboard this tall is one to type on. The short bar a
+    /// hardware one leaves is 76 points, or 122 with the note's bar on it;
+    /// the least whole one, a phone's on its side, is 162.
     static func isWhole(_ height: CGFloat) -> Bool { height >= 140 }
 
     /// Where the keyboard docked at a window's foot begins, with the bars on
