@@ -882,7 +882,7 @@ final class NoteEditorHostView: UIView {
     /// over it, kept in one style element.
     @MainActor
     func applyToolText(fontSize: CGFloat) {
-        let rules = Self.rules(TipTapPagePool.shared.toolText(), fontSize: CGFloat(Int(fontSize)))
+        let rules = Self.rules(TipTapPagePool.shared.toolText(), fontSize: CGFloat(Int(fontSize)), scale: max(traitCollection.displayScale, 1))
         page?.run("""
             (function(){var e=document.getElementById('lamp-tool-text');\
             if(!e){e=document.createElement('style');e.id='lamp-tool-text';document.head.appendChild(e);}\
@@ -890,7 +890,7 @@ final class NoteEditorHostView: UIView {
             """)
     }
 
-    static func rules(_ text: LampToolText, fontSize: CGFloat) -> String {
+    static func rules(_ text: LampToolText, fontSize: CGFloat, scale: CGFloat) -> String {
         let family = text.isSerif
             ? "ui-serif, \"New York\", \"Iowan Old Style\", Georgia, serif"
             : "-apple-system, system-ui, sans-serif"
@@ -903,7 +903,6 @@ final class NoteEditorHostView: UIView {
         let half = text.lineSpacing / 2
         // A picture: the space above and below it, and its caption's size.
         let around = fontSize * 0.3, caption = fontSize * 0.85
-        let scale = UITraitCollection.current.displayScale
         // The system's semibold, which is lighter in the serif.
         let bold = text.isSerif ? 568 : 600
         let headings = (1...6).map { level in
@@ -921,6 +920,7 @@ final class NoteEditorHostView: UIView {
             .tiptap li>:is(ul,ol){margin-top:0}
             .tiptap blockquote p{margin-bottom:0}
             .tiptap.tiptap>hr{margin:1.5lh 0 0;padding-bottom:calc(0.5lh - 1px)}
+            .tiptap.tiptap>hr:first-child{margin-top:0.5lh}
             .tiptap :is(ul,ol){padding-left:1.4em}
             .tiptap blockquote{padding:0 0 0 1em;border-left:0;\
             box-shadow:inset 3px 0 0 color-mix(in srgb,var(--accent-color) 55%,transparent)}

@@ -17173,6 +17173,7 @@ final class NoteEditorPageTests: XCTestCase {
             "numbers": (1...12).map { "\($0). item \($0) " + ($0 == 3 ? long : "") }.joined(separator: "\n"),
             "quote": "Before\n\n> " + long + "\n>\n> second\n>\n> > deeper " + long + "\n\nAfter",
             "rule": "One\n\n---\n\nTwo",
+            "rule first": "---\n\nTwo",
             "pictures": "Before\n\n![](media/small)\n\nAfter\n\n![A caption](media/wide)\n\n# More",
             "picture first": "![A caption](media/small)\n\nAfter",
         ]
