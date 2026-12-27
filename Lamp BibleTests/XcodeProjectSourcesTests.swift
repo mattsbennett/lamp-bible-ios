@@ -764,6 +764,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 + "tryuserDatabase.saveSyncSettings(updated)}}else"
         ))
         XCTAssertEqual(coordinator.components(separatedBy: "WebDAVKeychain()").count, 3)
+        XCTAssertEqual(coordinator.components(
+            separatedBy: "username:settings.webdavUsername,password:savedPassword)").count, 3)
         // Each with the server it was given, the switch's and the setup's.
         XCTAssertEqual(coordinator.components(
             separatedBy: "saveWebDAV(url:server.url,username:server.signInName,password:server.password)").count, 3)

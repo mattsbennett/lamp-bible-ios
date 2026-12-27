@@ -266,6 +266,14 @@ final class WebDAVPasswordServerTests: XCTestCase {
         draft.server.username = "reader"
         XCTAssertTrue(draft.needsPassword)
         XCTAssertFalse(draft.isComplete())
+
+        // One typed first is that server's all the same.
+        let first = WebDAVDraft(WebDAVServer())
+        first.server.password = "one"
+        first.server.url = "https://nas.invalid"
+        await first.test(unreached: "No answer") { _ in false }
+        first.server.url = "https://other.invalid"
+        XCTAssertEqual(first.server.password, "")
     }
 
     /// Nothing is saved, so the server in use keeps its password.
