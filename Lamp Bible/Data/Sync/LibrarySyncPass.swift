@@ -173,7 +173,7 @@ struct LibrarySyncPass {
 
     typealias Store = any ModuleStorage & LampSyncRemoteStore
 
-    let storage: Store
+    private(set) var storage: Store
     /// The endpoint, as the settings sync names it. Revisions and records
     /// mean nothing at any other.
     let source: String
@@ -246,11 +246,13 @@ struct LibrarySyncPass {
         // archive is still there, at the revision this device imported, one
         // HEAD says so without the library being downloaded to learn it. A
         // truly empty library is claimed here before anything is written. A
-        // folder this device has synced with and can't find is not one.
+        // folder this device has synced with and can't find is not one, and
+        // one made here is not made again by the rest of the pass.
+        var pass = self
         do {
+            pass.storage = try await LampSyncLibraryPass.requiringItsFolder(storage, at: source, of: database.phone.library)
             _ = try await LampSyncSettingsStore.readOrClaim(
-                from: LampSyncLibraryPass.requiringItsFolder(storage, at: source, of: database.phone.library),
-                knownArchiveRevision: knownArchiveRevision, patience: patience
+                from: pass.storage, knownArchiveRevision: knownArchiveRevision, patience: patience
             )
         } catch LampSyncSettingsStore.StoreError.notMigrated(let revision) {
             let phone = try await Self.isThisDevicesOwnLibrary(in: storage, source: source,
@@ -262,7 +264,7 @@ struct LibrarySyncPass {
         // The bundle exists even if the handover or first transfer fails.
         checks?.earlierLibrary(at: source, phone: nil)
         try await handOverQueuedDeletions()
-        return try await runCore(started: started)
+        return try await pass.runCore(started: started)
     }
 
     nonisolated static let rejectedHighlightsKey = "LibrarySync.rejectedHighlights.v1"

@@ -881,7 +881,8 @@ extension LibrarySyncPass {
     /// The claim holds the gate, and a change of server ends it unless its
     /// bundle is on the way, so it can't write to a server left. The pass
     /// after it takes the gate itself. It claims a folder only where that is
-    /// there, if this device has synced with it, as a pass does.
+    /// there, if this device has synced with it, as a pass does, and the pass
+    /// after it makes none.
     @discardableResult
     static func movePhoneLibrary(
         storage: any LibraryEndpoint, modules: ModuleSyncManager = .shared, checks: SyncCoordinator = .shared,
@@ -890,20 +891,23 @@ extension LibrarySyncPass {
         },
         sync: Run = LibrarySyncPass.runIfMigrated
     ) async throws -> Outcome {
+        let rooted: any LibraryEndpoint
         do {
-            try await withPassGate(modules, waiting: true, schedule: { schedule(on: storage, after: 0) }) {
+            rooted = try await withPassGate(modules, waiting: true, schedule: { schedule(on: storage, after: 0) }) {
                 guard isActiveLibraryEndpoint(storage, checks: checks), !checks.endsPasses else { throw CancellationError() }
-                try await untilEnded(of: modules) {
-                    try await claim(LampSyncLibraryPass.requiringItsFolder(
+                return try await untilEnded(of: modules) {
+                    let rooted = try await LampSyncLibraryPass.requiringItsFolder(
                         storage, at: storage.librarySource, of: modules.database.phone.library
-                    ))
+                    )
+                    try await claim(rooted)
+                    return rooted
                 }
             }
         } catch let unconfirmed as LampSyncConditionalWrite.Unconfirmed {
             throw MovedButNotSynced(underlying: unconfirmed)
         } catch { throw ICloudLibraryStorage.inThisAppsWords(error) }
         do {
-            return try await sync(storage, true, {})
+            return try await sync(rooted, true, {})
         } catch {
             // Left since: no Sync Now here would reach it.
             guard isActiveLibraryEndpoint(storage, checks: checks) else { throw CancellationError() }

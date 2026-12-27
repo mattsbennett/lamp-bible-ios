@@ -17106,6 +17106,54 @@ final class ICloudLibraryMoveTests: XCTestCase {
 
     private var sentNotes: URL { root.appendingPathComponent("Notes/\(moduleId!).lamp") }
 
+    /// Runs once as a pass's claim is behind it and core's part to come.
+    private final class AfterClaim: UserDefaults, @unchecked Sendable {
+        var source = "", act: (() throws -> Void)?
+        override func bool(forKey key: String) -> Bool {
+            if key == LibraryRecordsMove.handOverKey(source), let act {
+                self.act = nil
+                XCTAssertNoThrow(try act())
+            }
+            return super.bool(forKey: key)
+        }
+    }
+
+    /// The folder a first sync made is not made again by the rest of it.
+    func testAFolderGoneAfterTheClaimIsNotMadeAgain() async throws {
+        try FileManager.default.removeItem(at: root)
+        try seedPhoneNotes()
+        let defaults = try XCTUnwrap(AfterClaim(suiteName: suite.name)), root = root!
+        defaults.source = storage.librarySource
+        defaults.act = {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(LampSyncSettingsStore.path).path))
+            try FileManager.default.removeItem(at: root)
+        }
+        let pass = try await fixturePass(defaults)
+        do {
+            _ = try await pass.run()
+            XCTFail("Synced")
+        } catch LampSyncDirectoryStore.StoreError.missingRoot {}
+        XCTAssertNil(defaults.act)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    /// Nor is a Move's by the sync that follows it.
+    func testAFolderGoneAfterAMoveIsNotMadeAgain() async throws {
+        try seedPhoneLibrary()
+        let checks = try await checks()
+        do {
+            try await LibrarySyncPass.movePhoneLibrary(storage: storage, modules: checks.manager, checks: checks, sync: { storage, _, _ in
+                try FileManager.default.removeItem(at: self.root)
+                self.storage = try XCTUnwrap(storage as? ICloudLibraryStorage)
+                return try await self.fixturePass().run()
+            })
+            XCTFail("Synced")
+        } catch let error as LibrarySyncPass.MovedButNotSynced {
+            guard case LampSyncDirectoryStore.StoreError.missingRoot = error.underlying else { return XCTFail("\(error)") }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
     /// An iCloud account signed in, with its container at `container`.
     private final class SignedIn: FileManager, @unchecked Sendable {
         let container: URL
