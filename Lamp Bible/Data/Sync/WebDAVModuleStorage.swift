@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import LampCore
 import LampModuleKit
 
 // MARK: - WebDAV Server
@@ -208,84 +209,79 @@ class WebDAVModuleStorage: ModuleStorage, LampSyncRemoteStore {
 
 // MARK: - Keychain Helper
 
-/// Helper for securely storing WebDAV credentials in Keychain
-enum KeychainHelper {
-    private static let service = "com.lampbible.webdav"
+/// A WebDAV password and the server it was given for
+/// (`LampSyncAccount.server(at:)`), kept in one Keychain item so that neither
+/// can be mistaken for another's.
+struct KeptWebDAVPassword: Equatable {
+    var password: String
+    /// Empty where the address had none, and nil for one kept before Lamp
+    /// noted servers: that one is for the address saved beside it.
+    var server: String?
 
-    /// Save WebDAV password to Keychain. An empty one is no password: the
-    /// stored one is removed.
-    static func saveWebDAVPassword(_ password: String) throws {
+    /// The password, if the server at the address saved in settings is the
+    /// one it's for.
+    func password(forSavedAddress address: String) -> String? {
+        guard let here = LampSyncAccount.server(at: address) else { return nil }
+        return (server ?? here) == here ? password : nil
+    }
+}
+
+/// The WebDAV password in the Keychain. A test gives a service of its own.
+struct WebDAVKeychain {
+    var service = "com.lampbible.webdav"
+
+    private var item: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "webdav_password",
+        ]
+    }
+
+    /// An empty password is none: the stored one is removed.
+    func save(_ password: String, forServerAt address: String?) throws {
         guard !password.isEmpty else {
-            try deleteWebDAVPassword()
+            let status = SecItemDelete(item as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw KeychainError.deleteFailed(status)
+            }
             return
         }
-        guard let passwordData = password.data(using: .utf8) else {
-            throw KeychainError.encodingFailed
-        }
-
-        // Delete existing password first
-        try? deleteWebDAVPassword()
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: "webdav_password",
-            kSecValueData as String: passwordData,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        // In place, so that the last password stays where this one can't be stored.
+        let value: [String: Any] = [
+            kSecValueData as String: Data(password.utf8),
+            kSecAttrGeneric as String: Data((address.flatMap(LampSyncAccount.server) ?? "").utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
-
-        let status = SecItemAdd(query as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainError.saveFailed(status)
+        var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(item.merging(value) { $1 } as CFDictionary, nil)
         }
+        guard status == errSecSuccess else { throw KeychainError.saveFailed(status) }
     }
 
-    /// Retrieve WebDAV password from Keychain
-    static func getWebDAVPassword() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: "webdav_password",
+    func read() -> KeptWebDAVPassword? {
+        let query = item.merging([
             kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]) { $1 }
         var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-
-        guard status == errSecSuccess,
-              let passwordData = result as? Data,
-              let password = String(data: passwordData, encoding: .utf8) else {
-            return nil
-        }
-
-        return password
-    }
-
-    /// Delete WebDAV password from Keychain
-    static func deleteWebDAVPassword() throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: "webdav_password"
-        ]
-
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw KeychainError.deleteFailed(status)
-        }
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let found = result as? [String: Any],
+              let password = (found[kSecValueData as String] as? Data).flatMap({ String(data: $0, encoding: .utf8) })
+        else { return nil }
+        let server = (found[kSecAttrGeneric as String] as? Data).flatMap { String(data: $0, encoding: .utf8) }
+        return KeptWebDAVPassword(password: password, server: server)
     }
 }
 
 enum KeychainError: Error, LocalizedError {
-    case encodingFailed
     case saveFailed(OSStatus)
     case deleteFailed(OSStatus)
 
     var errorDescription: String? {
         switch self {
-        case .encodingFailed:
-            return "Failed to encode password"
         case .saveFailed(let status):
             return "Failed to save to Keychain: \(status)"
         case .deleteFailed(let status):

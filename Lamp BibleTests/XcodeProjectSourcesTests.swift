@@ -756,8 +756,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let coordinator = try code("Data/Sync/SyncCoordinator.swift")
         XCTAssertTrue(coordinator.contains("run:{tryawaitself.syncAll(waiting:false)}"))
         // A test's coordinator has no business with the Keychain.
-        XCTAssertTrue(coordinator.contains("database.isAppDatabase?KeychainHelper.getWebDAVPassword():nil"))
-        XCTAssertEqual(coordinator.components(separatedBy: ".getWebDAVPassword()").count, 2)
+        XCTAssertTrue(coordinator.contains(
+            "guarddatabase.isAppDatabase,letaddress=settings.webdavURLelse{returnnil}"
+                + "returnWebDAVKeychain().read()?.password(forSavedAddress:address)"))
+        XCTAssertTrue(coordinator.contains("letkeychain=database.isAppDatabase?WebDAVKeychain():nil"))
+        XCTAssertEqual(coordinator.components(separatedBy: "WebDAVKeychain()").count, 3)
         XCTAssertTrue(coordinator.contains("funcsyncNow()asyncthrows{tryawaitsyncAll(begin:retryMove)}funcsyncAll(waiting:Bool=true,"))
         XCTAssertTrue(coordinator.contains(
             "withSyncOperation(waiting:waiting){tryawaitrunPass(waiting:waiting&&!database.isSyncClaimed,begin:begin)}"
@@ -780,6 +783,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 + "wipeUnfinished:switchEnding?.wipeUnfinished==true,"
         ))
         XCTAssertTrue(settings.contains("saving:{tryawaitSyncCoordinator.shared.keepForSetup($0)}"))
+        // A saved password is shown, tested and saved only for its own server.
+        XCTAssertTrue(settings.contains("WebDAVKeychain().read()?.password(forSavedAddress:provider.url)"))
+        XCTAssertEqual(settings.components(separatedBy: "WebDAVKeychain()").count, 2)
+        XCTAssertTrue(settings.contains("guard!isSaving,draft.hasItsPassword()else{return}"))
+        XCTAssertEqual(settings.components(separatedBy: "WebDAVPasswordField(draft:draft)").count, 3)
         let modules = try code("View/ModuleManagerView.swift")
         XCTAssertTrue(modules.contains("){syncAllModules()}.disabled(isSyncing)"))
         XCTAssertTrue(modules.contains("funcsyncAllModules(){isSyncing=trueTask{do{tryawaitSyncCoordinator.shared.syncNow()"))

@@ -286,7 +286,9 @@ struct SettingsView: View {
             loadedProvider = nil
             await syncCoordinator.prepareForSettings()
             guard !Task.isCancelled, provider == self.provider else { return }
-            let password = await Task.detached { KeychainHelper.getWebDAVPassword() }.value
+            let password = await Task.detached {
+                WebDAVKeychain().read()?.password(forSavedAddress: provider.url)
+            }.value
             guard !Task.isCancelled, provider == self.provider else { return }
             webdavURL = provider.url
             webdavUsername = provider.username
@@ -1383,13 +1385,59 @@ struct MigrationProgressView: View {
 
 /// A WebDAV server as it is typed, and what testing it found. That belongs to
 /// the server that was tested, whatever has been typed since.
+///
+/// A password saved, or used here, is for the server it was given for: at an
+/// address on another the field is empty, and filled in again if the address
+/// goes back.
 @MainActor @Observable
 final class WebDAVDraft {
-    var server: WebDAVServer
+    private var url: String
+    private var username: String
+    /// The password as typed, until it's used; nil where the field shows the
+    /// one known for the address.
+    private var typedPassword: String?
+    /// By server (`LampSyncAccount.server(at:)`).
+    private var passwords: [String: String] = [:]
     private(set) var isTesting = false
     private var tested: (server: WebDAVServer, problem: String?)?
 
-    init(_ server: WebDAVServer) { self.server = server }
+    init(_ server: WebDAVServer) {
+        url = server.url
+        username = server.username
+        typedPassword = server.password.isEmpty ? nil : server.password
+        passwordWasUsed(for: server)
+    }
+
+    /// The server as typed.
+    var server: WebDAVServer {
+        get { WebDAVServer(url: url, username: username, password: typedPassword ?? knownPassword ?? "") }
+        set {
+            if newValue.password != server.password { typedPassword = newValue.password }
+            url = newValue.url
+            username = newValue.username
+        }
+    }
+
+    private var knownPassword: String? { LampSyncAccount.server(at: url).flatMap { passwords[$0] } }
+
+    /// Whether there is a password, but for another server than this one.
+    var needsPassword: Bool {
+        typedPassword == nil && !username.isEmpty && knownPassword == nil && passwords.values.contains { !$0.isEmpty }
+    }
+
+    /// Whether the server can be used as typed. If not, says why.
+    func hasItsPassword() -> Bool {
+        guard needsPassword else { return true }
+        tested = (server, "This address is on a different server, so Lamp hasn’t filled in your password. "
+            + "Check the address, then enter the password for it.")
+        return false
+    }
+
+    private func passwordWasUsed(for server: WebDAVServer) {
+        guard let there = LampSyncAccount.server(at: server.url) else { return }
+        passwords[there] = server.password
+        if typedPassword == server.password { typedPassword = nil }
+    }
 
     /// The server that answered.
     var connected: WebDAVServer? { tested.flatMap { $0.problem == nil ? $0.server : nil } }
@@ -1404,8 +1452,9 @@ final class WebDAVDraft {
         saving save: (WebDAVServer) async throws -> Void = { _ in }, unreached: String,
         reaches: (WebDAVModuleStorage) async -> Bool = { await $0.isAvailable() }
     ) async {
-        guard !isTesting else { return }
+        guard !isTesting, hasItsPassword() else { return }
         let server = server
+        passwordWasUsed(for: server)
         isTesting = true
         tested = nil
         defer { isTesting = false }
@@ -1421,7 +1470,22 @@ final class WebDAVDraft {
         }
     }
 
-    func refused(_ server: WebDAVServer, _ error: Error) { tested = (server, error.localizedDescription) }
+    func refused(_ server: WebDAVServer, _ error: Error) {
+        passwordWasUsed(for: server)
+        tested = (server, error.localizedDescription)
+    }
+}
+
+private struct WebDAVPasswordField: View {
+    @Bindable var draft: WebDAVDraft
+
+    var body: some View {
+        SecureField(
+            "Password", text: $draft.server.password,
+            prompt: Text(draft.needsPassword ? "Needed for this server" : "Password")
+        )
+        .textContentType(.password)
+    }
 }
 
 // MARK: - WebDAV Config Sheet (for editing existing configuration)
@@ -1453,8 +1517,7 @@ struct WebDAVConfigSheet: View {
                         .textContentType(.username)
                         .autocapitalization(.none)
 
-                    SecureField("Password", text: $draft.server.password)
-                        .textContentType(.password)
+                    WebDAVPasswordField(draft: draft)
                 } header: {
                     Text("Connection Details")
                 } footer: {
@@ -1533,7 +1596,7 @@ struct WebDAVConfigSheet: View {
     }
 
     private func saveSettings() async {
-        guard !isSaving else { return }
+        guard !isSaving, draft.hasItsPassword() else { return }
         isSaving = true
         defer { isSaving = false }
         let server = draft.server
@@ -1618,8 +1681,7 @@ struct WebDAVSetupSheet: View {
                     .textContentType(.username)
                     .autocapitalization(.none)
 
-                SecureField("Password", text: $draft.server.password)
-                    .textContentType(.password)
+                WebDAVPasswordField(draft: draft)
             } header: {
                 Text("Connection Details")
             } footer: {

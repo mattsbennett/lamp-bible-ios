@@ -325,8 +325,12 @@ class SyncCoordinator: ObservableObject {
     }
     #endif
 
-    /// The Keychain's password is the app's own server's.
-    private var savedPassword: String? { database.isAppDatabase ? KeychainHelper.getWebDAVPassword() : nil }
+    /// The Keychain's password is the app's own server's, and goes to no
+    /// server but the one it was given for.
+    private var savedPassword: String? {
+        guard database.isAppDatabase, let address = settings.webdavURL else { return nil }
+        return WebDAVKeychain().read()?.password(forSavedAddress: address)
+    }
 
     /// Hosted tests share the app's container, so there the app's own library
     /// never reaches its server. A fixture's still does.
@@ -1045,10 +1049,10 @@ class SyncCoordinator: ObservableObject {
 
     /// Saves the WebDAV server and its sign-in. The password is in the
     /// Keychain and the rest in the database, so a kill between the two can
-    /// pair one server's password with another's address. In use, it's a
-    /// change of server like any other. A nil password keeps the one saved,
-    /// and an empty one removes it.
-    func setWebDAVSettings(url: String?, username: String?, password: String? = nil) async throws {
+    /// leave one server's password beside another's address, where it isn't
+    /// used. In use, it's a change of server like any other. An empty
+    /// password removes the one saved.
+    func setWebDAVSettings(url: String?, username: String?, password: String = "") async throws {
         await launchTask?.value
         guard settings.backend == .webdav else {
             guard serverChange == nil else { throw SyncError.backendTransitionInProgress }
@@ -1058,7 +1062,7 @@ class SyncCoordinator: ObservableObject {
             }
         }
         if backendRecoveryError == nil, url == settings.webdavURL, username == settings.webdavUsername,
-           password == nil || password == savedPassword ?? "" { return }
+           password == savedPassword ?? "" { return }
         try await changeServer(endingPasses: true) { ticket in
             try await withGate(of: manager, for: ticket) {
                 try saveWebDAV(url: url, username: username, password: password)
@@ -1081,17 +1085,17 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
-    private func saveWebDAV(url: String?, username: String?, password: String?) throws {
+    private func saveWebDAV(url: String?, username: String?, password: String) throws {
         var updated = settings
         updated.webdavURL = url
         updated.webdavUsername = username
-        let password = database.isAppDatabase ? password : nil
+        let keychain = database.isAppDatabase ? WebDAVKeychain() : nil
         let previous = savedPassword
-        if let password { try KeychainHelper.saveWebDAVPassword(password) }
+        try keychain?.save(password, forServerAt: url)
         do {
             try userDatabase.saveSyncSettings(updated)
         } catch {
-            if password != nil { try? KeychainHelper.saveWebDAVPassword(previous ?? "") }
+            try? keychain?.save(previous ?? "", forServerAt: settings.webdavURL)
             throw error
         }
         settings = updated
