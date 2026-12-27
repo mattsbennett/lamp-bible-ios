@@ -338,13 +338,22 @@ extension ICloudModuleStorage {
 /// iCloud Drive for the library pass: core's folder store over the app's
 /// iCloud Documents. Evicted files, coordinated access and unresolved
 /// versions are handled there, the same on the phone and the Mac.
-struct ICloudLibraryStorage: LibraryEndpoint, LampSyncVersionedStore {
-    let store: LampSyncDirectoryStore
+struct ICloudLibraryStorage: LibraryEndpoint, LampSyncVersionedStore, LampSyncRootedStore {
+    private(set) var store: LampSyncDirectoryStore
 
     /// The same whether or not the container can be reached now, so what
     /// was recorded here is still found while signed out.
     static let librarySource = "icloud:iCloud.com.neus.lamp-bible"
     var librarySource: String { Self.librarySource }
+
+    /// Signed out of iCloud Drive and in again, the container can be without
+    /// its Documents for a time. Core asks for this where the phone has synced
+    /// here before, so a pass then stops and doesn't start a new library.
+    func requiringRoot() -> Self {
+        var storage = self
+        storage.store = store.requiringRoot()
+        return storage
+    }
 
     // MARK: Remote store
 

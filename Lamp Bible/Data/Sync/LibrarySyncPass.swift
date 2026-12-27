@@ -245,10 +245,12 @@ struct LibrarySyncPass {
         // Whether the library has moved, asked first and cheaply: while the
         // archive is still there, at the revision this device imported, one
         // HEAD says so without the library being downloaded to learn it. A
-        // truly empty library is claimed here before anything is written.
+        // truly empty library is claimed here before anything is written. A
+        // folder this device has synced with and can't find is not one.
         do {
             _ = try await LampSyncSettingsStore.readOrClaim(
-                from: storage, knownArchiveRevision: knownArchiveRevision, patience: patience
+                from: LampSyncLibraryPass.requiringItsFolder(storage, at: source, of: database.phone.library),
+                knownArchiveRevision: knownArchiveRevision, patience: patience
             )
         } catch LampSyncSettingsStore.StoreError.notMigrated(let revision) {
             let phone = try await Self.isThisDevicesOwnLibrary(in: storage, source: source,

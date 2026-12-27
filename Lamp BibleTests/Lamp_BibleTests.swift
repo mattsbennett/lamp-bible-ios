@@ -16988,6 +16988,26 @@ final class ICloudLibraryMoveTests: XCTestCase {
         }
     }
 
+    /// Signed out of iCloud and in again, its Documents can be missing. The
+    /// phone has synced there, so a new library isn't started in its place.
+    func testAPassMakesNoLibraryWhereTheFolderSyncedWithIsMissing() async throws {
+        try seedPhoneLibrary()
+        try await movePhoneLibrary()
+        let pass = try await fixturePass()
+        guard case .synced = try await pass.run() else { return XCTFail("expected the library to sync") }
+        let away = root.appendingPathExtension("away")
+        try FileManager.default.moveItem(at: root, to: away)
+        defer { try? FileManager.default.removeItem(at: away) }
+        do {
+            _ = try await pass.run()
+            XCTFail("expected the missing folder to stop the pass")
+        } catch LampSyncDirectoryStore.StoreError.missingRoot {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+
+        try FileManager.default.moveItem(at: away, to: root)
+        guard case .synced = try await pass.run() else { return XCTFail("expected the library to sync again") }
+    }
+
     /// An older Lamp Bible on iCloud Drive never reads the bundle and keeps
     /// writing the old settings file; the pass notices the file moving.
     func testAnOlderDeviceStillWritingTheOldSettingsFileIsNoticed() async throws {
