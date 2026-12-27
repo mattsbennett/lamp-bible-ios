@@ -5359,9 +5359,9 @@ actor LibraryServer {
         deletes = []
     }
 
-    func fetch(_ path: String) async -> LampSyncRemoteFile? {
+    func fetch(_ path: String) async throws -> LampSyncRemoteFile? {
         fetches.append(path)
-        await whileFetching.removeValue(forKey: path)?()
+        try await whileFetching.removeValue(forKey: path)?()
         return visible(path)
     }
 
@@ -5374,12 +5374,12 @@ actor LibraryServer {
 
     func readFile(_ path: String) async throws -> LampSyncRemoteFile? {
         try await fileReads.removeValue(forKey: LampExactID(path))?()
-        return await fetch(path)
+        return try await fetch(path)
     }
 
     /// What the person does on the device while `path` downloads, once.
-    private var whileFetching: [String: @Sendable () async -> Void] = [:]
-    func whileFetching(_ path: String, _ action: @escaping @Sendable () async -> Void) {
+    private var whileFetching: [String: @Sendable () async throws -> Void] = [:]
+    func whileFetching(_ path: String, _ action: @escaping @Sendable () async throws -> Void) {
         whileFetching[path] = action
     }
 
@@ -5565,7 +5565,7 @@ struct LibraryServerStorage: LibraryEndpoint {
     func list(directory: String) async throws -> [LampSyncRemoteEntry]? { try await server.remoteListing(directory) }
     func read(path: String) async throws -> LampSyncRemoteFile? {
         try await server.answerRead(path)
-        return await server.fetch(path)
+        return try await server.fetch(path)
     }
     func revision(path: String) async throws -> String? {
         try await server.answerRevision(path)
@@ -5579,7 +5579,7 @@ struct LibraryServerStorage: LibraryEndpoint {
     }
     func readModuleSnapshot(type: ModuleType, fileName: String) async throws -> LampSyncRemoteFile {
         let path = "\(directoryName(for: type))/\(fileName)"
-        guard let file = await server.fetch(path) else { throw ModuleStorageError.fileNotFound(path) }
+        guard let file = try await server.fetch(path) else { throw ModuleStorageError.fileNotFound(path) }
         return file
     }
     func readModuleFile(type: ModuleType, fileName: String) async throws -> Data {
@@ -13486,8 +13486,27 @@ final class PersonalLibraryTests: XCTestCase {
     /// Holds whatever waits at it until it opens.
     private final class Latch: Sendable {
         private let stream = AsyncStream<Void>.makeStream()
+        /// Ends with the task that waits, as a request does.
         func wait() async { for await _ in stream.stream {} }
+        /// Goes on in a task that has been cancelled.
+        func waitWhatever() async { await Task.detached { await self.wait() }.value }
         func open() { stream.continuation.finish() }
+    }
+
+    /// A latch that opens as the test ends, or after a minute with a failure:
+    /// what waits for a server that never answers would else never end.
+    private func latch() -> Latch {
+        let latch = Latch()
+        let limit = Task {
+            try await Task.sleep(for: .seconds(60))
+            XCTFail("Still waiting for the server")
+            latch.open()
+        }
+        addTeardownBlock {
+            limit.cancel()
+            latch.open()
+        }
+        return latch
     }
 
     private enum Leaving: CaseIterable { case not, off, address, user }
@@ -13502,14 +13521,18 @@ final class PersonalLibraryTests: XCTestCase {
         }
     }
 
-    /// A pass held at its first read of the server, on its way through the gate.
+    /// A pass held at its first read of the server, on its way through the
+    /// gate, until it's ended, or one that is `slow` to let go until the latch
+    /// opens.
     private func heldPass(
-        _ server: LibraryServer, _ pass: LibrarySyncPass, _ manager: ModuleSyncManager, _ checks: SyncCoordinator
+        _ server: LibraryServer, _ pass: LibrarySyncPass, _ manager: ModuleSyncManager, _ checks: SyncCoordinator,
+        slow: Bool = false
     ) async -> (latch: Latch, pass: Task<Void, any Error>) {
-        let latch = Latch(), reading = expectation(description: "The pass reads the server")
+        let latch = self.latch(), reading = expectation(description: "The pass reads the server")
         await server.whileFetching(LampSyncSettingsStore.path) {
             reading.fulfill()
-            await latch.wait()
+            if slow { await latch.waitWhatever() } else { await latch.wait() }
+            try Task.checkCancellation()
         }
         let running = Task { @MainActor in
             try await LibrarySyncPass.atActiveEndpoint(
@@ -13517,7 +13540,6 @@ final class PersonalLibraryTests: XCTestCase {
             ) { _ = try await pass.run() }
         }
         await fulfillment(of: [reading], timeout: 20)
-        addTeardownBlock { latch.open() }
         return (latch, running)
     }
 
@@ -13526,33 +13548,32 @@ final class PersonalLibraryTests: XCTestCase {
         while !checks.isWaitingForPass, !done() { await Task.yield() }
     }
 
-    func testAPassHeldAtTheServerLeftNeverSendsWhatFollows() async throws {
+    private func assertEnded(_ pass: Task<Void, any Error>, _ message: String = "") async {
+        do {
+            try await pass.value
+            XCTFail("Finished \(message)")
+        } catch { XCTAssertTrue(LibrarySyncPass.isEnded(error), "\(error) \(message)") }
+    }
+
+    /// The server never answers, and the change is made all the same.
+    func testAPassHeldAtTheServerLeftIsEndedAndSendsNothing() async throws {
         for how in Leaving.allCases {
             let (store, server, pass) = try await settledNotes()
             let checks = try await provider(store, defaults: pass.defaults)
             let manager = checks.manager
             let (latch, running) = await heldPass(server, pass, manager, checks)
-            var left = false
-            let leaving = Task { @MainActor in
-                try await leave(how, checks)
-                left = true
-            }
-            await untilWaiting(checks) { left }
-            // While it waits the change hasn't been made, and what's written
-            // still belongs to the server in use.
-            if how != .not {
-                XCTAssertFalse(left, "\(how)")
-                XCTAssertEqual(checks.settings.webdavURL, Self.fixtureProvider.webdavURL)
-                XCTAssertEqual(checks.settings.backend, .webdav)
-                XCTAssertNil(checks.activeStorage, "No pass starts meanwhile")
-            }
             func write() async throws { try await store.phone.library.savePersonalDevotional(writing("after")) }
-            if left { try await write() }
-            latch.open()
-            try await running.value
-            try await leaving.value
-            if how != .not { try await write() }
+            if how == .not {
+                try await write()
+                latch.open()
+                try await running.value
+            } else {
+                try await leave(how, checks)
+                try await write()
+                await assertEnded(running, "\(how)")
+            }
             XCTAssertFalse(checks.isWaitingForPass)
+            XCTAssertFalse(manager.isSyncing)
             // Whatever still asks for a pass there is refused.
             let old = LibraryServerStorage(server: server)
             do {
@@ -13571,32 +13592,77 @@ final class PersonalLibraryTests: XCTestCase {
         }
     }
 
+    /// The pass may be sending the only other copy of what a wipe erases, so
+    /// it's left to finish.
+    func testAWipeWaitsForThePassItFinds() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let checks = try await provider(store, defaults: pass.defaults)
+        try await store.phone.library.savePersonalDevotional(writing("unsent"))
+        let (latch, running) = await heldPass(server, pass, checks.manager, checks)
+        let leaving = Task { @MainActor in try await checks.switchBackend(to: .none, migrateData: false) }
+        await untilWaiting(checks) { checks.settings.backend == .none }
+        XCTAssertTrue(checks.isWaitingForPass)
+        XCTAssertTrue(checks.manager.isSyncing)
+        latch.open()
+        try await running.value
+        _ = try await leaving.value
+        let sent = await server.attempts.filter { $0.hasPrefix("Writing/") }
+        XCTAssertFalse(sent.isEmpty)
+        let notes = try await store.phone.library.verseNotes()
+        XCTAssertTrue(notes.isEmpty)
+    }
+
+    /// Ended is not failed: nothing is said of it, and what the last pass
+    /// found of the library's files still stands.
+    func testAPassThatWasEndedIsNoFailure() async throws {
+        let (store, server, settled) = try await settledNotes()
+        let checks = try await provider(store, defaults: settled.defaults)
+        var held = settled
+        held.coordinator = checks
+        let pass = held, conversion = LibraryConversion(
+            database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
+            kinds: ModuleType.allCases, exceptionDefaults: pass.defaults
+        )
+        for ended in [CancellationError(), URLError(.cancelled), WebDAVError.networkError(URLError(.cancelled))] as [any Error] {
+            await server.whileFetching(LampSyncSettingsStore.path) { throw ended }
+            do {
+                _ = try await checks.runPass(waiting: false, begin: {}) { _, _, _ in
+                    try await pass.runIfMigrated(conversion: conversion)
+                }
+                XCTFail("Finished")
+            } catch is CancellationError {}
+            guard case .idle = checks.syncState else { return XCTFail("\(checks.syncState)") }
+            XCTAssertEqual(checks.uncheckedLibraries, [:])
+        }
+    }
+
+    /// And the pass it waited for is ended, which a wipe alone leaves to run.
     func testAChangeOfServerCanBeCalledOffWhileItWaits() async throws {
         for wipes in [nil, false, true] as [Bool?] {
             let (store, server, pass) = try await settledNotes()
             let checks = try await provider(store, defaults: pass.defaults)
             let manager = checks.manager
-            let (latch, running) = await heldPass(server, pass, manager, checks)
+            let (latch, running) = await heldPass(server, pass, manager, checks, slow: wipes != true)
             let leaving = Task { @MainActor in
                 if let wipes { try await checks.switchBackend(to: .none, migrateData: !wipes) }
                 else { try await leave(.address, checks) }
             }
             await untilWaiting(checks) { false }
             checks.stopWaitingForPass()
-            // It ends while the pass is still held.
+            // It ends though the pass hasn't let go.
             do {
                 try await leaving.value
                 XCTFail("Changed")
             } catch is CancellationError {}
-            XCTAssertTrue(manager.isSyncing)
+            if wipes != true { XCTAssertTrue(manager.isSyncing) }
             XCTAssertFalse(checks.isWaitingForPass)
             XCTAssertEqual(checks.settings.webdavURL, Self.fixtureProvider.webdavURL)
             XCTAssertEqual(checks.settings.backend, .webdav)
+            if wipes != true { latch.open() }
+            await assertEnded(running)
             let phase = try await phase(store)
             XCTAssertNil(phase)
             XCTAssertTrue(isActiveLibraryEndpoint(LibraryServerStorage(server: server), checks: checks))
-            latch.open()
-            try await running.value
             let notes = try await store.phone.library.verseNotes()
             XCTAssertFalse(notes.isEmpty)
             // And it can be asked for again.
@@ -13606,15 +13672,20 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     /// Sync Now saves the settings after its pass, which would undo a change
-    /// made as the pass let go.
+    /// made as the pass let go. A pass it has yet to start doesn't.
     func testAChangeOfServerWaitsForAllOfSyncNow() async throws {
-        let (store, _, pass) = try await settledNotes()
+        let (store, server, pass) = try await settledNotes()
         let checks = try await provider(store, defaults: pass.defaults)
         let latch = Latch(), running = expectation(description: "Syncing")
         let sync = Task { @MainActor in
             try await checks.withSyncOperation {
                 running.fulfill()
                 await latch.wait()
+                do {
+                    try await LibrarySyncPass.atActiveEndpoint(
+                        LibraryServerStorage(server: server), modules: checks.manager, checks: checks, ready: {}, schedule: {}
+                    ) { XCTFail("Began at the server being left") }
+                } catch is CancellationError {}
             }
         }
         addTeardownBlock { latch.open() }
@@ -13660,15 +13731,15 @@ final class PersonalLibraryTests: XCTestCase {
         } catch is CancellationError {}
         XCTAssertEqual(claims, 0)
 
-        // Left while it claims: the change waits, and no pass follows there.
+        // Left while it claims: the claim is ended, and no pass follows there.
         let back = try await provider(store, defaults: pass.defaults)
-        let latch = Latch(), claiming = expectation(description: "Claiming")
-        addTeardownBlock { latch.open() }
+        let latch = self.latch(), claiming = expectation(description: "Claiming")
         let moving = Task { @MainActor in
             try await LibrarySyncPass.movePhoneLibrary(storage: storage, modules: back.manager, checks: back, claim: { _ in
                 claiming.fulfill()
                 await latch.wait()
                 XCTAssertEqual(back.settings.backend, .webdav)
+                try Task.checkCancellation()
                 claims += 1
             }, sync: { storage, waiting, _ in
                 try await LibrarySyncPass.atActiveEndpoint(
@@ -13683,14 +13754,12 @@ final class PersonalLibraryTests: XCTestCase {
         let leavingAgain = Task { @MainActor in
             try await leave(.off, back)
         }
-        await untilWaiting(back) { back.settings.backend == .none }
-        latch.open()
         do {
             _ = try await moving.value
             XCTFail("Synced")
         } catch is CancellationError {}
         try await leavingAgain.value
-        XCTAssertEqual(claims, 1)
+        XCTAssertEqual(claims, 0)
         XCTAssertEqual(back.settings.backend, .none)
     }
 
@@ -30770,7 +30839,7 @@ final class FinalConversionTests: XCTestCase {
     private final class PassChecks: SyncCoordinator {
         var pass: (() async throws -> Void)?
         override func runPass(
-            waiting: Bool, begin: () -> Void, sync: @escaping LibrarySyncPass.Run
+            waiting: Bool, begin: @escaping @MainActor () -> Void, sync: @escaping LibrarySyncPass.Run
         ) async throws -> LibrarySyncPass.Outcome? {
             if let pass {
                 begin()
@@ -35864,7 +35933,7 @@ extension PersonalLibraryTests {
             return storage
         }
         override func runPass(
-            waiting: Bool, begin: () -> Void, sync: @escaping LibrarySyncPass.Run
+            waiting: Bool, begin: @escaping @MainActor () -> Void, sync: @escaping LibrarySyncPass.Run
         ) async throws -> LibrarySyncPass.Outcome? {
             try await super.runPass(waiting: waiting, begin: begin) { _, _, _ in try await self.first() }
         }

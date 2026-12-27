@@ -602,6 +602,8 @@ struct SettingsView: View {
                                     // A sync that went through means the server answers.
                                     iCloudAvailable = await syncCoordinator.isAvailable
                                     countRevision &+= 1
+                                } catch is CancellationError {
+                                    // Ended by a change of server.
                                 } catch {
                                     manualSyncError = error.localizedDescription
                                     showingManualSyncError = true

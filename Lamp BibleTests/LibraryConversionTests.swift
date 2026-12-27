@@ -2237,7 +2237,7 @@ final class LibraryConversionTests: XCTestCase {
 
         func read(path: String) async throws -> LampSyncRemoteFile? {
             if delay == .read, path.hasPrefix(delayedFolder ?? "") { try await wait() }
-            return await server.fetch(path)
+            return try await server.fetch(path)
         }
 
         func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) async throws -> String? {

@@ -220,7 +220,9 @@ class SyncCoordinator: ObservableObject {
     /// A change of server is waiting for the pass at the one being left.
     /// `stopWaitingForPass` can still call it off.
     @Published private(set) var isWaitingForPass = false
-    private var serverChange: (ticket: UUID, calledOff: Bool)?
+    private var serverChange: (ticket: UUID, calledOff: Bool, endsPasses: Bool)?
+    /// A change of server is ending the passes at the one being left.
+    var endsPasses: Bool { serverChange?.endsPasses == true }
     private var backendTransitionInProgress = false
     private var syncOperationInProgress = false
     /// Something asked for a pass while one ran, which may have read before
@@ -677,14 +679,20 @@ class SyncCoordinator: ObservableObject {
     /// what it sends as it goes, so one still running at the server being
     /// left would send it what's written after the change.
     ///
-    /// The pass is waited for, not cancelled. It may be sending the only
-    /// other copy of what a wipe is about to erase, or converting a library,
-    /// and an upload cut short can have landed all the same.
-    private func changeServer(_ change: (UUID) async throws -> Void) async throws {
+    /// The pass is ended, and waited for as it lets go: a server that never
+    /// answers would hold the change up for as long as it liked. Everything
+    /// stays here, so the next pass anywhere sends what this one didn't.
+    /// Only before a wipe is it left to finish. It may be sending the only
+    /// other copy of what is about to be erased. Stop ends that one too, and
+    /// calls the wipe off.
+    private func changeServer(
+        endingPasses: Bool, _ change: (UUID) async throws -> Void
+    ) async throws {
         await launchTask?.value
         guard serverChange == nil else { throw SyncError.backendTransitionInProgress }
         let ticket = UUID()
-        serverChange = (ticket, false)
+        serverChange = (ticket, false, endingPasses)
+        if endingPasses { LibrarySyncPass.endPass(of: manager) }
         defer {
             serverChange = nil
             isWaitingForPass = false
@@ -727,11 +735,13 @@ class SyncCoordinator: ObservableObject {
     }
 
     /// Calls off a change of server that is still waiting, which throws a
-    /// `CancellationError` with nothing changed. One that has the gate goes on.
+    /// `CancellationError` with nothing changed, and ends the pass it waited
+    /// for. One that has the gate goes on.
     func stopWaitingForPass() {
         guard isWaitingForPass, let ticket = serverChange?.ticket else { return }
         serverChange?.calledOff = true
         LibrarySyncPass.stopWaiting(ticket)
+        LibrarySyncPass.endPass(of: manager)
     }
 
     static func wipePersonalData(
@@ -856,7 +866,7 @@ class SyncCoordinator: ObservableObject {
         to backend: SyncBackend, server: WebDAVServer? = nil, migrateData: Bool
     ) async throws -> BackendSwitch {
         var switched = false
-        try await changeServer { ticket in
+        try await changeServer(endingPasses: migrateData && settings.backend != backend) { ticket in
             guard settings.backend != backend else { return }
             if let server { try saveWebDAV(url: server.url, username: server.signInName, password: server.password) }
             try await commitSwitch(to: backend, migrateData: migrateData, ticket: ticket)
@@ -1046,7 +1056,7 @@ class SyncCoordinator: ObservableObject {
         }
         if backendRecoveryError == nil, url == settings.webdavURL, username == settings.webdavUsername,
            password == nil || password == savedPassword ?? "" { return }
-        try await changeServer { ticket in
+        try await changeServer(endingPasses: true) { ticket in
             try await withGate(of: manager, for: ticket) {
                 try saveWebDAV(url: url, username: username, password: password)
             }
@@ -1108,7 +1118,7 @@ class SyncCoordinator: ObservableObject {
         try await syncAll(begin: retryMove)
     }
 
-    func syncAll(waiting: Bool = true, begin: () -> Void = {}) async throws {
+    func syncAll(waiting: Bool = true, begin: @escaping @MainActor () -> Void = {}) async throws {
         try await withSyncOperation(waiting: waiting) {
             try await runPass(waiting: waiting && !database.isSyncClaimed, begin: begin)
         }
@@ -1135,9 +1145,10 @@ class SyncCoordinator: ObservableObject {
         try await pass()
     }
 
-    /// How the pass ended, nil with no provider to sync with.
+    /// How the pass ended, nil with no provider to sync with. One that was
+    /// ended throws a `CancellationError`, which is no failure to show.
     @discardableResult
-    func runPass(waiting: Bool, begin: () -> Void,
+    func runPass(waiting: Bool, begin: @escaping @MainActor () -> Void,
                  sync: @escaping LibrarySyncPass.Run = LibrarySyncPass.runIfMigrated) async throws -> LibrarySyncPass.Outcome? {
         guard settings.backend != .none else { return nil }
         guard let session = activeSession else {
@@ -1166,6 +1177,9 @@ class SyncCoordinator: ObservableObject {
             }
             syncState = .idle
             return outcome
+        } catch where LibrarySyncPass.isEnded(error) {
+            syncState = .idle
+            throw CancellationError()
         } catch {
             syncState = .error(error as? SyncError ?? .unknown(error))
             throw error
@@ -1236,12 +1250,15 @@ class SyncCoordinator: ObservableObject {
         do {
             try await LibrarySyncPass.movePhoneLibrary(storage: endpoint)
             syncState = .idle
-        } catch is CancellationError {
-            // The server was left before the move began there.
+        } catch where LibrarySyncPass.isEnded(error) {
+            // The server was left before the library moved there.
             syncState = .idle
         } catch {
             // Moved, though its first sync failed: Sync Now is what's left.
             if error is LibrarySyncPass.MovedButNotSynced { clearMoveOffer(at: endpoint.librarySource) }
+            if let moved = error as? LibrarySyncPass.MovedButNotSynced, LibrarySyncPass.isEnded(moved.underlying) {
+                return syncState = .idle
+            }
             syncState = .error(error as? SyncError ?? .unknown(error))
             throw error
         }

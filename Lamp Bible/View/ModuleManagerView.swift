@@ -1837,6 +1837,8 @@ struct ModuleManagerView: View {
         Task {
             do {
                 try await SyncCoordinator.shared.syncNow()
+            } catch is CancellationError {
+                // Ended by a change of server.
             } catch {
                 alertMessage = "Failed to sync: \(error.localizedDescription)"
                 showingAlert = true

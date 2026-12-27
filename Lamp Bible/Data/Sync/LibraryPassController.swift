@@ -230,17 +230,11 @@ struct ClaimedPassTally: Codable {
         func finish(_ pass: LibrarySyncPass, error: Error? = nil) async {
             // The system can cancel a request while this task runs on. A completed pass
             // or an incomplete pass with transfer failures keeps its own result.
-            let cancelled = error.map(Self.isCancellation) ?? false
+            let cancelled = error.map(LibrarySyncPass.isEnded) ?? false
             let claimLost = !pass.database.isSyncClaimed || (error == nil && report == nil)
             await record(defaults: pass.defaults, report: report, recordsError: recordsError,
                          failure: claimLost ? "claimLost" : error?.localizedDescription,
                          cancelled: cancelled && !claimLost)
-        }
-
-        // WebDAVClient wraps what URLSession throws.
-        private static func isCancellation(_ error: Error) -> Bool {
-            if case WebDAVError.networkError(let cause) = error { return isCancellation(cause) }
-            return error is CancellationError || (error as? URLError)?.code == .cancelled
         }
     }
 
@@ -633,14 +627,14 @@ extension LibrarySyncPass {
         return state.revision
     }
 
-    typealias Run = @MainActor (any LibraryEndpoint, Bool, () -> Void) async throws -> Outcome
+    typealias Run = @MainActor (any LibraryEndpoint, Bool, @escaping @MainActor () -> Void) async throws -> Outcome
 
     /// An unclaimed device reads the endpoint first and finishes conversion
     /// before syncing. An earlier library waits for the Mac or for consent
     /// to move a library kept only by this device.
     @discardableResult
     static func runIfMigrated(storage: any LibraryEndpoint, waiting: Bool = false,
-                              begin: () -> Void = {}) async throws -> Outcome {
+                              begin: @escaping @MainActor () -> Void = {}) async throws -> Outcome {
         try await atActiveEndpoint(storage, modules: .shared, checks: .shared, waiting: waiting, ready: {
             // A one-time search index rebuild may be running on its own
             // connection, and this pass writes the content it indexes.
@@ -657,17 +651,47 @@ extension LibrarySyncPass {
 
     /// Runs a pass inside the gate, at a library still in use. Waiting for
     /// the search index or the gate can outlast a whole switch, and a pass
-    /// at the library just left would bring back what a wipe erased.
+    /// at the library just left would bring back what a wipe erased. It ends
+    /// where a change of server has begun that ends one running (`endPass`).
     static func atActiveEndpoint<Result>(
         _ storage: any LibraryEndpoint, modules: ModuleSyncManager, checks: SyncCoordinator, waiting: Bool = false,
-        ready: () async -> Void, schedule: () -> Void, run: () async throws -> Result
+        ready: () async -> Void, schedule: () -> Void, run: @escaping @MainActor () async throws -> Result
     ) async throws -> Result {
         await ready()
         return try await withPassGate(modules, waiting: waiting, schedule: schedule) {
             if waiting || !modules.database.isSyncClaimed { try Task.checkCancellation() }
-            guard isActiveLibraryEndpoint(storage, checks: checks) else { throw CancellationError() }
-            return try await run()
+            guard isActiveLibraryEndpoint(storage, checks: checks), !checks.endsPasses else { throw CancellationError() }
+            return try await untilEnded(of: modules, run)
         }
+    }
+
+    // What to call to end the pass, or the move, that holds each gate.
+    private static var endings: [ObjectIdentifier: () -> Void] = [:]
+
+    /// Runs `work` in a task of its own, which `endPass` can cancel. Its
+    /// caller's can't be: that can be one that starts every pass.
+    private static func untilEnded<Result>(
+        of modules: ModuleSyncManager, _ work: @escaping @MainActor () async throws -> Result
+    ) async throws -> Result {
+        let running = Task { @MainActor in Unchecked(value: try await work()) }
+        endings[ObjectIdentifier(modules)] = { running.cancel() }
+        defer { endings[ObjectIdentifier(modules)] = nil }
+        return try await withTaskCancellationHandler { try await running.value.value } onCancel: { running.cancel() }
+    }
+
+    /// Made and read on the main actor.
+    private struct Unchecked<Value>: @unchecked Sendable { let value: Value }
+
+    /// Ends the pass running at the server, or the move there. It lets go of
+    /// the gate in its own time: a request already sent ends at once, and a
+    /// library's first bundle on its way is finished.
+    static func endPass(of modules: ModuleSyncManager) { endings[ObjectIdentifier(modules)]?() }
+
+    /// Whether `error` says a pass was ended rather than that it failed.
+    /// WebDAVClient wraps what URLSession throws.
+    static func isEnded(_ error: any Error) -> Bool {
+        if case WebDAVError.networkError(let cause) = error { return isEnded(cause) }
+        return error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
     // A change of server or explicit move waits for the pass and its conversion.
@@ -689,8 +713,8 @@ extension LibrarySyncPass {
         for waiter in gateWaiters.removeValue(forKey: ObjectIdentifier(owner)) ?? [] { waiter.resume.resume() }
     }
 
-    /// Ends one wait with a `CancellationError`, and leaves the pass it was
-    /// for to finish.
+    /// Ends one wait with a `CancellationError`. The pass it was for is not
+    /// touched (`endPass` ends that).
     static func stopWaiting(_ ticket: UUID) {
         for (owner, waiters) in gateWaiters {
             for waiter in waiters where waiter.ticket == ticket { waiter.resume.resume(throwing: CancellationError()) }
@@ -749,7 +773,8 @@ extension LibrarySyncPass {
             outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: database.claimedKinds)
         } catch {
             await pass.claimedAttempt?.finish(pass, error: error)
-            if database.isSyncClaimed || !MoveProgress.interrupted(error) {
+            // Ended, it found nothing out about the library's files.
+            if !Self.isEnded(error), database.isSyncClaimed || !MoveProgress.interrupted(error) {
                 checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
             }
             throw error
@@ -851,18 +876,23 @@ extension LibrarySyncPass {
     /// `MovedButNotSynced`: the library has moved, and moving it again is
     /// not what to try. So does a claim the server took but couldn't confirm.
     ///
-    /// The claim holds the gate, so it can't write to a server left while it
-    /// waited or while it runs. The pass after it takes the gate itself.
+    /// The claim holds the gate, and a change of server ends it unless its
+    /// bundle is on the way, so it can't write to a server left. The pass
+    /// after it takes the gate itself.
     @discardableResult
     static func movePhoneLibrary(
         storage: any LibraryEndpoint, modules: ModuleSyncManager = .shared, checks: SyncCoordinator = .shared,
-        claim: (any LibraryEndpoint) async throws -> Void = { _ = try await LampSyncSettingsStore.migratePhoneLibrary(in: $0) },
+        claim: @escaping @MainActor (any LampSyncRemoteStore) async throws -> Void = {
+            _ = try await LampSyncSettingsStore.migratePhoneLibrary(in: $0)
+        },
         sync: Run = LibrarySyncPass.runIfMigrated
     ) async throws -> Outcome {
         do {
             try await withPassGate(modules, waiting: true, schedule: { schedule(on: storage, after: 0) }) {
-                guard isActiveLibraryEndpoint(storage, checks: checks) else { throw CancellationError() }
-                try await claim(storage)
+                guard isActiveLibraryEndpoint(storage, checks: checks), !checks.endsPasses else { throw CancellationError() }
+                try await untilEnded(of: modules) {
+                    try await claim(storage)
+                }
             }
         } catch let unconfirmed as LampSyncConditionalWrite.Unconfirmed {
             throw MovedButNotSynced(underlying: unconfirmed)
