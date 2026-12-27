@@ -1386,65 +1386,70 @@ struct MigrationProgressView: View {
 /// A WebDAV server as it is typed, and what testing it found. That belongs to
 /// the server that was tested, whatever has been typed since.
 ///
-/// A password saved, or used here, is for the server it was given for: at an
-/// address on another the field is empty, and filled in again if the address
-/// goes back.
+/// A password is for the server in the address as it was saved or typed: at
+/// an address on another the field is empty, and filled in again if the
+/// address goes back.
 @MainActor @Observable
 final class WebDAVDraft {
     private var url: String
     private var username: String
-    /// The password as typed, until it's used; nil where the field shows the
-    /// one known for the address.
-    private var typedPassword: String?
     /// By server (`LampSyncAccount.server(at:)`).
     private var passwords: [String: String] = [:]
+    /// One typed while the address had no server, for the first it's used at.
+    private var unplacedPassword: String?
     private(set) var isTesting = false
     private var tested: (server: WebDAVServer, problem: String?)?
 
     init(_ server: WebDAVServer) {
         url = server.url
         username = server.username
-        typedPassword = server.password.isEmpty ? nil : server.password
-        passwordWasUsed(for: server)
+        if !server.password.isEmpty { passwordWasTyped(server.password) }
     }
 
     /// The server as typed.
     var server: WebDAVServer {
-        get { WebDAVServer(url: url, username: username, password: typedPassword ?? knownPassword ?? "") }
+        get { WebDAVServer(url: url, username: username, password: password) }
         set {
-            let isTyped = newValue.password != server.password
+            // By its bytes, which are what is sent: "é" can be spelled two ways.
+            let isTyped = !newValue.password.utf8.elementsEqual(password.utf8)
             url = newValue.url
             username = newValue.username
-            // Typed as it was, it's still the one known for this server.
-            if isTyped { typedPassword = newValue.password == knownPassword ?? "" ? nil : newValue.password }
+            if isTyped { passwordWasTyped(newValue.password) }
         }
     }
 
-    private var knownPassword: String? { LampSyncAccount.server(at: url).flatMap { passwords[$0] } }
+    private var password: String {
+        LampSyncAccount.server(at: url).flatMap { passwords[$0] } ?? unplacedPassword ?? ""
+    }
+
+    private func passwordWasTyped(_ password: String) {
+        if let there = LampSyncAccount.server(at: url) {
+            passwords[there] = password
+            unplacedPassword = nil
+        } else {
+            unplacedPassword = password
+        }
+    }
 
     /// Whether there is a password, but for another server than this one.
     var needsPassword: Bool {
-        typedPassword == nil && !username.isEmpty && knownPassword == nil && passwords.values.contains { !$0.isEmpty }
+        password.isEmpty && !username.isEmpty && passwords.values.contains { !$0.isEmpty }
     }
 
-    /// Whether the server can be used as typed. If not, says why.
+    /// Whether the server can be used as typed, asked just before it is. If
+    /// not, says why.
     func isComplete() -> Bool {
         guard LampSyncAccount.server(at: url) != nil else {
             tested = (server, "Enter an address that starts with https:// or http://.")
             return false
         }
-        guard needsPassword else { return true }
+        guard needsPassword else {
+            if unplacedPassword != nil { passwordWasTyped(password) }
+            return true
+        }
         tested = (server, "This address is on a different server, so Lamp hasn’t filled in your password. "
             + "Check the address, then enter the password for it.")
         return false
-    }
-
-    private func passwordWasUsed(for server: WebDAVServer) {
-        guard let there = LampSyncAccount.server(at: server.url) else { return }
-        // None filled in is not none known.
-        guard typedPassword != nil || !server.password.isEmpty else { return }
-        passwords[there] = server.password
-        if typedPassword == server.password { typedPassword = nil }
     }
 
     /// The server that answered.
@@ -1462,7 +1467,6 @@ final class WebDAVDraft {
     ) async {
         guard !isTesting, isComplete() else { return }
         let server = server
-        passwordWasUsed(for: server)
         isTesting = true
         tested = nil
         defer { isTesting = false }
@@ -1478,10 +1482,7 @@ final class WebDAVDraft {
         }
     }
 
-    func refused(_ server: WebDAVServer, _ error: Error) {
-        passwordWasUsed(for: server)
-        tested = (server, error.localizedDescription)
-    }
+    func refused(_ server: WebDAVServer, _ error: Error) { tested = (server, error.localizedDescription) }
 }
 
 private struct WebDAVPasswordField: View {

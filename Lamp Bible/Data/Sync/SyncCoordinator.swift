@@ -1062,7 +1062,7 @@ class SyncCoordinator: ObservableObject {
             }
         }
         if backendRecoveryError == nil, url == settings.webdavURL, username == settings.webdavUsername,
-           password == savedPassword ?? "" { return }
+           password.utf8.elementsEqual((savedPassword ?? "").utf8) { return }
         try await changeServer(endingPasses: true) { ticket in
             try await withGate(of: manager, for: ticket) {
                 try saveWebDAV(url: url, username: username, password: password)

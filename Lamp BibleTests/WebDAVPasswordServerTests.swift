@@ -46,17 +46,21 @@ final class WebDAVPasswordServerTests: XCTestCase {
         XCTAssertNil(kept.password(forSavedAddress: "https://nas.invalid/lamp"))
     }
 
-    /// An earlier version's item names no server, and stays in use.
-    func testAnEarlierVersionsPasswordIsForTheSavedAddress() throws {
-        let keychain = emptyKeychain()
+    private func keepAsAnEarlierVersionDid(_ password: String, in keychain: WebDAVKeychain) {
         let item: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychain.service,
             kSecAttrAccount as String: "webdav_password",
-            kSecValueData as String: Data("one".utf8),
+            kSecValueData as String: Data(password.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
         XCTAssertEqual(SecItemAdd(item as CFDictionary, nil), errSecSuccess)
+    }
+
+    /// An earlier version's item names no server, and stays in use.
+    func testAnEarlierVersionsPasswordIsForTheSavedAddress() throws {
+        let keychain = emptyKeychain()
+        keepAsAnEarlierVersionDid("one", in: keychain)
         let kept = try XCTUnwrap(keychain.read())
         XCTAssertNil(kept.server)
         XCTAssertEqual(kept.password(forSavedAddress: "https://nas.invalid/lamp"), "one")
@@ -80,6 +84,9 @@ final class WebDAVPasswordServerTests: XCTestCase {
         }
         XCTAssertThrowsError(try save("two", fails: true)) { XCTAssertTrue($0 is NotSaved) }
         XCTAssertNil(keychain.read())
+        keepAsAnEarlierVersionDid("one", in: keychain)
+        XCTAssertThrowsError(try save("two", fails: true))
+        XCTAssertEqual(keychain.read(), .init(password: "one", server: "https://nas.invalid:443"))
         // Its own server's, or, after a save that stopped, another's.
         for address in [old, "https://third.invalid"] {
             try keychain.save("one", forServerAt: address)
@@ -155,23 +162,61 @@ final class WebDAVPasswordServerTests: XCTestCase {
         XCTAssertEqual(draft.server, other)
     }
 
-    /// Until it's used, a password can be typed before the address is right.
+    /// Typed before the address, it waits for the server it's first used at.
     @MainActor
-    func testAPasswordTypedFirstStaysWhileTheAddressIsTyped() {
+    func testAPasswordTypedFirstIsForTheServerItIsUsedAt() async {
         let draft = WebDAVDraft(WebDAVServer())
         draft.server.password = "one"
         draft.server.username = "reader"
-        for address in ["https://nas", "https://nas.invalid"] {
+        for address in ["ht", "https://nas", "https://nas.invalid"] {
             draft.server.url = address
             XCTAssertEqual(draft.server.password, "one", address)
         }
-        // A save that was refused may have sent it.
+        XCTAssertTrue(draft.isComplete())
         draft.refused(draft.server, KeychainError.saveFailed(-1))
         XCTAssertEqual(draft.server.password, "one")
         XCTAssertNotNil(draft.problem)
         draft.server.url = "https://other.invalid"
         XCTAssertEqual(draft.server.password, "")
         XCTAssertTrue(draft.needsPassword)
+    }
+
+    @MainActor
+    func testAPasswordTypedAtAnAddressIsForItsServer() {
+        let draft = WebDAVDraft(WebDAVServer(url: "https://nas.invalid", username: "reader"))
+        draft.server.password = "one"
+        draft.server.url = "https://nas.invalid/lamp"
+        XCTAssertEqual(draft.server.password, "one")
+        draft.server.url = "https://other.invalid/lamp"
+        XCTAssertEqual(draft.server.password, "")
+        XCTAssertTrue(draft.needsPassword)
+    }
+
+    @MainActor
+    func testAPasswordIsForItsServerWhateverATestFound() async {
+        let draft = WebDAVDraft(Self.saved), other = "https://other.invalid"
+        draft.server.password = "onex"
+        await draft.test(unreached: "No answer") { _ in false }
+        draft.server.password = "one"
+        draft.server.url = other
+        XCTAssertEqual(draft.server.password, "")
+        XCTAssertFalse(draft.isComplete())
+        // One emptied there leaves the saved one as it was.
+        draft.server.password = "two"
+        await draft.test(unreached: "No answer") { _ in false }
+        draft.server.password = ""
+        XCTAssertFalse(draft.isComplete())
+        draft.server.url = Self.saved.url
+        XCTAssertEqual(draft.server.password, "one")
+    }
+
+    @MainActor
+    func testAPasswordSpelledWithOtherBytesIsAnother() {
+        var server = Self.saved
+        server.password = "caf\u{E9}"
+        let draft = WebDAVDraft(server)
+        draft.server.password = "cafe\u{301}"
+        XCTAssertEqual(Array(draft.server.password.utf8), Array("cafe\u{301}".utf8))
     }
 
     @MainActor
