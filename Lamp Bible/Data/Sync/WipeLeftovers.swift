@@ -273,7 +273,12 @@ struct WipeLeftovers {
     /// Settings lists these as saved in Files. What must not be fetched or
     /// deleted at a server is kept.
     @MainActor private func unlist(_ found: Found, keeping stuck: Set<URL>) {
-        guard var state = try? LibraryExceptions.load(defaults), !state.items.isEmpty || !state.changed.isEmpty || state.form != nil else { return }
+        guard var state = try? LibraryExceptions.load(defaults),
+              !state.items.isEmpty || !state.changed.isEmpty || state.form != nil || state.hasStandIns else { return }
+        // Modules stay after a wipe, and the next server can put its own over
+        // one, so what says to copy it first stays as long as it does.
+        let root = database.phone.library.rootURL
+        state.dropStandIns { (try? PathKind(at: LibraryConversion.archive(of: $0.id, in: root))) == .nothing }
         let gone = found.notMoved.filter { !stuck.contains($0) }.map(\.pathComponents)
         state.items.removeAll { item in gone.contains { $0.suffix(2) == [item.kind.rawValue, item.folder] } }
         if !found.backups.isEmpty, stuck.isDisjoint(with: found.backups) {

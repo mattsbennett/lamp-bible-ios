@@ -30,9 +30,6 @@ final class LibraryLaunchGate: ObservableObject {
         let reason: Reason
         /// What the old store has that couldn't move.
         let kinds: [ModuleType]
-        /// What it has that waits for the server, and would only be set aside
-        /// with the whole store.
-        var waiting: [ModuleType] = []
     }
 
     static let shared = LibraryLaunchGate()
@@ -80,11 +77,6 @@ final class LibraryLaunchGate: ObservableObject {
         self.isInBackground = isInBackground
         self.sleep = sleep
         self.schedule = schedule
-    }
-
-    /// The kinds that move here. With sync on, content still needs the server.
-    nonisolated static func kinds(isSyncOff: Bool) -> [ModuleType] {
-        isSyncOff ? LibraryConversion.order : PersonalConversionPreflight.kinds
     }
 
     /// Returns once the app may open.
@@ -213,19 +205,12 @@ final class LibraryLaunchGate: ObservableObject {
         var kinds: [ModuleType] = []
         /// Those with something to move.
         var full: [ModuleType] = []
-        /// What stays in the old store until the server answers.
-        var waiting: [ModuleType] = []
 
         init(_ job: LibraryConversion) {
-            let store = job.database
-            let unclaimed = job.kinds.filter { !store.isClaimed($0) }
-            guard !unclaimed.isEmpty else { return }
-            isSyncOff = job.isSyncOff()
-            let moving = LibraryLaunchGate.kinds(isSyncOff: isSyncOff)
-            kinds = unclaimed.filter(moving.contains)
+            kinds = job.kinds.filter { !job.database.isClaimed($0) }
             guard !kinds.isEmpty else { return }
+            isSyncOff = job.isSyncOff()
             full = kinds.filter(job.holdsRows(of:))
-            waiting = unclaimed.filter { !moving.contains($0) && job.holdsRows(of: $0) }
         }
     }
 
@@ -273,7 +258,7 @@ final class LibraryLaunchGate: ObservableObject {
             // made waits for the next launch, not for the person.
             guard let failure else { return .open }
             job.logDeferred(.init(publicText: "Library not set aside: \(PhoneLibrary.errorCase(failure))"))
-            return .stopped(isPassing ? stop : Stop(reason: .notSetAside, kinds: stop.kinds, waiting: stop.waiting))
+            return .stopped(isPassing ? stop : Stop(reason: .notSetAside, kinds: stop.kinds))
         }
         var left: [ModuleType] = []
         for kind in due.kinds where !store.isClaimed(kind) {
@@ -283,11 +268,11 @@ final class LibraryLaunchGate: ObservableObject {
         if pause == nil, let failure, !isPassing { pause = .failure(failure) }
         let kinds = left.filter(due.full.contains)
         let reason: Stop.Reason = switch pause?.reason {
-        case "lowSpace": .lowSpace(needed: await Self.neededBytes(job, left, source: source))
+        case "lowSpace": .lowSpace(needed: await Self.neededBytes(job, left))
         case LibraryConversionPreflight.Blocker.backendTransition.rawValue: .serverChange
         default: .other
         }
-        let found = Stop(reason: reason, kinds: kinds, waiting: due.waiting)
+        let found = Stop(reason: reason, kinds: kinds)
         return isPassing || pause == .changed || pause == nil ? .passing(found) : .stopped(found)
     }
 
@@ -311,7 +296,7 @@ final class LibraryLaunchGate: ObservableObject {
                 let before = store.conversionGate.progress(at: endpoint, excluding: []).advances
                 var stopped: LibraryConversion.Pause?
                 do {
-                    stopped = if let source { try await one.runOfflinePersonal(source: source) } else { try await one.runAttempt(nil) }
+                    stopped = if let source { try await one.runWithoutServer(source: source) } else { try await one.runAttempt(nil) }
                 } catch where !Task.isCancelled && MoveProgress.interrupted(error) {
                     // Something has this kind. The others needn't wait for it.
                     interrupted = error
@@ -326,10 +311,10 @@ final class LibraryLaunchGate: ObservableObject {
     }
 
     /// Known only for content, which is measured before it is moved.
-    @concurrent private static func neededBytes(_ job: LibraryConversion, _ kinds: [ModuleType], source: String?) async -> Int64? {
+    @concurrent private static func neededBytes(_ job: LibraryConversion, _ kinds: [ModuleType]) async -> Int64? {
         guard Set(kinds).isDisjoint(with: PersonalConversionPreflight.kinds) else { return nil }
         let reports = kinds.flatMap {
-            (try? LibraryConversionPreflight.read(job.database, kind: $0, source: source, availableBytes: nil, forConversion: true)) ?? []
+            (try? LibraryConversionPreflight.read(job.database, kind: $0, source: nil, availableBytes: nil, forConversion: true)) ?? []
         }
         // They are moved one after another, and each one stays.
         guard let largest = reports.map(\.largestBytes).max(), largest > 0 else { return nil }
@@ -381,11 +366,7 @@ extension LibraryLaunchGate.Stop {
     /// What `openWithout` will do, said before it is done.
     var consequence: String {
         guard !kinds.isEmpty else { return "Lamp will open with your library as it is now. Nothing is deleted." }
-        var text = "Lamp will open without your \(ModuleType.list(kinds)). Everything stays in Set Aside, in Files. Nothing is deleted."
-        if !waiting.isEmpty {
-            text += "\n\nIf Lamp can’t set only \(ModuleType.them(kinds)) aside, your \(ModuleType.list(waiting)) will go to Set Aside too."
-        }
-        return text
+        return "Lamp will open without your \(ModuleType.list(kinds)). Everything stays in Set Aside, in Files. Nothing is deleted."
     }
 }
 

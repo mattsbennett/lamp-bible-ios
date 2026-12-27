@@ -170,6 +170,15 @@ enum LibraryConversionPreflight {
             }
         }
         var editableBook: Bool { blockers.contains(.editableBook) }
+        /// Whether the only trouble is that its rows can't make a whole file.
+        var cannotBeRebuilt: Bool {
+            !blockers.isEmpty && blockers.allSatisfy {
+                switch $0 {
+                case .missingAgeGroups, .duplicateQuestions, .missingDuration, .missingReadingsJSON, .notRebuildable: true
+                default: false
+                }
+            }
+        }
         var notSynced = false
         var noRecord = false
         var needsPass = false

@@ -2272,12 +2272,15 @@ private struct NotMovedSection: View {
     }
 
     var body: some View {
-        if !notices.items.isEmpty || !notices.refusals.isEmpty || !notices.changed.isEmpty || notices.form != nil
+        let replaced = notices.items.filter { $0.replaced == true }
+        let returning = notices.items.filter { $0.returns == true }
+        let left = notices.items.filter { $0.replaced != true && $0.returns != true }
+        if !left.isEmpty || !notices.refusals.isEmpty || !notices.changed.isEmpty || notices.form != nil
             || notices.store != nil {
             Section {
                 if let kinds = notices.store { Text(LibraryExceptions.wholeStore(kinds)) }
-                ForEach(notices.items.indices, id: \.self) { index in
-                    let item = notices.items[index]
+                ForEach(left.indices, id: \.self) { index in
+                    let item = left[index]
                     if item.whole == true {
                         Text(LibraryExceptions.wholeKinds([item.kind], libraryHeld: item.libraryHeld == true))
                     } else {
@@ -2297,7 +2300,7 @@ private struct NotMovedSection: View {
             } header: {
                 Text("Not moved into your library").lampSectionHeader()
             } footer: {
-                if !notices.items.isEmpty {
+                if !left.isEmpty {
                     // The whole old library is elsewhere, as its own line says.
                     Text(notices.store == nil
                         ? "Lamp couldn't move these into its new library. Each one is saved in Files, under Lamp › Set Aside › Not moved. Nothing was deleted."
@@ -2305,5 +2308,29 @@ private struct NotMovedSection: View {
                 }
             }
         }
+        if !returning.isEmpty {
+            Section {
+                ForEach(returning.indices, id: \.self) { LabeledContent(returning[$0].name, value: returning[$0].kind.displayName) }
+            } header: {
+                Text("Left to sync").lampSectionHeader()
+            } footer: {
+                Text(NotMovedSection.returning)
+            }
+        }
+        if !replaced.isEmpty {
+            Section {
+                ForEach(replaced.indices, id: \.self) { LabeledContent(replaced[$0].name, value: replaced[$0].kind.displayName) }
+            } header: {
+                Text("Copied before a sync").lampSectionHeader()
+            } footer: {
+                Text(NotMovedSection.replaced)
+            }
+        }
     }
+
+    // These lines stay after the sync they speak of.
+    static let returning = "Lamp left these for sync to bring from your server, if it still has them. "
+        + "What this device had is saved in Files, under Lamp › Set Aside › Not moved."
+    static let replaced = "Sync had another version of these, or a deletion. "
+        + "Lamp first saved the one from this device in Files, under Lamp › Set Aside."
 }

@@ -181,16 +181,15 @@ final class LibraryLaunchGateTests: XCTestCase {
             }
             await device.gate.pass()
             hasOpened.withLock { $0 = true }
-            let moved = syncOn == nil ? every : personal
-            XCTAssertEqual(claims.withLock { $0 }, moved.count)
-            XCTAssertEqual(device.store.claimedKinds, moved)
-            XCTAssertEqual(device.store.isSyncClaimed, syncOn == nil)
+            XCTAssertEqual(claims.withLock { $0 }, every.count)
+            XCTAssertEqual(device.store.claimedKinds, every)
+            XCTAssertTrue(device.store.isSyncClaimed)
             XCTAssertEqual(device.gate.state, .open)
-            // Each is named in turn, and what the pass moves isn't.
+            // Each is named in turn.
             let named = device.states.compactMap { state -> ModuleType? in
                 if case .moving(let kind) = state { kind } else { nil }
             }
-            XCTAssertEqual(Set(named), moved)
+            XCTAssertEqual(Set(named), every)
             XCTAssertEqual(device.settled, 1)
         }
     }
@@ -215,7 +214,7 @@ final class LibraryLaunchGateTests: XCTestCase {
             XCTAssertFalse(fm.fileExists(atPath: device.store.setAsidePlace.path))
             XCTAssertEqual(device.states, [.opening, .open])
             XCTAssertEqual(device.settled, 0)
-            XCTAssertEqual(device.store.claimedKinds, syncOn == nil ? every : personal)
+            XCTAssertEqual(device.store.claimedKinds, every)
             XCTAssertNil(LibraryExceptions.untold(device.suite.defaults))
 
             // A claim that can't be made stops no one with nothing to lose.
@@ -377,7 +376,7 @@ final class LibraryLaunchGateTests: XCTestCase {
         let device = await Device(try full(), syncOn: source)
         device.checks.moveSource.withLock { $0 = nil }
         await device.gate.pass()
-        XCTAssertEqual(device.store.claimedKinds, personal)
+        XCTAssertEqual(device.store.claimedKinds, every)
     }
 
     // MARK: Stopping
@@ -390,10 +389,10 @@ final class LibraryLaunchGateTests: XCTestCase {
         await first.gate.pass()
         let all = steps.withLock { $0 }
         XCTAssertGreaterThan(all.count, 12, "\(all)")
-        for step in all {
+        for (step, syncOn) in all.flatMap({ [($0, nil), ($0, source)] }) as [(String, String?)] {
             let store = try full()
             let notes = try stamp(.notes, in: store)
-            let device = await Device(store)
+            let device = await Device(store, syncOn: syncOn)
             let stopped = OSAllocatedUnfairLock(initialState: false)
             device.job.hook = { [name] in
                 guard name($0) == step, !stopped.withLock({ $0 }) else { return }
@@ -407,7 +406,7 @@ final class LibraryLaunchGateTests: XCTestCase {
                 XCTAssertEqual(Set(stop.kinds), every.subtracting(store.claimedKinds), step)
             } else { XCTAssertTrue(["committed", "notified"].contains(step), step) }
             XCTAssertTrue(stopped.withLock { $0 }, step)
-            let next = try await device.relaunched()
+            let next = try await device.relaunched(syncOn: syncOn)
             let end = await next.gate.start()
             XCTAssertEqual(end, .open, step)
             XCTAssertEqual(next.store.claimedKinds, every, step)
@@ -417,6 +416,14 @@ final class LibraryLaunchGateTests: XCTestCase {
             XCTAssertGreaterThan(notes.counts["note_entries"] ?? 0, 0)
             let moved = try await next.store.phone.library.verseNotes()
             XCTAssertFalse(moved.isEmpty, step)
+            // Each file is still listed for a pass to copy before it replaces it.
+            let kept = try await libraryFiles(next.store)
+            XCTAssertFalse(kept.isEmpty, step)
+            let listed = try every.flatMap { try next.exceptions.standIns(of: $0) }
+            XCTAssertEqual(Set(listed.map(\.id)), Set(kept.keys), step)
+            for file in listed {
+                XCTAssertEqual(file.digest, try LampSyncContentRevision.digest(for: XCTUnwrap(kept[file.id])), "\(step) \(file.path)")
+            }
         }
     }
 
@@ -583,20 +590,24 @@ final class LibraryLaunchGateTests: XCTestCase {
         for syncOn in [nil, source] {
             let device = await Device(try full(), syncOn: syncOn)
             let store = device.store
-            let moving = syncOn == nil ? every : personal
-            let stamps = try Dictionary(uniqueKeysWithValues: moving.map { ($0, try stamp($0, in: store)) })
+            let stamps = try Dictionary(uniqueKeysWithValues: every.map { ($0, try stamp($0, in: store)) })
+            let found = store.documentsURL.appendingPathComponent("found.lamp")
+            _ = try await Task.detached {
+                try LampModuleCompiler().compile(data: Data(UserModulesFixture.quiz.replacingOccurrences(of: "review", with: "found").utf8),
+                                                 sourceFilename: "found.json", destinationURL: found)
+            }.value
+            _ = try await store.phone.library.installReporting(from: found)
             device.job.hook = { if [.pruned, .exported].contains($0) || $0 == .preflight { throw Killed() } }
             let state = await device.gate.start()
             guard case .stopped(let stop) = state else { return XCTFail("\(state)") }
-            XCTAssertEqual(Set(stop.kinds), moving)
-            XCTAssertEqual(Set(stop.waiting), every.subtracting(moving))
+            XCTAssertEqual(Set(stop.kinds), every)
             // An hour at the screen sets nothing aside.
             XCTAssertEqual(try device.exceptions.items.count, 0)
             XCTAssertNil(store.setAsideFolder)
             device.gate.openWithout()
             let end = await next(device.gate)
             XCTAssertEqual(end, .open)
-            XCTAssertEqual(store.claimedKinds, moving)
+            XCTAssertEqual(store.claimedKinds, every)
             XCTAssertNil(store.setAsideFolder)
             for (kind, stamp) in stamps {
                 XCTAssertEqual(try self.stamp(kind, in: store), stamp, "\(kind)")
@@ -604,6 +615,11 @@ final class LibraryLaunchGateTests: XCTestCase {
                 let held = try await store.phone.library.installedModuleFiles().contains { $0.module.kind == kind }
                 try assertKept(kind, as: stamp, by: device, libraryHeld: held ? true : nil)
             }
+            // It stays with no more said for it than for what was rebuilt.
+            let kept = try await libraryFiles(store)
+            XCTAssertEqual(kept.keys.sorted(), ["found"])
+            let listed = try every.flatMap { try device.exceptions.standIns(of: $0) }
+            XCTAssertEqual(Set(listed.map(\.id)), Set(kept.keys))
             let book = try device.exceptions.items.first { $0.kind == .book }
             if let book {
                 let pictures = store.setAsidePlace.appendingPathComponent("Not moved/book/\(book.folder)/Pictures")
@@ -803,14 +819,19 @@ final class LibraryLaunchGateTests: XCTestCase {
             let defaults = device.suite.defaults
             let listed = OSAllocatedUnfairLock(initialState: Data?.none), wanted = OSAllocatedUnfairLock(initialState: Data?.none)
             let fails = OSAllocatedUnfairLock(initialState: whole), restore = OSAllocatedUnfairLock<(() throws -> Void)?>(uncheckedState: nil)
-            device.job.hook = { [personal] step in
+            device.job.hook = { [every] step in
                 if fails.withLock({ $0 }), step == .preflight { throw Killed() }
                 if step == .beforeCommit { listed.withLock { $0 = defaults.data(forKey: LibraryExceptions.key) } }
-                guard step == .committed, store.claimedKinds == personal else { return }
+                guard step == .committed, store.claimedKinds == every else { return }
                 wanted.withLock { $0 = defaults.data(forKey: LibraryExceptions.key) }
                 let back = try Self.kill(store)
                 restore.withLockUnchecked { $0 = back }
                 throw Killed()
+            }
+            // With its process gone, nothing more is read or claimed.
+            device.job.readNote = { [read = device.job.readNote] in
+                if restore.withLockUnchecked({ $0 != nil }) { throw Killed() }
+                return try read($0)
             }
             _ = await device.gate.start()
             if whole {
@@ -825,7 +846,7 @@ final class LibraryLaunchGateTests: XCTestCase {
 
             // One that can't be read now holds no one up, and keeps.
             let unread = try await device.relaunched(syncOn: source)
-            XCTAssertEqual(unread.store.claimedKinds, personal)
+            XCTAssertEqual(unread.store.claimedKinds, every)
             unread.job.readNote = { _ in throw POSIXError(.EIO) }
             await unread.gate.pass()
             XCTAssertEqual(unread.states, [.opening, .open])
@@ -1039,11 +1060,8 @@ final class LibraryLaunchGateTests: XCTestCase {
     func testWhatTheScreenSays() {
         XCTAssertEqual(Stop(reason: .other, kinds: [.devotional]).consequence,
                        "Lamp will open without your writing. Everything stays in Set Aside, in Files. Nothing is deleted.")
-        XCTAssertEqual(Stop(reason: .lowSpace(needed: nil), kinds: [.highlights, .notes], waiting: [.quiz]).consequence, """
-            Lamp will open without your notes and highlights. Everything stays in Set Aside, in Files. Nothing is deleted.
-
-            If Lamp can’t set only them aside, your quizzes will go to Set Aside too.
-            """)
+        XCTAssertEqual(Stop(reason: .lowSpace(needed: nil), kinds: [.highlights, .notes]).consequence,
+                       "Lamp will open without your notes and highlights. Everything stays in Set Aside, in Files. Nothing is deleted.")
         // Only the library has something, so there is nothing to open without.
         XCTAssertFalse(Stop(reason: .other, kinds: []).consequence.contains("without"))
     }

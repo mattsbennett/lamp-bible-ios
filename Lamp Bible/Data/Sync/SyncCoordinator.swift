@@ -54,11 +54,12 @@ class SyncCoordinator: ObservableObject {
     private var copyRetry: (until: ContinuousClock.Instant, seconds: Int)?
     @Published private(set) var copyPause: String?
 
-    func copyingFinished(source: String, message: String?, started: ContinuousClock.Instant,
+    /// With `stopsSync` false, only the files the message names are waiting.
+    func copyingFinished(source: String, message: String?, stopsSync: Bool = true, started: ContinuousClock.Instant,
                          now: ContinuousClock.Instant = .now) {
         guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
         if copyPause != message { copyPause = message }
-        guard message != nil else { copyRetry = nil; return }
+        guard message != nil, stopsSync else { copyRetry = nil; return }
         // A forced pass may have waited for the server past the deadline.
         guard copyDue(at: started) else { return }
         let seconds = min(3600, (copyRetry?.seconds ?? 30) * 2)
@@ -70,18 +71,14 @@ class SyncCoordinator: ObservableObject {
     }
 
     func moveDue(at now: ContinuousClock.Instant = .now) -> Bool {
-        database.isSyncClaimed ? shouldTryFirstPass && copyDue(at: now) : moveProgress?.isDue(at: now) != false
+        // A claimed library can still wait for its bundle to be back.
+        moveProgress?.isDue(at: now) != false && (!database.isSyncClaimed || shouldTryFirstPass && copyDue(at: now))
     }
 
     func setMove(_ next: MoveProgress?, source: String?) {
         if moveProgress != next { moveProgress = next }
-        if case .awaitingServer(let phone) = next {
-            showEarlierLibrary(phone: phone)
-        } else {
-            if libraryMovable { libraryMovable = false }
-            if libraryAwaitingMove { libraryAwaitingMove = false }
-            if libraryMoveOffered { libraryMoveOffered = false }
-        }
+        // Nothing can be moved at a server whose library isn't there.
+        if source == nil || next?.awaitsBundle == true { hideEarlierLibrary() }
         if next == nil {
             for key in storedPauses.keys { clearPause(source: key) }
             return
@@ -101,8 +98,15 @@ class SyncCoordinator: ObservableObject {
 
     func earlierLibrary(at source: String, phone: Bool?) {
         guard database.isSyncClaimed, LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
-        if let phone { showEarlierLibrary(phone: phone) }
-        else if !shouldTryFirstPass { setMove(nil, source: source) }
+        // Either answer ends a wait for the bundle, or what an earlier launch said of it.
+        if moveProgress?.awaitsBundle ?? (storedPauses[source] != nil) { setMove(nil, source: source) }
+        if let phone { showEarlierLibrary(phone: phone) } else { hideEarlierLibrary() }
+    }
+
+    private func hideEarlierLibrary() {
+        if libraryMovable { libraryMovable = false }
+        if libraryAwaitingMove { libraryAwaitingMove = false }
+        if libraryMoveOffered { libraryMoveOffered = false }
     }
 
     private func showEarlierLibrary(phone: Bool) {
@@ -1112,8 +1116,7 @@ class SyncCoordinator: ObservableObject {
     // MARK: - Sync Operations
 
     private func retryMove() {
-        guard !database.isSyncClaimed else { return }
-        database.conversionGate.clearRests()
+        if !database.isSyncClaimed { database.conversionGate.clearRests() }
         if case .resting = moveProgress { setMove(.due, source: moveSource.withLock { $0 }) }
     }
 
@@ -1269,8 +1272,6 @@ class SyncCoordinator: ObservableObject {
 
     func clearMoveOffer(at source: String) {
         guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
-        // With no pass after the claim, the move still waits for the earlier library.
-        if case .awaitingServer = moveProgress { return setMove(.due, source: source) }
         libraryMovable = false
         libraryMoveOffered = false
     }

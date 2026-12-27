@@ -618,6 +618,35 @@ final class LibraryConversionTests: XCTestCase {
         } catch ModuleRebuild.Failure.notRebuildable(.translation, "HEB1", "translation_books") {}
     }
 
+    /// An earlier build could fetch one of these before it was cut short.
+    func testAFetchedFileItsRowsCannotMakeIsKept() async throws {
+        for agrees in [true, false] {
+            let (store, _, evidence) = try await agreed(only: .translation)
+            // As many rows as in the file, but one has no book.
+            try store.write { try $0.execute(sql: "UPDATE translation_headings SET book = 2 WHERE translation_id = 'HEB1'") }
+            var job = conversion(store, kind: .translation)
+            job.hook = { if $0 == .staged("HEB1") { throw Stop() } }
+            await job.run(evidence)
+            func installed() async throws -> Data? {
+                try await store.phone.library.installedModuleFiles().first { $0.module.id == "HEB1" }.map { try Data(contentsOf: $0.fileURL) }
+            }
+            let fetched = try await installed()
+            XCTAssertNotNil(fetched)
+            XCTAssertFalse(store.isClaimed(.translation))
+            // Fetched for a record that has changed since, it is no one's now.
+            if !agrees { try store.write { try $0.execute(sql: "UPDATE sync_file_records SET last_revision = 'newer'") } }
+            store.conversionGate.clearRests()
+            job.hook = { _ in }
+            let pause = try await job.runWithoutServer(source: source)
+            XCTAssertNil(pause)
+            XCTAssertTrue(store.isClaimed(.translation))
+            let kept = try await installed()
+            XCTAssertEqual(kept, agrees ? fetched : nil)
+            let state = try LibraryExceptions.load(XCTUnwrap(job.exceptionDefaults))
+            XCTAssertEqual(state.items.map(\.returns), agrees ? [] : [true])
+        }
+    }
+
     func testDictionaryRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
             let (store, server, evidence) = try await agreed(only: .dictionary)
@@ -2541,10 +2570,10 @@ final class LibraryConversionTests: XCTestCase {
         }
         XCTAssertFalse(off)
         XCTAssertFalse(LibrarySyncPass.runningPassSettled)
-        XCTAssertFalse(store.isClaimed(.quiz))
-        XCTAssertNil(try store.syncFileRecord(source: other, path: review)?.uploadedDigest)
+        // The claim made as with sync off is refused, and the next try is made with it on.
+        XCTAssertTrue(store.isClaimed(.quiz))
         XCTAssertEqual(scheduled, 1)
-        XCTAssertEqual(LibrarySyncPass.passesEnded, ended + 1)
+        XCTAssertEqual(LibrarySyncPass.passesEnded, ended + 2)
         off = true
         job.hook = { _ in }
         store.conversionGate.clearRests()
