@@ -770,7 +770,9 @@ extension LibrarySyncPass {
                 }
                 pass.claimedAttempt = ClaimedPassTally.Attempt()
             }
-            outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: database.claimedKinds)
+            do {
+                outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: database.claimedKinds)
+            } catch { throw ICloudLibraryStorage.inThisAppsWords(error) }
         } catch {
             await pass.claimedAttempt?.finish(pass, error: error)
             // Ended, it found nothing out about the library's files.
@@ -899,7 +901,7 @@ extension LibrarySyncPass {
             }
         } catch let unconfirmed as LampSyncConditionalWrite.Unconfirmed {
             throw MovedButNotSynced(underlying: unconfirmed)
-        }
+        } catch { throw ICloudLibraryStorage.inThisAppsWords(error) }
         do {
             return try await sync(storage, true, {})
         } catch {

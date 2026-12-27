@@ -15,13 +15,16 @@ class ICloudModuleStorage: ModuleStorage {
     private let containerIdentifier = "iCloud.com.neus.lamp-bible"
     private let fileManager: FileManager
     private let documentsURLOverride: URL?
+    private let defaults: UserDefaults
     private let downloadItem: (URL) throws -> Void
 
     init(
         documentsURL: URL? = nil,
         fileManager: FileManager = .default,
+        defaults: UserDefaults = .standard,
         downloadItem: ((URL) throws -> Void)? = nil
     ) {
+        self.defaults = defaults
         documentsURLOverride = documentsURL
         self.fileManager = fileManager
         self.downloadItem = downloadItem ?? {
@@ -104,11 +107,7 @@ class ICloudModuleStorage: ModuleStorage {
         install: String = Bundle.main.bundleURL.deletingLastPathComponent().lastPathComponent,
         in defaults: UserDefaults = .standard
     ) {
-        let bytes = token.flatMap { token in
-            token as? Data ?? (try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: false))
-        }
-        let digest = bytes.map { SHA256.hash(data: $0).prefix(8).map { String(format: "%02x", $0) }.joined() }
-        let name = digest ?? (token == nil ? "none" : "unreadable")
+        let name = accountName(token) ?? (token == nil ? "none" : "unreadable")
         var notes = defaults.array(forKey: identityNotesKey) as? [[String: String]] ?? []
         if let last = notes.last, last["token"] == name, last["install"] == install {
             notes[notes.count - 1]["launches"] = String((Int(last["launches"] ?? "") ?? 0) + 1)
@@ -117,6 +116,24 @@ class ICloudModuleStorage: ModuleStorage {
         }
         defaults.set(Array(notes.suffix(20)), forKey: identityNotesKey)
     }
+
+    /// Part of a digest of iCloud's token, never the token: enough to tell
+    /// one account from the next. Nil signed out, or where it can't be read.
+    private static func accountName(_ token: Any?) -> String? {
+        let bytes = token.flatMap { token in
+            token as? Data ?? (try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: false))
+        }
+        return bytes.map { SHA256.hash(data: $0).prefix(8).map { String(format: "%02x", $0) }.joined() }
+    }
+
+    /// The account last synced with, to tell it from another.
+    static let syncedAccountKey = "ICloudIdentity.synced.v1"
+
+    /// Makes Lamp's folder in iCloud Drive where it isn't there, as iCloud
+    /// Drive is chosen in Settings. A pass that finds it missing doesn't: the
+    /// same account's can be on its way back. Choosing iCloud Drive again is
+    /// how the person says it isn't.
+    func makeLibraryFolder() throws { _ = try libraryEndpoint()?.makingRoot() }
 
     /// Inspect existing iCloud content without creating directories or files.
     func probeExistingContent() -> ICloudContentState {
@@ -331,7 +348,12 @@ extension ICloudModuleStorage {
     /// iCloud is unavailable. Resolving the container can block, so call it
     /// off the main thread.
     func libraryEndpoint() -> ICloudLibraryStorage? {
-        documentsURL.map { ICloudLibraryStorage(store: LampSyncDirectoryStore(root: $0)) }
+        documentsURL.map {
+            ICloudLibraryStorage(
+                store: LampSyncDirectoryStore(root: $0), account: Self.accountName(fileManager.ubiquityIdentityToken),
+                defaults: defaults
+            )
+        }
     }
 }
 
@@ -340,6 +362,9 @@ extension ICloudModuleStorage {
 /// versions are handled there, the same on the phone and the Mac.
 struct ICloudLibraryStorage: LibraryEndpoint, LampSyncVersionedStore, LampSyncRootedStore {
     private(set) var store: LampSyncDirectoryStore
+    /// The account signed in, and where the one last synced with is kept.
+    var account: String?
+    var defaults = UserDefaults.standard
 
     /// The same whether or not the container can be reached now, so what
     /// was recorded here is still found while signed out.
@@ -349,10 +374,52 @@ struct ICloudLibraryStorage: LibraryEndpoint, LampSyncVersionedStore, LampSyncRo
     /// Signed out of iCloud Drive and in again, the container can be without
     /// its Documents for a time. Core asks for this where the phone has synced
     /// here before, so a pass then stops and doesn't start a new library.
+    ///
+    /// Signed in to another account it hasn't synced there: that account's is
+    /// made, as in any first sync. Apple gives each account a token of its
+    /// own, and nothing that tells a folder deleted from one on its way back,
+    /// so where the account is the same or isn't known, the pass stops.
     func requiringRoot() -> Self {
         var storage = self
-        storage.store = store.requiringRoot()
+        if isAnotherAccount, let made = try? store.makingRoot() {
+            storage.store = made
+        } else {
+            storage.store = store.requiringRoot()
+        }
+        storage.noteAccount()
         return storage
+    }
+
+    func makingRoot() throws -> Self {
+        var storage = self
+        storage.store = try store.makingRoot()
+        storage.noteAccount()
+        return storage
+    }
+
+    private var isAnotherAccount: Bool {
+        guard let account, let last = defaults.string(forKey: ICloudModuleStorage.syncedAccountKey) else { return false }
+        return account != last
+    }
+
+    /// Only with its folder there: a missing one is still the last account's
+    /// to bring back.
+    private func noteAccount() {
+        guard let account, FileManager.default.fileExists(atPath: store.root.path) else { return }
+        defaults.set(account, forKey: ICloudModuleStorage.syncedAccountKey)
+    }
+
+    /// Core speaks of a folder and its disk. Here it's iCloud's, and choosing
+    /// it again is done in Settings.
+    static func inThisAppsWords(_ error: any Error) -> any Error {
+        if case LampSyncDirectoryStore.StoreError.missingRoot = error { return FolderMissing() }
+        return error
+    }
+
+    struct FolderMissing: LocalizedError {
+        var errorDescription: String? {
+            "Lamp’s folder in iCloud Drive can’t be found. iCloud may still be bringing it back, so sync again later. If it was deleted, switch to Local Only in Settings and then back to iCloud Drive, tapping Migrate both times. That sends your library there."
+        }
     }
 
     // MARK: Remote store

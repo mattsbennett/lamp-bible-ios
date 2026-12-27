@@ -912,6 +912,9 @@ class SyncCoordinator: ObservableObject {
             if backend.usesRemoteStorage {
                 guard let target = try createStorage(for: backend) else { throw SyncError.notConfigured }
                 guard await target.isAvailable() else { throw SyncError.notAvailable }
+                if let iCloud = target as? ICloudModuleStorage {
+                    try await Task.detached { try iCloud.makeLibraryFolder() }.value
+                }
             }
             // A wipe takes the gate itself, once its journal is written.
             if migrateData {

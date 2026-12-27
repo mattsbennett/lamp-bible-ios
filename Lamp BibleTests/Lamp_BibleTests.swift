@@ -17085,8 +17085,105 @@ final class ICloudLibraryMoveTests: XCTestCase {
         do {
             try await movePhoneLibrary()
             XCTFail("Moved")
-        } catch LampSyncDirectoryStore.StoreError.missingRoot {}
+        } catch is ICloudLibraryStorage.FolderMissing {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    /// A pass as the app starts one, whose errors are said in the app's words.
+    private func appPass(as account: String?) async throws -> LibrarySyncPass.Outcome {
+        storage = ICloudLibraryStorage(
+            store: LampSyncDirectoryStore(root: root), account: account, defaults: suite.defaults
+        )
+        let store = try XCTUnwrap(database), pass = try await fixturePass()
+        return try await pass.runIfMigrated(conversion: LibraryConversion(
+            database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
+            kinds: [.notes], exceptionDefaults: suite.defaults
+        ))
+    }
+
+    private var sentNotes: URL { root.appendingPathComponent("Notes/\(moduleId!).lamp") }
+
+    /// Another account has a library of its own to begin. The same one, or
+    /// one that can't be told, may be bringing its folder back.
+    func testOnlyAnotherAccountsMissingFolderIsAFirstSync() async throws {
+        for (last, now, isFirst) in [("one", "two", true), ("one", "one", false), ("one", nil, false), (nil, "two", false)]
+            as [(String?, String?, Bool)] {
+            try await tearDown()
+            suite.defaults.removeObject(forKey: ICloudModuleStorage.syncedAccountKey)
+            try await setUp()
+            try seedPhoneLibrary()
+            try await movePhoneLibrary()
+            suite.defaults.removeObject(forKey: ICloudModuleStorage.syncedAccountKey)
+            guard case .synced = try await appPass(as: last) else { return XCTFail("Not synced") }
+            XCTAssertEqual(suite.defaults.string(forKey: ICloudModuleStorage.syncedAccountKey), last)
+            try FileManager.default.removeItem(at: root)
+
+            let name = "\(last ?? "unknown") then \(now ?? "unknown")"
+            do {
+                guard case .synced = try await appPass(as: now) else { return XCTFail("Not synced \(name)") }
+                XCTAssertTrue(isFirst, name)
+            } catch let error as ICloudLibraryStorage.FolderMissing {
+                XCTAssertFalse(isFirst, "\(error) \(name)")
+            }
+            XCTAssertEqual(FileManager.default.fileExists(atPath: sentNotes.path), isFirst, name)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: root.path), isFirst, name)
+            XCTAssertEqual(suite.defaults.string(forKey: ICloudModuleStorage.syncedAccountKey), isFirst ? now : last, name)
+            let notes = try await database.phone.library.verseNotes(moduleID: moduleId)
+            XCTAssertEqual(notes.map(\.content), ["In the beginning"], name)
+        }
+    }
+
+    /// An iCloud account signed in, with its container at `container`.
+    private final class SignedIn: FileManager, @unchecked Sendable {
+        let container: URL
+        init(container: URL) { self.container = container; super.init() }
+        override var ubiquityIdentityToken: (any NSCoding & NSCopying & NSObjectProtocol)? { Data("one".utf8) as NSData }
+        override func url(forUbiquityContainerIdentifier identifier: String?) -> URL? { container }
+    }
+
+    private final class ICloudSwitch: SyncCoordinator {
+        var iCloud: ICloudModuleStorage?
+        override func createStorage(for backend: SyncBackend) throws -> ModuleStorage? { iCloud }
+        override func runPass(
+            waiting: Bool, begin: @escaping @MainActor () -> Void, sync: @escaping LibrarySyncPass.Run
+        ) async throws -> LibrarySyncPass.Outcome? { nil }
+    }
+
+    /// What the message says to do where iCloud's copy was deleted: choose
+    /// iCloud Drive again, keeping the library here.
+    func testChoosingICloudDriveAgainSendsTheLibraryThere() async throws {
+        try FileManager.default.removeItem(at: root)
+        let container = root!
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: container) }
+        root = container.appendingPathComponent("Documents", isDirectory: true)
+        let iCloud = ICloudModuleStorage(fileManager: SignedIn(container: container), defaults: suite.defaults)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        storage = try XCTUnwrap(iCloud.libraryEndpoint())
+        try seedPhoneLibrary()
+        try await movePhoneLibrary()
+        let account = try XCTUnwrap(storage.account)
+        guard case .synced = try await appPass(as: account) else { return XCTFail("Not synced") }
+
+        try FileManager.default.removeItem(at: root)
+        do {
+            _ = try await appPass(as: account)
+            XCTFail("Synced")
+        } catch let error as ICloudLibraryStorage.FolderMissing {
+            XCTAssertTrue(error.localizedDescription.contains("back to iCloud Drive, tapping Migrate"))
+        }
+
+        let store = try XCTUnwrap(database), user = await Task.detached { store.userDatabase }.value
+        let checks = ICloudSwitch(database: store, userDatabase: user, defaults: suite.defaults)
+        await checks.launchTask?.value
+        checks.iCloud = iCloud
+        try await checks.switchBackend(to: .none, migrateData: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        try await checks.switchBackend(to: .icloudDrive, migrateData: true)
+        guard case .synced = try await appPass(as: account) else { return XCTFail("Not synced again") }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sentNotes.path))
+        let notes = try await database.phone.library.verseNotes(moduleID: moduleId)
+        XCTAssertEqual(notes.map(\.content), ["In the beginning"])
     }
 
     /// An older Lamp Bible on iCloud Drive never reads the bundle and keeps
