@@ -102,7 +102,7 @@ struct LibraryConversion {
     }
 
     /// With sync on the pass does this.
-    @concurrent func adoptInstalled() async {
+    @concurrent private func adoptInstalled() async {
         if database.isClaimed(.devotional) {
             do { try await database.adoptInstalledWriting() }
             catch {
@@ -257,7 +257,7 @@ struct LibraryConversion {
         case preflight, installed(String), staged(String), pruned, checked, beforeFlip, beforeCommit, committed, notified
         case exported, backedUp, joined, personalStaged
         case placingMedia([String]), beforeInstall(String), beforeRecordingIdentity(String)
-        case replacing(String), keptFile(String), discardedFile(String), erasedRows, differed, keptKind, storeAside
+        case replacing(String), keptFile(String), discardedFile(String), erasedRows, differed, keptKind, storeAside, listed
     }
 
     enum Failure: Error {
@@ -489,14 +489,24 @@ struct LibraryConversion {
     @concurrent func recoverClaims(source: String?, orEmpty: Bool = false) async throws {
         var installed: [LampInstalledModuleFile]?
         for kind in kinds where !database.isClaimed(kind) {
+            // One being imported or removed by hand is left for later.
+            do { try database.conversionGate.begin(kind) } catch { continue }
+            defer { database.conversionGate.end() }
             guard try database.read({ try ConversionInventory.isEmpty(kind, in: $0) }) else { continue }
-            if installed == nil { installed = try await phone.library.installedModuleFiles() }
+            if installed == nil { installed = try await installedFiles() }
             _ = try await recoverClaim(kind, source: source, installed: installed, orEmpty: orEmpty)
         }
     }
 
+    private func installedFiles() async throws -> [LampInstalledModuleFile] {
+        try hook(.listed)
+        return try await phone.library.installedModuleFiles()
+    }
+
     /// Claims the kind as the library has it, if the old store has nothing of
-    /// it and the library has some this store didn't stage.
+    /// it and the library has some this store didn't stage. Call it with the
+    /// kind begun at the gate: a module imported meanwhile would go into the
+    /// old store, where nothing looks once the kind is claimed.
     private func recoverClaim(
         _ kind: ModuleType, source: String?, installed: [LampInstalledModuleFile]? = nil, orEmpty: Bool = false
     ) async throws -> Bool {
@@ -505,7 +515,7 @@ struct LibraryConversion {
         guard try database.read({ try ConversionInventory.isEmpty(kind, in: $0) }) else { return false }
         let library = phone.library
         let store = try LampFileIdentity(regularFileAt: storeURL)
-        let listing = if let installed { installed } else { try await library.installedModuleFiles() }
+        let listing = if let installed { installed } else { try await installedFiles() }
         let files = listing.filter { $0.module.kind == kind }
         let held = try files.map { ($0.fileURL, try LampFileIdentity(regularFileAt: $0.fileURL)) }
         let personal = PersonalConversionPreflight.kinds.contains(kind)
@@ -777,8 +787,10 @@ struct LibraryConversion {
         // is. A kind it has nothing of waits for the pass where that brings it.
         for kind in Self.order {
             do {
-                if try await job.recoverClaim(kind, source: source) { continue }
-                if kinds.contains(kind) { try await job.setKindAside(kind) }
+                var one = job
+                one.kinds = [kind]
+                try await one.recoverClaims(source: source)
+                if kinds.contains(kind), !database.isClaimed(kind) { try await job.setKindAside(kind) }
             } catch {
                 // The new store is empty, so the next launch can claim it.
                 try checkCancellation(error)
@@ -981,6 +993,7 @@ struct LibraryConversion {
             var note: Note
             do {
                 note = try load()
+                try moveOldPictures(of: kind)
                 try await convertPersonal(kind, server: server, note: &note, progress: progress, preparing: preparing)
             } catch {
                 // Even a refusal before export can repeat a full scan every pass.
@@ -2282,6 +2295,12 @@ private extension LibraryConversion {
         try await setKindAside(kind, exports: [], since: snapshot, libraryHeld: true, server: server, note: &note, progress: progress)
     }
 
+    /// The store tries this as it opens, and can't say that it failed. Until
+    /// it has gone through, a copy of a writing could lack its pictures.
+    private func moveOldPictures(of kind: ModuleType) throws {
+        if kind == .devotional, holdsRows(of: kind) { try database.moveOldWritingPictures() }
+    }
+
     /// The person's own tap (`openWithout`). Whatever stopped the kind can be
     /// in a row no model can read, so this reads none: the copy is of the rows.
     private func setKindAside(_ kind: ModuleType) async throws {
@@ -2293,6 +2312,7 @@ private extension LibraryConversion {
         defer { progress.flush() }
         var libraryHeld: Bool
         if isPersonal {
+            try moveOldPictures(of: kind)
             try await takeBackStage(of: kind)
             _ = try await library.editableModules()
             libraryHeld = try PersonalConversion(database: database, library: library).hasPersonalRows(kind)

@@ -381,7 +381,7 @@ enum UserModulesFixture {
         """#
 
     // Keep review's unknown question count beside a quiz that declares one.
-    private static let practice = #"""
+    static let practice = #"""
         {"meta":{"schemaVersion":"1.0","id":"practice","type":"quiz","planId":"start","name":"Practice",
           "questionsPerReading":1,"ageGroups":[{"id":"adult","label":"Adult","ageRange":"18+"}]},
          "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001,"quizzes":{"adult":[

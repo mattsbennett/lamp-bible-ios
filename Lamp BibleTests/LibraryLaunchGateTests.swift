@@ -200,9 +200,17 @@ final class LibraryLaunchGateTests: XCTestCase {
             let device = await Device(try UserModulesFixture.empty(in: self), syncOn: syncOn)
             // Nor does it wait to be in front.
             device.inBackground = true
-            // A claim is all it takes.
-            device.job.hook = { XCTAssertTrue([.beforeFlip, .beforeCommit].contains($0), "\($0)") }
-            await device.gate.pass()
+            // A claim is all it takes, and one look at the library for them all.
+            let looks = OSAllocatedUnfairLock(initialState: 0)
+            device.job.hook = { step in
+                XCTAssertTrue([.listed, .beforeFlip, .beforeCommit].contains(step), "\(step)")
+                if step == .listed { looks.withLock { $0 += 1 } }
+            }
+            // What makes a file editable looks again. It isn't due yet.
+            await ModuleDatabase.$beforeNotesListing.withValue({ XCTFail("Looked for files to make editable") }) {
+                await device.gate.pass()
+            }
+            XCTAssertEqual(looks.withLock { $0 }, 1)
             XCTAssertFalse(fm.fileExists(atPath: device.job.noteURL.path))
             XCTAssertFalse(fm.fileExists(atPath: device.store.setAsidePlace.path))
             XCTAssertEqual(device.states, [.opening, .open])
@@ -243,6 +251,115 @@ final class LibraryLaunchGateTests: XCTestCase {
         XCTAssertTrue(next.store.isClaimed(.notes))
         let left = try await next.store.phone.library.verseNotes()
         XCTAssertEqual(left.map(\.id), [])
+    }
+
+    /// Nor are the pictures of a stage, with only the note to say so.
+    func testAnEmptiedKindIsNotClaimedWithTheNoteOfItsStage() async throws {
+        let store = try full()
+        let device = await Device(store)
+        device.job.kinds = [.notes]
+        device.job.hook = { if $0 == .personalStaged { throw Killed() } }
+        _ = await device.gate.start()
+        let library = store.phone.library, media = library.rootURL.appendingPathComponent("Media")
+        func placed() throws -> [String] {
+            try fm.subpathsOfDirectory(atPath: media.path).filter { $0.hasSuffix(".png") }
+        }
+        XCTAssertFalse(try placed().isEmpty)
+        try await PictureSparingFileManager.$spared.withValue(media) {
+            _ = try await store.phone.conversionLibrary.erasePersonalData(
+                kinds: [.notes], includingLedger: true, keepingModules: false
+            )
+        }
+        try await library.clearPendingErasure(library.pendingErasure())
+        XCTAssertFalse(try placed().isEmpty)
+        XCTAssertFalse(try PersonalConversion(database: store, library: library).hasPersonalRows(.notes))
+        try store.write { db in
+            try db.execute(sql: """
+                DELETE FROM note_entries; DELETE FROM modules WHERE type = 'notes';
+                DELETE FROM personal_sync_ledger WHERE kind = 'note';
+                DELETE FROM sync_file_records; DELETE FROM sync_pending_manifest_changes
+                """)
+            XCTAssertTrue(try ConversionInventory.isEmpty(.notes, in: db))
+        }
+        let next = try await device.relaunched()
+        next.job.kinds = [.notes]
+        await next.gate.pass()
+        XCTAssertTrue(next.store.isClaimed(.notes))
+        XCTAssertEqual(try placed(), [])
+    }
+
+    // MARK: Pictures left in the older folder
+
+    /// A store whose writing has its pictures in an older version's folder.
+    private func leftBehind() throws -> (store: ModuleDatabase, old: URL) {
+        let store = try full(), old = store.documentsURL.appendingPathComponent("DevotionalMedia")
+        let image = try UserModulesFixture.picture(in: store, path: LampSyncFolderLayout.devotionalMediaPath(
+            moduleID: WritingCollection.id, devotionalID: "walk", filename: "map.png"
+        ))
+        _ = try store.saveNewDevotionalEntry(DevotionalEntry(from: Devotional(
+            meta: DevotionalMeta(id: "walk", title: "A walk"), media: [image], markdownContent: "![Map](media/map)"
+        ), moduleId: WritingCollection.id))
+        try fm.moveItem(at: store.documentsURL.appendingPathComponent("WritingMedia"), to: old)
+        addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: old.path) }
+        return (store, old)
+    }
+
+    private func allow(_ permissions: Int, at folder: URL) throws {
+        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: folder.path)
+    }
+
+    /// The store can't say it failed to take them along as it opened.
+    func testAWritingWaitsForPicturesItsStoreCouldNotTakeAlong() async throws {
+        for syncOn in [nil, source] {
+            let (store, old) = try leftBehind()
+            let picture = store.phone.library.rootURL.appendingPathComponent("Media/Devotionals/walk/map.png")
+            try allow(0, at: old)
+            let device = await Device(try await Task.detached { try ModuleDatabase(at: store.fileURL) }.value, syncOn: syncOn)
+            let state = await device.gate.start()
+            guard case .stopped(let stop) = state else { return XCTFail("\(state)") }
+            XCTAssertEqual(stop.kinds, [.devotional])
+            XCTAssertFalse(device.store.isClaimed(.devotional))
+            XCTAssertEqual(try device.exceptions.items.filter { $0.kind == .devotional }.map(\.name), [])
+
+            try allow(0o755, at: old)
+            // One no writing names comes along, and one whose name is taken
+            // stays. Neither holds anything up.
+            try Data("loose".utf8).write(to: old.appendingPathComponent("writing/loose.png"))
+            let taken = old.appendingPathComponent("taken")
+            try Data("taken".utf8).write(to: taken)
+            let documents = store.documentsURL.appendingPathComponent("WritingMedia")
+            try fm.createDirectory(at: documents.appendingPathComponent("taken"), withIntermediateDirectories: true)
+            device.gate.tryAgain()
+            let end = await next(device.gate)
+            XCTAssertEqual(end, .open)
+            XCTAssertTrue(device.store.isClaimed(.devotional))
+            XCTAssertFalse(try device.exceptions.items.contains { $0.name == "A walk" })
+            XCTAssertTrue(fm.fileExists(atPath: picture.path))
+            XCTAssertEqual(try Data(contentsOf: documents.appendingPathComponent("writing/loose.png")), Data("loose".utf8))
+            XCTAssertEqual(try Data(contentsOf: taken), Data("taken".utf8))
+        }
+    }
+
+    /// If they never can be, the tap still opens the app. The whole store
+    /// goes, with the older folder.
+    func testOpenWithoutKeepsPicturesThatCannotBeTakenAlong() async throws {
+        for syncOn in [nil, source] {
+            let (store, old) = try leftBehind()
+            // Read, but not taken out.
+            try allow(0o555, at: old)
+            let device = await Device(try await Task.detached { try ModuleDatabase(at: store.fileURL) }.value, syncOn: syncOn)
+            let state = await device.gate.start()
+            guard case .stopped = state else { return XCTFail("\(state)") }
+            device.gate.openWithout()
+            let end = await next(device.gate)
+            XCTAssertEqual(end, .open)
+            let folder = try XCTUnwrap(try setAside(store).first { $0.hasPrefix(store.setAsideName) })
+            let copy = store.setAsidePlace.appendingPathComponent(folder).appendingPathComponent(old.lastPathComponent)
+            XCTAssertEqual(try fm.subpathsOfDirectory(atPath: copy.path).sorted(), try fm.subpathsOfDirectory(atPath: old.path).sorted())
+            XCTAssertTrue(try fm.subpathsOfDirectory(atPath: copy.path).contains { $0.hasSuffix("/map.png") })
+            XCTAssertTrue(device.store.isClaimed(.devotional))
+            try allow(0o755, at: copy)
+        }
     }
 
     func testAMovedDeviceAsksNothing() async throws {

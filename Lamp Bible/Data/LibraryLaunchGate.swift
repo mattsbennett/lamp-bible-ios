@@ -258,7 +258,6 @@ final class LibraryLaunchGate: ObservableObject {
                     } else {
                         pause = try await move(job, due, source: due.isSyncOff ? nil : source ?? Self.noServer)
                     }
-                    if due.isSyncOff { await job.adoptInstalled() }
                     // With nothing moved `LibraryRecordsMove.atLaunch` does
                     // this, and lets the app open if it takes long.
                     guard !due.full.isEmpty else { return .moving(pause) }

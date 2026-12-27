@@ -2843,6 +2843,8 @@ final class PersonalConversionTests: XCTestCase {
             XCTAssertTrue(manager.isSyncing)
         }) {
             await conversion.launch(manager: manager)
+            // Once open, as the app does.
+            await conversion.runAtLaunch(manager: manager) {}
         }
         XCTAssertTrue(store.isClaimed(.devotional))
         XCTAssertEqual(store.phone.editableWriting?.map(\.id).sorted(), ["extra", "journal"])

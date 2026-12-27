@@ -42,76 +42,82 @@ class DevotionalMediaStorage {
     /// an installed module still called `devotionals`, it keeps its name. It
     /// is asked only where such a folder is there.
     ///
-    /// Safe to run on every launch until sync is claimed: it does nothing once
-    /// there is nothing left to move, and finishes a move cut short. Where a
-    /// file is at both paths, the same bytes are one file, and of two that
-    /// differ the one saved later is kept. Never throws: it runs where a throw
-    /// would cost the database.
+    /// Safe to run again until sync is claimed: it does nothing once there is
+    /// nothing left to move, and finishes a move cut short. Where a file is at
+    /// both paths, the same bytes are one file, and of two that differ the one
+    /// saved later is kept. A folder and a file of one name both stay as they
+    /// are. It goes on past what fails, and then throws the first failure.
     static func moveFormatThreeWritingMedia(
-        renamingTheCollectionsFolder: @autoclosure () -> Bool,
+        renamingTheCollectionsFolder: @autoclosure () throws -> Bool,
         documents: URL? = nil,
         fileManager: FileManager = .default
-    ) {
+    ) throws {
         let docs = documents ?? fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let old = docs.appendingPathComponent(LampSyncFolderLayout.FormatThree.writingMediaDirectory, isDirectory: true)
         let new = docs.appendingPathComponent(LampSyncFolderLayout.devotionalMediaDirectory, isDirectory: true)
         // Moved on a launch when the collection could not yet take its new
         // name, under its old one: renamed now it has.
         let keptName = new.appendingPathComponent(LampSyncFolderLayout.FormatThree.writingCollectionID, isDirectory: true)
-        if fileManager.fileExists(atPath: keptName.path), renamingTheCollectionsFolder() {
-            merge(
-                keptName, into: new.appendingPathComponent(LampSyncLocalDeletion.writingCollectionID),
-                fileManager: fileManager
-            )
-        }
-        guard fileManager.fileExists(atPath: old.path),
-              let modules = try? fileManager.contentsOfDirectory(at: old, includingPropertiesForKeys: nil)
-        else { return }
-        for module in modules {
-            var name = module.lastPathComponent
-            if name == LampSyncFolderLayout.FormatThree.writingCollectionID, renamingTheCollectionsFolder() {
-                name = LampSyncLocalDeletion.writingCollectionID
+        try each([keptName, old]) { folder in
+            guard try PathKind(at: folder) == .folder else { return }
+            if folder == keptName {
+                guard try renamingTheCollectionsFolder() else { return }
+                return try merge(
+                    keptName, into: new.appendingPathComponent(LampSyncLocalDeletion.writingCollectionID),
+                    fileManager: fileManager
+                )
             }
-            merge(module, into: new.appendingPathComponent(name), fileManager: fileManager)
+            try each(fileManager.contentsOfDirectory(at: old, includingPropertiesForKeys: nil)) { module in
+                var name = module.lastPathComponent
+                if name == LampSyncFolderLayout.FormatThree.writingCollectionID, try renamingTheCollectionsFolder() {
+                    name = LampSyncLocalDeletion.writingCollectionID
+                }
+                try merge(module, into: new.appendingPathComponent(name), fileManager: fileManager)
+            }
+            removeIfEmpty(old, fileManager: fileManager)
         }
-        removeIfEmpty(old, fileManager: fileManager)
     }
 
-    private static func merge(_ source: URL, into destination: URL, fileManager: FileManager) {
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: destination.path, isDirectory: &isDirectory) else {
-            try? fileManager.createDirectory(
+    private static func each(_ urls: [URL], _ body: (URL) throws -> Void) throws {
+        var failure: Error?
+        for url in urls {
+            do { try body(url) } catch { failure = failure ?? error }
+        }
+        if let failure { throw failure }
+    }
+
+    private static func merge(_ source: URL, into destination: URL, fileManager: FileManager) throws {
+        switch (try PathKind(at: source), try PathKind(at: destination)) {
+        case (_, .nothing):
+            try fileManager.createDirectory(
                 at: destination.deletingLastPathComponent(), withIntermediateDirectories: true
             )
-            try? fileManager.moveItem(at: source, to: destination)
-            return
-        }
-        var sourceIsDirectory: ObjCBool = false
-        fileManager.fileExists(atPath: source.path, isDirectory: &sourceIsDirectory)
-        if sourceIsDirectory.boolValue, isDirectory.boolValue {
-            for child in (try? fileManager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)) ?? [] {
-                merge(child, into: destination.appendingPathComponent(child.lastPathComponent), fileManager: fileManager)
+            try fileManager.moveItem(at: source, to: destination)
+        case (.folder, .folder):
+            try each(fileManager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)) { child in
+                try merge(child, into: destination.appendingPathComponent(child.lastPathComponent), fileManager: fileManager)
             }
             removeIfEmpty(source, fileManager: fileManager)
-        } else if !sourceIsDirectory.boolValue, !isDirectory.boolValue {
+        case (.file, .file):
             // A file at both: the same bytes are one file. Otherwise one was
             // saved again under the same name, and the later is kept.
             if !fileManager.contentsEqual(atPath: source.path, andPath: destination.path) {
-                func saved(_ url: URL) -> Date {
-                    (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                func saved(_ url: URL) throws -> Date {
+                    try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast
                 }
-                if saved(source) > saved(destination) {
-                    guard (try? fileManager.removeItem(at: destination)) != nil else { return }
-                    try? fileManager.moveItem(at: source, to: destination)
-                    return
+                if try saved(source) > saved(destination) {
+                    try fileManager.removeItem(at: destination)
+                    return try fileManager.moveItem(at: source, to: destination)
                 }
             }
-            try? fileManager.removeItem(at: source)
+            try fileManager.removeItem(at: source)
+        default: break
         }
     }
 
+    /// Only a folder that could be read is known to be empty.
     private static func removeIfEmpty(_ folder: URL, fileManager: FileManager) {
-        let left = (try? fileManager.contentsOfDirectory(atPath: folder.path)) ?? []
+        guard let left = try? fileManager.contentsOfDirectory(atPath: folder.path) else { return }
         if left.allSatisfy({ $0 == ".DS_Store" }) { try? fileManager.removeItem(at: folder) }
     }
 

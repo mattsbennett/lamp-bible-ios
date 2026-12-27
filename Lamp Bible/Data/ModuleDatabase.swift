@@ -957,12 +957,18 @@ class ModuleDatabase {
             }
             // Every launch, since it finishes a move cut short, until sync is
             // claimed. A folder with the old name is the person's after that.
-            if !isSyncClaimed {
-                DevotionalMediaStorage.moveFormatThreeWritingMedia(
-                    renamingTheCollectionsFolder: writingCollectionHasItsNewName(), documents: documentsURL
-                )
-            }
+            // A failure here would cost the database. The writing tries again
+            // before it moves.
+            if !isSyncClaimed { try? moveOldWritingPictures() }
         }
+    }
+
+    /// Takes the pictures an older version's folder still has to where a
+    /// writing looks for them.
+    func moveOldWritingPictures() throws {
+        try DevotionalMediaStorage.moveFormatThreeWritingMedia(
+            renamingTheCollectionsFolder: writingCollectionHasItsNewName(), documents: documentsURL
+        )
     }
 
     // The sync claim commits last, and its marker is written after it. If
@@ -2968,8 +2974,8 @@ class ModuleDatabase {
     /// Whether the writing collection here is called `writing`, and nothing
     /// is still called `devotionals`: so the collection's media folder takes
     /// that name too, and no other module's media is moved under it.
-    func writingCollectionHasItsNewName() -> Bool {
-        (try? read { db in
+    func writingCollectionHasItsNewName() throws -> Bool {
+        try read { db in
             try Bool.fetchOne(db, sql: """
                 SELECT EXISTS(SELECT 1 FROM modules WHERE id = ? AND type = ? AND is_editable = 1)
                    AND NOT EXISTS(SELECT 1 FROM modules WHERE id = ?)
@@ -2977,7 +2983,7 @@ class ModuleDatabase {
                     LampSyncLocalDeletion.writingCollectionID, ModuleType.devotional.rawValue,
                     LampSyncFolderLayout.FormatThree.writingCollectionID,
                 ]) == true
-        }) ?? false
+        }
     }
 
     /// This device's sync state at format 3's writing paths, carried to

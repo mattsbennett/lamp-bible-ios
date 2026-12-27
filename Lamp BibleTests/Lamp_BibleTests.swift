@@ -22691,7 +22691,7 @@ final class WritingCollectionRenameTests: XCTestCase {
         try put("DevotionalMedia/devotionals/w1/d.jpg", "d, saved again")
         try put("NoteMedia/notes/43011035/n.png", "n")
 
-        DevotionalMediaStorage.moveFormatThreeWritingMedia(renamingTheCollectionsFolder: true, documents: documents)
+        try DevotionalMediaStorage.moveFormatThreeWritingMedia(renamingTheCollectionsFolder: true, documents: documents)
 
         func text(_ path: String) -> String? {
             (try? Data(contentsOf: documents.appendingPathComponent(path))).map { String(decoding: $0, as: UTF8.self) }
@@ -22703,8 +22703,43 @@ final class WritingCollectionRenameTests: XCTestCase {
         XCTAssertEqual(text("NoteMedia/notes/43011035/n.png"), "n")
         XCTAssertFalse(FileManager.default.fileExists(atPath: documents.appendingPathComponent("DevotionalMedia").path))
         // Again, nothing to do.
-        DevotionalMediaStorage.moveFormatThreeWritingMedia(renamingTheCollectionsFolder: true, documents: documents)
+        try DevotionalMediaStorage.moveFormatThreeWritingMedia(renamingTheCollectionsFolder: true, documents: documents)
         XCTAssertEqual(text("WritingMedia/writing/w1/a.jpg"), "a")
+    }
+
+    /// One that can't be listed isn't taken for an empty one and removed.
+    func testAFolderOfMediaThatCannotBeReadStays() throws {
+        final class Unreadable: FileManager, @unchecked Sendable {
+            let folder = "stuck"
+            override func contentsOfDirectory(
+                at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?, options mask: FileManager.DirectoryEnumerationOptions = []
+            ) throws -> [URL] {
+                guard url.lastPathComponent != folder else { throw POSIXError(.EIO) }
+                return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+            }
+            override func contentsOfDirectory(atPath path: String) throws -> [String] {
+                guard !path.hasSuffix("/" + folder), !path.hasSuffix("/full") else { throw POSIXError(.EIO) }
+                return try super.contentsOfDirectory(atPath: path)
+            }
+        }
+        let documents = FileManager.default.temporaryDirectory
+            .appendingPathComponent("writing-media-stuck-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: documents) }
+        // The second keeps a file, as a folder has its name in the new place.
+        let paths = ["DevotionalMedia/stuck/s1/a.jpg", "WritingMedia/stuck/s1/b.jpg",
+                     "DevotionalMedia/full/s1", "WritingMedia/full/s1/e.jpg", "DevotionalMedia/apart/s1/c.jpg", "DevotionalMedia/zeal/s1/d.jpg"]
+        for path in paths {
+            let url = documents.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(path.utf8).write(to: url)
+        }
+        XCTAssertThrowsError(try DevotionalMediaStorage.moveFormatThreeWritingMedia(
+            renamingTheCollectionsFolder: true, documents: documents, fileManager: Unreadable()
+        )) { XCTAssertEqual(($0 as? POSIXError)?.code, .EIO) }
+        // The others came along.
+        for path in paths.prefix(4) + ["WritingMedia/apart/s1/c.jpg", "WritingMedia/zeal/s1/d.jpg"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: documents.appendingPathComponent(path).path), path)
+        }
     }
 
     func testTheCollectionsMediaKeepsItsFolderWhileTheCollectionKeepsItsName() throws {
@@ -22715,14 +22750,14 @@ final class WritingCollectionRenameTests: XCTestCase {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("a".utf8).write(to: url)
 
-        DevotionalMediaStorage.moveFormatThreeWritingMedia(renamingTheCollectionsFolder: false, documents: documents)
+        try DevotionalMediaStorage.moveFormatThreeWritingMedia(renamingTheCollectionsFolder: false, documents: documents)
 
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: documents.appendingPathComponent("WritingMedia/devotionals/w1/a.jpg").path
         ))
 
         // Renamed on a later launch: its media follows.
-        DevotionalMediaStorage.moveFormatThreeWritingMedia(renamingTheCollectionsFolder: true, documents: documents)
+        try DevotionalMediaStorage.moveFormatThreeWritingMedia(renamingTheCollectionsFolder: true, documents: documents)
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: documents.appendingPathComponent("WritingMedia/writing/w1/a.jpg").path
         ))
@@ -35817,7 +35852,8 @@ extension ModuleDatabaseSetAsideTests {
 
     func testAStoreThatCannotBeSetAsideGoesOnBeingUsed() throws {
         struct Refused: Error {}
-        for file in ["NoteMedia", "usermodules.db", "usermodules.db-journal", ModuleDatabase.gatheringName] {
+        // The first is refused by the system, as the clone is made.
+        for file in ["", "NoteMedia", "usermodules.db", "usermodules.db-journal", ModuleDatabase.gatheringName] {
             let database = try ModuleDatabase(at: temporaryDatabase())
             let picture = try picture("NoteMedia/notes/1001001/map.png", in: database)
             try database.write { db in
@@ -35825,9 +35861,15 @@ extension ModuleDatabaseSetAsideTests {
             }
             // SQLite goes by the log alone, and leaves this where it is.
             try Data("journal".utf8).write(to: URL(fileURLWithPath: database.fileURL.path + "-journal"))
+            let place = try database.setAsideParent().appendingPathComponent(ModuleDatabase.gatheringName)
             XCTAssertThrowsError(try ModuleDatabase.$settingStoreAside.withValue({
                 if $0.lastPathComponent == file { throw Refused() }
-            }) { try database.setAsideUnconvertedStore() }) { XCTAssertTrue($0 is Refused, file) }
+                if file.isEmpty, $0.lastPathComponent == "NoteMedia" {
+                    try Data().write(to: place.appendingPathComponent("NoteMedia"))
+                }
+            }) { try database.setAsideUnconvertedStore() }) {
+                if file.isEmpty { XCTAssertEqual(($0 as? POSIXError)?.code, .EEXIST) } else { XCTAssertTrue($0 is Refused, file) }
+            }
             XCTAssertNil(database.setAsideFolder, file)
             XCTAssertEqual(try modules(database), ["old"], file)
             XCTAssertEqual(try names(in: database.setAsideParent()), [], file)

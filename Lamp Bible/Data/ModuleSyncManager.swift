@@ -718,6 +718,10 @@ class ModuleSyncManager: ObservableObject {
         var strippedDatabaseURL: URL?
     }
 
+    #if DEBUG
+    @TaskLocal static var beforeImportingRows: (@Sendable () async -> Void)?
+    #endif
+
     /// The module picked by hand, its file at `snapshot` and unpacked at
     /// `tempURL`. Both and `workFolder` are the caller's, who removes them:
     /// the media a module carries is staged in `workFolder`, and its table
@@ -807,6 +811,9 @@ class ModuleSyncManager: ObservableObject {
             verifyIntegrity: !integrityChecked && !claimed
         )
 
+        #if DEBUG
+        await Self.beforeImportingRows?()
+        #endif
         let here = await LibrarySyncPass.here
         let prepared = try LampModuleMedia.prepare(
             databaseAt: tempURL, moduleID: fileInfo.id, kind: type,

@@ -1841,6 +1841,35 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
+    /// Its rows would go into the old store, where nothing looks once the
+    /// kind is claimed.
+    func testRecoveryLeavesAKindBeingImportedForLater() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let folder = store.documentsURL.appendingPathComponent("Picked", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func compiled(_ json: String, _ id: String) throws -> URL {
+            try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json",
+                                             destinationURL: folder.appendingPathComponent("\(id).lamp")).outputURL
+        }
+        // The library had the kind before this store did.
+        _ = try await store.phone.library.installReporting(from: compiled(UserModulesFixture.practice, "practice"))
+        let quiz = try compiled(UserModulesFixture.quiz, "review")
+        let recovery = conversion(store)
+        let swept = OSAllocatedUnfairLock(initialState: false)
+        try await ModuleSyncManager.$beforeImportingRows.withValue({
+            do { try await recovery.recoverClaims(source: nil) } catch { XCTFail("\(error)") }
+            swept.withLock { $0 = true }
+        }) {
+            try await ModuleSyncManager(database: store).importModuleFromFile(url: quiz, moduleType: .quiz)
+        }
+        XCTAssertTrue(swept.withLock { $0 })
+        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertNotNil(try oldQuiz(in: store, id: "review"))
+        await recovery.run(nil)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        XCTAssertEqual(try store.phone.installedModules().map(\.module.id).sorted(), ["practice", "review"])
+    }
+
     func testEmptyKindWithoutLibraryFilesClaimsAndEditsAreRefused() async throws {
         let store = try UserModulesFixture.empty(in: self)
         var job = conversion(store)
