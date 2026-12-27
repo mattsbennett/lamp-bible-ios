@@ -33092,7 +33092,7 @@ extension FinalConversionTests {
             await f.job.run(evidence)
             XCTAssertEqual(store.claimedKinds, Set(ModuleType.allCases), label)
             let items = try LibraryExceptions.load(f.suite.defaults).items.filter { $0.kind == .devotional }
-            XCTAssertEqual(items.map(\.path), name == nil ? [] : ["Writing/\u{e9}dition.lamp"], label)
+            XCTAssertEqual(items.count, name == nil ? 0 : 1, label)
             try await f.move()
             XCTAssertTrue(store.isSyncClaimed, label)
             for endpoint in [source, other] {
@@ -34761,20 +34761,21 @@ extension FinalConversionTests {
         XCTAssertEqual(uploaded?.data, bytes)
         let after = try LibraryExceptions.load(f.suite.defaults)
         XCTAssertTrue(after.withheld.isEmpty)
-        XCTAssertTrue(after.items.isEmpty)
+        // The copy is still there, and only a wipe takes it off the list.
+        XCTAssertEqual(after.items.map(\.folder), state.items.map(\.folder))
         XCTAssertEqual(try Data(contentsOf: archive), bytes)
     }
 
     func testEditableHoldingReleasesOnlyItsSource() async throws {
         let f = try await fixture(claims: ModuleType.allCases)
         await f.claimOffline()
-        let path = "Notes/group.lamp"
+        let path = "Notes/GROUP.lamp"
         let other = UserModulesFixture.otherSource
         var state = LibraryExceptions()
         for endpoint in [source, other] {
             let member = LampSyncLibraryPass.SetAside(source: endpoint, path: path, revision: "old")
             state.withheld.insert(member)
-            state.items.append(.init(name: "Group", kind: .notes, folder: endpoint, path: path, source: endpoint))
+            state.items.append(.init(name: "Group", kind: .notes, folder: endpoint))
             state.refusals.append(.init(member: member, reason: "refused"))
         }
         try state.save(f.suite.defaults)
@@ -34782,7 +34783,7 @@ extension FinalConversionTests {
         try await f.library.createEditableModule(kind: .notes, name: "Group", id: "group")
         try await f.sync()
         let after = try LibraryExceptions.load(f.suite.defaults)
-        XCTAssertEqual(after.items.compactMap(\.source), [other])
+        XCTAssertEqual(after.items.map(\.folder), [source, other])
         XCTAssertEqual(after.withheld.map(\.source), [other])
         XCTAssertEqual(after.refusals.map(\.member.source), [other])
         XCTAssertTrue(after.forDisplay(source: source).refusedPaths.isEmpty)
@@ -34790,9 +34791,9 @@ extension FinalConversionTests {
         XCTAssertTrue(after.forDisplay(source: nil).refusedPaths.isEmpty)
         XCTAssertEqual(after.forDisplay(source: other).refusedPaths, [path])
         var downloaded = after
-        XCTAssertTrue(downloaded.release([LampExactID(path)], source: other, local: false))
+        XCTAssertTrue(downloaded.release([LampExactID(path)], source: other))
         XCTAssertTrue(downloaded.withheld.isEmpty)
-        XCTAssertEqual(downloaded.items.count, 1)
+        XCTAssertEqual(downloaded.items.count, 2)
     }
 
     /// Two books whose IDs differ only in case are one file to a server, but
@@ -34822,13 +34823,53 @@ extension FinalConversionTests {
         let sent = await f.server.files.keys.filter { $0.hasPrefix("Books/") }
         XCTAssertEqual(sent, ["Books/Guide.lamp"])
         let state = try LibraryExceptions.load(f.suite.defaults)
-        XCTAssertEqual(state.items.map(\.path), ["Books/guide.lamp"])
+        XCTAssertEqual(state.items.count, 1)
         XCTAssertTrue(state.withheld.isEmpty)
         let folder = try f.store.setAsideParent().appendingPathComponent("Not moved/book").appendingPathComponent(XCTUnwrap(state.items.first).folder)
         let books = try await DatabaseQueue(path: folder.appendingPathComponent("Rows.sqlite").path).read {
             try String.fetchAll($0, sql: "SELECT id FROM book_modules")
         }
         XCTAssertEqual(books, ["guide"])
+    }
+
+    /// The library's own edition frees the server's file of that name, and
+    /// says nothing of what the old store had under it.
+    func testCopiesStayListedWhereTheLibraryHasAnotherEdition() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self, claimingWriting: true)
+        let f = try await fixture(server: server, existing: store), path = "Writing/journal.lamp"
+        try await Task.detached {
+            try store.saveModule(Module(id: "Journal", type: .devotional, name: "Another", filePath: "Journal.lamp", isEditable: true))
+            _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "noon", moduleId: "Journal", title: "Noon", content: "Read Mark."))
+        }.value
+        let daily = await server.file("Writing/daily.lamp")
+        let archive = store.documentsURL.appendingPathComponent("edition.lamp")
+        try await copied(XCTUnwrap(daily).data, .devotional, as: "journal", named: "An edition").write(to: archive)
+        try await f.library.install(from: archive)
+        let manifest = try await f.manifest()
+        XCTAssertNotNil(manifest.entry(at: path)?.revision)
+
+        let held = OSAllocatedUnfairLock(initialState: Set<String>())
+        var job = f.job
+        job.hook = { [suite = f.suite] step in
+            guard step == .committed, store.isClaimed(.devotional) else { return }
+            let paths = try LibraryExceptions.load(suite.defaults).withheld.map(\.path)
+            held.withLock { $0.formUnion(paths) }
+        }
+        guard case .synced = try await f.run(job) else { return XCTFail() }
+        XCTAssertTrue(store.isSyncClaimed)
+        XCTAssertTrue(held.withLock { $0 }.contains(path))
+        try await f.sync()
+        let state = try LibraryExceptions.load(f.suite.defaults)
+        XCTAssertFalse(state.withheld.contains { $0.path == path })
+        var writings: [[String]] = []
+        for item in state.items where item.kind == .devotional {
+            let folder = try store.setAsideParent().appendingPathComponent("Not moved/devotional").appendingPathComponent(item.folder)
+            writings.append(try await DatabaseQueue(path: folder.appendingPathComponent("Rows.sqlite").path).read {
+                try String.fetchAll($0, sql: "SELECT id FROM devotional_entries")
+            })
+        }
+        XCTAssertEqual(Set(writings), [["evening"], ["noon"]])
+        XCTAssertEqual(writings.count, 2)
     }
 
     func testOfflinePersonalClaimAndExactReadOnlyDownload() async throws {
@@ -34900,7 +34941,6 @@ extension FinalConversionTests {
             XCTAssertTrue(state.withheld.isEmpty)
             XCTAssertEqual(state.items.map(\.name), ["Class"])
             let item = try XCTUnwrap(state.items.first)
-            XCTAssertNil(item.path)
             let found = await WipeLeftovers(database: f.store, defaults: f.suite.defaults).find()
             XCTAssertEqual(found.modules, 1, "A read-only module isn't the person's writing")
             XCTAssertEqual(found.notMoved, [])
@@ -34942,7 +34982,6 @@ extension FinalConversionTests {
         XCTAssertTrue(state.withheld.isEmpty)
         XCTAssertEqual(state.items.map(\.name), ["Class"])
         let item = try XCTUnwrap(state.items.first)
-        XCTAssertNil(item.path)
         let copy = try f.store.setAsideParent().appendingPathComponent("Not moved/notes")
             .appendingPathComponent(item.folder).appendingPathComponent("class.lamp")
         let exported = f.store.documentsURL.appendingPathComponent("exported.sqlite")

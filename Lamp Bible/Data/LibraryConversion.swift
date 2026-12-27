@@ -2631,7 +2631,7 @@ private extension LibraryConversion {
         for row in held { state.protectRemoval(source: row["source"], path: row["path"]) }
         for copy in exports {
             let all = copy.selection.all == true
-            list(.init(name: copy.name, kind: kind, folder: copy.folder, path: copy.path, source: all ? nil : source,
+            list(.init(name: copy.name, kind: kind, folder: copy.folder,
                        personal: copy.selection.sweeps && PersonalConversionPreflight.kinds.contains(kind) ? true : nil,
                        whole: all ? true : nil, libraryHeld: all && libraryHeld ? true : nil))
             guard copy.selection.whole, let path = copy.path else { continue }

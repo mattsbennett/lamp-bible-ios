@@ -1559,7 +1559,7 @@ extension LibrarySyncPass {
         if exceptions.hasExceptions(for: source) {
             let held = try await LibraryRecordsMove.heldModules(library, merging: true)
             try Task.checkCancellation()
-            if exceptions.release(held, source: source, local: true) { try exceptions.save(defaults) }
+            if exceptions.release(held, source: source) { try exceptions.save(defaults) }
         }
         let pass = LampSyncLibraryPass(
             library: library, store: storage, source: source, preferenceSource: preferenceSource,
@@ -1709,8 +1709,6 @@ struct LibraryExceptions: Codable, Sendable {
         let name: String
         let kind: ModuleType
         let folder: String
-        var path: String?
-        var source: String?
         /// Whether it is the person's own rather than an installed module's,
         /// kept for a wipe once the old store that could say is gone.
         var personal: Bool?
@@ -1779,7 +1777,9 @@ struct LibraryExceptions: Codable, Sendable {
         })
     }
 
-    mutating func release(_ installed: Set<LampExactID>, source: String, local: Bool) -> Bool {
+    /// Lets core have what is now installed. The list in Settings stays: a file
+    /// at the same path doesn't prove that the saved copy reached the library.
+    mutating func release(_ installed: Set<LampExactID>, source: String) -> Bool {
         guard !installed.isEmpty else { return false }
         let paths = Set(installed.map { LampBookMediaFiles.fileSystemKey($0.string) })
         func matches(_ member: Member) -> Bool {
@@ -1789,21 +1789,11 @@ struct LibraryExceptions: Codable, Sendable {
         refusals.removeAll { matches($0.member) }
         let released = withheld.filter(matches)
         withheld.subtract(released)
-        // A newer download releases the hold but doesn't move the saved local copy.
-        if local, !released.isEmpty {
-            // One name in another case holds back the same file, but is another module.
-            let moved = Set(released.map { NotesSyncSnapshot.currentPath($0.path) })
-                .intersection(installed.map { NotesSyncSnapshot.currentPath($0.string) })
-            items.removeAll { item in
-                guard let path = item.path, item.source == nil || LampExactID.same(item.source, source) else { return false }
-                return moved.contains(NotesSyncSnapshot.currentPath(path))
-            }
-        }
         return previous != refusals.count || !released.isEmpty
     }
 
     @MainActor mutating func record(_ result: LampSyncLibraryPass.Result, source: String, defaults: UserDefaults) throws {
-        let released = release(Set(result.broughtDown.map(LampExactID.init)), source: source, local: false)
+        let released = release(Set(result.broughtDown.map(LampExactID.init)), source: source)
         for refusal in result.refusals {
             let member = Member(source: refusal.source, path: refusal.path, revision: refusal.revision)
             refusals.removeAll { $0.member == member }
