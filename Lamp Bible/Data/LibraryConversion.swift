@@ -1267,11 +1267,7 @@ struct LibraryConversion {
                 kind, endpoint: entry.endpoint, from: start, to: now,
                 attempt: attempt, pause: .failure(failure, moduleID: entry.id)
             )
-            guard case Failure.expired = failure, !accepted, entry.method == .fetched else { throw failure }
-            let elapsed = start.duration(to: now)
-            logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: fetchTimedOut seconds=\(elapsed.components.seconds)\(progress.suffix)",
-                             moduleID: entry.id))
-            throw Pause.timeout
+            throw failure
         }
     }
 
@@ -1279,19 +1275,15 @@ struct LibraryConversion {
         _ path: String, revision: String?, from server: Server, to archive: URL, confirmReplacement: Bool = false
     ) async throws {
         if database.conversionGate.inBackground { throw CancellationError() }
-        let backstop = makeDeadline(from: clock(), after: .seconds(300))
-        let body = try await backstop.remote { [storage = server.storage] in
-            try await storage.read(path: path, into: archive)
-        }
-        guard let body else { throw Failure.missingOnRead }
+        // As long as the transport allows: a slow one is no failure.
+        database.conversionGate.beginRequest()
+        guard let body = try await server.storage.read(path: path, into: archive) else { throw Failure.missingOnRead }
         guard let revision, let received = body.revision, !received.isEmpty else { throw Failure.waitingForRevision }
         if !LampSyncConditionalWrite.namesSameRevision(received, revision) {
             // A folder listing can repeat the manifest's old agreement. Only
             // an independent probe matching the body confirms a replacement.
             if confirmReplacement {
-                let current = try await backstop.remote { [storage = server.storage] in
-                    try await storage.revision(path: path)
-                }
+                let current = try await server.storage.revision(path: path)
                 if LampSyncConditionalWrite.namesSameRevision(received, current) { throw Failure.replaced }
             }
             throw Failure.waitingForRevision

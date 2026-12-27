@@ -2460,7 +2460,7 @@ final class LibraryConversionTests: XCTestCase {
         var lines: [String] = []
         job.logProgress = { lines.append($0.publicText) }
         await job.synced(source: source, storage: folder, manifest: online.manifest)
-        XCTAssertEqual(budget.deadlines, [budget.start + .seconds(100), budget.start + .seconds(365)])
+        XCTAssertEqual(budget.deadlines, [budget.start + .seconds(100)])
         XCTAssertEqual(lines, [
             "Library conversion quiz prepared: modules=2 staged=0 seconds=65",
             "Library conversion quiz continues: staged=1 of 2"
@@ -2470,77 +2470,47 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertFalse(store.isClaimed(.quiz))
     }
 
-    private func overrun(_ call: SlowStore.Call, ignoringCancellation: Bool = false) async throws {
+    func testListDeadline() async throws {
         let (store, server, online) = try await agreed()
-        let expected = try answers(conversion(store))
         let budget = Budget()
         let stopped = OSAllocatedUnfairLock(initialState: false)
-        let gate = store.conversionGate
-        let slow = SlowStore(server: server, delay: call) {
-            budget.advance(call == .read ? 300 : 60)
+        let slow = SlowStore(server: server, delay: .list) {
+            budget.advance(60)
             do {
                 // Watchdog only. The injected timer must cancel this wait.
                 try await Task.sleep(for: .seconds(5))
                 XCTFail("Remote call outlived its deadline")
             } catch is CancellationError {
                 stopped.withLock { $0 = true }
-                if !ignoringCancellation { throw CancellationError() }
-                // Finish the real read despite cancellation, while the gate
-                // still excludes edits. The group must wait for these bytes.
-                XCTAssertThrowsError(try gate.beginEdit(.quiz))
+                throw CancellationError()
             }
         }
         var job = conversion(store, budget: budget)
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.logBlocker = { lines.append($0) }
         job.logDeferred = { lines.append($0) }
-        // Preparation before the call must not shorten either bound.
+        // Preparation before the call must not shorten its bound.
         job.availableBytes = { _ in budget.advance(7); return .max }
         let pause = await job.run(.init(source: source, storage: slow, manifest: .init()))
         XCTAssertEqual(pause?.reason, "timeout")
         XCTAssertTrue(stopped.withLock { $0 })
         let fetches = await server.fetches
-        XCTAssertEqual(fetches, ignoringCancellation ? [practice] : [])
+        XCTAssertEqual(fetches, [])
         try await assertNoInstall(store)
-        try gate.beginEdit(.quiz)
-        gate.endEdit(.quiz)
-        guard call == .read else {
-            XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(67))
-            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: listTimedOut seconds=60 retryAfter=60")])
-            try await assertResting(store, server, online, budget, seconds: 60)
-            return
-        }
-        XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(307))
-        XCTAssertEqual(lines, [.init(
-            publicText: "Library conversion quiz blocked: fetchTimedOut seconds=300 retryAfter=300", moduleID: "practice"
-        )])
-        guard !ignoringCancellation else { return }
-
-        // Reopening the very same store gets a new gate. Stop this retry
-        // before installation so the original gate can test its own expiry.
-        let reopened = try ModuleDatabase(at: store.fileURL)
-        let retried = OSAllocatedUnfairLock(initialState: false)
-        let probe = SlowStore(server: server, delay: .read) {
-            retried.withLock { $0 = true }
-            throw Stop()
-        }
-        await conversion(reopened, budget: budget).synced(source: source, storage: probe, manifest: online.manifest)
-        XCTAssertTrue(retried.withLock { $0 })
-        budget.advance(299)
-        let next = conversion(store, budget: budget)
-        try await migrated(next, server)
-        let early = await server.fetches.filter { $0.hasPrefix("Quizzes/") }
-        XCTAssertEqual(early, [])
-        try await assertNoInstall(store)
-        budget.advance(1)
-        try await migrated(next, server)
-        let all = await server.fetches.filter { $0.hasPrefix("Quizzes/") }
-        XCTAssertEqual(all, [practice, review])
-        try await verify(next, server: server, expected: expected)
+        XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(67))
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: listTimedOut seconds=60 retryAfter=60")])
+        try await assertResting(store, server, online, budget, seconds: 60)
     }
 
-    func testReadBackstopAndCooldown() async throws {
-        try await overrun(.read)
+    /// The transport ends a download that stops moving. One that is only slow
+    /// takes as long as it needs.
+    func testASlowDownloadInstalls() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        let slow = SlowStore(server: server, delay: .read) { budget.advance(3_600) }
+        await conversion(store, budget: budget).synced(source: source, storage: slow, manifest: online.manifest)
+        let files = try await store.phone.conversionLibrary.installedModuleFiles()
+        XCTAssertEqual(files.map { $0.module.id }, ["practice"])
     }
 
     func testFinalConsecutiveFailuresDoubleThroughAnHour() async throws {
@@ -2731,6 +2701,7 @@ final class LibraryConversionTests: XCTestCase {
             gate.setBackground(true)
             budget.advance(301)
             gate.setBackground(false)
+            throw URLError(.timedOut)
         }
         await job.run(.init(source: source, storage: interrupted, manifest: online.manifest))
         let timeout = SlowStore(server: server, delay: .read) {
@@ -2748,14 +2719,6 @@ final class LibraryConversionTests: XCTestCase {
         job.logDeferred = { errors.append($0.publicText) }
         await job.run(.init(source: source, storage: timeout, manifest: online.manifest))
         XCTAssertTrue(errors.last?.hasSuffix(" retryAfter=300") == true, "\(errors)")
-    }
-
-    func testListDeadline() async throws {
-        try await overrun(.list)
-    }
-
-    func testGateWaitsForReadIgnoringCancellation() async throws {
-        try await overrun(.read, ignoringCancellation: true)
     }
 
     private func assertResting(
@@ -3236,23 +3199,6 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
-    func testLateReadBeatingBackstopDoesNotInstall() async throws {
-        let (store, server, online) = try await agreed()
-        let budget = Budget()
-        var job = conversion(store, budget: budget)
-        // Let the read return late while the timer still sees the old clock.
-        let returned = OSAllocatedUnfairLock(initialState: false)
-        await server.whileFetching(practice) { returned.withLock { $0 = true } }
-        job.clock = { returned.withLock { $0 } ? budget.start + .seconds(301) : budget.start }
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-        await job.run(online)
-        XCTAssertEqual(lines, [.init(
-            publicText: "Library conversion quiz blocked: fetchTimedOut seconds=301 retryAfter=300", moduleID: "practice"
-        )])
-        try await assertNoInstall(store)
-    }
-
     func testLocalFinishAndClaimPastReadCeiling() async throws {
         let (store, server, online) = try await agreed()
         let budget = Budget()
@@ -3409,38 +3355,6 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
-    func testReadWinnerCancelsAndJoinsBackstop() async throws {
-        let (store, server, online) = try await agreed()
-        let budget = Budget()
-        var job = conversion(store, budget: budget)
-        let sleeping = expectation(description: "backstop registered")
-        let stopped = OSAllocatedUnfairLock(initialState: false)
-        job.sleepUntil = { instant in
-            guard instant == budget.start + .seconds(300) else { return try await budget.sleep(until: instant) }
-            sleeping.fulfill()
-            do {
-                try await Task.sleep(for: .seconds(5))
-                XCTFail("Read did not cancel its backstop")
-            } catch is CancellationError {
-                stopped.withLock { $0 = true }
-                throw CancellationError()
-            }
-        }
-        job.hook = { if $0 == .beforeInstall("practice") { XCTAssertTrue(stopped.withLock { $0 }) } }
-        let (resume, signal) = AsyncStream<Void>.makeStream()
-        let slow = SlowStore(server: server, delay: .read) {
-            for await _ in resume {}
-            budget.advance(25)
-        }
-        let task = Task { await job.synced(source: online.source, storage: slow, manifest: online.manifest) }
-        await fulfillment(of: [sleeping], timeout: 5)
-        signal.finish()
-        await task.value
-        XCTAssertTrue(stopped.withLock { $0 })
-        let files = try await store.phone.conversionLibrary.installedModuleFiles()
-        XCTAssertEqual(files.map { $0.module.id }, ["practice"])
-    }
-
     @MainActor func testRefreshDuringOverrunQueuesExactlyOnePass() async throws {
         LibrarySyncPass.resetPassAgainForTesting()
         defer { LibrarySyncPass.resetPassAgainForTesting() }
@@ -3511,7 +3425,7 @@ final class LibraryConversionTests: XCTestCase {
         let job = conversion(try UserModulesFixture.empty(in: self))
         let store = SlowStore(server: LibraryServer(), delay: .read) { throw Stop() }
         do {
-            _ = try await job.makeDeadline(from: job.clock(), after: .seconds(300)).remote { [practice] in try await store.read(path: practice) }
+            _ = try await job.makeDeadline(from: job.clock(), after: .seconds(60)).remote { [practice] in try await store.read(path: practice) }
             XCTFail("Lost the store error")
         } catch is Stop {}
     }
