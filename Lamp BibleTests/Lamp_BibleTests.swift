@@ -31222,7 +31222,9 @@ final class FinalConversionTests: XCTestCase {
         let archive = try XCTUnwrap(staged.withLock { $0 })
         let fetches = await f.server.fetches.filter { $0 == path }
         let writes = await f.server.writes.filter { $0 == path }
-        XCTAssertEqual(writes.count, state == .new ? 1 : 0)
+        // What the server deleted was never this phone's, by any record.
+        let sent = state == .new || state == .deleted
+        XCTAssertEqual(writes.count, sent ? 1 : 0)
         if state == .agreed {
             XCTAssertEqual(fetches, [path])
             XCTAssertEqual(archive, bytes)
@@ -31243,8 +31245,9 @@ final class FinalConversionTests: XCTestCase {
             let history = try await f.records()
             XCTAssertEqual(history.record(path, in: source)?.installedRevision, agreement)
             XCTAssertEqual(history.record(path, in: source)?.uploadedDigest, LampSyncContentRevision.digest(for: archive))
-        } else if state == .new {
+        } else if sent {
             XCTAssertEqual(report.sent.filter { $0 == path }, [path])
+            XCTAssertTrue(report.deletedHere.isEmpty)
             try await f.quiet()
         } else {
             XCTAssertEqual(report.deletedHere, [path])
@@ -31268,7 +31271,15 @@ final class FinalConversionTests: XCTestCase {
 }
 
 extension FinalConversionTests {
+    /// The server deleted the quiz, which it and this phone had shared: with
+    /// no record of that here, one is left as a move leaves it, saying no
+    /// revision. A deletion takes no file the two never shared.
     private func deletedQuiz(_ f: Fixture, path: String? = nil, at time: Int64? = nil) async throws {
+        var records = try await f.records()
+        if records.record(path ?? quiz, in: f.source) == nil {
+            records.sources[f.source, default: .init()].files[path ?? quiz] = .init(uploadedDigest: "previous")
+            try records.save(toLibraryAt: f.root)
+        }
         try await f.seed(LampSyncLibraryManifest().removing(path ?? quiz, at: time ?? when, revision: "gone"))
     }
 
@@ -31307,7 +31318,8 @@ extension FinalConversionTests {
             try records.save(toLibraryAt: f.root)
             try await deletedQuiz(f)
             let report = try await f.sync()
-            XCTAssertEqual(report.deletedHere, [quiz])
+            // One sent that no bundle ever named was never shared, and stays.
+            XCTAssertEqual(report.deletedHere, record.installedRevision == nil && record.uploadedDigest == nil ? [] : [quiz])
             XCTAssertEqual(try copies(f), record.effectiveRevision == nil ? [bytes] : [])
         }
     }
@@ -31610,9 +31622,10 @@ extension FinalConversionTests {
             reads.withLock { $0.append(read) }
         }) {
             let report = try await f.sync()
-            // The plan can carry either spelling. Core requires the
-            // archive observation under the spelling it acts on.
-            XCTAssertEqual(report.deletedHere + report.changedDuringPass, [path])
+            // Nor does it say that this one was shared, so this one stays.
+            XCTAssertEqual(report.deletedHere + report.changedDuringPass, [])
+            // The server's entry keeps the spelling it had.
+            XCTAssertTrue(report.sent.contains(path))
         }
         XCTAssertEqual(reads.withLock { $0 }, [.records, .archive])
         XCTAssertEqual(try copies(f), [bytes])
