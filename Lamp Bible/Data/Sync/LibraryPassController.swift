@@ -1716,6 +1716,14 @@ struct LibraryExceptions: Codable, Sendable {
         var personal: Bool?
         /// Whether it is everything there was of its kind.
         var whole: Bool?
+        /// Whether the library had some of the kind already, and kept that.
+        var libraryHeld: Bool?
+    }
+    /// Writings whose footnotes or summary moved as plain text, and the folder
+    /// in Set Aside that has them as they were.
+    struct Form: Codable, Sendable {
+        let names: [String]
+        let folder: String
     }
     struct Refused: Codable, Sendable {
         let member: Member
@@ -1726,6 +1734,7 @@ struct LibraryExceptions: Codable, Sendable {
     var withheld: Set<Member> = []
     var refusals: [Refused] = []
     var changed = Set<ModuleType>()
+    var form: Form?
     // Protect a frozen deletion independently of whether core may fetch.
     private var protectedRemovals: Set<Member>?
 

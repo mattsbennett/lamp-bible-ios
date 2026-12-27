@@ -27,7 +27,7 @@ enum UserModulesInventory {
     ]
 
     private static let shadows = ["config", "data", "docsize", "idx"]
-    private static let tables: [String: Destination] = {
+    static let tables: [String: Destination] = {
         let unused = Destination.dropped("never written: created in c551c62, no writer in any version")
         // The content table is known. Treat the registry decision identically
         // for all four, even though quiz_modules has no separate install stamps.
@@ -347,6 +347,116 @@ final class UserModulesInventoryTests: XCTestCase {
             return XCTFail("Claims must stay with the old store until stage 7")
         }
         XCTAssertFalse(reason.isEmpty)
+    }
+
+    /// The column that says whose a row is, for every table with rows of one
+    /// kind. No row can be of no module and still be left behind.
+    private static let owners: [ModuleType: [String: String?]] = [
+        .quiz: ["quiz_modules": "id", "quiz_questions": "quiz_module_id"],
+        .plan: ["plans": "id", "plan_days": "plan_id"],
+        .translation: ["translations": "id", "translation_books": "translation_id", "translation_verses": "translation_id",
+                       "translation_headings": "translation_id"],
+        .dictionary: ["dictionary_entries": "module_id", "dictionary_articles": "module_id"],
+        .book: ["book_modules": "id", "book_sections": "module_id"],
+        .commentary: ["commentary_series": "id", "commentary_books": "module_id", "commentary_units": "module_id",
+                      "commentary_front_matter": "module_id"],
+        .notes: ["note_entries": "module_id"],
+        .devotional: ["devotional_entries": "module_id", "devotional_media": "module_id",
+                      "devotional_publications": nil, "devotional_subscriptions": nil],
+        .highlights: ["highlight_sets": "module_id", "highlights": "set_id", "highlight_themes": "set_id"]
+    ]
+
+    func testARowOfNoModuleIsInExactlyOneCopy() async throws {
+        // Every table is some kind's here, or says why it has nothing to move.
+        let shared = ["modules", "sync_pending_module_conflicts", "personal_sync_ledger"]
+        let records = ["sync_file_records", "sync_pending_manifest_changes", "sync_pending_module_publications"]
+        let covered = Set(Self.owners.values.flatMap(\.keys)).union(shared).union(records)
+        for (table, destination) in UserModulesInventory.tables where !covered.contains(table) {
+            switch destination {
+            case .dropped, .stays: break
+            default: XCTFail("Nothing says whose the rows of \(table) are")
+            }
+        }
+
+        for kind in ModuleType.allCases {
+            let store = try UserModulesFixture.settled(in: self, editableBook: false)
+            let own: String = try store.read { db in
+                try XCTUnwrap(ConversionInventory.registryOwners(in: db).first {
+                    ($0["type"] as String) == kind.rawValue && !($0["bundled"] as Bool)
+                })["id"]
+            }
+            var tables = try XCTUnwrap(Self.owners[kind])
+            tables["modules"] = .some("id")
+            if PersonalConversionPreflight.kinds.contains(kind) { tables["sync_pending_module_conflicts"] = .some("module_id") }
+            var planted: [String: String] = [:]
+            try store.writeWithoutTransaction { db in
+                try db.execute(sql: "PRAGMA foreign_keys = OFF")
+                for (table, owner) in tables {
+                    let real = owner == "set_id" ? try XCTUnwrap(String.fetchOne(db, sql: "SELECT id FROM highlight_sets LIMIT 1")) : own
+                    let columns = try db.columns(in: table), key = try db.primaryKey(table).columns
+                    // An ID that is text names a module, even a new one.
+                    var variants: [(String, DatabaseValue)] = [("blob", Data(real.utf8).databaseValue), ("null", .null)]
+                    if owner != "id" {
+                        variants += [("unknown", "nobody".databaseValue), ("other", (kind == .quiz ? "terms" : "practice").databaseValue),
+                                     ("nul", Data((real + "\0x").utf8).databaseValue)]
+                    }
+                    for (variant, value) in owner == nil ? [("none", .null)] : variants {
+                        if variant == "null", columns.contains(where: { $0.name == owner && $0.isNotNull }) { continue }
+                        let marker = "junk \(table) \(variant)", number = planted.count + 7_000
+                        let text = columns.first { $0.type == "TEXT" && $0.name != owner && $0.name != "type" }?.name
+                        var names = [String](), values = [DatabaseValue](), places = [String]()
+                        for column in columns {
+                            let isKey = key.contains(column.name) && column.type != "INTEGER"
+                            // Bound as text, it would end at the NUL.
+                            places.append(column.name == owner && variant == "nul" ? "CAST(? AS TEXT)" : "?")
+                            if column.name == owner { values.append(value) }
+                            else if column.name == "type", table == "modules" || table == "sync_pending_module_conflicts" { values.append(kind.rawValue.databaseValue) }
+                            else if column.name == text || (isKey || column.isNotNull) && column.defaultValueSQL == nil && column.type == "TEXT" {
+                                values.append(marker.databaseValue)
+                            } else if column.isNotNull, column.defaultValueSQL == nil {
+                                values.append(column.type == "BLOB" ? Data(marker.utf8).databaseValue : number.databaseValue)
+                            } else { places.removeLast(); continue }
+                            names.append(column.name)
+                        }
+                        do {
+                            try db.execute(sql: "INSERT INTO \(table) (\(names.joined(separator: ","))) VALUES (\(places.joined(separator: ",")))",
+                                           arguments: StatementArguments(values))
+                        } catch let error as GRDB.DatabaseError where variant == "null" && error.resultCode == .SQLITE_CONSTRAINT {
+                            continue // A trigger refuses it.
+                        }
+                        planted[marker] = table
+                    }
+                }
+                try db.execute(sql: "PRAGMA foreign_keys = ON")
+            }
+            let job = LibraryConversion(database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
+                                        kinds: [kind], exceptionDefaults: conversionDefaults(), availableBytes: { _ in .max })
+            await job.run(nil)
+            XCTAssertTrue(store.isClaimed(kind), kind.rawValue)
+            let items = try LibraryExceptions.load(XCTUnwrap(job.exceptionDefaults)).items
+            var found: [String: Int] = [:]
+            for item in items {
+                let copy = try store.setAsideParent().appendingPathComponent("Not moved/\(kind.rawValue)/\(item.folder)/Rows.sqlite")
+                try await DatabaseQueue(path: copy.path).read { db in
+                    for table in tables.keys where try db.tableExists(table) {
+                        for row in try Row.fetchAll(db, sql: "SELECT * FROM \(table)") {
+                            for marker in Set(row.databaseValues.compactMap { String.fromDatabaseValue($0) }) where planted[marker] == table {
+                                found[marker, default: 0] += 1
+                            }
+                        }
+                    }
+                }
+            }
+            XCTAssertEqual(found, planted.mapValues { _ in 1 }, kind.rawValue)
+            // And what does have a module is not held up by it.
+            if kind == .highlights {
+                let sets = try await store.phone.library.highlightSets()
+                XCTAssertFalse(sets.isEmpty)
+            } else if !PersonalConversionPreflight.kinds.contains(kind) {
+                XCTAssertTrue(try store.phone.installedModules().contains { $0.module.kind == kind }, kind.rawValue)
+                XCTAssertEqual(items.count, 1, kind.rawValue)
+            }
+        }
     }
 
     func testInterruptedRepairLeavesOnlyDisposableTables() throws {

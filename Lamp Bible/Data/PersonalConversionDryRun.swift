@@ -41,20 +41,20 @@ struct PersonalConversionDryRun {
         var searchTextChanged = 0
         var firstPictureMismatch: String?
         var differingColumns = Set<String>()
+        /// Whether a writing's footnotes or summary were more than plain text.
+        var changesForm = false
         var differences: [Difference: Int] = [:]
-        /// Columns whose flattening lost more than how their words looked.
-        var lostStructure = Set<String>()
 
-        /// The columns that can differ with every word still in the library.
-        /// The first is a CloudKit token no current code reads. The other two
-        /// lose bold, italic and underline, and a footnote its number while
-        /// its words stay in order. A loss of more is in `lostStructure`.
+        /// The columns that can differ from the old store with every word core
+        /// reads from it in the library. The first is a CloudKit token no
+        /// current code reads. Core keeps the other two as plain text wherever
+        /// it reads a writing, so leaving one out would only hide it.
         static let formOnly: Set = ["record_change_tag", "footnotes_json", "summary_json"]
 
         /// Whether anything but form differs. Whatever isn't known to be form
         /// is taken for words.
         var losesWords: Bool {
-            !lostStructure.isEmpty || differences.keys.contains { $0 != .notKept }
+            differences.keys.contains { $0 != .notKept }
                 || (differences[.notKept] != nil && !differingColumns.isSubset(of: Self.formOnly))
         }
 
@@ -79,7 +79,6 @@ struct PersonalConversionDryRun {
             flattenedFootnotes += result.flattenedFootnotes
             richSummary += result.richSummary
             searchTextChanged += result.searchTextChanged
-            lostStructure.formUnion(result.lostStructure)
             includeDifferences(result)
         }
 
@@ -93,7 +92,6 @@ struct PersonalConversionDryRun {
             add(.notKept, losses)
             if richSummary > 0 { differingColumns.insert("summary_json") }
             if flattenedFootnotes > 0 { differingColumns.insert("footnotes_json") }
-            add(.json, lostStructure.count)
         }
 
         func fields(for kind: ModuleType) -> String {
@@ -122,6 +120,8 @@ struct PersonalConversionDryRun {
         /// What to leave out for the rest to compare equal. Empty when no
         /// difference could be put down to something in the old store.
         var differing = PersonalConversion.Differing()
+        /// Writings that move, but with their footnotes or summary as plain text.
+        var changedForm = Set<LampExactID>()
         var placedPictures = Set<PathKind.Place>()
 
         var total: Result {
@@ -426,6 +426,12 @@ struct PersonalConversion {
 
     enum Failure: Error { case missingModule, invalidLedger, missingSet, readOnly, badDestination }
 
+    /// A picture list or link in the item's own row that names no file.
+    static func isBadReference(_ error: Error) -> Bool {
+        error is LampPortableDevotionalMedia.ReferenceError || error is LampPortableDevotionalMedia.MetadataError
+            || error is LampSyncFolderLayout.PathError
+    }
+
     // Take these before preflight so a change to an owner's role, sets or
     // conflicts during the scan can't invalidate the checks we just made.
     // Neither conflicts nor ledger-only writes advance the module counters.
@@ -448,7 +454,7 @@ struct PersonalConversion {
 
         init(_ kind: ModuleType, in db: Database) throws {
             try ModuleDatabase.requireUnclaimed(kind, in: db)
-            let ids = try Data.fetchAll(db, sql: "SELECT CAST(id AS BLOB) FROM modules WHERE type = ?",
+            let ids = try Data.fetchAll(db, sql: "SELECT CAST(id AS BLOB) FROM modules WHERE type = ? AND typeof(id) = 'text'",
                                         arguments: [kind.rawValue])
             var counts = [LampExactID: Int64]()
             for bytes in ids {
@@ -469,10 +475,11 @@ struct PersonalConversion {
 
         static func conflictRows(_ kind: ModuleType, in db: Database) throws -> [Conflict] {
             try Row.fetchAll(db, sql: """
-                SELECT module_id, entry_key, payload FROM sync_pending_module_conflicts
-                WHERE type = ? ORDER BY module_id, entry_key
+                SELECT CAST(module_id AS BLOB) AS module_id, CAST(entry_key AS BLOB) AS entry_key, CAST(payload AS BLOB) AS payload
+                FROM sync_pending_module_conflicts
+                WHERE type = ? AND typeof(module_id) = 'text' ORDER BY module_id, entry_key
                 """, arguments: [kind.rawValue]).map {
-                Conflict(module: LampExactID($0["module_id"]), key: LampExactID($0["entry_key"]), payload: $0["payload"])
+                Conflict(module: $0.exactID("module_id"), key: $0.exactID("entry_key"), payload: $0["payload"])
             }
         }
     }
@@ -496,16 +503,15 @@ struct PersonalConversion {
             if try Int.fetchOne(db, sql: """
                 SELECT 1 FROM personal_sync_ledger WHERE kind IN (\(kinds.map { _ in "?" }.joined(separator: ","))) LIMIT 1
                 """, arguments: StatementArguments(kinds)) != nil { return true }
-            if kind == .highlights {
-                return try Int.fetchOne(db, sql: "SELECT 1 FROM highlight_sets LIMIT 1") != nil
+            // Taking a stage back takes out all of these, whosever they are.
+            let item = kind == .notes ? LampSyncConflict.Kind.note : .devotional
+            let rows = kind == .highlights
+                ? ["highlight_sets", "highlights", "highlight_themes", "highlight_set_folds"]
+                : [kind == .notes ? "personal_notes" : "personal_devotionals", "editable_modules WHERE kind = '\(kind.rawValue)'",
+                   "sync_conflicts WHERE kind = '\(item.rawValue)'", "items_held_elsewhere WHERE kind = '\(item.rawValue)'"]
+            return try (rows + ["rescued_items WHERE kind = '\(kind.rawValue)'"]).contains {
+                try Row.fetchOne(db, sql: "SELECT 1 FROM \($0) LIMIT 1") != nil
             }
-            let table = kind == .notes ? "personal_notes" : "personal_devotionals"
-            let conflict: LampSyncConflict.Kind = kind == .notes ? .note : .devotional
-            return try Int.fetchOne(db, sql: """
-                SELECT 1 FROM \(table)
-                UNION ALL SELECT 1 FROM editable_modules WHERE kind = ?
-                UNION ALL SELECT 1 FROM sync_conflicts WHERE kind = ? LIMIT 1
-                """, arguments: [kind.rawValue, conflict.rawValue]) != nil
         }
     }
 
@@ -554,6 +560,7 @@ struct PersonalConversion {
         var tiedVerses = Set<Data>()
         var result = Result()
         var differing = Set<Item>()
+        var changedForm = Set<LampExactID>()
         /// The keys of every conflict it had to move, and of those that differ.
         var conflicts = Set<LampExactID>()
         var differingConflicts = Set<LampExactID>()
@@ -719,6 +726,7 @@ struct PersonalConversion {
             // The projection measures these changes even when all the
             // flattened words match. Only a rehearsal can accept them.
             if !dryRun { export.result.refuseLosses() }
+            report.changedForm.formUnion(export.changedForm)
             if export.result.losesWords { try name(export, in: &report.differing) }
             if try database.devotionalCollectionChanges(moduleID: id) != export.changes {
                 export.result.add(.changedDuringRead)
@@ -808,8 +816,7 @@ struct PersonalConversion {
     }
 
     /// The other copies, and the keys of any that can't be read, or that are
-    /// of another item than the conflict is or one with the ID of another's.
-    /// Those will never read better, and no one file can hold them all.
+    /// of another item than the conflict is. Those will never read better.
     private func conflicts(
         _ module: Module, pending: [Snapshot.Conflict], backup: Bool, file: URL, before: URL
     ) throws -> (cloud: Cloud?, unreadable: Set<LampExactID>) {
@@ -819,23 +826,29 @@ struct PersonalConversion {
         }
         let decoder = JSONDecoder()
         var unreadable = Set<LampExactID>()
-        var taken = Set<LampExactID>()
-        func read<T: Decodable>(_ type: T.Type, named name: (T) -> (key: String, id: String)) throws -> [T] {
+        func read<T: Decodable>(_ type: T.Type, matching: (T, LampExactID) -> Bool) throws -> [T] {
             try pending.compactMap { conflict in
                 do {
-                    let copy = try decoder.decode(type, from: conflict.payload), (key, id) = name(copy)
-                    if LampExactID(key) == conflict.key, taken.insert(LampExactID(id)).inserted { return copy }
+                    let copy = try decoder.decode(type, from: conflict.payload)
+                    // A key is in the store once, so no two copies are one item.
+                    if matching(copy, conflict.key), !conflict.key.string.utf8.contains(0) { return copy }
                 } catch is DecodingError {}
                 unreadable.insert(conflict.key)
                 return nil
             }
         }
         if module.type == .notes {
-            let notes = try read(NoteConflict.self) { (String($0.cloudEntry.verseId), $0.cloudEntry.id) }.map(\.cloudEntry)
+            // A file can name a note as an older app did, `notes:<verse>`, or as
+            // another collection does. The verse says which note it is.
+            let notes = try read(NoteConflict.self) { LampExactID(String($0.cloudEntry.verseId)) == $1 }.map { conflict in
+                var note = conflict.cloudEntry
+                note.id = NoteEntry.panelID(moduleId: module.id, verseId: note.verseId)
+                return note
+            }
             guard !notes.isEmpty else { return (nil, unreadable) }
             try ModuleSyncManager.notesArchive(notes, moduleID: module.id).write(to: file)
         } else {
-            let copies = try read(DevotionalConflict.self) { ($0.cloudEntry.id, $0.cloudEntry.id) }.map(\.cloudEntry)
+            let copies = try read(DevotionalConflict.self) { LampExactID($0.cloudEntry.id) == $1 }.map(\.cloudEntry)
             guard !copies.isEmpty else { return (nil, unreadable) }
             let writings = copies.map { copy in
                 var row = DevotionalEntry(from: copy, moduleId: module.id)
@@ -1186,12 +1199,6 @@ private extension PersonalConversion {
         }
     }
 
-    /// A picture list or link in the item's own row that names no file.
-    private static func isBadReference(_ error: Error) -> Bool {
-        error is LampPortableDevotionalMedia.ReferenceError || error is LampPortableDevotionalMedia.MetadataError
-            || error is LampSyncFolderLayout.PathError
-    }
-
     private func inspectEntries(_ db: Database, export: inout Export, root: URL, conflict: Bool) throws {
         let module = export.module
         let notes = module.type == .notes
@@ -1349,8 +1356,8 @@ extension PersonalConversion {
                 export.differingConflicts.insert(pending)
                 continue
             }
+            if result.changesForm { export.changedForm.insert(key) }
             if !dryRun { result.refuseLosses() }
-            // Its words are all there, and the backup has how they looked.
             if result.losesWords {
                 result.add(.conflictCopy)
                 export.differingConflicts.insert(pending)
@@ -1481,6 +1488,7 @@ extension PersonalConversion {
                             try Self.compare(left, right, table: table, role: export.role, renamedAt: export.renamedAt,
                                              result: &result)
                             if result.losesWords, let item = item(left) { export.differing.insert(item) }
+                            if result.changesForm { export.changedForm.insert(LampExactID(left["id"])) }
                             export.result.include(result)
                             a = try old.next()
                             b = try new.next()
@@ -1530,6 +1538,21 @@ extension PersonalConversion {
             "key_scriptures_json": (row.keyScripturesJSON ?? "[]").databaseValue
         ]
         if let media = entry.rebuiltMediaJSON { values["media_json"] = media.databaseValue }
+        func decoded(_ json: String?) -> Any? {
+            guard let json else { return nil }
+            return try? JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed)
+        }
+        // Plain text says all it did before. So does a summary of just that.
+        func keepsForm(_ json: String?) -> Bool {
+            guard let json else { return true }
+            switch decoded(json) {
+            case is String, is NSNull: return true
+            case let list as [Any]: return list.isEmpty
+            case let object as [String: Any]: return object.count == 1 && object["text"] is String
+            default: return false
+            }
+        }
+        result.changesForm = !keepsForm(row.summaryJSON) || !keepsForm(row.footnotesJSON)
         let repeated = row.footnotesRepeatBody
         // Only a single unannotated paragraph is a Markdown wrapper.
         if let text = LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) {
@@ -1538,12 +1561,6 @@ extension PersonalConversion {
             values["content_json"] = text.databaseValue
         }
 
-        // Trim inside JSON strings. Leave malformed or unexpected scalar
-        // values alone so a conversion to NULL will still be reported.
-        func decoded(_ json: String?) -> Any? {
-            guard let json else { return nil }
-            return try? JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed)
-        }
         func hasMarkup(_ value: Any?) -> Bool {
             guard let object = value as? [String: Any] else { return false }
             return ["annotations", "footnote_refs"].contains {
@@ -1558,42 +1575,32 @@ extension PersonalConversion {
                 hasMarkup((note as? [String: Any])?["content"] ?? note)
             } == true
             row.footnotesJSON = nil
-            if let notes, try !keepsWords(notes, in: nil) || !keepsMarkers(from: entry, to: row) {
-                result.lostStructure.insert("footnotes_json")
-            }
             if !flattenedFootnotes { result.markdownFootnotes += 1 }
         }
         let summary = decoded(row.summaryJSON)
         let footnotes = decoded(row.footnotesJSON)
-        let structuredSummary = summary as? [String: Any]
-        let definitions = footnotes as? [Any]
         var richSummary = false
         if let text = summary as? String { row.summaryJSON = try LampPersonalFile.jsonFragment(trimmed(text)) }
         if let text = footnotes as? String { row.footnotesJSON = try LampPersonalFile.jsonFragment(trimmed(text)) }
-        if structuredSummary != nil || definitions != nil {
-            // Core's plainText reader already trims each text leaf. Count
-            // that here, but take the flattened words from core itself.
-            let writing = LampPersonalWritingFile.writing(from: row)
-            if let object = structuredSummary {
-                _ = trimmed(object["text"] as? String)
-                richSummary = hasMarkup(object)
-                if richSummary { result.richSummary += 1 }
-                if !keepsWords(object, in: writing.summary) { result.lostStructure.insert("summary_json") }
-                row.summaryJSON = try LampPersonalFile.jsonFragment(writing.summary)
-            }
-            if let definitions, !definitions.isEmpty {
-                for note in definitions {
-                    if didTrim { break }
-                    let content = (note as? [String: Any])?["content"] ?? note
-                    _ = trimmed(content as? String ?? (content as? [String: Any])?["text"] as? String)
-                }
+        // Whatever else is there, down to what isn't JSON, core keeps only the
+        // text it reads in it. Its reader trims each part, so count that here.
+        let flat = LampPersonalWritingFile.writing(from: row)
+        let flattensSummary = row.summaryJSON != nil && !(summary is String)
+        let flattensFootnotes = row.footnotesJSON != nil && !(footnotes is String)
+        if flattensSummary {
+            _ = trimmed((summary as? [String: Any])?["text"] as? String)
+            richSummary = hasMarkup(summary)
+            if richSummary { result.richSummary += 1 }
+            row.summaryJSON = try LampPersonalFile.jsonFragment(flat.summary)
+        }
+        if flattensFootnotes {
+            for note in footnotes as? [Any] ?? [] {
                 flattenedFootnotes = true
-                if !keepsWords(definitions, in: writing.footnotes) { result.lostStructure.insert("footnotes_json") }
+                if didTrim { break }
+                let content = (note as? [String: Any])?["content"] ?? note
+                _ = trimmed(content as? String ?? (content as? [String: Any])?["text"] as? String)
             }
-            if let definitions {
-                row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes)
-                if !definitions.isEmpty, try !keepsMarkers(from: entry, to: row) { result.lostStructure.insert("footnotes_json") }
-            }
+            row.footnotesJSON = try LampPersonalFile.jsonFragment(flat.footnotes)
         }
         if flattenedFootnotes { result.flattenedFootnotes += 1 }
         if didTrim { result.trimmed += 1 }
@@ -1603,7 +1610,7 @@ extension PersonalConversion {
         // Compare the full rebuild, but count only search changes due to
         // lost structure, even when the same writing also lost a wrapper.
         guard didTrim || row.title != entry.title || values["content_json"] != nil
-            || structuredSummary != nil || definitions != nil || repeated
+            || flattensSummary || flattensFootnotes || repeated
         else { return values }
         let search = DevotionalEntry(row: row).searchText
         values["search_text"] = search.databaseValue
@@ -1615,81 +1622,6 @@ extension PersonalConversion {
             }
         }
         return values
-    }
-
-    /// Whether every marker in a writing leads to the same words once its
-    /// footnotes are flat, as this app reads both. A flat field has no labels
-    /// but those in its words, and runs what is between them together.
-    private static func keepsMarkers(from old: DevotionalEntry, to flat: LampPersonalWritingFile.Row) throws -> Bool {
-        var labels = Set<String>(), isKnown = true
-        func find(in value: Any) {
-            switch value {
-            case let text as String: labels.formUnion(text.matches(of: /\[\^([^\]]+)\]/).map { String($0.output.1) })
-            case let list as [Any]: list.forEach(find)
-            case let object as [String: Any]:
-                for (key, value) in object {
-                    guard key == "footnote_refs", !(value is NSNull) else { find(in: value); continue }
-                    guard let refs = value as? [[String: Any]] else { isKnown = false; continue }
-                    for ref in refs { if let id = ref["id"] as? String { labels.insert(id) } else { isKnown = false } }
-                }
-            default: break
-            }
-        }
-        func footnotes(_ entry: DevotionalEntry) -> [DevotionalFootnote]? {
-            guard let writing = entry.toDevotional() else { return nil }
-            return (writing.authoredMarkdown.map(Devotional.footnotes(definedIn:)) ?? []) + (writing.ownFootnotes ?? [])
-        }
-        for text in [old.contentJson, old.summaryJson, old.footnotesJson].compactMap({ $0 }) {
-            find(in: (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)) ?? text)
-        }
-        guard isKnown, let before = footnotes(old), let after = footnotes(DevotionalEntry(row: flat)) else { return false }
-        return labels.allSatisfy { label in
-            func words(_ list: [DevotionalFootnote]) -> String? {
-                list.first { LampExactID.same($0.id, label) }.map { FootnoteDefinitions.words($0.plainText) }
-            }
-            return LampExactID.same(words(before), words(after))
-        }
-    }
-
-    /// Whether text flattened from JSON has all of its words, in order, and
-    /// lost only how they looked. A link, a reference, a source or anything
-    /// not known here says something the words don't. With no flat text, the
-    /// writing's body is already known to have the words.
-    static func keepsWords(_ value: Any, in flat: String?) -> Bool {
-        var words: [String] = []
-        func absent(_ value: Any?) -> Bool { value == nil || value is NSNull || (value as? [Any])?.isEmpty == true }
-        func looks(_ mark: [String: Any], _ text: String) -> Bool {
-            guard Set(mark.keys).isSubset(of: ["type", "start", "end", "data", "text"]),
-                  let type = mark["type"] as? String, ["emphasis", "bold", "italic", "underline"].contains(type)
-            else { return false }
-            if !absent(mark["text"]) {
-                guard let part = mark["text"] as? String, text.range(of: part, options: .literal) != nil else { return false }
-            }
-            return absent(mark["data"]) || (mark["data"] as? [String: Any]).map { Set($0.keys).isSubset(of: ["style"]) } == true
-        }
-        func plain(_ value: Any) -> Bool {
-            if let text = value as? String {
-                words.append(text)
-                return true
-            }
-            guard let object = value as? [String: Any], let text = object["text"] as? String,
-                  Set(object.keys).isSubset(of: ["text", "annotations", "footnote_refs"]), absent(object["footnote_refs"])
-            else { return false }
-            words.append(text)
-            return absent(object["annotations"]) || (object["annotations"] as? [[String: Any]])?.allSatisfy { looks($0, text) } == true
-        }
-        func definition(_ value: Any) -> Bool {
-            guard let object = value as? [String: Any], let content = object["content"] else { return plain(value) }
-            return Set(object.keys).isSubset(of: ["id", "content"]) && plain(content)
-        }
-        guard (value as? [Any]).map({ $0.allSatisfy(definition) }) ?? plain(value) else { return false }
-        guard let flat else { return value is [Any] }
-        var rest = flat[...]
-        for text in words.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !text.isEmpty {
-            guard let found = rest.range(of: text, options: .literal) else { return false }
-            rest = rest[found.upperBound...]
-        }
-        return true
     }
 
     private static func compare(

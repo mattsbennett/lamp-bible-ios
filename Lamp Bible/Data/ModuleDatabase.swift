@@ -487,7 +487,7 @@ class ModuleDatabase {
             do {
                 // The database first, as in `finishSettingStoreAside`.
                 try manager.createDirectory(at: place, withIntermediateDirectories: false)
-                for url in [fileURL] + sidecars where manager.fileExists(atPath: url.path) {
+                for url in [fileURL] + sidecars where try PathKind(at: url) != .nothing {
                     #if DEBUG
                     try Self.settingStoreAside?(url)
                     #endif
@@ -518,10 +518,11 @@ class ModuleDatabase {
     /// gathered and none in its place the log still there is its own.
     private func finishSettingStoreAside() throws {
         let manager = FileManager.default, place = gatheringPlace
-        guard manager.fileExists(atPath: place.path) else { return }
-        if manager.fileExists(atPath: place.appendingPathComponent(fileURL.lastPathComponent).path),
-           !manager.fileExists(atPath: fileURL.path) {
-            for url in sidecars where manager.fileExists(atPath: url.path) {
+        guard try PathKind(at: place) != .nothing else { return }
+        // A file that can't be looked at isn't taken for one that isn't there.
+        if try PathKind(at: place.appendingPathComponent(fileURL.lastPathComponent)) != .nothing,
+           try PathKind(at: fileURL) == .nothing {
+            for url in sidecars where try PathKind(at: url) != .nothing {
                 try manager.moveItem(at: url, to: place.appendingPathComponent(url.lastPathComponent))
             }
         }

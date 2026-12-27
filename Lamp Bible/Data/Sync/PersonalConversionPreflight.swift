@@ -239,12 +239,11 @@ enum PersonalConversionPreflight {
                     }
                     report.modules.append(module)
                 }
-                let orphanIDs = kind == .highlights
-                    ? try Data.fetchAll(db, sql: "SELECT DISTINCT CAST(module_id AS BLOB) FROM highlight_sets ORDER BY module_id")
-                        .map { String(decoding: $0, as: UTF8.self) }
-                    : try String.fetchAll(db, sql: """
-                        SELECT DISTINCT module_id FROM sync_pending_module_conflicts WHERE type = ? ORDER BY module_id
-                        """, arguments: [kind.rawValue])
+                let orphanIDs = try (kind == .highlights
+                    ? Data.fetchAll(db, sql: "SELECT DISTINCT CAST(module_id AS BLOB) FROM highlight_sets ORDER BY module_id")
+                    : Data.fetchAll(db, sql: """
+                        SELECT DISTINCT CAST(module_id AS BLOB) FROM sync_pending_module_conflicts WHERE type = ? ORDER BY module_id
+                        """, arguments: [kind.rawValue])).map { String(decoding: $0, as: UTF8.self) }
                 for id in orphanIDs where !seen.contains(LampExactID(id)) {
                     var module = Module(id: id, role: nil)
                     if kind == .highlights {
@@ -324,7 +323,7 @@ enum PersonalConversionPreflight {
             module.add(.differingPairs, row["differing"])
         }
         let entries = try Row.fetchCursor(db, sql: """
-            SELECT n.id, verse_id, media_json, record_change_tag, n.last_modified, l.item_key, l.present_since, l.deleted_at,
+            SELECT CAST(n.id AS BLOB) AS id, verse_id, media_json, record_change_tag, n.last_modified, l.item_key, l.present_since, l.deleted_at,
                    (SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(footnotes_json) THEN footnotes_json END)
                     WHERE CASE WHEN type = 'object' THEN json_type(value, '$.content') END IN ('object', 'array')) AS rich
             FROM note_entries n LEFT JOIN personal_sync_ledger l ON l.kind = 'note' AND l.item_key = n.id
@@ -336,12 +335,12 @@ enum PersonalConversionPreflight {
             let ref = LampBibleReferenceFormatter.components(of: verse)
             if !(1...66).contains(ref.book) || ref.chapter < 1 {
                 module.add(.invalidReferences)
-                module.rejected.insert(LampExactID(row["id"]))
+                module.rejected.insert(row.exactID("id"))
                 module.conflictsAside.insert(LampExactID(String(verse)))
             }
             let canonical = NoteEntry.panelID(moduleId: module.id, verseId: verse)
             let entry: LampPersonalDeletionLedger.Entry?
-            if !LampExactID.same(row["id"], canonical) {
+            if row.exactID("id") != LampExactID(canonical) {
                 module.add(.renamedNotes)
                 if (row["item_key"] as String?) != nil { module.add(.renamedLedger) }
                 entry = try LampPersonalLedgerStore.entry(db, .note, canonical)
@@ -352,11 +351,11 @@ enum PersonalConversionPreflight {
             module.add(.flattenedFootnotes, row["rich"])
             if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
             let invalid = module.counts[.invalidMedia]
-            pictures.check(row["media_json"], module: &module) { id, name in
+            try pictures.check(row["media_json"], module: &module) { id, name in
                 try NoteMedia.remotePath(filename: name, moduleId: id, verseId: verse)
             }
             if module.counts[.invalidMedia] != invalid {
-                module.rejected.insert(LampExactID(row["id"]))
+                module.rejected.insert(row.exactID("id"))
                 module.conflictsAside.insert(LampExactID(String(verse)))
             }
         }
@@ -364,12 +363,13 @@ enum PersonalConversionPreflight {
 
     private static func writings(_ db: Database, _ module: inout Module, _ pictures: inout Pictures) throws {
         let entries = try Row.fetchCursor(db, sql: """
-            SELECT id, media_json, content_json, related_ids != '' AS related,
+            SELECT CAST(id AS BLOB) AS id, media_json, content_json, related_ids != '' AS related,
                    series_id IS NOT NULL AND series_id IS NOT series_name AS different,
                    subscription_id, is_read_only, record_change_tag FROM devotional_entries WHERE module_id = ?
             """, arguments: [module.id])
         while let row = try entries.next() {
             module.items += 1
+            let writing = row.exactID("id").string
             if (row["related"] as Bool?) == true { module.add(.relatedIDs) }
             if row["different"] == true { module.add(.differentSeriesID) }
             if (row["subscription_id"] as String?) != nil { module.add(.subscriptions) }
@@ -378,13 +378,13 @@ enum PersonalConversionPreflight {
             let missing: Check = module.role == .readOnly ? .readOnlyMissingPictures : .missingPictures
             let invalid = module.counts[.invalidMedia]
             let before = module.counts[missing]
-            pictures.check(row["media_json"], module: &module, missing: missing,
-                           content: pictures.forConversion || module.role == .readOnly ? row["content_json"] : nil, writingID: row["id"]) { id, name in
-                try LampPortableDevotionalMedia.iOSRemotePath(moduleID: id, devotionalID: row["id"], filename: name)
+            try pictures.check(row["media_json"], module: &module, missing: missing,
+                           content: pictures.forConversion || module.role == .readOnly ? row["content_json"] : nil, writingID: writing) { id, name in
+                try LampPortableDevotionalMedia.iOSRemotePath(moduleID: id, devotionalID: writing, filename: name)
             }
             if module.counts[missing] != before || module.counts[.invalidMedia] != invalid {
-                module.rejected.insert(LampExactID(row["id"]))
-                module.conflictsAside.insert(LampExactID(row["id"]))
+                module.rejected.insert(row.exactID("id"))
+                module.conflictsAside.insert(row.exactID("id"))
             }
         }
     }
@@ -399,15 +399,15 @@ enum PersonalConversionPreflight {
               """
             : "SELECT 1 FROM devotional_entries WHERE module_id = c.module_id AND id = c.entry_key"
         let rows = try Row.fetchCursor(db, sql: """
-            SELECT entry_key, EXISTS (\(held)) AS held
-            FROM sync_pending_module_conflicts c WHERE type = ? AND module_id = ?
-            """, arguments: [kind.rawValue, module.id])
+            SELECT CAST(entry_key AS BLOB) AS entry_key, EXISTS (\(held)) AS held
+            FROM sync_pending_module_conflicts c WHERE type = ? AND module_id = CAST(? AS TEXT)
+            """, arguments: [kind.rawValue, Data(module.id.utf8)])
         while let row = try rows.next() {
             module.add(.conflicts)
             if !(row["held"] as Bool) {
                 module.add(.orphanConflicts)
-                module.orphans.insert(LampExactID(row["entry_key"]))
-                module.conflictsAside.insert(LampExactID(row["entry_key"]))
+                module.orphans.insert(row.exactID("entry_key"))
+                module.conflictsAside.insert(row.exactID("entry_key"))
             }
         }
     }
@@ -425,7 +425,7 @@ enum PersonalConversionPreflight {
 
         mutating func check(_ json: String?, module: inout Module, missing: Check = .missingPictures,
                             content: String? = nil, writingID: String? = nil,
-                            path: (String, String) throws -> String) {
+                            path: (String, String) throws -> String) throws {
             var names: [String]
             do {
                 names = try LampPortableDevotionalMedia.filenames(in: json)
@@ -438,12 +438,14 @@ enum PersonalConversionPreflight {
                 return
             }
             for name in names {
-                guard let remotePath = try? path(module.id, name) else {
+                let remotePath: String
+                do { remotePath = try path(module.id, name) }
+                catch where PersonalConversion.isBadReference(error) {
                     module.add(missing)
                     continue
                 }
                 let url = database.documentsURL.appendingPathComponent(remotePath)
-                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                if try PathKind(at: url) == .file {
                     referenced.insert(LampBookMediaFiles.fileSystemKey(remotePath))
                     if missing == .readOnlyMissingPictures {
                         readOnlyWriting.insert(LampBookMediaFiles.fileSystemKey(url.standardizedFileURL.path))

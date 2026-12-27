@@ -467,13 +467,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("exportNoteModuleToSQLite")
             // Conversion compares the old rows and archives before the flip.
             case "Lamp Bible/Data/ConversionInventory.swift":
-                // Whether a kind has anything left to move, and the rows a
-                // note that couldn't be moved has.
-                try allow("isEmpty")
+                // The rows a note that couldn't be moved has.
                 try allow("notes")
                 // Set-aside exports copy a module's own old rows, or all a
-                // kind has from a retired store.
-                try allow("tables", 2)
+                // kind has, and tell whether any are left to move.
+                try allow("owned", 2)
             case "Lamp Bible/Data/PersonalConversionDryRun.swift":
                 try allow("inspect", 2)
                 try allow("inspectEntries")
@@ -489,6 +487,30 @@ final class XcodeProjectSourcesTests: XCTestCase {
             default: break
             }
             XCTAssertEqual(remaining, 0, path)
+        }
+    }
+
+    /// The move sets things aside and claims kinds on what it reads. A read
+    /// that failed must never pass for "it isn't there" or "it is different".
+    func testNoReadTheMoveDecidesOnFailsQuietly() throws {
+        let expected: [String: [String: Int]] = [
+            "Data/LibraryConversion": ["try?": 12, "fileExists": 4, "contentsEqual": 2],
+            "Data/ConversionInventory": ["try?": 1],
+            "Data/PersonalConversionDryRun": ["try?": 7, "fileExists": 3],
+            "Data/ModuleRebuild": ["try?": 1, "fileExists": 1],
+            "Data/Sync/PersonalConversionPreflight": ["try?": 1],
+            "Data/Sync/LibraryConversionPreflight": ["try?": 2],
+            "Data/Sync/LibraryRecordsMove": ["try?": 5, "fileExists": 4]
+        ]
+        for (name, counts) in expected {
+            let code = try strippingTrivia(String(contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/\(name).swift"), encoding: .utf8))
+            for (call, pattern) in [("try?", #"\btry\?"#), ("fileExists", #"\bfileExists\b"#), ("contentsEqual", #"\bcontentsEqual\b"#)] {
+                XCTAssertEqual(try capture(pattern, in: code).count, counts[call, default: 0], """
+                    \(name) uses \(call) a different number of times. It answers a failed read like a missing or different file. \
+                    If anything is set aside, replaced or claimed on the answer, use a read that throws, such as PathKind(at:). \
+                    If the answer only cleans up, or can at worst cost an extra copy, change the count here.
+                    """)
+            }
         }
     }
 
@@ -532,6 +554,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             }
         }
         XCTAssertEqual(readers, [
+            // The names of writings whose backup Settings points to.
+            "LibraryConversion": ["form": 1],
             "LibraryRecordsMove": ["inventory": 1],
             "ModuleSearch": ["getAllDevotionalTags": 1, "devotionalResults": 1],
             "WritingStore": ["writing": 1, "held": 1, "titles": 1, "modificationDates": 1, "list": 2, "all": 1, "usedCategories": 1],

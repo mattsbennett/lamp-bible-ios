@@ -28,15 +28,16 @@ enum ConversionInventory {
     }
 
     static func registryOwners(in db: Database) throws -> [Row] {
-        // Even a row the pass skips owns its ID and takes space.
+        // Even a row the pass skips owns its ID and takes space. One whose ID
+        // isn't text is no module, and `Selection.rest` has it.
         // GRDB reads TEXT as a C string. Preserve embedded NULs in highlight IDs.
         try Row.fetchAll(db, sql: """
             SELECT CAST(m.id AS BLOB) AS id,
                    m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable, m.file_path, 0 AS bundled
-            FROM modules m LEFT JOIN book_modules b ON b.id = m.id
-            UNION ALL SELECT CAST(id AS BLOB), 'translation', 0, file_path, is_bundled != 0 FROM translations
-            UNION ALL SELECT CAST(id AS BLOB), 'plan', 0, file_path, 0 FROM plans
-            UNION ALL SELECT CAST(id AS BLOB), 'quiz', 0, NULL, 0 FROM quiz_modules
+            FROM modules m LEFT JOIN book_modules b ON b.id = m.id WHERE typeof(m.id) = 'text'
+            UNION ALL SELECT CAST(id AS BLOB), 'translation', 0, file_path, is_bundled != 0 FROM translations WHERE typeof(id) = 'text'
+            UNION ALL SELECT CAST(id AS BLOB), 'plan', 0, file_path, 0 FROM plans WHERE typeof(id) = 'text'
+            UNION ALL SELECT CAST(id AS BLOB), 'quiz', 0, NULL, 0 FROM quiz_modules WHERE typeof(id) = 'text'
             ORDER BY id, type
             """)
     }
@@ -245,32 +246,9 @@ enum ConversionInventory {
     /// Whether the store holds nothing of the kind: no module, no row of one
     /// left without it, and no word for a server about either.
     static func isEmpty(_ kind: ModuleType, in db: Database) throws -> Bool {
-        let tables: [String]
-        switch kind {
-        case .highlights: tables = ["highlight_sets", "highlights", "highlight_themes"]
-        case .notes: tables = ["note_entries"]
-        case .devotional: tables = ["devotional_entries", "devotional_media"]
-        case .quiz: tables = ["quiz_modules", "quiz_questions"]
-        case .plan: tables = ["plans", "plan_days"]
-        case .dictionary: tables = ["dictionary_entries", "dictionary_articles"]
-        case .book: tables = ["book_modules", "book_sections"]
-        case .commentary: tables = ["commentary_series", "commentary_books", "commentary_units", "commentary_front_matter"]
-        case .translation: tables = ["translations", "translation_books", "translation_verses", "translation_headings"]
-        }
-        for table in tables {
-            // The app's own translations can be rows here, and don't move.
-            let bundled = "(SELECT id FROM translations WHERE is_bundled != 0)"
-            let own = kind != .translation ? "" : " WHERE \(table == "translations" ? "id" : "translation_id") NOT IN \(bundled)"
-            if try Int.fetchOne(db, sql: "SELECT 1 FROM \(table)\(own) LIMIT 1") != nil { return false }
-        }
-        for table in ["modules", "sync_pending_module_conflicts", "sync_pending_module_publications"] {
-            if try Int.fetchOne(db, sql: "SELECT 1 FROM \(table) WHERE type = ? LIMIT 1",
-                                arguments: [kind.rawValue]) != nil { return false }
-        }
-        for item in PersonalConversionPreflight.kinds.contains(kind) ? PersonalConversionPreflight.ledgerKinds(kind) : [] {
-            if try Int.fetchOne(db, sql: "SELECT 1 FROM personal_sync_ledger WHERE kind = ? LIMIT 1",
-                                arguments: [item.rawValue]) != nil { return false }
-        }
+        guard try !Selection.everything(of: kind).hasRows(in: db),
+              try Int.fetchOne(db, sql: "SELECT 1 FROM sync_pending_module_publications WHERE type = ? LIMIT 1",
+                               arguments: [kind.rawValue]) == nil else { return false }
         let paths = try String.fetchCursor(db, sql: "SELECT path FROM sync_file_records UNION ALL SELECT path FROM sync_pending_manifest_changes")
         while let path = try paths.next() {
             if holds(path, of: kind) { return false }
@@ -282,8 +260,10 @@ enum ConversionInventory {
         return true
     }
 
-    /// Whether a sync path is for one of the kind's modules or its pictures.
+    /// Whether a sync path, by whichever name, is for one of the kind's modules
+    /// or its pictures.
     static func holds(_ path: String, of kind: ModuleType) -> Bool {
+        let path = NotesSyncSnapshot.currentPath(path).string
         if LibrarySyncPass.moduleType(of: path) == kind { return true }
         return switch (kind, LampSyncFolderLayout.kind(of: path)) {
         case (.notes, .noteMedia), (.devotional, .devotionalMedia), (.book, .bookMedia),
@@ -310,12 +290,14 @@ extension ConversionInventory {
         var verseID: Int?
         /// Every row of the kind, in any module or in none.
         var all: Bool?
-        /// The rows of a content kind whose module isn't in the store.
+        /// The rows of the kind that no module of it has.
         var loose: Bool?
         var whole: Bool { item == nil && conflict == nil && loose != true }
+        var sweeps: Bool { all == true || loose == true }
 
         static func everything(of kind: ModuleType) -> Self { Self(kind: kind, id: "", all: true) }
-        static func ownerless(of kind: ModuleType) -> Self { Self(kind: kind, id: "", loose: true) }
+        /// What selecting every module of the kind would leave behind.
+        static func rest(of kind: ModuleType) -> Self { Self(kind: kind, id: "", loose: true) }
 
         struct Stamp: Codable, Equatable {
             let counts: [String: Int]
@@ -323,39 +305,88 @@ extension ConversionInventory {
             var hasRows: Bool { counts.values.contains { $0 > 0 } }
         }
 
+        /// Every table that has only rows of the kind, by the column that says
+        /// whose each is.
+        private var owned: [(table: String, column: String)] {
+            switch kind {
+            case .highlights: [("highlight_sets", "module_id"), ("highlights", "set_id"), ("highlight_themes", "set_id")]
+            case .notes: [("note_entries", "module_id")]
+            case .devotional: [("devotional_entries", "module_id"), ("devotional_media", "module_id")]
+            case .quiz: [("quiz_modules", "id"), ("quiz_questions", "quiz_module_id")]
+            case .plan: [("plans", "id"), ("plan_days", "plan_id")]
+            case .dictionary: [("dictionary_entries", "module_id"), ("dictionary_articles", "module_id")]
+            case .book: [("book_modules", "id"), ("book_sections", "module_id")]
+            case .commentary: [("commentary_series", "id"), ("commentary_books", "module_id"), ("commentary_units", "module_id"),
+                               ("commentary_front_matter", "module_id")]
+            case .translation: [("translations", "id"), ("translation_books", "translation_id"),
+                                ("translation_verses", "translation_id"), ("translation_headings", "translation_id")]
+            }
+        }
+
+        private var isPersonal: Bool { PersonalConversionPreflight.kinds.contains(kind) }
+
+        /// Nothing says whose these are. No version wrote any.
+        private var unowned: [(String, String)] {
+            kind == .devotional ? [("devotional_publications", "1"), ("devotional_subscriptions", "1")] : []
+        }
+
+        private var everyTable: [(String, String)] {
+            // The app's own translations can be rows here, and don't move.
+            let bundled = "(SELECT id FROM translations WHERE is_bundled != 0)"
+            var tables = [("modules", "type = :type")] + owned.map {
+                ($0.table, kind == .translation ? "COALESCE(\($0.column) IN \(bundled), 0) = 0" : "1")
+            }
+            tables += unowned
+            tables.append(("sync_pending_module_conflicts", "type = :type"))
+            if isPersonal {
+                let kinds = PersonalConversionPreflight.ledgerKinds(kind).map { "'\($0.rawValue)'" }
+                tables.append(("personal_sync_ledger", "kind IN (\(kinds.joined(separator: ",")))"))
+            }
+            return tables
+        }
+
+        /// The negation of what `tables` selects for any one module, cast the
+        /// same way, so that no row is in both or in neither.
+        private var tablesOfNoModule: [(String, String)] {
+            let registry: String? = switch kind {
+            case .quiz: "quiz_modules"
+            case .plan: "plans"
+            case .translation: "translations"
+            default: nil
+            }
+            let modules = "SELECT CAST(CAST(id AS BLOB) AS TEXT) FROM \(registry ?? "modules") WHERE typeof(id) = 'text'"
+                + (registry == nil ? " AND type = :type" : "")
+            func outside(_ column: String, _ owners: String) -> String { "COALESCE(\(column) IN (\(owners)), 0) = 0" }
+            var tables = owned.map { table, column in
+                (table, outside(column, column == "set_id" ? "SELECT id FROM highlight_sets WHERE module_id IN (\(modules))" : modules))
+            }
+            tables.append(("modules", "type = :type" + (registry == nil ? " AND \(outside("id", modules))" : "")))
+            tables += unowned
+            guard isPersonal else { return tables }
+            let ledger = kind == .highlights
+                ? Self.highlightLedger(tables.prefix(owned.count).map { "SELECT \($0 == "highlight_sets" ? "id" : "set_id AS id") FROM \($0) WHERE \($1)" }
+                    .joined(separator: " UNION "))
+                : "kind = '\(kind == .notes ? "note" : "devotional")' AND item_key IN (SELECT id FROM \(tables[0].0) WHERE \(tables[0].1))"
+            tables.append(("sync_pending_module_conflicts", "type = :type AND \(outside("module_id", modules))"))
+            tables.append(("personal_sync_ledger", ledger))
+            return tables
+        }
+
+        private static func highlightLedger(_ sets: String) -> String {
+            """
+            (kind = 'highlightSet' AND item_key IN (\(sets))) OR
+            (kind IN ('highlight', 'highlightTheme') AND EXISTS (
+              SELECT 1 FROM (\(sets)) s WHERE substr(item_key, 1, length(s.id) + 1) = s.id || char(31)))
+            """
+        }
+
         private var arguments: StatementArguments {
             ["owner": Data(id.utf8), "item": Data((item ?? conflict ?? "").utf8), "type": kind.rawValue]
         }
 
         private var tables: [(String, String)] {
-            if all == true {
-                let ofKind = "type = :type", kinds = PersonalConversionPreflight.ledgerKinds(kind).map { "'\($0.rawValue)'" }
-                let entries = switch kind {
-                case .notes: ["note_entries"]
-                case .devotional: ["devotional_entries", "devotional_media", "devotional_publications", "devotional_subscriptions"]
-                default: ["highlight_sets", "highlights", "highlight_themes"]
-                }
-                return [("modules", ofKind)] + entries.map { ($0, "1") }
-                    + [("sync_pending_module_conflicts", ofKind), ("personal_sync_ledger", "kind IN (\(kinds.joined(separator: ",")))")]
-            }
-            if loose == true {
-                func without(_ owners: String, _ children: [String], by column: String) -> [(String, String)] {
-                    children.map { ($0, "COALESCE(CAST(\(column) AS BLOB), x'') NOT IN (SELECT CAST(id AS BLOB) FROM \(owners))") }
-                }
-                let modules = "modules WHERE type = :type"
-                switch kind {
-                case .quiz: return without("quiz_modules", ["quiz_questions"], by: "quiz_module_id")
-                case .plan: return without("plans", ["plan_days"], by: "plan_id")
-                case .translation:
-                    return without("translations", ["translation_books", "translation_verses", "translation_headings"], by: "translation_id")
-                case .book: return without(modules, ["book_modules"], by: "id") + without(modules, ["book_sections"], by: "module_id")
-                case .commentary:
-                    return without(modules, ["commentary_series"], by: "id")
-                        + without(modules, ["commentary_books", "commentary_units", "commentary_front_matter"], by: "module_id")
-                case .dictionary: return without(modules, ["dictionary_entries", "dictionary_articles"], by: "module_id")
-                case .notes, .devotional, .highlights: return []
-                }
-            }
+            if all == true { return everyTable }
+            if loose == true { return tablesOfNoModule }
             let owner = "CAST(:owner AS TEXT)"
             let key = "CAST(:item AS TEXT)"
             let header = "id = \(owner)"
@@ -380,14 +411,8 @@ extension ConversionInventory {
                 return [("plans", header), ("plan_days", "plan_id = \(owner)")]
             case .highlights:
                 let sets = "SELECT id FROM highlight_sets WHERE \(child)"
-                let ledger = """
-                    (kind = 'highlightSet' AND item_key IN (\(sets))) OR
-                    (kind IN ('highlight', 'highlightTheme') AND EXISTS (
-                      SELECT 1 FROM highlight_sets s WHERE s.module_id = \(owner)
-                      AND substr(item_key, 1, length(s.id) + 1) = s.id || char(31)))
-                    """
                 return [module, ("highlight_sets", child), ("highlights", "set_id IN (\(sets))"),
-                        ("highlight_themes", "set_id IN (\(sets))"), ("personal_sync_ledger", ledger)]
+                        ("highlight_themes", "set_id IN (\(sets))"), ("personal_sync_ledger", Self.highlightLedger(sets))]
             case .notes, .devotional:
                 let entries = kind == .notes ? "note_entries" : "devotional_entries"
                 let selected = whole ? child : "\(child) AND id = \(key)"
@@ -405,11 +430,18 @@ extension ConversionInventory {
             }
         }
 
+        func hasRows(in db: Database) throws -> Bool {
+            try tables.contains { table, predicate in
+                try db.tableExists(table)
+                    && Int.fetchOne(db, sql: "SELECT 1 FROM \(table) WHERE \(predicate) LIMIT 1", arguments: arguments) != nil
+            }
+        }
+
         func stamp(in db: Database, exported: Bool = false) throws -> Stamp {
             var hash = SHA256()
             var counts: [String: Int] = [:]
             for (table, predicate) in tables {
-                if all == true, try !db.tableExists(table) { continue }
+                if sweeps, try !db.tableExists(table) { continue }
                 // Include SQLite storage classes, embedded NULs and binary conflict payloads.
                 let columns = try db.columns(in: table).map { column -> String in
                     let name = column.name.quotedDatabaseIdentifier
@@ -438,10 +470,13 @@ extension ConversionInventory {
                 try db.execute(sql: "PRAGMA main.journal_mode = DELETE")
                 let uri = URL(fileURLWithPath: source.path).absoluteString + "?mode=ro"
                 try db.execute(sql: "ATTACH DATABASE ? AS phone", arguments: [uri])
+                let tables = tables.filter { !sweeps || expected.counts[$0.0] != nil }
+                // A predicate can ask another table, by a name that would
+                // find the copy of it first.
+                for (table, _) in tables { try db.execute(sql: "CREATE TEMP VIEW \(table) AS SELECT * FROM phone.\(table)") }
                 try db.inTransaction(.deferred) {
                     for (table, predicate) in tables {
                         try Task.checkCancellation()
-                        if all == true, expected.counts[table] == nil { continue }
                         try db.execute(sql: """
                             CREATE TABLE main.\(table) AS SELECT * FROM phone.\(table)
                             WHERE \(predicate) ORDER BY rowid
@@ -449,6 +484,7 @@ extension ConversionInventory {
                     }
                     return .commit
                 }
+                for (table, _) in tables { try db.execute(sql: "DROP VIEW temp.\(table)") }
                 try db.execute(sql: "DETACH DATABASE phone")
                 guard try stamp(in: db, exported: true) == expected else { throw LibraryConversion.Failure.counts }
             }
@@ -521,4 +557,9 @@ extension ConversionInventory {
             !value.isEmpty && value != "." && value != ".." && !value.utf8.contains { $0 == 47 || $0 == 92 || $0 == 0 }
         }
     }
+}
+
+extension Row {
+    /// An ID selected as a BLOB. GRDB reads TEXT only as far as a NUL.
+    func exactID(_ name: String) -> LampExactID { LampExactID(String(decoding: self[name] as Data, as: UTF8.self)) }
 }

@@ -657,8 +657,10 @@ final class LibraryConversionTests: XCTestCase {
             await conversion(reopened, kind: .dictionary).run(nil)
             XCTAssertTrue(reopened.isClaimed(.dictionary))
             let files = try reopened.phone.installedModules()
-            XCTAssertEqual(files.map(\.module.id), ["roots"])
-            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), replace ? ["Replacement"] : [])
+            // A file the conversion didn't put there stays, and nothing was in its way.
+            XCTAssertEqual(files.map(\.module.name).filter { $0 == "Replacement" }.count, replace ? 1 : 0)
+            XCTAssertEqual(files.map(\.module.id).sorted(), replace ? ["roots", "terms"] : ["roots"])
+            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [])
         }
     }
 
@@ -766,8 +768,8 @@ final class LibraryConversionTests: XCTestCase {
             let reopened = try ModuleDatabase(at: store.fileURL)
             await conversion(reopened, kind: .commentary).run(nil)
             XCTAssertTrue(reopened.isClaimed(.commentary))
-            XCTAssertEqual(try reopened.phone.installedModules().map(\.module.id), ["origins"])
-            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.count, replace ? 1 : 0)
+            XCTAssertEqual(try reopened.phone.installedModules().map(\.module.id).sorted(), replace ? ["beginnings", "origins"] : ["origins"])
+            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [])
         }
     }
 
@@ -1507,8 +1509,14 @@ final class LibraryConversionTests: XCTestCase {
             await server.resetLog()
             await next.run(evidence)
             let gets = await server.fetches.sorted()
-            XCTAssertEqual(gets, damage == "none" ? [review] : [practice, review])
-            try await verify(next, server: server, expected: expected)
+            // Without its note nothing says whose the file is, so it stays.
+            XCTAssertEqual(gets, damage == "archive" ? [practice, review] : [review])
+            XCTAssertEqual(try listed(.quiz).count, damage == "note" ? 1 : 0)
+            guard damage == "note" else { try await verify(next, server: server, expected: expected); continue }
+            XCTAssertTrue(reopened.isClaimed(.quiz))
+            XCTAssertEqual(try answers(next), expected)
+            XCTAssertNil(try reopened.syncFileRecord(source: source, path: practice)?.uploadedDigest)
+            exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
         }
     }
 
@@ -1802,6 +1810,7 @@ final class LibraryConversionTests: XCTestCase {
                     try db.execute(sql: "DELETE FROM quiz_questions WHERE quiz_module_id = 'review'")
                 }
             }
+            exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
             var job = conversion(store)
             var steps: [Step] = []
             job.hook = { steps.append($0) }
@@ -1809,9 +1818,19 @@ final class LibraryConversionTests: XCTestCase {
             XCTAssertTrue(steps.contains(.staged("practice")))
             XCTAssertTrue(steps.contains(.installed("review")))
             XCTAssertTrue(steps.contains(.pruned))
-            XCTAssertEqual(steps.contains(.checked), identity)
-            XCTAssertEqual(store.isClaimed(.quiz), identity)
-            if identity { XCTAssertNotEqual(try installed("review", in: store).module.id, "practice") }
+            XCTAssertTrue(steps.contains(.checked))
+            XCTAssertTrue(store.isClaimed(.quiz))
+            if identity {
+                XCTAssertNotEqual(try installed("review", in: store).module.id, "practice")
+            } else {
+                // It would differ every time. The old rows go to Set Aside,
+                // and the server's file comes down as to a new device.
+                XCTAssertEqual(try listed(.quiz).count, 1)
+                XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).withheld, [])
+                XCTAssertNil(try store.syncFileRecord(source: source, path: review)?.uploadedDigest)
+                let files = try await store.phone.library.installedModuleFiles().filter { $0.module.kind == .quiz }
+                XCTAssertEqual(files.map(\.module.id), ["practice"])
+            }
         }
     }
 
@@ -1959,8 +1978,9 @@ final class LibraryConversionTests: XCTestCase {
         }
         await job.run(nil)
         XCTAssertTrue(fresh.isClaimed(.plan), "\(lines)")
-        XCTAssertEqual(try fresh.phone.installedModules().map { $0.module.name }, ["Refilled"])
-        XCTAssertEqual(try keptFiles(fresh, .plan), before.sorted { $0.lexicographicallyPrecedes($1) })
+        XCTAssertEqual(try archives.map { try Data(contentsOf: $0) }, before)
+        XCTAssertEqual(try fresh.phone.installedModules().map { $0.module.id }.sorted(), ["alpha", "start"])
+        XCTAssertEqual(try listed(.plan), ["Refilled"])
     }
 
     func testVerifiedCacheHitRestoresStagingPermission() async throws {
@@ -2020,57 +2040,9 @@ final class LibraryConversionTests: XCTestCase {
         store.conversionGate.clearRests()
         await job.run(nil)
         XCTAssertTrue(store.isClaimed(.quiz), "\(lines)")
-        XCTAssertEqual(try store.phone.installedModules().map { $0.module.name }, ["Refilled"])
-        XCTAssertEqual(try keptFiles(store, .quiz), before.sorted { $0.lexicographicallyPrecedes($1) })
-    }
-
-    /// Nothing says how either file got there: one under the ID of a module
-    /// the old store has, and one that it doesn't have.
-    func testUnexplainedFilesAreSetAsideOnceWhereverItStops() async throws {
-        let steps: [Step?] = [nil, .keptFile("practice"), .replacing("practice"), .installed("practice"), .staged("practice"),
-                              .keptFile("review"), .discardedFile("review"), .pruned, .beforeCommit, .committed]
-        for stop in steps {
-            let label = String(describing: stop)
-            let store = try UserModulesFixture.settled(in: self)
-            var job = conversion(store)
-            job.hook = { if $0 == .staged("review") { throw Stop() } }
-            await job.run(nil)
-            let files = try await job.phone.library.installedModuleFiles()
-            XCTAssertEqual(files.count, 2)
-            let before = try files.map { try Data(contentsOf: $0.fileURL) }.sorted { $0.lexicographicallyPrecedes($1) }
-            try FileManager.default.removeItem(at: job.noteURL)
-            try store.deleteQuizModule(id: "review")
-            try store.write { try $0.execute(sql: "UPDATE quiz_modules SET name = 'Changed' WHERE id = 'practice'") }
-            let parent = try store.setAsideParent().appendingPathComponent("Not moved/quiz")
-            func everywhere() throws -> Set<Data> {
-                let library = try job.phone.library.rootURL.appendingPathComponent("Modules")
-                return try Set([library, parent].flatMap { folder -> [Data] in
-                    let found = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
-                    return try found.filter { $0.pathExtension == "lamp" }.map { try Data(contentsOf: $0) }
-                })
-            }
-            if let stop {
-                var reached = false
-                job.hook = {
-                    // Each is in the library or in Set Aside at every step.
-                    XCTAssertTrue(try everywhere().isSuperset(of: before), "\(label) at \($0)")
-                    if $0 == stop { reached = true; throw Stop() }
-                }
-                store.conversionGate.clearRests()
-                await job.run(nil)
-                XCTAssertTrue(reached, label)
-                XCTAssertEqual(store.isClaimed(.quiz), stop == .committed, label)
-            }
-            let reopened = try ModuleDatabase(at: store.fileURL)
-            await conversion(reopened).run(nil)
-            XCTAssertTrue(reopened.isClaimed(.quiz), label)
-            let left = try await job.phone.library.installedModuleFiles()
-            XCTAssertEqual(left.map { $0.module.name }, ["Changed"], label)
-            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name).sorted(), ["Day one", "Practice"], label)
-            XCTAssertEqual(try keptFiles(reopened, .quiz), before, label)
-            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parent.path).count, 2, label)
-            exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
-        }
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
+        XCTAssertEqual(try store.phone.installedModules().count, 2)
+        XCTAssertEqual(try listed(.quiz), ["Refilled"])
     }
 
     func testAnEmptyStoreClaimsEveryContentKindAsItIs() async throws {
@@ -2091,12 +2063,12 @@ final class LibraryConversionTests: XCTestCase {
 
     /// Only a store with nothing of the kind may claim what the library has,
     /// and it is asked again inside the claim.
-    func testAStoreWithAnyRowOfTheKindDoesNotAdoptItsFiles() async throws {
+    func testAStoreWithAnyRowOfTheKindLeavesTheLibrarysFiles() async throws {
         for obstruction in ["question", "record", "removal", "race"] {
             let store = try UserModulesFixture.settled(in: self)
             await conversion(store).run(nil)
             let files = try await store.phone.library.installedModuleFiles()
-            let before = try files.map { try Data(contentsOf: $0.fileURL) }.sorted { $0.lexicographicallyPrecedes($1) }
+            let before = try files.map { try LampFileIdentity(regularFileAt: $0.fileURL) }
             try store.forceResetDatabase()
             func leave() throws {
                 try store.writeWithoutTransaction { db in
@@ -2122,104 +2094,247 @@ final class LibraryConversionTests: XCTestCase {
             if obstruction == "race" {
                 XCTAssertFalse(store.isClaimed(.quiz))
                 XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [])
-                XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }.sorted { $0.lexicographicallyPrecedes($1) }, before)
+                XCTAssertEqual(try files.map { try LampFileIdentity(regularFileAt: $0.fileURL) }, before)
                 job.hook = { _ in }
                 store.conversionGate.clearRests()
                 await job.run(nil)
             }
             XCTAssertTrue(store.isClaimed(.quiz), obstruction)
-            XCTAssertEqual(try keptFiles(store, .quiz), before, obstruction)
-            XCTAssertEqual(try keptRows(store, .quiz, table: "quiz_questions"), obstruction == "question" ? 1 : 0, obstruction)
+            XCTAssertEqual(try files.map { try LampFileIdentity(regularFileAt: $0.fileURL) }, before, obstruction)
+            XCTAssertEqual(try listed(.quiz), obstruction == "question" ? ["Parts with no module"] : [], obstruction)
+            XCTAssertEqual(try store.phone.installedModules().count, obstruction == "race" ? 3 : 2, obstruction)
+            // Neither an old agreement nor an old removal speaks for the file.
+            XCTAssertNil(try store.syncFileRecord(source: other, path: review), obstruction)
+            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).excludedRemovals(other),
+                           obstruction == "removal" ? [LampExactID(review)] : [], obstruction)
             exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
         }
     }
 
-    /// How many of a table's rows the listed copies have.
-    private func keptRows(_ store: ModuleDatabase, _ kind: ModuleType, table: String) throws -> Int {
-        let parent = try store.setAsideParent().appendingPathComponent("Not moved/\(kind.rawValue)")
-        return try LibraryExceptions.load(exceptionSuite.defaults).items.filter { $0.kind == kind }.reduce(0) { total, item in
-            let file = parent.appendingPathComponent(item.folder).appendingPathComponent("Rows.sqlite")
-            guard FileManager.default.fileExists(atPath: file.path) else { return total }
-            return try total + DatabaseQueue(path: file.path).read {
-                try $0.tableExists(table) ? Int.fetchOne($0, sql: "SELECT COUNT(*) FROM \(table) ") ?? 0 : 0
+    /// A library that already had something of most kinds, and an old store
+    /// with modules of the same IDs. Each file says "Theirs" where it can.
+    private func crowded() async throws -> ModuleDatabase {
+        let fm = FileManager.default
+        let store = try UserModulesFixture.settled(in: self, editableBook: false), library = store.phone.library
+        try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal", filePath: "journal.lamp", isEditable: true))
+        _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "evening", moduleId: "journal", title: "Evening", content: "Read John."))
+        let theirs = try UserModulesFixture.settled(in: self, editableBook: false)
+        try theirs.write {
+            try $0.execute(sql: """
+                PRAGMA defer_foreign_keys = ON;
+                UPDATE quiz_modules SET name = 'Theirs', id = CASE id WHEN 'review' THEN 'another' ELSE id END;
+                UPDATE quiz_questions SET quiz_module_id = 'another' WHERE quiz_module_id = 'review';
+                UPDATE plans SET name = 'Theirs';
+                UPDATE modules SET name = 'Theirs' WHERE id IN ('terms', 'journal');
+                UPDATE note_entries SET content = 'Theirs';
+                """)
+        }
+        for (kind, id) in [(ModuleType.quiz, "practice"), (.quiz, "another"), (.plan, "start"), (.dictionary, "terms")] {
+            try await ModuleRebuild.withDatabase(kind: kind, moduleID: id, from: theirs.fileURL) {
+                _ = try await library.installReporting(compiledDatabaseAt: $0)
             }
         }
-    }
-
-    /// Rows a module left behind, or that came without theirs.
-    func testRowsOfNoModuleAreSavedAndTheKindMoves() async throws {
-        let tables: [(ModuleType, [(String, String)])] = [
-            (.quiz, [("quiz_questions", "quiz_module_id")]),
-            (.plan, [("plan_days", "plan_id")]),
-            (.dictionary, [("dictionary_entries", "module_id"), ("dictionary_articles", "module_id")]),
-            (.book, [("book_modules", "id"), ("book_sections", "module_id")]),
-            (.commentary, [("commentary_series", "id"), ("commentary_books", "module_id"), ("commentary_units", "module_id"),
-                           ("commentary_front_matter", "module_id")]),
-            (.translation, [("translation_books", "translation_id"), ("translation_verses", "translation_id"),
-                            ("translation_headings", "translation_id")])
-        ]
-        for (kind, places) in tables {
-            let label = kind.rawValue
-            let store = try UserModulesFixture.settled(in: self, editableBook: false)
-            try store.writeWithoutTransaction { db in
-                try db.execute(sql: "PRAGMA foreign_keys = OFF")
-                for (table, owner) in places {
-                    let columns = try db.columns(in: table).filter { ($0.isNotNull && $0.defaultValueSQL == nil) || $0.name == owner }.map(\.name)
-                    let values = columns.map { $0 == owner ? "'gone'" : "1" }
-                    try db.execute(sql: "INSERT INTO \(table) (\(columns.joined(separator: ","))) VALUES (\(values.joined(separator: ",")))")
-                }
-                try db.execute(sql: "PRAGMA foreign_keys = ON")
-            }
-            let job = conversion(store, kind: kind)
-            let pause = await job.run(nil)
-            XCTAssertNil(pause, label)
-            XCTAssertTrue(store.isClaimed(kind), label)
-            for (table, _) in places { XCTAssertEqual(try keptRows(store, kind, table: table), 1, "\(label) \(table)") }
-            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.count, 1, label)
-            let files = try await job.phone.library.installedModuleFiles()
-            XCTAssertFalse(files.isEmpty, label)
-            exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
+        func place(_ folder: String, _ id: String) -> URL {
+            library.rootURL.appendingPathComponent("\(folder)/\(LibrarySyncPass.digest(Data(id.utf8))).\(folder == "Modules" ? "lamp" : "sqlite")")
         }
+        // Core lists neither of these, nor what is made of them below.
+        try fm.removeItem(at: place("Databases", "start"))
+        try fm.removeItem(at: place("Modules", "terms"))
+        // Rows of the notes, one of whose modules has files in its place too.
+        let notes = LibraryConversion(database: theirs, phone: store.phone, support: theirs.documentsURL.appendingPathComponent("Support"),
+                                      kinds: [.notes], exceptionDefaults: conversionDefaults())
+        await notes.run(nil)
+        XCTAssertTrue(theirs.isClaimed(.notes))
+        try fm.copyItem(at: place("Modules", "practice"), to: place("Modules", UserModulesFixture.extraNotes))
+        try fm.copyItem(at: place("Databases", "practice"), to: place("Databases", "journal"))
+        let queue = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        try await queue.write { try LampPersonalLedgerStore.recordDeletion($0, .highlightSet, "theirs", at: 42) }
+        try queue.close()
+        return store
     }
 
-    /// Core lists no module whose database is missing, and installs over what
-    /// is left of it.
-    func testFilesCoreDoesNotListAreSavedBeforeAnInstall() async throws {
-        for missing in ["database", "archive"] {
-            for stop in [nil, Step.replacing("practice"), .installed("practice")] {
-                let label = "\(missing) \(String(describing: stop))"
-                let store = try UserModulesFixture.settled(in: self)
-                var job = conversion(store)
-                job.hook = { if $0 == .staged("review") { throw Stop() } }
-                await job.run(nil)
-                let library = job.phone.library, fm = FileManager.default
-                let listed = try await library.installedModuleFiles()
-                let archive = try XCTUnwrap(listed.first { $0.module.id == "practice" }).fileURL
-                let database = try XCTUnwrap(library.installedDatabaseURL(moduleID: "practice"))
-                let (gone, left) = missing == "database" ? (database, archive) : (archive, database)
-                try fm.removeItem(at: gone)
-                let before = try Data(contentsOf: left)
-                try fm.removeItem(at: job.noteURL)
-                try store.write { try $0.execute(sql: "UPDATE quiz_modules SET name = 'Changed' WHERE id = 'practice'") }
-                store.conversionGate.clearRests()
-                if let stop {
-                    job.hook = { if $0 == stop { throw Stop() } }
-                    await job.run(nil)
-                    XCTAssertFalse(store.isClaimed(.quiz), label)
-                    store.conversionGate.clearRests()
+    func testWhatTheLibraryHadStaysWhereverTheMoveStops() async throws {
+        let fm = FileManager.default
+        let made = try await crowded(), root = made.phone.library.rootURL
+        func rows(_ library: URL) throws -> Set<String> {
+            let queue = try DatabaseQueue(path: library.appendingPathComponent("UserData.sqlite").path)
+            defer { try? queue.close() }
+            return try queue.read { db in
+                try Set(["personal_notes", "editable_modules", "personal_sync_ledger"].flatMap { table in
+                    try Row.fetchAll(db, sql: "SELECT * FROM \(table)").map { "\(table) \($0)" }
+                })
+            }
+        }
+        func files(_ library: URL) throws -> [String: Data] {
+            try Dictionary(uniqueKeysWithValues: ["Modules", "Databases", "Media"].flatMap { folder in
+                try (fm.subpaths(atPath: library.appendingPathComponent(folder).path) ?? []).compactMap { name in
+                    let file = library.appendingPathComponent(folder).appendingPathComponent(name)
+                    return try PathKind(at: file) == .file ? (folder + "/" + name, try Data(contentsOf: file)) : nil
                 }
-                job.hook = { _ in }
-                await job.run(nil)
-                XCTAssertTrue(store.isClaimed(.quiz), label)
-                let after = try await library.installedModuleFiles().first { $0.module.id == "practice" }
-                XCTAssertEqual(after?.module.name, "Changed", label)
-                let items = try LibraryExceptions.load(exceptionSuite.defaults).items.filter { $0.name == "practice" }
-                XCTAssertEqual(items.count, 1, label)
-                let folder = try store.setAsideParent().appendingPathComponent("Not moved/quiz").appendingPathComponent(items.first?.folder ?? "none")
-                let place = left.deletingLastPathComponent().lastPathComponent + "/" + left.lastPathComponent
-                XCTAssertEqual(try? Data(contentsOf: folder.appendingPathComponent(place)), before, label)
+            })
+        }
+        let hadRows = try rows(root), hadFiles = try files(root)
+        XCTAssertFalse(hadRows.isEmpty)
+        let modules = try made.read { try ConversionInventory.registryOwners(in: $0) }.filter { !($0["bundled"] as Bool) }
+
+        for kind in LibraryConversion.productionKinds(in: [:]) {
+            func run(stoppingAt stop: Step?) async throws -> [Step] {
+                let label = "\(kind) \(String(describing: stop))"
+                let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try fm.copyItem(at: made.documentsURL, to: folder)
+                defer { try? fm.removeItem(at: folder) }
                 exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
+                let store = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db")), library = store.phone.library
+                var steps = [Step]()
+                var job = conversion(store, kind: kind)
+                job.hook = { step in
+                    XCTAssertTrue(try files(library.rootURL).merging(hadFiles) { $1 } == files(library.rootURL), "\(label) at \(step)")
+                    steps.append(step)
+                    if step == stop { throw Stop() }
+                }
+                await job.run(nil)
+                if stop != nil, !store.isClaimed(kind) {
+                    XCTAssertEqual(try listed(kind), [], label)
+                    // Not one copy made before the stop is relied on.
+                    let copies = folder.appendingPathComponent("Set Aside/Not moved")
+                    if fm.fileExists(atPath: copies.path) { try fm.removeItem(at: copies) }
+                    let reopened = try ModuleDatabase(at: store.fileURL)
+                    await conversion(reopened, kind: kind).run(nil)
+                    XCTAssertTrue(reopened.isClaimed(kind), label)
+                }
+                let now = try files(library.rootURL)
+                for (name, bytes) in hadFiles { XCTAssertEqual(now[name], bytes, "\(label) \(name)") }
+                XCTAssertTrue(try rows(library.rootURL).isSuperset(of: hadRows), label)
+
+                // All the old store had is in the library or in a listed copy.
+                let items = try LibraryExceptions.load(exceptionSuite.defaults).items
+                let copies = items.map { folder.appendingPathComponent("Set Aside/Not moved/\(kind.rawValue)/\($0.folder)/Rows.sqlite") }
+                func saved(_ sql: String) throws -> Set<String> {
+                    try Set(copies.flatMap { copy in
+                        try DatabaseQueue(path: copy.path).read { try String.fetchAll($0, sql: sql) }
+                    })
+                }
+                if kind == .notes || kind == .highlights {
+                    XCTAssertEqual(items.map(\.libraryHeld), [true], label)
+                    let everything = ConversionInventory.Selection.everything(of: kind)
+                    let old = try made.read { try everything.stamp(in: $0) }
+                    XCTAssertEqual(try PersonalConversion(database: store, library: library).readOnly(XCTUnwrap(copies.first)) {
+                        try everything.stamp(in: $0, exported: true)
+                    }, old, label)
+                } else if kind == .devotional {
+                    let moved = try await library.heldWritingIDs()
+                    let old = try made.read { try String.fetchAll($0, sql: "SELECT id FROM devotional_entries") }
+                    XCTAssertEqual(try saved("SELECT id FROM devotional_entries").union(moved), Set(old), label)
+                    XCTAssertTrue(items.contains { $0.name == "Journal" }, "\(label) \(items.map(\.name))")
+                } else {
+                    let table = [ModuleType.quiz: "quiz_modules", .plan: "plans", .translation: "translations"][kind] ?? "modules"
+                    let aside = try saved("SELECT id FROM \(table)")
+                    let moved = try await library.installedModuleFiles().filter { $0.module.name != "Theirs" }.map { $0.module.id }
+                    let old = modules.filter { ($0["type"] as String) == kind.rawValue }.map { $0["id"] as String }
+                    XCTAssertFalse(old.isEmpty, label)
+                    XCTAssertTrue(aside.isDisjoint(with: moved), label)
+                    XCTAssertEqual(aside.union(moved), Set(old), label)
+                    XCTAssertEqual(aside, [.quiz: ["practice"], .plan: ["start"], .dictionary: ["terms"]][kind] ?? [], label)
+                }
+                return steps
             }
+            var steps = [Step]()
+            for step in try await run(stoppingAt: nil) where !steps.contains(step) { steps.append(step) }
+            XCTAssertTrue(steps.contains(.beforeCommit), kind.rawValue)
+            XCTAssertEqual(steps.contains(.personalStaged), kind == .devotional, kind.rawValue)
+            for step in steps { _ = try await run(stoppingAt: step) }
+        }
+    }
+
+    /// The names Settings lists.
+    private func listed(_ kind: ModuleType) throws -> [String] {
+        try LibraryExceptions.load(exceptionSuite.defaults).items.filter { $0.kind == kind }.map(\.name).sorted()
+    }
+
+    /// Whatever the read that failed was to decide, the next run decides it.
+    func testAReadThatFailsDecidesNothing() async throws {
+        for kind in [ModuleType.quiz, .translation, .devotional] {
+            func fixture() throws -> ModuleDatabase {
+                exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
+                let store = try UserModulesFixture.settled(in: self)
+                if kind == .devotional { try store.write { try $0.execute(sql: "DELETE FROM modules WHERE type = 'devotional' AND is_editable = 0") } }
+                return store
+            }
+            let sound = try fixture()
+            await conversion(sound, kind: kind).run(nil)
+            let usual = try listed(kind)
+            // On a first run, and on one that finds what an earlier one staged.
+            for (read, resumes) in [("digest", false), ("note", false), ("digest", true), ("note", true)] {
+                var call = 0, failed = true
+                while failed {
+                    call += 1
+                    failed = false
+                    let label = "\(kind) \(read) \(resumes) \(call)"
+                    let store = try fixture()
+                    if resumes {
+                        var earlier = conversion(store, kind: kind)
+                        earlier.hook = { if $0 == .beforeFlip { throw Stop() } }
+                        await earlier.run(nil)
+                        store.conversionGate.clearRests()
+                    }
+                    var job = conversion(store, kind: kind), count = 0
+                    func fail() throws {
+                        count += 1
+                        guard count == call else { return }
+                        failed = true
+                        throw CocoaError(.fileReadUnknown)
+                    }
+                    if read == "digest" {
+                        job.fileDigest = { try fail(); return try LampSyncContentRevision.digest(forFileAt: $0) }
+                    } else {
+                        job.readNote = { try fail(); return try Data(contentsOf: $0) }
+                    }
+                    await job.run(nil)
+                    if !store.isClaimed(kind) { XCTAssertEqual(try listed(kind), [], label) }
+                    store.conversionGate.clearRests()
+                    await conversion(store, kind: kind).run(nil)
+                    XCTAssertTrue(store.isClaimed(kind), label)
+                    XCTAssertEqual(try listed(kind), usual, label)
+                    XCTAssertLessThan(call, 60)
+                    if call == 1 { XCTAssertTrue(failed || kind == .devotional && read == "digest", label) }
+                }
+            }
+        }
+    }
+
+    /// A folder that can't be looked in isn't an empty one.
+    func testAPlaceThatCannotBeLookedAtIsNotTakenForEmpty() async throws {
+        let fm = FileManager.default
+        for folder in ["Modules", "Databases"] {
+            exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
+            let store = try UserModulesFixture.settled(in: self)
+            _ = try await store.phone.library.editableModules()
+            let place = store.phone.library.rootURL.appendingPathComponent(folder)
+            try fm.createDirectory(at: place, withIntermediateDirectories: true)
+            // Not a module core can list.
+            let key = LibrarySyncPass.digest(Data("practice".utf8)), theirs = Data("theirs".utf8)
+            let file = place.appendingPathComponent(key + (folder == "Modules" ? ".lamp" : ".sqlite"))
+            try theirs.write(to: file)
+            var job = conversion(store)
+            job.hook = { step in
+                switch step {
+                case .preflight: try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: place.path)
+                case .replacing: try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: place.path)
+                default: break
+                }
+            }
+            await job.run(nil)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: place.path)
+            XCTAssertFalse(store.isClaimed(.quiz), folder)
+            XCTAssertEqual(try listed(.quiz), [], folder)
+            XCTAssertEqual(try Data(contentsOf: file), theirs, folder)
+            job.hook = { _ in }
+            store.conversionGate.clearRests()
+            await job.run(nil)
+            XCTAssertTrue(store.isClaimed(.quiz), folder)
+            XCTAssertEqual(try listed(.quiz).count, 1, folder)
+            XCTAssertEqual(try Data(contentsOf: file), theirs, folder)
+            XCTAssertEqual(try store.phone.installedModules().map(\.module.id), ["review"], folder)
         }
     }
 
@@ -2236,54 +2351,6 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
         XCTAssertEqual(try LampFileIdentity(regularFileAt: archive), before)
         XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [])
-    }
-
-    /// A copy that isn't what was in the library leaves the library alone.
-    func testAFileThatCannotBeSavedStaysInTheLibrary() async throws {
-        // One about to be replaced, and one the old store no longer has.
-        for replaced in [true, false] {
-            let store = try UserModulesFixture.settled(in: self)
-            var job = conversion(store)
-            job.hook = { if $0 == .staged("review") { throw Stop() } }
-            await job.run(nil)
-            let library = job.phone.library
-            if !replaced {
-                let held = try await library.installedModuleFiles()
-                let practice = try XCTUnwrap(held.first { $0.module.id == "practice" })
-                let isGone = try await library.discardInstalledCopy(
-                    moduleID: "practice", ifUnchangedSince: LampFileIdentity(regularFileAt: practice.fileURL)
-                )
-                XCTAssertTrue(isGone)
-            }
-            let files = try await library.installedModuleFiles()
-            XCTAssertEqual(files.count, replaced ? 2 : 1)
-            let before = try files.map { try LampFileIdentity(regularFileAt: $0.fileURL) }
-            try FileManager.default.removeItem(at: job.noteURL)
-            try store.write { try $0.execute(sql: "DELETE FROM quiz_questions; DELETE FROM quiz_modules WHERE id = 'review'") }
-            let aside = try store.setAsideParent().path
-            job.hook = { _ in }
-            job.fileDigest = {
-                try $0.path.contains(aside) || $0.path.contains("/Not moved/") ? "damaged" : LampSyncContentRevision.digest(forFileAt: $0)
-            }
-            for _ in 0..<3 {
-                store.conversionGate.clearRests()
-                await job.run(nil)
-                XCTAssertFalse(store.isClaimed(.quiz), "\(replaced)")
-            }
-            for (file, identity) in zip(files, before) {
-                XCTAssertEqual(try LampFileIdentity(regularFileAt: file.fileURL), identity, "\(replaced)")
-            }
-            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [], "\(replaced)")
-        }
-    }
-
-    /// The files of the kind in Set Aside that Settings lists.
-    private func keptFiles(_ store: ModuleDatabase, _ kind: ModuleType) throws -> [Data] {
-        let parent = try store.setAsideParent().appendingPathComponent("Not moved/\(kind.rawValue)")
-        return try LibraryExceptions.load(exceptionSuite.defaults).items.filter { $0.kind == kind }.flatMap { item in
-            try FileManager.default.contentsOfDirectory(at: parent.appendingPathComponent(item.folder), includingPropertiesForKeys: nil)
-                .filter { $0.pathExtension == "lamp" }.map { try Data(contentsOf: $0) }
-        }.sorted { $0.lexicographicallyPrecedes($1) }
     }
 
     func testSetAsideAndPartialRefillPreserveLibraryCopies() async throws {
@@ -2312,8 +2379,9 @@ final class LibraryConversionTests: XCTestCase {
         }
         await job.run(nil)
         XCTAssertTrue(fresh.isClaimed(.quiz), "\(lines)")
-        XCTAssertEqual(try fresh.phone.installedModules().map { $0.module.id }, ["practice"])
-        XCTAssertEqual(try keptFiles(fresh, .quiz), before.sorted { $0.lexicographicallyPrecedes($1) })
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
+        XCTAssertEqual(try fresh.phone.installedModules().count, 2)
+        XCTAssertEqual(try listed(.quiz), ["Practice"])
     }
 
     func testPrunesOnlyUnchangedStagedExtras() async throws {
@@ -2337,10 +2405,10 @@ final class LibraryConversionTests: XCTestCase {
             await job.run(nil)
             XCTAssertTrue(store.isClaimed(.quiz), state)
             let files = try await job.phone.library.installedModuleFiles()
-            XCTAssertEqual(files.map { $0.module.id }, ["practice"], state)
-            // Without the note neither file is known to be the conversion's.
-            let kept = try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name).sorted()
-            XCTAssertEqual(kept, state == "staged" ? [] : state == "replaced" ? ["New"] : ["Day one", "Practice"], state)
+            XCTAssertEqual(files.map { $0.module.id }.sorted(), state == "staged" ? ["practice"] : ["practice", "review"], state)
+            // Without the note neither file is known to be the conversion's, so
+            // both stay, and the store's copy of the one it has is set aside.
+            XCTAssertEqual(try listed(.quiz), state == "unknown" ? ["Practice"] : [], state)
             exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
         }
     }
@@ -3394,7 +3462,7 @@ final class LibraryConversionTests: XCTestCase {
                 switch (point, step) {
                 case ("pictures", .placingMedia), ("install", .beforeInstall("guide")): throw Stop()
                 case ("note", .installed("guide")), ("refusalNote", .replacing("guide")):
-                    try FileManager.default.removeItem(at: note)
+                    try FileManager.default.moveItem(at: note, to: note.appendingPathExtension("kept"))
                     try FileManager.default.createDirectory(at: note, withIntermediateDirectories: true)
                 default: break
                 }
@@ -3404,7 +3472,10 @@ final class LibraryConversionTests: XCTestCase {
             await job.run(online)
             XCTAssertEqual(errors.map(\.moduleID), ["guide"], point)
             XCTAssertTrue(errors.first?.publicText.hasSuffix(" retryAfter=300") == true, point)
-            if point == "note" || point == "refusalNote" { try FileManager.default.removeItem(at: note) }
+            if point == "note" || point == "refusalNote" {
+                try FileManager.default.removeItem(at: note)
+                try FileManager.default.moveItem(at: note.appendingPathExtension("kept"), to: note)
+            }
             if point == "refusalNote" { await server.restore(path, try XCTUnwrap(original)) }
             let retry = conversion(store, budget: budget, kind: .book)
             budget.advance(299)
@@ -3861,6 +3932,10 @@ extension LibraryConversionTests {
             (.dictionary, "roots", "UPDATE modules SET file_path = 'old.lamp' WHERE id = 'roots'", "terms"),
             (.translation, "HEB1", "UPDATE translation_headings SET book = 2 WHERE translation_id = 'HEB1'", nil),
             (.translation, "HEB1", "", nil),
+            (.translation, "HEB1", """
+                INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text) VALUES ('HEB1', 70001001, 70, 1, 1, 'Of no book')
+                """, nil),
+            (.quiz, "review", "", "practice"),
             (.book, "guide", "", nil)
         ]
         for (kind, id, sql, survivor) in cases {
@@ -3873,6 +3948,11 @@ extension LibraryConversionTests {
                     let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
                     let queue = try DatabaseQueue(path: url.path)
                     try queue.write { try $0.execute(sql: "UPDATE verses SET ref = ?", arguments: [Int64(Int32.max) + 1]) }
+                }
+                if step == .pruned, kind == .quiz, sql.isEmpty {
+                    // As if the file had lost a row the old store has.
+                    let queue = try DatabaseQueue(path: XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id)).path)
+                    try queue.write { try $0.execute(sql: "DELETE FROM quiz_questions WHERE rowid = (SELECT MIN(rowid) FROM quiz_questions)") }
                 }
                 if step == .beforeFlip {
                     XCTAssertFalse(store.isClaimed(kind))

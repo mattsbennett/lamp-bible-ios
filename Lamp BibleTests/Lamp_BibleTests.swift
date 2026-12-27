@@ -32645,34 +32645,50 @@ extension FinalConversionTests {
         XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.folder), [])
     }
 
-    /// Core lists no module whose database is gone, and installs over it.
-    func testAnUnlistedFileIsSavedBeforeAReadOnlyModuleTakesItsPlace() async throws {
+    /// Core lists no module whose database is gone, and installs over it. The
+    /// move doesn't, and sets the old store's aside instead.
+    func testAReadOnlyModuleNeverTakesAnUnlistedFilesPlace() async throws {
         let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self, claimingWriting: true)
         let f = try await fixture(server: server, existing: store)
         let theirs = Data("an archive".utf8), key = LibrarySyncPass.digest(Data("class".utf8))
         let place = f.root.appendingPathComponent("Modules/\(key).lamp")
         try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
         try theirs.write(to: place)
-        guard case .synced = try await f.run() else { return XCTFail() }
-        XCTAssertNotEqual(try Data(contentsOf: place), theirs)
+        let agreed = await server.file("Notes/class.lamp")
+        var job = f.job
+        let seen = OSAllocatedUnfairLock(initialState: 0)
+        job.hook = { step in
+            guard step == .committed, store.isClaimed(.notes) else { return }
+            seen.withLock { $0 += 1 }
+            XCTAssertEqual(try Data(contentsOf: place), theirs)
+        }
+        guard case .synced = try await f.run(job) else { return XCTFail() }
+        XCTAssertGreaterThan(seen.withLock { $0 }, 0)
         let items = try LibraryExceptions.load(f.suite.defaults).items.filter { $0.kind == .notes }
         XCTAssertEqual(items.count, 1)
         let folder = try store.setAsideParent().appendingPathComponent("Not moved/notes").appendingPathComponent(XCTUnwrap(items.first).folder)
-        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("Modules/\(key).lamp")), theirs)
+        let saved = try await DatabaseQueue(path: folder.appendingPathComponent("Rows.sqlite").path).read {
+            try String.fetchAll($0, sql: "SELECT id FROM modules")
+        }
+        XCTAssertEqual(saved, ["class"])
+        let after = await server.file("Notes/class.lamp")
+        XCTAssertEqual(after?.data, agreed?.data)
     }
 
-    /// Setting all of a kind aside takes no server's word for what it has, but
-    /// what made a removal doubtful before still does.
-    func testARemovalStaysDoubtfulOnceItsKindIsSetAside() async throws {
-        let addresses = ["https://caf\u{E9}.invalid|reader", "https://cafe\u{301}.invalid|reader"]
-        for doubt in ["path", "address", "none"] {
+    /// A removal waiting to go out was made with a kind that is now all in Set
+    /// Aside, whichever name and server address it is queued under.
+    func testNoRemovalOfAKindSetAsideWholeGoesOut() async throws {
+        for gone in ["Writing/gone.lamp", "Devotionals/gone.lamp", "Writing/journal.lamp", "Devotionals/journal.lamp"] {
             let f = try await fixture(claims: ModuleType.allCases.filter { $0 != .devotional }), store = f.store
-            let active = doubt == "address" ? addresses[0] : source
-            let gone = doubt == "path" ? "Writing/Caf\u{e9}.lamp" : "Writing/gone.lamp"
-            let recorded = doubt == "path" ? "Writing/Cafe\u{301}.lamp" : gone
-            try await f.agree(recorded, revision: "theirs", endpoint: doubt == "address" ? addresses[1] : active)
-            try await f.queue(gone, revision: "mine", at: when, endpoint: active)
-            try await Task.detached {
+            let other = "Quizzes/gone.lamp", current = NotesSyncSnapshot.currentPath(gone).string
+            try await f.agree(current, revision: "theirs")
+            for path in [gone, other] {
+                try await f.queue(path, revision: "mine", at: when)
+                try await f.queue(path, revision: "mine", at: when, endpoint: UserModulesFixture.otherSource)
+            }
+            try await Task.detached { [source] in
+                XCTAssertNotNil(try store.syncFileRecord(source: source, path: current))
+                try store.write { try $0.execute(sql: "UPDATE sync_file_records SET uploaded_digest = 'agreed'") }
                 try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal", filePath: "journal.lamp", isEditable: true))
                 _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "evening", moduleId: "journal", title: "Evening", content: "Read John."))
             }.value
@@ -32685,16 +32701,21 @@ extension FinalConversionTests {
                 try staged.write { db in for sql in Omission.allWriting.tampering { try db.execute(sql: sql) } }
             }
             await job.run(nil)
-            XCTAssertTrue(store.isClaimed(.devotional), doubt)
-            XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.whole), [true], doubt)
-            f.checks.moveSource.withLock { $0 = active }
-            try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
-                _ = await LibraryRecordsMove.run(manager: f.manager, source: active, checks: f.checks)
+            XCTAssertTrue(store.isClaimed(.devotional), gone)
+            let saved = try LibraryExceptions.load(f.suite.defaults)
+            XCTAssertEqual(saved.items.map(\.whole), [true], gone)
+            for endpoint in [source, UserModulesFixture.otherSource] {
+                XCTAssertEqual(saved.excludedRemovals(endpoint), [LampExactID(current)], gone)
             }
-            XCTAssertTrue(store.isSyncClaimed, doubt)
-            let waiting = try await f.waiting(at: active), left = try await f.records()
-            XCTAssertEqual(waiting, doubt == "none" ? [gone: when] : [:], doubt)
-            XCTAssertNil(left.record(recorded, in: active)?.uploadedDigest, doubt)
+            try await Task.detached { [source] in XCTAssertNil(try store.syncFileRecord(source: source, path: current), gone) }.value
+            f.checks.moveSource.withLock { [source] in $0 = source }
+            try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+                _ = await LibraryRecordsMove.run(manager: f.manager, source: source, checks: f.checks)
+            }
+            XCTAssertTrue(store.isSyncClaimed, gone)
+            let waiting = try await f.waiting(at: source), left = try await f.records()
+            XCTAssertEqual(waiting, [other: when], gone)
+            XCTAssertNil(left.record(current, in: source), gone)
         }
     }
 
@@ -32759,6 +32780,97 @@ extension FinalConversionTests {
         }
     }
 
+    private nonisolated func described(_ writing: LampDevotional) -> String {
+        let text = [writing.title, writing.subtitle, writing.author, writing.date, writing.category, writing.seriesName,
+                    writing.summary, writing.content].map { $0 ?? "" }
+        return "\(text) \(writing.tags) \(writing.keyScriptures) \(writing.id)"
+    }
+
+    /// What the person wrote, whichever form a rewrite of the file keeps it in.
+    private func authored(_ data: Data, _ kind: ModuleType) async throws -> [String] {
+        try await LampSyncScratchFile.with { file in
+            try LampZlib.decompress(data).write(to: file)
+            return try await DatabaseQueue(path: file.path).read { db in
+                if kind == .devotional {
+                    return try DevotionalEntry.fetchAll(db, sql: "SELECT * FROM devotional_entries").map {
+                        self.described(LampPersonalWritingFile.writing(from: $0.writingFileRow(moduleID: $0.moduleId)))
+                    }.sorted()
+                }
+                let tables = kind == .notes ? ["note_entries": "id, verse_id, title, content, media_json, last_modified"]
+                    : ["highlights": "ref, sc, ec, style, color", "highlight_themes": "color, style, name, description"]
+                return try tables.flatMap { table, columns in
+                    try Row.fetchAll(db, sql: "SELECT \(columns) FROM \(table)").map { "\(table) \($0)" }
+                }.sorted()
+            }
+        }
+    }
+
+    /// What the library had stays and is merged with the server's: nothing of
+    /// either is lost, and nothing goes up in place of the server's file.
+    func testWhatTheLibraryKeptMergesWithTheServers() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self, claimingWriting: true)
+        let f = try await fixture(server: server, existing: store), library = f.library, fm = FileManager.default
+        // Notes of the library's own, one with a picture, and files of its own
+        // in the places of read-only modules that the server has too.
+        try await library.setPersonalVerseNote(reference: 1_001_007, content: "The library's.")
+        let picture = f.root.appendingPathComponent("Media/Notes/1001007/kept.png")
+        try fm.createDirectory(at: picture.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([7]).write(to: picture)
+        let daily = await server.file("Writing/daily.lamp"), sent = try XCTUnwrap(daily).data
+        let theirs = try await LampSyncScratchFile.with { file in
+            try LampZlib.decompress(sent).write(to: file)
+            let queue = try DatabaseQueue(path: file.path)
+            try await queue.write { try $0.execute(sql: "UPDATE devotional_entries SET title = 'The library''s'") }
+            try queue.close()
+            return try LampPublishedSQLite.pack(databaseAt: file)
+        }
+        let archive = store.documentsURL.appendingPathComponent("theirs.lamp")
+        try theirs.write(to: archive)
+        try await library.install(from: archive)
+        // Undated, as one that came from a server is. Core sends up a file the
+        // person chose here later than the server's was sent.
+        let installed = try await library.installedModuleFiles()
+        let held = try XCTUnwrap(installed.first { $0.module.id == "daily" })
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: held.fileURL.path)
+        try await Task.detached { [source] in
+            try store.write { db in
+                for path in ["Notes/group.lamp", "Notes/class.lamp"] {
+                    try SyncPendingManifestChange(source: source, path: path, change: .delete, revision: nil, at: 1).insert(db)
+                }
+                try SyncPendingManifestChange(source: source, path: "Devotionals/daily.lamp", change: .delete, revision: nil, at: 1).insert(db)
+            }
+        }.value
+        let paths = ["Notes/notes.lamp", "Notes/group.lamp", "Notes/class.lamp", "Writing/daily.lamp", "Writing/writing.lamp"]
+        var before: [String: [String]] = [:]
+        for path in paths {
+            let file = await server.file(path)
+            before[path] = try await authored(XCTUnwrap(file).data, LibrarySyncPass.moduleType(of: path) ?? .notes)
+        }
+        guard case .synced = try await f.run() else { return XCTFail() }
+        XCTAssertTrue(store.isSyncClaimed)
+        let items = try LibraryExceptions.load(f.suite.defaults).items
+        XCTAssertEqual(items.filter { $0.kind == .notes }.map(\.libraryHeld), [true])
+        XCTAssertEqual(items.filter { $0.kind == .devotional }.count, 1)
+        try await f.sync()
+
+        let deleted = await server.deleteAttempts
+        XCTAssertEqual(deleted, [])
+        for path in paths {
+            let file = await server.file(path)
+            let now = try await authored(XCTUnwrap(file).data, LibrarySyncPass.moduleType(of: path) ?? .notes)
+            XCTAssertTrue(Set(now).isSuperset(of: try XCTUnwrap(before[path])), "\(path) \(now)")
+            XCTAssertEqual(now.count, (before[path]?.count ?? 0) + (path == "Notes/notes.lamp" ? 1 : 0), path)
+        }
+        for (verse, module, text) in [(1_001_007, "personal-notes", "The library's."), (UserModulesFixture.verse, "group", "Read together.")] {
+            let notes = try await library.verseNotes(reference: verse, moduleID: module)
+            XCTAssertEqual(notes.map(\.content), [text])
+        }
+        let mine = try await library.verseNotes(reference: UserModulesFixture.verse, moduleID: "personal-notes")
+        XCTAssertEqual(mine.count, 1)
+        XCTAssertEqual(try Data(contentsOf: picture), Data([7]))
+        try await f.quiet()
+    }
+
     /// A collection that moves without all its items never goes up as if it
     /// were the whole. What the server has comes back.
     func testWhatIsLeftOutComesBackFromTheServer() async throws {
@@ -32770,6 +32882,9 @@ extension FinalConversionTests {
             let agreed = await server.file(path), sent = try XCTUnwrap(agreed).data
             let before = try await rows(sent, query)
             XCTAssertEqual(before.count, 1, label)
+            // What the person wrote, column by column.
+            let whole = try await authored(sent, item.kind)
+            XCTAssertFalse(whole.isEmpty, label)
             let members = Set(try await f.manifest().members.map(\.path))
             try await Task.detached {
                 try store.write { db in
@@ -32785,6 +32900,11 @@ extension FinalConversionTests {
                         WHERE module_id = 'notes' AND verse_id = 1001001;
                         """)
                     default: break
+                    }
+                    if item == .allWriting {
+                        // The person removed it here, and the kind then moved nowhere.
+                        try SyncPendingManifestChange(source: UserModulesFixture.source, path: "Devotionals/journal.lamp",
+                                                      change: .delete, revision: nil, at: 1).insert(db)
                     }
                 }
                 if item == .badWriting {
@@ -32812,7 +32932,11 @@ extension FinalConversionTests {
 
             let left = await server.file(path), held = try XCTUnwrap(left).data
             let after = try await rows(held, query)
-            if item != .conflict { XCTAssertEqual(after, before, "\(label) on the server") }
+            if item != .conflict {
+                XCTAssertEqual(after, before, "\(label) on the server")
+                let kept = try await authored(held, item.kind)
+                XCTAssertEqual(kept, whole, "\(label) on the server")
+            }
             let deleted = await server.deleteAttempts
             XCTAssertEqual(deleted, [], label)
             let listed = Set(try await f.manifest().members.map(\.path))
@@ -32837,18 +32961,20 @@ extension FinalConversionTests {
                 let modules = try await library.editableModules(kind: .devotional).map(\.id) + ["personal-devotionals"]
                 let writings = try await library.devotionals(moduleIDs: Set(modules)).filter { LampExactID.same($0.id, id) }
                 XCTAssertEqual(writings.count, 1, label)
-                XCTAssertNotEqual(writings.first?.title, "Different", label)
+                XCTAssertEqual(writings.map(described), whole.filter { $0.utf8.reversed().starts(with: (" " + id).utf8.reversed()) }, label)
             case .set, .allHighlights:
                 let sets = try await library.highlightSets()
                 XCTAssertTrue(sets.contains { $0.id == "verbs" }, "\(label) \(sets.map(\.id))")
                 let marks = try await library.verseHighlights(translationID: "HEB1", reference: UserModulesFixture.verse)
                 XCTAssertEqual(marks.count, 6, label)
+                let themes = try await library.highlightThemes(setID: "verbs").map(\.name).sorted()
+                let names = try await rows(sent, "SELECT name FROM highlight_themes ORDER BY name")
+                XCTAssertFalse(names.isEmpty, label)
+                XCTAssertEqual(themes, names, label)
             }
             if let picture = item.picture {
-                let good = await server.file("WritingMedia/writing/Caf\u{e9}/map.png")
-                let held = try Data(contentsOf: f.root.appendingPathComponent(picture))
-                if item.kind == .devotional { XCTAssertEqual(held, good?.data, label) }
-                XCTAssertNotEqual(held, Data([0]), label)
+                let good = await server.file(item.kind == .notes ? "NoteMedia/notes/1001001/map.png" : "WritingMedia/writing/Caf\u{e9}/map.png")
+                XCTAssertEqual(try Data(contentsOf: f.root.appendingPathComponent(picture)), try XCTUnwrap(good).data, label)
             }
             try await f.quiet()
         }

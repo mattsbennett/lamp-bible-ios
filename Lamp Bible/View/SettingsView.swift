@@ -2265,22 +2265,31 @@ private struct AgentTurnNotificationSettingsSection: View {
 private struct NotMovedSection: View {
     let notices: LibraryExceptions
 
-    static func wholeKind(_ kind: ModuleType) -> String {
+    static func wholeKind(_ kind: ModuleType, libraryHeld: Bool) -> String {
         let (name, them) = switch kind {
         case .notes: ("notes", "them")
         case .devotional: ("writing", "it")
         default: ("highlights", "them")
         }
+        if libraryHeld {
+            return "Your library already had \(name), so Lamp kept what was there. The \(name) still to move went to Set Aside."
+        }
         return "Lamp couldn’t move your \(name), so your library started without \(them). Everything that was here is in Set Aside."
     }
 
+    static func changedForm(_ form: LibraryExceptions.Form) -> String {
+        let names = form.names.map { "“\($0)”" }.formatted(.list(type: .and))
+        return "Moved, but with plain text for any footnotes and summary: \(names). "
+            + "The copy from before is in Files, under Lamp › Set Aside › \(form.folder)."
+    }
+
     var body: some View {
-        if !notices.items.isEmpty || !notices.refusals.isEmpty || !notices.changed.isEmpty {
+        if !notices.items.isEmpty || !notices.refusals.isEmpty || !notices.changed.isEmpty || notices.form != nil {
             Section {
                 ForEach(notices.items.indices, id: \.self) { index in
                     let item = notices.items[index]
                     if item.whole == true {
-                        Text(NotMovedSection.wholeKind(item.kind))
+                        Text(NotMovedSection.wholeKind(item.kind, libraryHeld: item.libraryHeld == true))
                     } else {
                         LabeledContent(item.name, value: item.kind.displayName)
                     }
@@ -2291,6 +2300,7 @@ private struct NotMovedSection: View {
                     let name = LampSyncFolderLayout.remoteModuleID(of: path) ?? (path as NSString).lastPathComponent
                     Text("\(name) — on your other devices, not installed here")
                 }
+                if let form = notices.form { Text(NotMovedSection.changedForm(form)) }
                 if !notices.changed.isEmpty {
                     Text("Your notes have moved. Some changed form on the way. The copy from before is in Set Aside.")
                 }

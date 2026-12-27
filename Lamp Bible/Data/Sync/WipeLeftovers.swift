@@ -264,11 +264,12 @@ struct WipeLeftovers {
     /// Settings lists these as saved in Files. What must not be fetched or
     /// deleted at a server is kept.
     @MainActor private func unlist(_ found: Found, keeping stuck: Set<URL>) {
-        guard var state = try? LibraryExceptions.load(defaults), !state.items.isEmpty || !state.changed.isEmpty else { return }
+        guard var state = try? LibraryExceptions.load(defaults), !state.items.isEmpty || !state.changed.isEmpty || state.form != nil else { return }
         let gone = found.notMoved.filter { !stuck.contains($0) }.map(\.pathComponents)
         state.items.removeAll { item in gone.contains { $0.suffix(2) == [item.kind.rawValue, item.folder] } }
         if !found.backups.isEmpty, stuck.isDisjoint(with: found.backups) {
             state.changed.subtract(PersonalConversionPreflight.kinds)
+            state.form = nil
         }
         do { try state.save(defaults) } catch {
             Logger().error("Not moved list kept after a wipe (\(PhoneLibrary.errorCase(error), privacy: .public))")
