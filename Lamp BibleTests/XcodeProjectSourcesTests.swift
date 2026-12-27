@@ -795,6 +795,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(settings.contains("WebDAVKeychain().read()?.password(forSavedAddress:provider.url)"))
         XCTAssertEqual(settings.components(separatedBy: "WebDAVKeychain()").count, 2)
         XCTAssertTrue(settings.contains("guard!isSaving,draft.isComplete()else{return}"))
+        XCTAssertTrue(settings.contains(
+            "letserver=draft.serverdo{tryawaitsyncCoordinator.setWebDAVSettings("
+                + "url:server.url,username:server.signInName,password:server.password)onDone(true)}"))
         XCTAssertEqual(settings.components(separatedBy: "WebDAVPasswordField(draft:draft)").count, 3)
         let modules = try code("View/ModuleManagerView.swift")
         XCTAssertTrue(modules.contains("){syncAllModules()}.disabled(isSyncing)"))

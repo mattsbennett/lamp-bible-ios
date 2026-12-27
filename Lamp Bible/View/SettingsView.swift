@@ -1419,7 +1419,7 @@ final class WebDAVDraft {
     }
 
     private var password: String {
-        LampSyncAccount.server(at: url).flatMap { passwords[$0] } ?? unplacedPassword ?? ""
+        unplacedPassword ?? LampSyncAccount.server(at: url).flatMap { passwords[$0] } ?? ""
     }
 
     private func passwordWasTyped(_ password: String) {
@@ -1427,7 +1427,7 @@ final class WebDAVDraft {
             passwords[there] = password
             unplacedPassword = nil
         } else {
-            unplacedPassword = password
+            unplacedPassword = password.isEmpty ? nil : password
         }
     }
 

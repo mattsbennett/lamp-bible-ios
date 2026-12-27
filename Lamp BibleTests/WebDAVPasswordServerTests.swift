@@ -181,6 +181,25 @@ final class WebDAVPasswordServerTests: XCTestCase {
         XCTAssertTrue(draft.needsPassword)
     }
 
+    /// Typed since, it's the one meant, there as at any other.
+    @MainActor
+    func testAPasswordTypedWithNoAddressReplacesTheSavedOne() {
+        let draft = WebDAVDraft(Self.saved)
+        draft.server.url = ""
+        draft.server.password = "two"
+        draft.server.url = Self.saved.url
+        XCTAssertTrue(draft.isComplete())
+        XCTAssertEqual(draft.server.password, "two")
+        draft.server.url = "https://other.invalid"
+        XCTAssertTrue(draft.needsPassword)
+        // Typed and emptied again, it's as if it hadn't been.
+        draft.server.url = ""
+        draft.server.password = "t"
+        draft.server.password = ""
+        draft.server.url = Self.saved.url
+        XCTAssertEqual(draft.server.password, "two")
+    }
+
     @MainActor
     func testAPasswordTypedAtAnAddressIsForItsServer() {
         let draft = WebDAVDraft(WebDAVServer(url: "https://nas.invalid", username: "reader"))
