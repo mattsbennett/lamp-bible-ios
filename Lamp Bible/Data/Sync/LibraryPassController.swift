@@ -1791,10 +1791,12 @@ struct LibraryExceptions: Codable, Sendable {
         withheld.subtract(released)
         // A newer download releases the hold but doesn't move the saved local copy.
         if local, !released.isEmpty {
-            let moved = Set(released.map { LampBookMediaFiles.fileSystemKey($0.path) })
+            // One name in another case holds back the same file, but is another module.
+            let moved = Set(released.map { NotesSyncSnapshot.currentPath($0.path) })
+                .intersection(installed.map { NotesSyncSnapshot.currentPath($0.string) })
             items.removeAll { item in
                 guard let path = item.path, item.source == nil || LampExactID.same(item.source, source) else { return false }
-                return moved.contains(LampBookMediaFiles.fileSystemKey(path))
+                return moved.contains(NotesSyncSnapshot.currentPath(path))
             }
         }
         return previous != refusals.count || !released.isEmpty

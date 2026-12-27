@@ -32620,6 +32620,39 @@ extension FinalConversionTests {
         XCTAssertNil(records.record(agreed, in: source)?.pendingRevision)
     }
 
+    /// No bundle had named the upload, so a deletion there is of another copy,
+    /// or came before anyone knew of this one.
+    func testAnUploadNotYetInABundleOutlivesADeletionThere() async throws {
+        for deleted in ["2", "another"] {
+            let f = try await fixture(claims: ModuleType.allCases)
+            let file = f.store.documentsURL.appendingPathComponent("review.lamp")
+            _ = try LampModuleCompiler().compile(data: Data(UserModulesFixture.quiz.utf8), sourceFilename: "review.json", destinationURL: file)
+            try await f.library.install(from: file)
+            let installed = try await f.library.installedModuleFiles()
+            let place = try XCTUnwrap(installed.first).fileURL, bytes = try Data(contentsOf: place)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: place.path)
+            try await Task.detached { [store = f.store, source, quiz] in
+                try store.recordSyncUpload(source: source, path: quiz, digest: LampSyncContentRevision.digest(for: bytes), revision: "2", replacing: nil)
+            }.value
+            try await f.seed(LampSyncLibraryManifest().removing(quiz, at: when, revision: deleted))
+            try await f.move()
+            XCTAssertTrue(f.store.isSyncClaimed)
+            let records = try await f.records()
+            XCTAssertNil(records.record(quiz, in: source)?.installedRevision, deleted)
+            XCTAssertEqual(records.record(quiz, in: source)?.pendingRevision, "2", deleted)
+            let report = try await f.sync()
+            XCTAssertEqual(report.deletedHere, [], deleted)
+            let writes = await f.server.writes.filter { $0 == quiz }
+            XCTAssertEqual(writes, [quiz], deleted)
+            XCTAssertEqual(try? Data(contentsOf: place), bytes, deleted)
+            let there = await f.server.file(quiz)
+            XCTAssertEqual(there?.data, bytes, deleted)
+            let manifest = try await f.manifest()
+            XCTAssertEqual(manifest.entry(at: quiz)?.isMember, true, deleted)
+            try await f.quiet()
+        }
+    }
+
     /// A file that can't be read isn't one that differs.
     func testAnUnreadableFileInTheLibraryMakesTheMoveWait() async throws {
         let f = try await fixture(claims: ModuleType.allCases), fm = FileManager.default
@@ -32954,7 +32987,7 @@ extension FinalConversionTests {
             if kind == .quiz { stands.append((other, "Plans/none.lamp", true)) }
             if kind == .devotional { stands.append((other, "Devotionals/Caf\u{e9}.lamp", true)) }
             for picture in pictures { XCTAssertNotNil(LampSyncFolderLayout.kind(of: picture), picture) }
-            try await Task.detached { [stands] in
+            try await Task.detached { [stands, source] in
                 try store.write { db in
                     for (server, path, _) in stands {
                         // Both spellings of a name are one key here.
@@ -32966,6 +32999,12 @@ extension FinalConversionTests {
                             """, arguments: [server, Data(path.utf8), known.flatMap { revisions[$0] } ?? "old",
                                              data.map { LibrarySyncPass.digest($0) } ?? "old", LampExactID.same(path, staged) ? 2 : 1])
                     }
+                    // Each alone would let a record go on standing.
+                    try db.execute(sql: "UPDATE sync_file_records SET pending_revision = 'sent' WHERE source = ? AND path = ?", arguments: [source, missed])
+                    XCTAssertEqual(db.changesCount, 1)
+                    try db.execute(sql: "UPDATE sync_file_records SET offered = CAST('{\"row\":\"mark\"}' AS BLOB) WHERE source = ? AND path = ?",
+                                   arguments: [other, alias])
+                    XCTAssertEqual(db.changesCount, 1)
                 }
             }.value
             @Sendable func records() throws -> [(source: String, path: Data, stands: Bool, row: String)] {
@@ -34729,7 +34768,7 @@ extension FinalConversionTests {
     func testEditableHoldingReleasesOnlyItsSource() async throws {
         let f = try await fixture(claims: ModuleType.allCases)
         await f.claimOffline()
-        let path = "Notes/GROUP.lamp"
+        let path = "Notes/group.lamp"
         let other = UserModulesFixture.otherSource
         var state = LibraryExceptions()
         for endpoint in [source, other] {
@@ -34754,6 +34793,42 @@ extension FinalConversionTests {
         XCTAssertTrue(downloaded.release([LampExactID(path)], source: other, local: false))
         XCTAssertTrue(downloaded.withheld.isEmpty)
         XCTAssertEqual(downloaded.items.count, 1)
+    }
+
+    /// Two books whose IDs differ only in case are one file to a server, but
+    /// the one that moved doesn't take the other off the list in Settings.
+    func testABookWithAnothersNameInOtherCaseStaysListed() async throws {
+        let f = try await fixture()
+        try await Task.detached { [store = f.store] in
+            for (id, editable) in [("Guide", false), ("guide", true)] {
+                let folder = store.documentsURL.appendingPathComponent("build \(editable)")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                var json = UserModulesFixture.book
+                for (old, new) in [(#""id":"guide""#, #""id":"\#(id)""#), (#""isEditable":true"#, #""isEditable":\#(editable)"#),
+                                   (#""coverMediaId":"map","#, ""), (#""media":[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}],"#, "")] {
+                    XCTAssertTrue(json.contains(old), old)
+                    json = json.replacingOccurrences(of: old, with: new)
+                }
+                try UserModulesFixture.copy(LampModuleCompiler().compile(
+                    data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: folder.appendingPathComponent("\(id).lamp")
+                ), into: store)
+            }
+        }.value
+        try await f.seed(.init())
+        guard case .synced = try await f.run() else { return XCTFail() }
+        XCTAssertTrue(f.store.isSyncClaimed)
+        let installed = try await f.library.installedModuleFiles()
+        XCTAssertEqual(installed.map(\.module.id), ["Guide"])
+        let sent = await f.server.files.keys.filter { $0.hasPrefix("Books/") }
+        XCTAssertEqual(sent, ["Books/Guide.lamp"])
+        let state = try LibraryExceptions.load(f.suite.defaults)
+        XCTAssertEqual(state.items.map(\.path), ["Books/guide.lamp"])
+        XCTAssertTrue(state.withheld.isEmpty)
+        let folder = try f.store.setAsideParent().appendingPathComponent("Not moved/book").appendingPathComponent(XCTUnwrap(state.items.first).folder)
+        let books = try await DatabaseQueue(path: folder.appendingPathComponent("Rows.sqlite").path).read {
+            try String.fetchAll($0, sql: "SELECT id FROM book_modules")
+        }
+        XCTAssertEqual(books, ["guide"])
     }
 
     func testOfflinePersonalClaimAndExactReadOnlyDownload() async throws {

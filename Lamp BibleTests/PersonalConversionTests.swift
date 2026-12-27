@@ -1858,6 +1858,53 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
+    /// The device's file manager, saying once that a file isn't there.
+    private final class FailedLook: FileManager, @unchecked Sendable {
+        static let place = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        override func fileExists(atPath path: String) -> Bool {
+            let fails = Self.place.withLock { place in
+                guard let end = place, path.hasSuffix(end) else { return false }
+                place = nil
+                return true
+            }
+            return !fails && super.fileExists(atPath: path)
+        }
+    }
+
+    /// Core exports with the shared file manager, and says a picture is
+    /// missing also when it couldn't look. That is no difference.
+    func testAPictureCoreCouldNotLookAtIsNotMissing() async throws {
+        let manager = FileManager.default, own: AnyClass = try XCTUnwrap(object_getClass(manager))
+        object_setClass(manager, FailedLook.self)
+        defer { object_setClass(manager, own) }
+        for ofConflict in [false, true] {
+            let label = "ofConflict=\(ofConflict)", store = try personal()
+            let end = ofConflict ? "Media/Devotionals/evening/photo.png" : "Media/Devotionals/Caf\u{e9}/map.png"
+            if ofConflict { _ = try conflictPictures(store, kind: .devotional, listPhoto: true) }
+            var conversion = job(store, .devotional)
+            var steps: [Step] = []
+            conversion.hook = { step in
+                steps.append(step)
+                if step == .personalStaged { FailedLook.place.withLock { $0 = end } }
+            }
+            await conversion.run(nil)
+            XCTAssertNil(FailedLook.place.withLock { $0 }, label)
+            XCTAssertFalse(store.isClaimed(.devotional), label)
+            XCTAssertFalse(steps.contains(.differed), label)
+            XCTAssertEqual(try PathKind(at: notMoved(store, .devotional)), .nothing, label)
+            XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.map(\.name), [], label)
+            conversion.hook = { _ in }
+            store.conversionGate.clearRests()
+            await conversion.run(nil)
+            try await verify(store, kind: .devotional)
+            XCTAssertEqual(try PathKind(at: notMoved(store, .devotional)), .nothing, label)
+            XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.map(\.name), [], label)
+            let conflicts = try await store.phone.library.pendingSyncConflicts(kind: .devotional)
+            XCTAssertEqual(conflicts.map(\.itemKey), ofConflict ? ["evening"] : [], label)
+        }
+    }
+
     /// A picture that is a link, a link beside one, and folders that are links.
     func testALinkAmongPicturesIsKeptAsALink() async throws {
         for link in ["picture", "beside", "folder", "module"] {

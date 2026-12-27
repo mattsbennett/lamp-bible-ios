@@ -378,7 +378,7 @@ extension ConversionInventory {
             """
             (kind = 'highlightSet' AND item_key IN (\(sets))) OR
             (kind IN ('highlight', 'highlightTheme') AND EXISTS (
-              SELECT 1 FROM (\(sets)) s WHERE substr(item_key, 1, length(s.id) + 1) = s.id || char(31)))
+              SELECT 1 FROM (\(sets)) s WHERE typeof(s.id) = 'text' AND substr(item_key, 1, length(s.id) + 1) = s.id || char(31)))
             """
         }
 

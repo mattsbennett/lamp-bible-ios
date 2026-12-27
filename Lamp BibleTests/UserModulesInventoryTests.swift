@@ -480,7 +480,16 @@ final class UserModulesInventoryTests: XCTestCase {
                     try db.execute(sql: "DELETE FROM personal_sync_ledger")
                     try db.execute(sql: "INSERT INTO personal_sync_ledger (kind, item_key, present_since) SELECT ?, id, 1 FROM \(items) WHERE typeof(id) = 'text'",
                                    arguments: [item])
-                    XCTAssertEqual(try copies("personal_sync_ledger", db), db.changesCount, "\(kind)")
+                    if kind == .highlights {
+                        for set in try String.fetchAll(db, sql: "SELECT id FROM highlight_sets WHERE typeof(id) = 'text'") {
+                            let mark = HighlightEntry(setId: set, ref: UserModulesFixture.verse, sc: 7, ec: 10, color: .yellow)
+                            let theme = HighlightTheme(setId: set, color: .yellow, style: .highlight, name: "Action")
+                            for (kind, key) in [("highlight", ModuleDatabase.ledgerKey(mark)), ("highlightTheme", ModuleDatabase.ledgerKey(theme))] {
+                                try db.execute(sql: "INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES (?, ?, 1)", arguments: [kind, key])
+                            }
+                        }
+                    }
+                    XCTAssertEqual(try copies("personal_sync_ledger", db), try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM personal_sync_ledger"), "\(kind)")
                     for marker in try String.fetchAll(db, sql: "SELECT item_key FROM personal_sync_ledger WHERE item_key LIKE 'junk %'") {
                         planted.insert("personal_sync_ledger|" + marker)
                     }

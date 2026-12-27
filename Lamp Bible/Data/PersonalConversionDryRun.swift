@@ -717,7 +717,8 @@ struct PersonalConversion {
                 }
                 do {
                     try await compareArchive(&export, in: library)
-                } catch LampWebDAVCompatibilityError.missingDevotionalMedia, LampWebDAVCompatibilityError.archiveConversionFailed {
+                } catch {
+                    guard try isRefusal(error) else { throw error }
                     // Core refuses to export a writing with a missing picture
                     // or a media list it can't read. Count the refusal
                     // without losing the other modules.
@@ -1350,7 +1351,8 @@ extension PersonalConversion {
                 }
             } catch is CancellationError {
                 throw CancellationError()
-            } catch where dryRun || Self.isInCopy(error) {
+            } catch {
+                guard try dryRun || isInCopy(error) else { throw error }
                 try Task.checkCancellation()
                 export.result.add(.conflictCopy)
                 export.result.add(.refused)
@@ -1371,10 +1373,20 @@ extension PersonalConversion {
 
     /// Whether the copy itself is what couldn't be read. A failure that could
     /// come from the device, such as low space, is never put down to it.
-    private static func isInCopy(_ error: Error) -> Bool {
+    private func isInCopy(_ error: Error) throws -> Bool {
         switch error {
-        case is DecodingError, is LampPortableDevotionalMedia.ReferenceError,
-             LampWebDAVCompatibilityError.missingDevotionalMedia, LampWebDAVCompatibilityError.archiveConversionFailed: true
+        case is DecodingError, is LampPortableDevotionalMedia.ReferenceError: true
+        default: try isRefusal(error)
+        }
+    }
+
+    /// Whether core refuses the writing for what it names. Core also calls a
+    /// picture missing when it couldn't look, so look again.
+    private func isRefusal(_ error: Error) throws -> Bool {
+        switch error {
+        case LampWebDAVCompatibilityError.archiveConversionFailed: true
+        case LampWebDAVCompatibilityError.missingDevotionalMedia(let path):
+            try PathKind(at: library.rootURL.appendingPathComponent(path)) != .file
         default: false
         }
     }
