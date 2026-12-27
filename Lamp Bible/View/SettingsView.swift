@@ -2265,18 +2265,6 @@ private struct AgentTurnNotificationSettingsSection: View {
 private struct NotMovedSection: View {
     let notices: LibraryExceptions
 
-    static func wholeKind(_ kind: ModuleType, libraryHeld: Bool) -> String {
-        let (name, them) = switch kind {
-        case .notes: ("notes", "them")
-        case .devotional: ("writing", "it")
-        default: ("highlights", "them")
-        }
-        if libraryHeld {
-            return "Your library already had \(name), so Lamp kept what was there. The \(name) still to move went to Set Aside."
-        }
-        return "Lamp couldn’t move your \(name), so your library started without \(them). Everything that was here is in Set Aside."
-    }
-
     static func changedForm(_ form: LibraryExceptions.Form) -> String {
         let names = form.names.map { "“\($0)”" }.formatted(.list(type: .and))
         return "Moved, but with plain text for any footnotes and summary: \(names). "
@@ -2284,12 +2272,14 @@ private struct NotMovedSection: View {
     }
 
     var body: some View {
-        if !notices.items.isEmpty || !notices.refusals.isEmpty || !notices.changed.isEmpty || notices.form != nil {
+        if !notices.items.isEmpty || !notices.refusals.isEmpty || !notices.changed.isEmpty || notices.form != nil
+            || notices.store != nil {
             Section {
+                if let kinds = notices.store { Text(LibraryExceptions.wholeStore(kinds)) }
                 ForEach(notices.items.indices, id: \.self) { index in
                     let item = notices.items[index]
                     if item.whole == true {
-                        Text(NotMovedSection.wholeKind(item.kind, libraryHeld: item.libraryHeld == true))
+                        Text(LibraryExceptions.wholeKinds([item.kind], libraryHeld: item.libraryHeld == true))
                     } else {
                         LabeledContent(item.name, value: item.kind.displayName)
                     }
@@ -2308,7 +2298,10 @@ private struct NotMovedSection: View {
                 Text("Not moved into your library").lampSectionHeader()
             } footer: {
                 if !notices.items.isEmpty {
-                    Text("Lamp couldn't move these into its new library. Each one is saved in Files, under Lamp › Set Aside › Not moved. Nothing was deleted.")
+                    // The whole old library is elsewhere, as its own line says.
+                    Text(notices.store == nil
+                        ? "Lamp couldn't move these into its new library. Each one is saved in Files, under Lamp › Set Aside › Not moved. Nothing was deleted."
+                        : "The rest is saved in Files, under Lamp › Set Aside › Not moved. Nothing was deleted.")
                 }
             }
         }

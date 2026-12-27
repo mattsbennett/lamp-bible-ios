@@ -425,7 +425,10 @@ enum LibraryOpening {
         held = work
         stopKeepingAlive()
         if inBackground {
-            keepingAlive = UIApplication.shared.beginBackgroundTask { stopKeepingAlive() }
+            keepingAlive = UIApplication.shared.beginBackgroundTask {
+                LibraryLaunchGate.shared.outOfTime()
+                stopKeepingAlive()
+            }
         }
     }
 
@@ -471,6 +474,7 @@ private struct ContentBootstrapView: View {
         RealmMigrator.migrateIfNeeded()
     }
 
+    @ObservedObject private var gate = LibraryLaunchGate.shared
     @State private var isReady = false
     @State private var didBootstrap = false
     /// Links and files opened while the library is still opening. Handled
@@ -501,8 +505,11 @@ private struct ContentBootstrapView: View {
                         // place to hear what the links set.
                         DeepLinkManager.shared.handOver(urls, scene: scene, readerTranslationID: sceneReaderTranslationID)
                     }
+            } else if case .stopped(let stop) = gate.state {
+                LibraryStopView(stop: stop, tryAgain: gate.tryAgain, openWithout: gate.openWithout)
+                    .transition(.opacity)
             } else {
-                LampSplashView()
+                LampSplashView(moving: gate.state, isSlow: gate.hasStopped)
                     .transition(.opacity.animation(.easeInOut(duration: 0.28)))
                     // Above the interface while it fades, not behind it.
                     .zIndex(1)
@@ -557,6 +564,8 @@ private struct ContentBootstrapView: View {
             // On relaunch even a just-created user.db looks like an upgrade.
             await SyncCoordinator.shared.launchTask?.value
             await Self.realmMigration.value
+            // Neither waits for the bundle: no kind needs it to move.
+            await gate.pass()
             await LibraryRecordsMove.atLaunch()
             LibraryOpening.open()
 
@@ -571,6 +580,7 @@ private struct ContentBootstrapView: View {
             }
             WidgetDataService.shared.writeAll()
             withAnimation { isReady = true }
+            LibraryLaunchGate.tellWhatWasSetAside()
             let readyMS = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             let waitMS = bundledNS > personalNS ? (bundledNS - personalNS) / 1_000_000 : 0
             Logger(subsystem: "com.neus.Lamp-Bible", category: "ContentBootstrapView")
@@ -641,8 +651,23 @@ private extension View {
 /// render server, so it keeps moving while the main thread is busy opening the
 /// library. With Reduce Motion it rests, brightening and dimming.
 private struct LampSplashView: View {
+    var moving = LibraryLaunchGate.State.opening
+    /// From the start, once a move has stopped and is tried again.
+    var isSlow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isShowingSlowStartMessage = false
+
+    private static let slowMessage = "Preparing your library. This happens once after an update."
+    private static func message(moving kind: ModuleType) -> String { "Moving your \(kind.things)…\nThis happens once after an update." }
+
+    private var message: String {
+        guard isShowingSlowStartMessage || isSlow else { return "Opening your library…" }
+        return switch moving {
+        case .moving(let kind): Self.message(moving: kind)
+        case .settingAside: "Putting what couldn’t move in Set Aside…"
+        default: Self.slowMessage
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -688,16 +713,14 @@ private struct LampSplashView: View {
 
             if includingVerse { verse }
 
-            Text(isShowingSlowStartMessage
-                ? "Preparing your library. This happens once after an update."
-                : "Opening your library…")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 300)
-                .lineLimit(isCompact ? 2 : nil)
-                .minimumScaleFactor(isCompact ? 0.5 : 1)
-                .fixedSize(horizontal: false, vertical: !isCompact)
+            // Under the message, unseen, the longest of those it can change to,
+            // so nothing moves at a larger text size either.
+            ZStack(alignment: .top) {
+                ForEach(isCompact ? [] : [Self.slowMessage, Self.message(moving: .translation), Self.message(moving: .plan)], id: \.self) {
+                    line($0, isCompact: false).hidden()
+                }
+                line(message, isCompact: isCompact)
+            }
                 // Room for two lines from the start, so nothing shifts when
                 // the longer message replaces the short one; more where a
                 // larger text size needs it. The short one in the middle of
@@ -708,6 +731,19 @@ private struct LampSplashView: View {
                 .contentTransition(.opacity)
         }
         .padding(.horizontal, 24)
+        // It changes with nothing for VoiceOver to land on.
+        .onChange(of: message) { _, message in AccessibilityNotification.Announcement(message).post() }
+    }
+
+    private func line(_ text: String, isCompact: Bool) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 300)
+            .lineLimit(isCompact ? 2 : nil)
+            .minimumScaleFactor(isCompact ? 0.5 : 1)
+            .fixedSize(horizontal: false, vertical: !isCompact)
     }
 
     private var verse: some View {
@@ -724,6 +760,54 @@ private struct LampSplashView: View {
         }
         .padding(.top, 24)
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// In place of the splash when the old library can't move: why, another try,
+/// and the way past it, which says what it does before it does it.
+private struct LibraryStopView: View {
+    let stop: LibraryLaunchGate.Stop
+    let tryAgain: () -> Void
+    let openWithout: () -> Void
+    @State private var isAsking = false
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 24) {
+                    LampSplashIcon(size: proxy.size.height < 560 ? 56 : 72)
+                    VStack(spacing: 10) {
+                        Text("Your library hasn’t moved yet")
+                            .font(.title2.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text(stop.sentence)
+                        Text("Nothing was deleted. What hasn’t moved is still on this device.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+                    VStack(spacing: 8) {
+                        Button(action: tryAgain) { Text("Try Again").frame(maxWidth: .infinity) }
+                            .buttonStyle(.borderedProminent)
+                        Button { isAsking = true } label: { Text("Open Lamp without it").frame(maxWidth: .infinity) }
+                            .buttonStyle(.borderless)
+                            .padding(.vertical, 8)
+                    }
+                    .controlSize(.large)
+                }
+                .frame(maxWidth: 420)
+                .padding(24)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .alert("Open Lamp without it?", isPresented: $isAsking) {
+            Button("Open Lamp", action: openWithout)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(stop.consequence)
+        }
     }
 }
 
@@ -1274,6 +1358,7 @@ struct LampBibleApp: App {
             if StudyUITestLibrary.current != nil { return }
             #endif
             if newPhase == .active {
+                LibraryLaunchGate.shared.cameToForeground()
                 LibraryOpening.whenOpen(Self.cameToForeground)
             } else if newPhase == .background {
                 LibraryOpening.whenOpen(Self.wentToBackground, inBackground: true)

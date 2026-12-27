@@ -2484,7 +2484,8 @@ final class LibraryConversionTests: XCTestCase {
         let manager = ModuleSyncManager.forPass(in: store)
         let job = conversion(store)
         LibrarySyncPass.takeGate(manager)
-        let launch = Task.immediate { await job.runAtLaunch(manager: manager) {} }
+        let launch = Task.immediate { await job.launch(manager: manager) }
+        while !LibrarySyncPass.hasWaiter(for: manager) { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertFalse(store.isClaimed(.quiz))
         LibrarySyncPass.releaseGate(manager, schedule: {})
         await launch.value
@@ -2505,7 +2506,7 @@ final class LibraryConversionTests: XCTestCase {
         LibrarySyncPass.markPassSettled()
         LibrarySyncPass.passAgainAfterThisOne()
         var scheduled = 0
-        await job.runAtLaunch(manager: manager) {
+        await job.launch(manager: manager) {
             XCTAssertFalse(manager.isSyncing)
             scheduled += 1
         }
@@ -2518,7 +2519,7 @@ final class LibraryConversionTests: XCTestCase {
         off = true
         job.hook = { _ in }
         store.conversionGate.clearRests()
-        await job.runAtLaunch(manager: manager) { XCTFail("The queued pass already ran") }
+        await job.launch(manager: manager) { XCTFail("The queued pass already ran") }
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
@@ -3030,7 +3031,7 @@ final class LibraryConversionTests: XCTestCase {
         }
         for attempt in 1...2 {
             let pause = try await job.runAttempt(online)
-            XCTAssertEqual(pause, .failed)
+            XCTAssertEqual(pause, .changed)
             XCTAssertEqual(flips, attempt)
             XCTAssertFalse(store.isClaimed(.quiz))
             XCTAssertEqual(deferred, ["Library conversion quiz deferred: changed record retryAfter=60"])

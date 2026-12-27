@@ -182,7 +182,6 @@ class SyncCoordinator: ObservableObject {
     }
     /// Libraries a pass now running has checked the files of.
     private var checkedThisPass: Set<String> = []
-    private(set) var unreachableSource: String?
     // A scheduled pass can overlap a provider edit. The move is made for
     // the server it began with.
     let moveSource = OSAllocatedUnfairLock(initialState: String?.none)
@@ -190,7 +189,6 @@ class SyncCoordinator: ObservableObject {
         willSet {
             showsProvider = true
             let source = LibraryConversionPreflight.librarySource(for: newValue)
-            if !LampExactID.same(source, unreachableSource) { unreachableSource = nil }
             let changed = moveSource.withLock { current in
                 defer { current = source }
                 return !LampExactID.same(current, source)
@@ -1157,7 +1155,7 @@ class SyncCoordinator: ObservableObject {
                  sync: @escaping LibrarySyncPass.Run = LibrarySyncPass.runIfMigrated) async throws -> LibrarySyncPass.Outcome? {
         guard settings.backend != .none else { return nil }
         guard let session = activeSession else {
-            await libraryUnreachable(storage: nil, waiting: waiting, begin: begin)
+            libraryUnreachable(storage: nil)
             throw SyncError.notConfigured
         }
         let activeStorage = session.storage
@@ -1169,7 +1167,7 @@ class SyncCoordinator: ObservableObject {
         // this device, is offered the move here.
         guard let endpoint = libraryEndpoint(for: activeStorage) else {
             syncState = .idle
-            await libraryUnreachable(storage: activeStorage, waiting: waiting, begin: begin)
+            libraryUnreachable(storage: activeStorage)
             throw SyncError.notConfigured
         }
         do {
@@ -1318,7 +1316,6 @@ class SyncCoordinator: ObservableObject {
     }
 
     func libraryCheckStarted(source: String) {
-        if LampExactID.same(source, unreachableSource) { unreachableSource = nil }
         checkedThisPass.remove(source)
     }
 
@@ -1334,7 +1331,7 @@ class SyncCoordinator: ObservableObject {
     /// A sync or a poll couldn't reach the library to try a pass at all.
     /// iCloud's library is named without its container, which is what can't
     /// be reached while signed out.
-    func libraryUnreachable(storage: ModuleStorage?, waiting: Bool = false, begin: () -> Void = {}) async {
+    func libraryUnreachable(storage: ModuleStorage?) {
         let source: String
         let reason: String
         if settings.backend == .icloudDrive {
@@ -1347,34 +1344,13 @@ class SyncCoordinator: ObservableObject {
         } else {
             return
         }
-        await libraryUnreachable(source: source, reason: reason, conversion: nil, waiting: waiting, begin: begin)
+        libraryUnreachable(source: source, reason: reason)
     }
 
-    func libraryUnreachable(
-        source: String, reason: String, conversion: LibraryConversion?, manager: ModuleSyncManager? = nil,
-        waiting: Bool = false, begin: () -> Void = {}
-    ) async {
+    func libraryUnreachable(source: String, reason: String) {
         guard !Task.isCancelled else { return }
-        unreachableSource = source
         checkedThisPass.remove(source)
         libraryCheckFailed(source: source, reason: reason)
-        guard !database.isSyncClaimed,
-              conversion != nil || database.isAppDatabase else { return }
-        let job = conversion ?? .live
-        let modules = manager ?? ModuleSyncManager.shared
-        do {
-            try await LibrarySyncPass.withPassGate(modules, waiting: waiting, schedule: {
-                if let storage = libraryEndpoint(for: modules.getStorage()) {
-                    LibrarySyncPass.schedule(on: storage, after: 0)
-                }
-            }) {
-                guard LampExactID.same(source, unreachableSource), !Task.isCancelled else { return }
-                begin()
-                try await job.moveIfUnreachable(self)
-            }
-        } catch {
-            job.logDeferred(.init(publicText: "Offline conversion deferred: \(PhoneLibrary.errorCase(error))"))
-        }
     }
 
     /// What a pass found missing at `source`, in place of what the last one

@@ -201,7 +201,7 @@ class UserSettingsSyncManager {
         let available = await storage.isAvailable()
         guard !Task.isCancelled, LampExactID.same(source, checks.moveSource.withLock { $0 }), checks.moveDue() else { return }
         guard available else {
-            await checks.libraryUnreachable(storage: storage)
+            checks.libraryUnreachable(storage: storage)
             return
         }
         guard let endpoint = libraryEndpoint(for: storage), isActiveLibraryEndpoint(endpoint),

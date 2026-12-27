@@ -1733,6 +1733,8 @@ struct LibraryExceptions: Codable, Sendable {
     var refusals: [Refused] = []
     var changed = Set<ModuleType>()
     var form: Form?
+    /// What hadn't moved when the whole old store went to Set Aside, by kind.
+    var store: [ModuleType]?
     // Protect a frozen deletion independently of whether core may fetch.
     private var protectedRemovals: Set<Member>?
 

@@ -184,7 +184,7 @@ enum PersonalConversionPreflight {
                 folded[LampBookMediaFiles.fileSystemKey(id), default: []].insert(key)
             }
             for row in rows where !inputs.forConversion || !(row["bundled"] as Bool) {
-                register(row["id"], row["type"])
+                register(row.exactID("id").string, row["type"])
             }
             for file in installed ?? [] { register(file.module.id, file.module.kind.rawValue) }
 
@@ -193,8 +193,7 @@ enum PersonalConversionPreflight {
                 var pictures = Pictures(database: database, forConversion: inputs.forConversion)
                 var seen = Set<LampExactID>()
                 for row in rows where (row["type"] as String) == kind.rawValue {
-                    let id: String = row["id"]
-                    let key = LampExactID(id)
+                    let key = row.exactID("id"), id = key.string
                     seen.insert(key)
                     let editable = (row["editable"] as Int? ?? 0) != 0
                     let old = kind == .devotional && editable

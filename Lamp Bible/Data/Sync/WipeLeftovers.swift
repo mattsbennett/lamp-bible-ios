@@ -245,6 +245,14 @@ struct WipeLeftovers {
                 throw error
             }
         }
+        // Only the copies in Files are the person's to look for, but what the
+        // move wrote down names their things.
+        let job = LibraryConversion(database: database, phone: database.phone, support: LibraryConversion.support(for: database),
+                                    exceptionDefaults: defaults)
+        do { try await job.eraseNotes(remove) } catch {
+            stuck.insert(job.noteURL)
+            Logger().error("Staging note kept (\(PhoneLibrary.errorCase(error), privacy: .public))")
+        }
         for url in found.going { try? remove(url) }
         let kept = stuck
         for url in found.pictures { try? remove(url) }

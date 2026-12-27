@@ -111,7 +111,7 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
-    func testLaunchRecoveryRespectsEnabledKindsAndStaging() async throws {
+    @MainActor func testLaunchRecoveryRespectsEnabledKindsAndStaging() async throws {
         let store = try UserModulesFixture.empty(in: self)
         var interrupted = job(store, .highlights)
         interrupted.hook = { if $0 == .personalStaged { throw Killed() } }
@@ -121,20 +121,18 @@ final class PersonalConversionTests: XCTestCase {
         var launch = job(store, .highlights)
         launch.isSyncOff = { false }
         let manager = ModuleSyncManager.forPass(in: store)
-        await launch.runAtLaunch(manager: manager, schedule: {})
-        XCTAssertFalse(store.isClaimed(.highlights))
         try await launch.recoverClaims(source: nil)
         XCTAssertFalse(store.isClaimed(.highlights))
         try fm.removeItem(at: launch.noteURL)
-        await launch.runAtLaunch(manager: manager, schedule: {})
-        XCTAssertFalse(store.isClaimed(.highlights))
-        launch.isSyncOff = { true }
         launch.kinds = []
-        await launch.runAtLaunch(manager: manager, schedule: {})
+        await launch.launch(manager: manager)
         XCTAssertFalse(store.isClaimed(.highlights))
+        // With sync on as well: the library has the only copy.
         launch.kinds = [.highlights]
-        await launch.runAtLaunch(manager: manager, schedule: {})
+        await launch.launch(manager: manager)
         XCTAssertTrue(store.isClaimed(.highlights))
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertEqual(sets.map(\.id), ["only"])
     }
 
     func testInterruptionAndRelaunchAtEveryBoundary() async throws {
@@ -2844,7 +2842,7 @@ final class PersonalConversionTests: XCTestCase {
         await LampLibrary.$beforeRemovingAdoptedInstall.withValue({ _ in
             XCTAssertTrue(manager.isSyncing)
         }) {
-            await conversion.runAtLaunch(manager: manager) {}
+            await conversion.launch(manager: manager)
         }
         XCTAssertTrue(store.isClaimed(.devotional))
         XCTAssertEqual(store.phone.editableWriting?.map(\.id).sorted(), ["extra", "journal"])

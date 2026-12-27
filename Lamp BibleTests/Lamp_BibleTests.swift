@@ -31026,7 +31026,7 @@ final class FinalConversionTests: XCTestCase {
             var conversion = job
             conversion.isSyncOff = { true }
             checks.moveSource.withLock { $0 = nil }
-            await conversion.runAtLaunch(manager: manager, checks: checks, schedule: {})
+            await conversion.launch(manager: manager, checks: checks)
             XCTAssertTrue(store.isSyncClaimed)
             checks.moveSource.withLock { [source] in $0 = source }
         }
@@ -32307,10 +32307,11 @@ extension FinalConversionTests {
             var job = f.job
             job.isSyncOff = { true }
             f.checks.moveSource.withLock { $0 = nil }
-            await job.runAtLaunch(manager: f.manager, checks: f.checks, schedule: {})
+            await job.launch(manager: f.manager, checks: f.checks)
             XCTAssertEqual(f.store.claimedKinds, Set(ModuleType.allCases))
             XCTAssertEqual(f.store.isSyncClaimed, !editor)
-            XCTAssertNil(f.checks.conversionPause)
+            // Shown only with sync on. Here the next launch tries again.
+            XCTAssertEqual(f.checks.conversionPause == nil, !editor)
             XCTAssertNil(f.checks.uncheckedLibraries[source])
         }
     }
@@ -34721,23 +34722,33 @@ final class CollectionMatrixTests: XCTestCase {
 }
 
 extension FinalConversionTests {
-    func testLaunchNeedsAnUnreachableSignalAndClearsPauseOnProgress() async throws {
-        let f = try await fixture()
-        await pauseMove(f)
-        let original = try XCTUnwrap(f.checks.conversionPause)
-        XCTAssertNil(f.checks.activeStorage)
-        await f.job.runAtLaunch(manager: f.manager, checks: f.checks, schedule: {})
-        XCTAssertTrue(f.store.claimedKinds.isEmpty)
-        XCTAssertEqual(f.checks.conversionPause, original)
+    func testLaunchMovesPersonalKindsWithoutTheServerAndClearsPauseOnProgress() async throws {
+        let (personal, _) = try await Task.detached { try UserModulesFixture.personal(in: self) }.value
+        let f = try await fixture(existing: personal)
+        let checks = try await offlineChecks(f)
+        await checks.attemptMove(f.job, source: source) { .moving(.init(reason: "lowSpace", moduleID: nil)) }
+        XCTAssertNotNil(checks.conversionPause)
         let before = LibrarySyncPass.passesEnded
-        await f.checks.libraryUnreachable(source: source, reason: "offline", conversion: f.job, manager: f.manager)
+        await f.job.launch(manager: f.manager, checks: checks)
         XCTAssertEqual(LibrarySyncPass.passesEnded, before + 1)
         XCTAssertFalse(f.manager.isSyncing)
         XCTAssertEqual(f.store.claimedKinds, Set(PersonalConversionPreflight.kinds))
         XCTAssertFalse(f.store.isSyncClaimed)
-        XCTAssertEqual(f.checks.moveProgress, .due)
-        XCTAssertNil(f.checks.conversionPause)
-        XCTAssertEqual(f.checks.uncheckedLibraries[source], "offline")
+        XCTAssertEqual(checks.moveProgress, .due)
+        XCTAssertNil(checks.conversionPause)
+        // Neither asked, nor said to be out of reach.
+        XCTAssertEqual(checks.offline.reads.withLock { $0 }, 0)
+        XCTAssertNil(checks.uncheckedLibraries[source])
+        let notes = try await f.library.verseNotes().map(\.content)
+        XCTAssertTrue(notes.contains("Pictures removed."), "\(notes)")
+        let writing = try await f.library.heldWritingIDs()
+        XCTAssertTrue(writing.contains("evening"), "\(writing)")
+        let sets = try await f.library.highlightSets()
+        XCTAssertFalse(sets.isEmpty)
+        // An unreachable server is only noted now.
+        checks.libraryUnreachable(source: source, reason: "offline")
+        XCTAssertEqual(checks.uncheckedLibraries[source], "offline")
+        XCTAssertEqual(LibrarySyncPass.passesEnded, before + 1)
     }
 
     func testHandImportOfSetAsideArchiveUploadsOnNextPass() async throws {
@@ -36115,7 +36126,7 @@ extension FinalConversionTests {
         XCTAssertEqual(order, ["first", "end", "second"])
     }
 
-    func testBoundedCallersDoNotWaitForAnUnclaimedOperationOrGate() async throws {
+    func testBoundedCallersDoNotWaitForAnUnclaimedOperation() async throws {
         guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
         let f = try await fixture()
         var busy: Task<Void, Error>?
@@ -36129,15 +36140,6 @@ extension FinalConversionTests {
             XCTAssertFalse(LibrarySyncPass.hasWaiter(for: f.checks))
         }
         try await busy?.value
-        var offline: Task<Void, Never>?
-        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
-            offline = Task.immediate { @MainActor in
-                await f.checks.libraryUnreachable(source: self.source, reason: "offline", conversion: f.job,
-                                                   manager: f.manager, begin: { XCTFail("Entered a busy gate") })
-            }
-            XCTAssertFalse(LibrarySyncPass.hasWaiter(for: f.manager))
-        }
-        await offline?.value
     }
 
     /// The fixture's library as the provider in use.

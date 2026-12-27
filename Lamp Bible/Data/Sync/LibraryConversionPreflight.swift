@@ -184,6 +184,8 @@ enum LibraryConversionPreflight {
         }
     }
 
+    static let spareBytes: Int64 = 64 << 20
+
     struct Report {
         let kind: ModuleType
         let availableBytes: Int64?
@@ -194,7 +196,7 @@ enum LibraryConversionPreflight {
         var largestBytes: Int64 = 0
 
         var count: Int { modules.count }
-        var neededBytes: Int64 { count == 0 ? 0 : estimatedBytes + 3 * largestBytes + (64 << 20) }
+        var neededBytes: Int64 { count == 0 ? 0 : estimatedBytes + 3 * largestBytes + spareBytes }
         var blockers: [Blocker] { common + modules.flatMap(\.blockers) }
         var unrecorded: [String] { modules.filter(\.noRecord).map(\.id) }
         var needsPass: [String] { modules.filter(\.needsPass).map(\.id) }
@@ -327,13 +329,12 @@ enum LibraryConversionPreflight {
         }
         return try database.read { db in
             let rows = try ConversionInventory.registryOwners(in: db)
-            let owners = Dictionary(grouping: rows, by: { LampExactID($0["id"]) })
+            let owners = Dictionary(grouping: rows, by: { $0.exactID("id") })
             return try selected.map { kind in
                 var report = Report(kind: kind, availableBytes: availableBytes, common: inputs.common)
                 if inputs.forConversion { report.owners = rows }
                 for row in rows where (row["type"] as String) == kind.rawValue {
-                    let id: String = row["id"]
-                    let key = LampExactID(id)
+                    let key = row.exactID("id"), id = key.string
                     var module = ModuleCheck(id: id)
                     // The phone cannot manage an editable book in the library.
                     if kind == .book {

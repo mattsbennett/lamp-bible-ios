@@ -494,7 +494,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// that failed must never pass for "it isn't there" or "it is different".
     func testNoReadTheMoveDecidesOnFailsQuietly() throws {
         let expected: [String: [String: Int]] = [
-            "Data/LibraryConversion": ["try?": 12, "fileExists": 4, "contentsEqual": 2],
+            "Data/LibraryConversion": ["try?": 15, "fileExists": 4, "contentsEqual": 2],
             "Data/ConversionInventory": ["try?": 1],
             "Data/PersonalConversionDryRun": ["try?": 7, "fileExists": 3],
             "Data/ModuleRebuild": ["try?": 1, "fileExists": 1],
@@ -848,7 +848,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ))
         let app = try compact("LampBibleApp.swift")
         XCTAssertTrue(app.contains("Task(priority:.utility){awaitPhoneLibrary.shared.removeTakenAlongNote()}"))
-        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitSelf.realmMigration.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
+        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitSelf.realmMigration.valueawaitgate.pass()awaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
+        // Nothing but the person's confirmed tap goes past what can't move.
+        XCTAssertTrue(app.contains(",action:openWithout)"))
+        XCTAssertEqual(app.components(separatedBy: "openWithout").count, 5)
         let conversion = try compact("Data/LibraryConversion.swift")
         XCTAssertTrue(conversion.contains("guard!database.isSyncClaimed,database.claimedKinds.isSuperset"))
         XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))
