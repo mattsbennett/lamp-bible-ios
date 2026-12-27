@@ -619,11 +619,18 @@ enum LibraryRecordsMove {
             }
         }
         let root = library.rootURL
-        try LampSyncRemovedModules.update(inLibraryAt: root) { live in
+        handed = try LampSyncRemovedModules.update(inLibraryAt: root) { live in
             // Before the claim the queue holds only what an earlier attempt
             // wrote. After it, it holds what has been removed here since.
             if !merge { live = LampSyncRemovedModules() }
-            for (path, time, source) in handed { live.record(path, at: time, for: source) }
+            return handed.filter { path, time, source in
+                if let index = live.removedAt.index(forKey: path), !LampExactID.same(live.removedAt[index].key, path) {
+                    LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped removal: ambiguous path").write()
+                    return false
+                }
+                live.record(path, at: time, for: source)
+                return true
+            }
         }
         guard !handed.isEmpty else { return }
         // A create may already have cancelled its removal before we wrote.
@@ -635,7 +642,7 @@ enum LibraryRecordsMove {
         // file nor a removal waiting could be taken for one.
         let heldNow = Set(nowHeld.map(\.string))
         for (source, files) in seeds {
-            for (path, seed) in files where !heldNow.contains(path) {
+            for (path, seed) in files where !heldNow.contains(path) && carried[path] != nil {
                 records.sources[source, default: .init()].files[path] = seed
             }
         }
@@ -663,8 +670,9 @@ enum LibraryRecordsMove {
             return []
         }
         // The records keep one spelling of a path. The other may be of a file
-        // the server has too.
-        let spellings = try spellings(in: db, source: source)
+        // the server has too. Core's queue has one key for both, whichever
+        // servers they are waiting for.
+        let spellings = try spellings(in: db, source: source, withRemovals: true)
         return rows.filter { row in
             guard spellings[NotesSyncSnapshot.currentPath(row.path).string]?.count == 1 else {
                 LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped removal: ambiguous path").write()
@@ -677,12 +685,13 @@ enum LibraryRecordsMove {
     /// Every spelling the old store has of each path at one server, by the text
     /// they are all read as. One that holds a NUL is read only as far as that,
     /// so what it is read as counts as another.
-    private static func spellings(in db: Database, source: String) throws -> [String: Set<LampExactID>] {
+    private static func spellings(in db: Database, source: String, withRemovals: Bool = false) throws -> [String: Set<LampExactID>] {
         var spellings: [String: Set<LampExactID>] = [:]
         for bytes in try Data.fetchAll(db, sql: """
             SELECT CAST(path AS BLOB) FROM sync_file_records WHERE source = :source
-            UNION SELECT CAST(path AS BLOB) FROM sync_pending_manifest_changes WHERE source = :source
-            """, arguments: ["source": source]) {
+            UNION SELECT CAST(path AS BLOB) FROM sync_pending_manifest_changes
+            WHERE source = :source OR (:removals AND change = 'delete')
+            """, arguments: ["source": source, "removals": withRemovals]) {
             let read = NotesSyncSnapshot.currentPath(String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self))
             spellings[read.string, default: []].insert(read)
             if bytes.contains(0) { spellings[read.string]?.insert(LampExactID(String(decoding: bytes, as: UTF8.self))) }
@@ -759,6 +768,16 @@ enum LibraryRecordsMove {
                 }
                 let cut = Set(try LibraryRecordsMove.spellings(in: db, source: source).filter { $0.value.contains { $0.string.utf8.contains(0) } }.keys)
                 history.files = history.files.filter { !cut.contains(NotesSyncSnapshot.currentPath($0.key).string) }
+                // An upload no bundle has named yet left its revision here and
+                // a write to announce. The write stays behind, so core has to
+                // see that it is still to be named.
+                for write in try SyncPendingManifestChange.filter(Column("source") == source && Column("change") == "write").fetchAll(db) {
+                    guard let index = history.files.index(forKey: write.path), LampExactID.same(history.files[index].key, write.path),
+                          let revision = write.revision, LampExactID.same(history.files[index].value.installedRevision, revision)
+                    else { continue }
+                    history.files.values[index].installedRevision = nil
+                    history.files.values[index].pendingRevision = revision
+                }
                 records.sources[source] = history
             }
             if dropped > 0 {
@@ -833,7 +852,7 @@ enum LibraryRecordsMove {
             let fm = FileManager.default
             let tracked = try LampFileIdentity(regularFileAt: from)
             // What isn't a file is never our clone.
-            if let now = try? LampFileIdentity(regularFileAt: to), now.place == tracked.place {
+            if try PathKind(at: to) == .file, try LampFileIdentity(regularFileAt: to).place == tracked.place {
                 try fm.removeItem(at: to)
             }
             try fm.removeItem(at: from)
@@ -844,21 +863,20 @@ enum LibraryRecordsMove {
             return path
         }
 
-        /// False if something this move didn't put there is in the way.
+        /// False if something this move didn't put there is in the way. One
+        /// that can't be read throws, as it may be the same file.
         func stage(in root: URL, trackingIn staging: URL) throws -> Bool {
             try Task.checkCancellation()
             let fm = FileManager.default
             let source = try LampFileIdentity(regularFileAt: from)
-            if let staged = try? LampFileIdentity(regularFileAt: to),
-               source.size == staged.size, fm.contentsEqual(atPath: from.path, andPath: to.path) { return true }
+            if try PathKind(at: to) == .file, try LampFileIdentity(regularFileAt: to).size == source.size,
+               try LampSyncContentRevision.digest(forFileAt: from) == LampSyncContentRevision.digest(forFileAt: to) { return true }
             let link = staging.appendingPathComponent(try relativePath(in: root))
-            if fm.fileExists(atPath: link.path) {
+            if try PathKind(at: link) != .nothing {
                 try Copy(from: link, to: to, path: path).discardTrackedCopy()
             }
             // Even a link that leads nowhere has the name.
-            var info = stat()
-            if lstat(to.path, &info) == 0 { return false }
-            guard errno == ENOENT || errno == ENOTDIR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if try PathKind(at: to) != .nothing { return false }
             // A kill during a copy must leave no partial file for gather.
             // One scratch file outside the trees, reused under the pass gate.
             let scratch = scratchFile(in: root)

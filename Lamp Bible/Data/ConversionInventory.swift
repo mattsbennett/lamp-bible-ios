@@ -310,13 +310,17 @@ extension ConversionInventory {
         var verseID: Int?
         /// Every row of the kind, in any module or in none.
         var all: Bool?
-        var whole: Bool { item == nil && conflict == nil }
+        /// The rows of a content kind whose module isn't in the store.
+        var loose: Bool?
+        var whole: Bool { item == nil && conflict == nil && loose != true }
 
         static func everything(of kind: ModuleType) -> Self { Self(kind: kind, id: "", all: true) }
+        static func ownerless(of kind: ModuleType) -> Self { Self(kind: kind, id: "", loose: true) }
 
         struct Stamp: Codable, Equatable {
             let counts: [String: Int]
             let fingerprint: String
+            var hasRows: Bool { counts.values.contains { $0 > 0 } }
         }
 
         private var arguments: StatementArguments {
@@ -333,6 +337,24 @@ extension ConversionInventory {
                 }
                 return [("modules", ofKind)] + entries.map { ($0, "1") }
                     + [("sync_pending_module_conflicts", ofKind), ("personal_sync_ledger", "kind IN (\(kinds.joined(separator: ",")))")]
+            }
+            if loose == true {
+                func without(_ owners: String, _ children: [String], by column: String) -> [(String, String)] {
+                    children.map { ($0, "COALESCE(CAST(\(column) AS BLOB), x'') NOT IN (SELECT CAST(id AS BLOB) FROM \(owners))") }
+                }
+                let modules = "modules WHERE type = :type"
+                switch kind {
+                case .quiz: return without("quiz_modules", ["quiz_questions"], by: "quiz_module_id")
+                case .plan: return without("plans", ["plan_days"], by: "plan_id")
+                case .translation:
+                    return without("translations", ["translation_books", "translation_verses", "translation_headings"], by: "translation_id")
+                case .book: return without(modules, ["book_modules"], by: "id") + without(modules, ["book_sections"], by: "module_id")
+                case .commentary:
+                    return without(modules, ["commentary_series"], by: "id")
+                        + without(modules, ["commentary_books", "commentary_units", "commentary_front_matter"], by: "module_id")
+                case .dictionary: return without(modules, ["dictionary_entries", "dictionary_articles"], by: "module_id")
+                case .notes, .devotional, .highlights: return []
+                }
             }
             let owner = "CAST(:owner AS TEXT)"
             let key = "CAST(:item AS TEXT)"
@@ -457,6 +479,8 @@ extension ConversionInventory {
         }
 
         func name(in db: Database) throws -> String {
+            if all == true { return kind.displayName }
+            if loose == true { return "Parts with no module" }
             let (table, predicate) = tables[0]
             let column = conflict != nil ? nil : item != nil ? "title" : "name"
             if let column, let name = try String.fetchOne(db, sql: "SELECT \(column) FROM \(table) WHERE \(predicate)",

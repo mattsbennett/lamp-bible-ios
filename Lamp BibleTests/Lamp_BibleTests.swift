@@ -32563,6 +32563,297 @@ extension FinalConversionTests {
         XCTAssertEqual(waiting, [:])
     }
 
+    /// Core's queue has one key for two spellings of a path, whichever server
+    /// each is for, so one's removal could name the other's file.
+    func testTwoSpellingsOfAPathAtTwoServersAreNotHandedOver() async throws {
+        let elsewhere = UserModulesFixture.otherSource, plain = "Quizzes/plain.lamp"
+        let spellings = ["Quizzes/Caf\u{e9}.lamp", "Quizzes/Cafe\u{301}.lamp"]
+        for (mine, theirs) in [(spellings[0], spellings[1]), (spellings[1], spellings[0])] {
+            let f = try await fixture(claims: ModuleType.allCases)
+            for (path, endpoint) in [(mine, source), (theirs, elsewhere), (plain, source), (plain, elsewhere)] {
+                try await f.agree(path, revision: "1", endpoint: endpoint)
+                try await f.queue(path, revision: "1", at: when, endpoint: endpoint)
+            }
+            try await f.move()
+            XCTAssertTrue(f.store.isSyncClaimed)
+            for endpoint in [source, elsewhere] {
+                let waiting = try await f.waiting(at: endpoint)
+                XCTAssertEqual(waiting, [plain: when])
+            }
+
+            // One already waiting in core's queue, removed here since the claim.
+            let g = try await fixture(claims: ModuleType.allCases)
+            try await g.agree(mine, revision: "1")
+            try await g.queue(mine, revision: "1", at: when)
+            try await g.claimOfflineAsAnEarlierBuild()
+            try LampSyncRemovedModules.update(inLibraryAt: g.root) { [when] in $0.record(theirs, at: when, for: elsewhere) }
+            let pass = g.pass
+            try await LibrarySyncPass.withPassGate(g.manager, schedule: {}) { try await pass.handOverQueuedDeletions() }
+            XCTAssertTrue(g.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(source)))
+            let here = try await g.waiting(at: source), there = try await g.waiting(at: elsewhere)
+            XCTAssertEqual(here, [:])
+            XCTAssertEqual(there.keys.map { LampExactID($0) }, [LampExactID(theirs)])
+        }
+    }
+
+    /// An upload no bundle has named yet leaves both its revision and a write
+    /// to announce. The write stays behind, so the record has to say it.
+    func testAnUploadNotYetInABundleIsPendingInCoresRecords() async throws {
+        let f = try await fixture(claims: ModuleType.allCases)
+        let sent = "Quizzes/sent.lamp", taken = "Quizzes/taken.lamp", agreed = "Quizzes/agreed.lamp"
+        try await Task.detached { [store = f.store, source] in
+            for path in [sent, taken] {
+                try store.recordSyncUpload(source: source, path: path, digest: "mine", revision: "2", replacing: "1")
+            }
+            // Something newer came down since.
+            try store.write { try $0.execute(sql: "UPDATE sync_file_records SET last_revision = '3' WHERE path = ?", arguments: [taken]) }
+        }.value
+        try await f.agree(agreed, revision: "2", digest: "mine")
+        try await f.queue(agreed, revision: "2", at: when, endpoint: UserModulesFixture.otherSource, change: .write)
+        try await f.move()
+        XCTAssertTrue(f.store.isSyncClaimed)
+        let records = try await f.records()
+        XCTAssertEqual(records.record(sent, in: source), .init(uploadedDigest: "mine", installedRevision: nil, pendingRevision: "2"))
+        XCTAssertEqual(records.record(taken, in: source)?.installedRevision, "3")
+        XCTAssertNil(records.record(taken, in: source)?.pendingRevision)
+        XCTAssertEqual(records.record(agreed, in: source)?.installedRevision, "2")
+        XCTAssertNil(records.record(agreed, in: source)?.pendingRevision)
+    }
+
+    /// A file that can't be read isn't one that differs.
+    func testAnUnreadableFileInTheLibraryMakesTheMoveWait() async throws {
+        let f = try await fixture(claims: ModuleType.allCases), fm = FileManager.default
+        let mine = Data("mine".utf8), name = "outline.md"
+        let old = PhoneRoots(documents: f.store.documentsURL, library: nil).documentStore
+        let new = PhoneRoots(documents: f.store.documentsURL, library: f.root).documentStore
+        XCTAssertTrue(try old.write(mine, writingID: "w", name: name, replacing: nil))
+        // Put there by an attempt that was cut short.
+        try await f.move(after: { if $0 == .staged { throw CancellationError() } })
+        let target = try new.url(writingID: "w", name: name)
+        XCTAssertEqual(try Data(contentsOf: target), mine)
+        let folder = target.deletingLastPathComponent()
+        for place in [target, folder] {
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: place.path)
+            try await f.move()
+            XCTAssertFalse(f.store.isSyncClaimed)
+            XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.folder), [])
+            try fm.setAttributes([.posixPermissions: place == target ? 0o644 : 0o755], ofItemAtPath: place.path)
+        }
+        try await f.move()
+        XCTAssertTrue(f.store.isSyncClaimed)
+        XCTAssertEqual(try Data(contentsOf: target), mine)
+        XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.folder), [])
+    }
+
+    /// Core lists no module whose database is gone, and installs over it.
+    func testAnUnlistedFileIsSavedBeforeAReadOnlyModuleTakesItsPlace() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self, claimingWriting: true)
+        let f = try await fixture(server: server, existing: store)
+        let theirs = Data("an archive".utf8), key = LibrarySyncPass.digest(Data("class".utf8))
+        let place = f.root.appendingPathComponent("Modules/\(key).lamp")
+        try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try theirs.write(to: place)
+        guard case .synced = try await f.run() else { return XCTFail() }
+        XCTAssertNotEqual(try Data(contentsOf: place), theirs)
+        let items = try LibraryExceptions.load(f.suite.defaults).items.filter { $0.kind == .notes }
+        XCTAssertEqual(items.count, 1)
+        let folder = try store.setAsideParent().appendingPathComponent("Not moved/notes").appendingPathComponent(XCTUnwrap(items.first).folder)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("Modules/\(key).lamp")), theirs)
+    }
+
+    /// Setting all of a kind aside takes no server's word for what it has, but
+    /// what made a removal doubtful before still does.
+    func testARemovalStaysDoubtfulOnceItsKindIsSetAside() async throws {
+        let addresses = ["https://caf\u{E9}.invalid|reader", "https://cafe\u{301}.invalid|reader"]
+        for doubt in ["path", "address", "none"] {
+            let f = try await fixture(claims: ModuleType.allCases.filter { $0 != .devotional }), store = f.store
+            let active = doubt == "address" ? addresses[0] : source
+            let gone = doubt == "path" ? "Writing/Caf\u{e9}.lamp" : "Writing/gone.lamp"
+            let recorded = doubt == "path" ? "Writing/Cafe\u{301}.lamp" : gone
+            try await f.agree(recorded, revision: "theirs", endpoint: doubt == "address" ? addresses[1] : active)
+            try await f.queue(gone, revision: "mine", at: when, endpoint: active)
+            try await Task.detached {
+                try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal", filePath: "journal.lamp", isEditable: true))
+                _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "evening", moduleId: "journal", title: "Evening", content: "Read John."))
+            }.value
+            var job = f.job
+            job.kinds = [.devotional]
+            job.isSyncOff = { true }
+            job.hook = { step in
+                guard step == .personalStaged else { return }
+                let staged = try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+                try staged.write { db in for sql in Omission.allWriting.tampering { try db.execute(sql: sql) } }
+            }
+            await job.run(nil)
+            XCTAssertTrue(store.isClaimed(.devotional), doubt)
+            XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.whole), [true], doubt)
+            f.checks.moveSource.withLock { $0 = active }
+            try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+                _ = await LibraryRecordsMove.run(manager: f.manager, source: active, checks: f.checks)
+            }
+            XCTAssertTrue(store.isSyncClaimed, doubt)
+            let waiting = try await f.waiting(at: active), left = try await f.records()
+            XCTAssertEqual(waiting, doubt == "none" ? [gone: when] : [:], doubt)
+            XCTAssertNil(left.record(recorded, in: active)?.uploadedDigest, doubt)
+        }
+    }
+
+    /// What a server agreed to and the move then left out of a collection.
+    private enum Omission: String, CaseIterable {
+        // Found by the comparison.
+        case note, ownNote, writing, ownWriting, set, badPicture
+        // Refused before anything is staged.
+        case badNote, badWriting, conflict
+        case allNotes, allWriting, allHighlights
+
+        var kind: ModuleType {
+            switch self {
+            case .note, .ownNote, .badNote, .conflict, .allNotes: .notes
+            case .writing, .ownWriting, .badWriting, .badPicture, .allWriting: .devotional
+            case .set, .allHighlights: .highlights
+            }
+        }
+
+        /// The collection's file, and a query for the item left out of it.
+        var file: (path: String, query: String) {
+            let mine = "Notes/notes.lamp", verse = "SELECT content FROM note_entries WHERE verse_id = 1001001"
+            return switch self {
+            case .note: ("Notes/group.lamp", verse)
+            case .ownNote, .badNote, .conflict, .allNotes: (mine, verse)
+            case .writing, .badWriting, .badPicture, .allWriting:
+                ("Writing/writing.lamp", "SELECT title FROM devotional_entries WHERE id = 'Caf\u{e9}'")
+            case .ownWriting: ("Writing/journal.lamp", "SELECT title FROM devotional_entries WHERE id = 'evening'")
+            case .set, .allHighlights: ("Highlights/verbs.lamp", "SELECT COUNT(*) FROM highlights")
+            }
+        }
+
+        /// Makes the staged copy differ. All of a kind differs again without the item.
+        var tampering: [String] {
+            let all = "INSERT OR REPLACE INTO personal_sync_ledger (kind, item_key, deleted_at) VALUES"
+            return switch self {
+            case .note: ["UPDATE personal_notes SET content = 'Different' WHERE module_id = 'group'"]
+            case .ownNote: ["UPDATE personal_notes SET content = 'Different' WHERE module_id != 'group' AND verse_id = 1001001"]
+            case .writing: ["UPDATE personal_devotionals SET title = 'Different' WHERE id = 'Caf\u{e9}'"]
+            case .ownWriting: ["UPDATE personal_devotionals SET title = 'Different' WHERE id = 'evening'"]
+            case .set: ["UPDATE highlight_themes SET name = 'Different' WHERE set_id = 'verbs'"]
+            case .badNote, .badWriting, .badPicture, .conflict: []
+            case .allNotes: [all + "('note', 'extra', 42)"]
+            case .allWriting: [all + "('devotional', 'extra', 42)"]
+            case .allHighlights: [all + "('highlight', 'extra', 42)"]
+            }
+        }
+
+        var picture: String? {
+            switch self {
+            case .ownNote, .badNote, .allNotes: "Media/Notes/1001001/map.png"
+            case .writing, .badWriting, .badPicture, .allWriting: "Media/Devotionals/Caf\u{e9}/map.png"
+            default: nil
+            }
+        }
+    }
+
+    private func rows(_ data: Data, _ query: String) async throws -> [String] {
+        try await LampSyncScratchFile.with { file in
+            try LampZlib.decompress(data).write(to: file)
+            return try await DatabaseQueue(path: file.path).read { try String.fetchAll($0, sql: query) }
+        }
+    }
+
+    /// A collection that moves without all its items never goes up as if it
+    /// were the whole. What the server has comes back.
+    func testWhatIsLeftOutComesBackFromTheServer() async throws {
+        for item in Omission.allCases {
+            let label = item.rawValue
+            let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self, claimingWriting: true)
+            let f = try await fixture(server: server, existing: store)
+            let (path, query) = item.file
+            let agreed = await server.file(path), sent = try XCTUnwrap(agreed).data
+            let before = try await rows(sent, query)
+            XCTAssertEqual(before.count, 1, label)
+            let members = Set(try await f.manifest().members.map(\.path))
+            try await Task.detached {
+                try store.write { db in
+                    switch item {
+                    case .badNote: try db.execute(sql: """
+                        UPDATE note_entries SET media_json = '[{"id":"map","type":"image","filename":"../map.png"}]'
+                        WHERE module_id = 'notes' AND verse_id = 1001001
+                        """)
+                    case .conflict: try db.execute(sql: """
+                        INSERT INTO sync_pending_module_conflicts (module_id, type, entry_key, payload)
+                        VALUES ('notes', 'notes', '1001001', x'7B7D');
+                        UPDATE note_entries SET content = 'Mine.'
+                        WHERE module_id = 'notes' AND verse_id = 1001001;
+                        """)
+                    default: break
+                    }
+                }
+                if item == .badWriting {
+                    let folder = store.documentsURL.appendingPathComponent("WritingMedia/writing")
+                    try FileManager.default.removeItem(at: folder)
+                }
+                if item == .badPicture {
+                    try Data([0]).write(to: store.documentsURL.appendingPathComponent("WritingMedia/writing/Caf\u{e9}/map.png"))
+                }
+            }.value
+            var job = f.job
+            let differed = OSAllocatedUnfairLock(initialState: 0)
+            job.hook = { step in
+                if step == .differed { differed.withLock { $0 += 1 } }
+                let earlier = PersonalConversionPreflight.kinds.prefix { $0 != item.kind }
+                guard step == .personalStaged, !store.isClaimed(item.kind), earlier.allSatisfy(store.isClaimed) else { return }
+                let staged = try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+                try staged.write { db in for sql in item.tampering { try db.execute(sql: sql) } }
+            }
+            guard case .synced = try await f.run(job) else { XCTFail(label); continue }
+            XCTAssertTrue(store.isSyncClaimed, label)
+            XCTAssertEqual(differed.withLock { $0 }, [.badNote, .badWriting].contains(item) ? 0 : [.allNotes, .allWriting, .allHighlights].contains(item) ? 2 : 1, label)
+            XCTAssertFalse(try LibraryExceptions.load(f.suite.defaults).items.isEmpty, label)
+            try await f.sync()
+
+            let left = await server.file(path), held = try XCTUnwrap(left).data
+            let after = try await rows(held, query)
+            if item != .conflict { XCTAssertEqual(after, before, "\(label) on the server") }
+            let deleted = await server.deleteAttempts
+            XCTAssertEqual(deleted, [], label)
+            let listed = Set(try await f.manifest().members.map(\.path))
+            XCTAssertTrue(listed.isSuperset(of: members), label)
+            let library = f.library
+            switch item {
+            case .conflict:
+                // A copy was only ever set aside for two edits of one moment. The one that
+                // can't be read is of the server's words, so those are set aside again.
+                let notes = try await library.verseNotes(reference: UserModulesFixture.verse).map(\.content)
+                let kept = try await library.pendingSyncConflicts(kind: .note)
+                for words in ["Mine.", "In the beginning."] {
+                    XCTAssertTrue((notes + kept.map { String(describing: $0) }).contains { $0.contains(words) }, "\(words) \(notes) \(kept)")
+                }
+            case .note, .ownNote, .badNote, .allNotes:
+                let module = item == .note ? "group" : "personal-notes"
+                let notes = try await library.verseNotes(reference: UserModulesFixture.verse, moduleID: module)
+                XCTAssertTrue(notes.contains { $0.content == before[0] }, "\(label) \(notes.map(\.content))")
+                XCTAssertFalse(notes.contains { $0.content == "Different" }, label)
+            case .writing, .ownWriting, .badWriting, .badPicture, .allWriting:
+                let id = item == .ownWriting ? "evening" : "Caf\u{e9}"
+                let modules = try await library.editableModules(kind: .devotional).map(\.id) + ["personal-devotionals"]
+                let writings = try await library.devotionals(moduleIDs: Set(modules)).filter { LampExactID.same($0.id, id) }
+                XCTAssertEqual(writings.count, 1, label)
+                XCTAssertNotEqual(writings.first?.title, "Different", label)
+            case .set, .allHighlights:
+                let sets = try await library.highlightSets()
+                XCTAssertTrue(sets.contains { $0.id == "verbs" }, "\(label) \(sets.map(\.id))")
+                let marks = try await library.verseHighlights(translationID: "HEB1", reference: UserModulesFixture.verse)
+                XCTAssertEqual(marks.count, 6, label)
+            }
+            if let picture = item.picture {
+                let good = await server.file("WritingMedia/writing/Caf\u{e9}/map.png")
+                let held = try Data(contentsOf: f.root.appendingPathComponent(picture))
+                if item.kind == .devotional { XCTAssertEqual(held, good?.data, label) }
+                XCTAssertNotEqual(held, Data([0]), label)
+            }
+            try await f.quiet()
+        }
+    }
+
     /// Text is read as far as a NUL, which would make another server's address
     /// or another file's path of it.
     func testNothingIsTakenFromAnAddressOrPathWithANUL() async throws {
@@ -34175,7 +34466,7 @@ extension FinalConversionTests {
         let before = try await Task.detached { [store = f.store, source] in
             try store.libraryRecords(source: source).record(path, in: source)
         }.value
-        XCTAssertEqual(before?.effectiveRevision, revision)
+        XCTAssertNil(before, "The library doesn't hold the file a server agreed to")
         try await f.seed(manifest)
         let report = try await f.sync()
         XCTAssertTrue(report.broughtDown.contains(path))
@@ -34221,7 +34512,7 @@ extension FinalConversionTests {
             let records = try await Task.detached { [store = f.store, source] in
                 try store.libraryRecords(source: source)
             }.value
-            XCTAssertEqual(records.record(path, in: source)?.effectiveRevision, revision)
+            XCTAssertNil(records.record(path, in: source), "The library doesn't hold the file a server agreed to")
             await f.server.restore(path, .init(data: bytes, revision: revision))
             try await f.seed(manifest)
             let report = try await f.sync()
@@ -34265,7 +34556,7 @@ extension FinalConversionTests {
         let records = try await Task.detached { [store = f.store, source] in
             try store.libraryRecords(source: source)
         }.value
-        XCTAssertEqual(records.record(path, in: source)?.effectiveRevision, revision)
+        XCTAssertNil(records.record(path, in: source))
         await f.server.restore(path, .init(data: bytes, revision: revision))
         try await f.seed(manifest)
         let report = try await f.sync()

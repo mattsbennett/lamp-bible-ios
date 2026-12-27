@@ -843,9 +843,12 @@ extension LibrarySyncPass {
     @concurrent private static func missingBundlePause(
         _ database: ModuleDatabase, source: String
     ) async throws -> LibraryConversion.Pause? {
-        let files = try database.libraryRecords(source: source).sources[source]?.files
-        guard let files, !files.isEmpty else { return nil }
-        let id = files.keys.sorted().lazy.compactMap { LampSyncFolderLayout.remoteModuleID(of: $0) }.first
+        // Every row, as a blank one says too that the server had the file.
+        let paths = try database.read {
+            try String.fetchAll($0, sql: "SELECT path FROM sync_file_records WHERE source = ?", arguments: [source])
+        }
+        guard !paths.isEmpty else { return nil }
+        let id = paths.sorted().lazy.compactMap { LampSyncFolderLayout.remoteModuleID(of: $0) }.first
         return .init(reason: "missingBundle", moduleID: id)
     }
 

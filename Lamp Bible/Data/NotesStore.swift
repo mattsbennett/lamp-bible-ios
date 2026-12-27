@@ -29,7 +29,7 @@ struct NotesSyncSnapshot {
         let old = kinds.contains(.devotional) ? LampSyncFolderLayout.FormatThree.writingFolder + "/*" : ""
         let rows = try Row.fetchCursor(db, sql: """
             SELECT source, path, uploaded_digest FROM sync_file_records
-            WHERE path GLOB ? OR path GLOB ? OR path GLOB ?
+            WHERE (path GLOB ? OR path GLOB ? OR path GLOB ?) AND \(SyncFileRecord.vouches)
             """, arguments: [notes, writing, old])
         while let row = try rows.next() {
             let original: String = row["path"]

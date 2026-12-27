@@ -335,6 +335,27 @@ struct PersonalConversion {
         try Picture(source: source, destination: target).install()
     }
 
+    /// A picture this conversion puts in the library, so that taking it back
+    /// takes nothing else.
+    struct Placed: Codable {
+        /// Below the library's folder.
+        let path: String
+        let digest: String
+    }
+
+    /// Takes those out again, unless one has become another file since. Its
+    /// folder goes with the last picture in it.
+    func takeBack(_ pictures: [Placed]) throws {
+        for placed in pictures {
+            try Task.checkCancellation()
+            let place = library.rootURL.appendingPathComponent(placed.path)
+            guard try Picture(source: place, destination: place).occupant() == place, try PathKind(at: place) == .file else { continue }
+            if try LampSyncContentRevision.digest(forFileAt: place) == placed.digest { try FileManager.default.removeItem(at: place) }
+            let folder = place.deletingLastPathComponent()
+            if try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty { try FileManager.default.removeItem(at: folder) }
+        }
+    }
+
     var damagedPicture: (String, String, Bool) -> Void = { _, _, _ in }
     var uploadedDigest: (String) -> String? = { _ in nil }
 
@@ -344,7 +365,7 @@ struct PersonalConversion {
     /// `placed` are the moved items' own.
     func keepPublishedPictures(
         _ server: LibraryConversion.Server, records: LampSyncFileRecords, placed: Set<PathKind.Place>,
-        takeOut: (URL) throws -> Void
+        willPlace: ([Placed]) throws -> Void = { _ in }, takeOut: (URL) throws -> Void
     ) throws {
         var pictures = [Picture](), placed = placed
         for member in server.manifest.members where member.kind == .devotionalMedia {
@@ -361,19 +382,29 @@ struct PersonalConversion {
                                   destination: target, uploadedDigest: digest)
             if try digest != nil || picture.occupant() != nil { pictures.append(picture) }
         }
-        try place(pictures, placed: &placed, takeOut: takeOut)
+        try place(pictures, placed: &placed, willPlace: willPlace, takeOut: takeOut)
     }
 
     /// Puts pictures in the library. What is there and isn't a picture's own
     /// is taken out first, even if nothing can replace it: left, it would go
     /// to a server as a change to the good copy there. One that suits another
-    /// item stays, and `check` finds it isn't this one's.
-    private func place(_ pictures: [Picture], placed: inout Set<PathKind.Place>, takeOut: (URL) throws -> Void) throws {
+    /// item stays, and `check` finds it isn't this one's. `willPlace` is told
+    /// of them before any is there.
+    private func place(
+        _ pictures: [Picture], placed: inout Set<PathKind.Place>,
+        willPlace: ([Placed]) throws -> Void, takeOut: (URL) throws -> Void
+    ) throws {
         var waiting = [Picture]()
         for picture in pictures {
             try Task.checkCancellation()
             if try picture.isInPlace() { placed.insert(try .init(picture.destination)) } else { waiting.append(picture) }
         }
+        let coming = try waiting.compactMap { picture -> Placed? in
+            guard try PathKind(at: picture.source) == .file else { return nil }
+            guard let path = LampPath.relativePath(of: picture.destination, under: library.rootURL) else { throw Failure.badDestination }
+            return Placed(path: path, digest: try picture.uploadedDigest ?? LampSyncContentRevision.digest(forFileAt: picture.source))
+        }
+        if !coming.isEmpty { try willPlace(coming) }
         for picture in waiting {
             try Task.checkCancellation()
             if let occupant = try picture.occupant() {
@@ -393,7 +424,7 @@ struct PersonalConversion {
     }
     var fetchedModules: [LampExactID: FetchedModule] = [:]
 
-    enum Failure: Error { case missingModule, invalidLedger, missingSet, readOnly }
+    enum Failure: Error { case missingModule, invalidLedger, missingSet, readOnly, badDestination }
 
     // Take these before preflight so a change to an owner's role, sets or
     // conflicts during the scan can't invalidate the checks we just made.
@@ -539,7 +570,7 @@ struct PersonalConversion {
 
     func compare(
         _ scan: Scan.Report, exporter: ModuleSyncManager, folder: URL, snapshot: Snapshot? = nil,
-        takeOut: (URL) throws -> Void = { _ in }
+        willPlace: ([Placed]) throws -> Void = { _ in }, takeOut: (URL) throws -> Void = { _ in }
     ) async throws -> (report: Report, fingerprint: LibraryFingerprint) {
         try Task.checkCancellation()
         let kind = scan.kind
@@ -628,7 +659,7 @@ struct PersonalConversion {
 
         // All of them before any module is staged, so that one run finds every
         // item with a bad picture. A later run could only set the kind aside.
-        try place(exports.flatMap(\.pictures), placed: &report.placedPictures, takeOut: takeOut)
+        try place(exports.flatMap(\.pictures), placed: &report.placedPictures, willPlace: willPlace, takeOut: takeOut)
         let history = try importHistory(for: exports)
         for index in exports.indices {
             try Task.checkCancellation()
@@ -776,8 +807,9 @@ struct PersonalConversion {
         }
     }
 
-    /// The other copies, and the keys of any that can't be read. Those will
-    /// never read better, and the others can still move.
+    /// The other copies, and the keys of any that can't be read, or that are
+    /// of another item than the conflict is or one with the ID of another's.
+    /// Those will never read better, and no one file can hold them all.
     private func conflicts(
         _ module: Module, pending: [Snapshot.Conflict], backup: Bool, file: URL, before: URL
     ) throws -> (cloud: Cloud?, unreadable: Set<LampExactID>) {
@@ -787,20 +819,23 @@ struct PersonalConversion {
         }
         let decoder = JSONDecoder()
         var unreadable = Set<LampExactID>()
-        func read<T: Decodable>(_ type: T.Type) throws -> [T] {
+        var taken = Set<LampExactID>()
+        func read<T: Decodable>(_ type: T.Type, named name: (T) -> (key: String, id: String)) throws -> [T] {
             try pending.compactMap { conflict in
-                do { return try decoder.decode(type, from: conflict.payload) } catch is DecodingError {
-                    unreadable.insert(conflict.key)
-                    return nil
-                }
+                do {
+                    let copy = try decoder.decode(type, from: conflict.payload), (key, id) = name(copy)
+                    if LampExactID(key) == conflict.key, taken.insert(LampExactID(id)).inserted { return copy }
+                } catch is DecodingError {}
+                unreadable.insert(conflict.key)
+                return nil
             }
         }
         if module.type == .notes {
-            let notes = try read(NoteConflict.self).map(\.cloudEntry)
+            let notes = try read(NoteConflict.self) { (String($0.cloudEntry.verseId), $0.cloudEntry.id) }.map(\.cloudEntry)
             guard !notes.isEmpty else { return (nil, unreadable) }
             try ModuleSyncManager.notesArchive(notes, moduleID: module.id).write(to: file)
         } else {
-            let copies = try read(DevotionalConflict.self).map(\.cloudEntry)
+            let copies = try read(DevotionalConflict.self) { ($0.cloudEntry.id, $0.cloudEntry.id) }.map(\.cloudEntry)
             guard !copies.isEmpty else { return (nil, unreadable) }
             let writings = copies.map { copy in
                 var row = DevotionalEntry(from: copy, moduleId: module.id)
@@ -1522,8 +1557,10 @@ extension PersonalConversion {
             flattenedFootnotes = notes?.contains { note in
                 hasMarkup((note as? [String: Any])?["content"] ?? note)
             } == true
-            if flattenedFootnotes, let notes, !keepsWords(notes, in: nil) { result.lostStructure.insert("footnotes_json") }
             row.footnotesJSON = nil
+            if let notes, try !keepsWords(notes, in: nil) || !keepsMarkers(from: entry, to: row) {
+                result.lostStructure.insert("footnotes_json")
+            }
             if !flattenedFootnotes { result.markdownFootnotes += 1 }
         }
         let summary = decoded(row.summaryJSON)
@@ -1540,10 +1577,8 @@ extension PersonalConversion {
             if let object = structuredSummary {
                 _ = trimmed(object["text"] as? String)
                 richSummary = hasMarkup(object)
-                if richSummary {
-                    result.richSummary += 1
-                    if !keepsWords(object, in: writing.summary) { result.lostStructure.insert("summary_json") }
-                }
+                if richSummary { result.richSummary += 1 }
+                if !keepsWords(object, in: writing.summary) { result.lostStructure.insert("summary_json") }
                 row.summaryJSON = try LampPersonalFile.jsonFragment(writing.summary)
             }
             if let definitions, !definitions.isEmpty {
@@ -1555,7 +1590,10 @@ extension PersonalConversion {
                 flattenedFootnotes = true
                 if !keepsWords(definitions, in: writing.footnotes) { result.lostStructure.insert("footnotes_json") }
             }
-            if definitions != nil { row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes) }
+            if let definitions {
+                row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes)
+                if !definitions.isEmpty, try !keepsMarkers(from: entry, to: row) { result.lostStructure.insert("footnotes_json") }
+            }
         }
         if flattenedFootnotes { result.flattenedFootnotes += 1 }
         if didTrim { result.trimmed += 1 }
@@ -1577,6 +1615,40 @@ extension PersonalConversion {
             }
         }
         return values
+    }
+
+    /// Whether every marker in a writing leads to the same words once its
+    /// footnotes are flat, as this app reads both. A flat field has no labels
+    /// but those in its words, and runs what is between them together.
+    private static func keepsMarkers(from old: DevotionalEntry, to flat: LampPersonalWritingFile.Row) throws -> Bool {
+        var labels = Set<String>(), isKnown = true
+        func find(in value: Any) {
+            switch value {
+            case let text as String: labels.formUnion(text.matches(of: /\[\^([^\]]+)\]/).map { String($0.output.1) })
+            case let list as [Any]: list.forEach(find)
+            case let object as [String: Any]:
+                for (key, value) in object {
+                    guard key == "footnote_refs", !(value is NSNull) else { find(in: value); continue }
+                    guard let refs = value as? [[String: Any]] else { isKnown = false; continue }
+                    for ref in refs { if let id = ref["id"] as? String { labels.insert(id) } else { isKnown = false } }
+                }
+            default: break
+            }
+        }
+        func footnotes(_ entry: DevotionalEntry) -> [DevotionalFootnote]? {
+            guard let writing = entry.toDevotional() else { return nil }
+            return (writing.authoredMarkdown.map(Devotional.footnotes(definedIn:)) ?? []) + (writing.ownFootnotes ?? [])
+        }
+        for text in [old.contentJson, old.summaryJson, old.footnotesJson].compactMap({ $0 }) {
+            find(in: (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)) ?? text)
+        }
+        guard isKnown, let before = footnotes(old), let after = footnotes(DevotionalEntry(row: flat)) else { return false }
+        return labels.allSatisfy { label in
+            func words(_ list: [DevotionalFootnote]) -> String? {
+                list.first { LampExactID.same($0.id, label) }.map { FootnoteDefinitions.words($0.plainText) }
+            }
+            return LampExactID.same(words(before), words(after))
+        }
     }
 
     /// Whether text flattened from JSON has all of its words, in order, and

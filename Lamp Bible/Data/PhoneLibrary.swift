@@ -6,6 +6,18 @@ import LampCore
 import LampModuleKit
 import os
 
+/// Core's erase removes the picture folders of the rows it erases, whoever
+/// put the pictures there. One run with a folder `spared` leaves whatever is
+/// in it, as if there were nothing there to remove.
+final class PictureSparingFileManager: FileManager, @unchecked Sendable {
+    @TaskLocal static var spared: URL?
+
+    override func removeItem(at url: URL) throws {
+        if let spared = Self.spared, LampPath.relativePath(of: url, under: spared) != nil { throw CocoaError(.fileNoSuchFile) }
+        try super.removeItem(at: url)
+    }
+}
+
 /// Installed files and editable notes and writing modules. Bundled modules stay in BundledModuleDatabase.
 final class PhoneLibrary: Sendable {
     static let shared = PhoneLibrary()
@@ -46,7 +58,7 @@ final class PhoneLibrary: Sendable {
          onNotesWait: @escaping @Sendable () -> Void = {},
          isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) {
         precondition(capacity > 0)
-        conversionLibrary = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
+        conversionLibrary = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil, fileManager: PictureSparingFileManager())
         let root = conversionLibrary.rootURL
         // Decided once, so a claim made in this run counts from the next launch.
         movesWritingFiles = LibraryRecordsMove.isMarked(libraryAt: root, isApp: rootURL == nil)

@@ -860,7 +860,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 else { clearers.append(owner) }
             }
         }
-        XCTAssertEqual(erasers.sorted(), ["LibraryConversion.swift:discardStage", "ModuleDatabase.swift:debugReset",
+        XCTAssertEqual(erasers.sorted(), ["LibraryConversion.swift:eraseLibraryRows", "ModuleDatabase.swift:debugReset",
                                           "ModuleDatabase.swift:wipeAllSyncableData"])
         XCTAssertEqual(clearers.sorted(), erasers.sorted())
     }

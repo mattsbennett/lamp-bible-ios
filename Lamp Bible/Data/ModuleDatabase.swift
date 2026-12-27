@@ -4998,6 +4998,19 @@ struct SyncFileRecord: Codable, Equatable, FetchableRecord, PersistableRecord {
     /// Sorted JSON of the last mark offered per row. NULL means no offers recorded.
     var offered: Data? = nil
 
+    /// Whether it still speaks for the file. A blank one is left where the
+    /// library has less of the file than the server agreed to
+    /// (`disownRecords`), and says only that this path was known there. To
+    /// sync there is no record. Sync's own can be as empty, as after an
+    /// upload nobody answered, but always has a date.
+    static let vouches = """
+        (updated_at != 0 OR last_revision IS NOT NULL OR uploaded_digest IS NOT NULL
+         OR pending_revision IS NOT NULL OR offered IS NOT NULL)
+        """
+    var isBlank: Bool {
+        updatedAt == 0 && lastRevision == nil && uploadedDigest == nil && pendingRevision == nil && offered == nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case source, path, offered
         case lastRevision = "last_revision"
@@ -5036,6 +5049,7 @@ extension ModuleDatabase {
             return try syncFileRecords(source: source).first { LampExactID.same($0.path, path) }
         }
         return try read { try SyncFileRecord.fetchOne($0, key: ["source": source, "path": path]) }
+            .flatMap { $0.isBlank ? nil : $0 }
     }
 
     func syncFileRecords(source: String) throws -> [SyncFileRecord] {
@@ -5049,7 +5063,8 @@ extension ModuleDatabase {
             }.sorted { LampExactID($0.path) < LampExactID($1.path) }
         }
         return try read {
-            try SyncFileRecord.filter(Column("source") == source).order(Column("path")).fetchAll($0)
+            try SyncFileRecord.filter(Column("source") == source).filter(sql: SyncFileRecord.vouches)
+                .order(Column("path")).fetchAll($0)
         }
     }
 
@@ -5107,7 +5122,8 @@ extension ModuleDatabase {
         }
         return try read { db in
             try String.fetchAll(
-                db, sql: "SELECT DISTINCT source FROM sync_file_records WHERE path = ?", arguments: [path]
+                db, sql: "SELECT DISTINCT source FROM sync_file_records WHERE path = ? AND \(SyncFileRecord.vouches)",
+                arguments: [path]
             )
         }
     }
@@ -5124,7 +5140,23 @@ extension ModuleDatabase {
             try recordSyncLocalDeletion(source: source, path: path, milliseconds: stamp ?? Self.nowMilliseconds(),
                                         in: db, onlyIfRecorded: true)
         }
-        try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ?", arguments: [path])
+        try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ? AND \(SyncFileRecord.vouches)", arguments: [path])
+    }
+
+    /// Lets no server's record of these files stand for what the library now
+    /// has, which is less. Without one the next pass merges the server's copy
+    /// instead of sending this one over it, or taking what is missing for
+    /// deleted. The row stays, blank: which spellings of a path and of an
+    /// address were known decides what removals may still go out
+    /// (`LibraryRecordsMove.deletions`).
+    static func disownRecords(in db: Database, where isLess: (String) -> Bool) throws {
+        for path in try String.fetchAll(db, sql: "SELECT DISTINCT path FROM sync_file_records") where isLess(path) {
+            try db.execute(sql: """
+                UPDATE sync_file_records
+                SET last_revision = NULL, uploaded_digest = NULL, pending_revision = NULL, offered = NULL, updated_at = 0
+                WHERE path = ?
+                """, arguments: [path])
+        }
     }
 
     /// A file this device deleted. The tombstone records which copy it
@@ -5144,7 +5176,7 @@ extension ModuleDatabase {
         source: String, path: String, milliseconds: Int64, in db: Database, onlyIfRecorded: Bool
     ) throws {
         let deleted = try SyncFileRecord.fetchOne(db, key: ["source": source, "path": path])
-        if onlyIfRecorded && deleted == nil { return }
+        if onlyIfRecorded, deleted?.isBlank != false { return }
         _ = try SyncFileRecord.deleteOne(db, key: ["source": source, "path": path])
         try SyncPendingManifestChange(
             source: source, path: path, change: .delete,
@@ -5243,7 +5275,7 @@ extension ModuleDatabase {
         // Core has one String key per canonical spelling group. Take the
         // newest whole row (binary path order breaks ties) so the path,
         // digest and revisions always come from the same file.
-        let rows = try SyncFileRecord.filter(Column("source") == source)
+        let rows = try SyncFileRecord.filter(Column("source") == source).filter(sql: SyncFileRecord.vouches)
             .order(Column("updated_at").desc, Column("path")).fetchAll(db)
         let decoder = JSONDecoder()
         for row in rows where files[row.path] == nil {
@@ -5302,7 +5334,8 @@ extension ModuleDatabase {
             // Absence from core forgets the whole group. While it is
             // present, update only the spelling core returned and leave
             // the other SQLite rows intact.
-            for row in kept where files[row.path] == nil || deleted.contains(LampExactID(row.path)) {
+            // A blank one was never core's to forget.
+            for row in kept where !row.isBlank && files[row.path] == nil || deleted.contains(LampExactID(row.path)) {
                 _ = try row.delete(db)
             }
             // Compare stable bytes so dictionary order doesn't trigger a write,
