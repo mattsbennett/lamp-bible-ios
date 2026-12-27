@@ -16916,14 +16916,7 @@ final class ICloudLibraryMoveTests: XCTestCase {
     /// An earlier library on the folder, as the phone's old iCloud sync left
     /// it: its notes file and settings, and no bundle.
     private func seedPhoneLibrary() throws {
-        try database.saveModule(Module(
-            id: moduleId, type: .notes, name: "My Notes", filePath: "\(moduleId!).lamp", isEditable: true
-        ))
-        try database.saveImportedNoteEntry(NoteEntry(
-            id: NoteEntry.panelID(moduleId: moduleId, verseId: 43_001_001),
-            moduleId: moduleId, verseId: 43_001_001, title: nil, content: "In the beginning",
-            verseRefs: nil, lastModified: 1_788_132_249, footnotes: nil
-        ))
+        try seedPhoneNotes()
         let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
         let notes = root.appendingPathComponent("Notes", isDirectory: true)
         try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
@@ -16934,7 +16927,18 @@ final class ICloudLibraryMoveTests: XCTestCase {
         try Data("settings".utf8).write(to: userData.appendingPathComponent("user-settings.db"))
     }
 
-    private func fixturePass() async throws -> LibrarySyncPass {
+    private func seedPhoneNotes() throws {
+        try database.saveModule(Module(
+            id: moduleId, type: .notes, name: "My Notes", filePath: "\(moduleId!).lamp", isEditable: true
+        ))
+        try database.saveImportedNoteEntry(NoteEntry(
+            id: NoteEntry.panelID(moduleId: moduleId, verseId: 43_001_001),
+            moduleId: moduleId, verseId: 43_001_001, title: nil, content: "In the beginning",
+            verseRefs: nil, lastModified: 1_788_132_249, footnotes: nil
+        ))
+    }
+
+    private func fixturePass(_ defaults: UserDefaults? = nil) async throws -> LibrarySyncPass {
         if !database.isSyncClaimed {
             let store = try XCTUnwrap(database)
             let job = LibraryConversion(database: store, phone: store.phone,
@@ -16949,7 +16953,9 @@ final class ICloudLibraryMoveTests: XCTestCase {
             try await attemptRecordsMove(store, source: storage.librarySource, suite: suite)
             XCTAssertTrue(store.isSyncClaimed)
         }
-        var pass = LibrarySyncPass(storage: storage, source: storage.librarySource, database: database, defaults: suite.defaults)
+        var pass = LibrarySyncPass(
+            storage: storage, source: storage.librarySource, database: database, defaults: defaults ?? suite.defaults
+        )
         let store = try XCTUnwrap(database)
         let user = await Task.detached { store.userDatabase }.value
         pass.coordinator = SyncCoordinator(database: store, userDatabase: user, defaults: suite.defaults)
@@ -17090,10 +17096,7 @@ final class ICloudLibraryMoveTests: XCTestCase {
     }
 
     /// A pass as the app starts one, whose errors are said in the app's words.
-    private func appPass(as account: String?) async throws -> LibrarySyncPass.Outcome {
-        storage = ICloudLibraryStorage(
-            store: LampSyncDirectoryStore(root: root), account: account, defaults: suite.defaults
-        )
+    private func appPass() async throws -> LibrarySyncPass.Outcome {
         let store = try XCTUnwrap(database), pass = try await fixturePass()
         return try await pass.runIfMigrated(conversion: LibraryConversion(
             database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
@@ -17102,36 +17105,6 @@ final class ICloudLibraryMoveTests: XCTestCase {
     }
 
     private var sentNotes: URL { root.appendingPathComponent("Notes/\(moduleId!).lamp") }
-
-    /// Another account has a library of its own to begin. The same one, or
-    /// one that can't be told, may be bringing its folder back.
-    func testOnlyAnotherAccountsMissingFolderIsAFirstSync() async throws {
-        for (last, now, isFirst) in [("one", "two", true), ("one", "one", false), ("one", nil, false), (nil, "two", false)]
-            as [(String?, String?, Bool)] {
-            try await tearDown()
-            suite.defaults.removeObject(forKey: ICloudModuleStorage.syncedAccountKey)
-            try await setUp()
-            try seedPhoneLibrary()
-            try await movePhoneLibrary()
-            suite.defaults.removeObject(forKey: ICloudModuleStorage.syncedAccountKey)
-            guard case .synced = try await appPass(as: last) else { return XCTFail("Not synced") }
-            XCTAssertEqual(suite.defaults.string(forKey: ICloudModuleStorage.syncedAccountKey), last)
-            try FileManager.default.removeItem(at: root)
-
-            let name = "\(last ?? "unknown") then \(now ?? "unknown")"
-            do {
-                guard case .synced = try await appPass(as: now) else { return XCTFail("Not synced \(name)") }
-                XCTAssertTrue(isFirst, name)
-            } catch let error as ICloudLibraryStorage.FolderMissing {
-                XCTAssertFalse(isFirst, "\(error) \(name)")
-            }
-            XCTAssertEqual(FileManager.default.fileExists(atPath: sentNotes.path), isFirst, name)
-            XCTAssertEqual(FileManager.default.fileExists(atPath: root.path), isFirst, name)
-            XCTAssertEqual(suite.defaults.string(forKey: ICloudModuleStorage.syncedAccountKey), isFirst ? now : last, name)
-            let notes = try await database.phone.library.verseNotes(moduleID: moduleId)
-            XCTAssertEqual(notes.map(\.content), ["In the beginning"], name)
-        }
-    }
 
     /// An iCloud account signed in, with its container at `container`.
     private final class SignedIn: FileManager, @unchecked Sendable {
@@ -17157,20 +17130,20 @@ final class ICloudLibraryMoveTests: XCTestCase {
         try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: container) }
         root = container.appendingPathComponent("Documents", isDirectory: true)
-        let iCloud = ICloudModuleStorage(fileManager: SignedIn(container: container), defaults: suite.defaults)
+        let iCloud = ICloudModuleStorage(fileManager: SignedIn(container: container))
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         storage = try XCTUnwrap(iCloud.libraryEndpoint())
         try seedPhoneLibrary()
         try await movePhoneLibrary()
-        let account = try XCTUnwrap(storage.account)
-        guard case .synced = try await appPass(as: account) else { return XCTFail("Not synced") }
+        guard case .synced = try await appPass() else { return XCTFail("Not synced") }
 
         try FileManager.default.removeItem(at: root)
         do {
-            _ = try await appPass(as: account)
+            _ = try await appPass()
             XCTFail("Synced")
         } catch let error as ICloudLibraryStorage.FolderMissing {
             XCTAssertTrue(error.localizedDescription.contains("back to iCloud Drive, tapping Migrate"))
+            XCTAssertTrue(error.localizedDescription.contains("another iCloud account"))
         }
 
         let store = try XCTUnwrap(database), user = await Task.detached { store.userDatabase }.value
@@ -17180,7 +17153,7 @@ final class ICloudLibraryMoveTests: XCTestCase {
         try await checks.switchBackend(to: .none, migrateData: true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
         try await checks.switchBackend(to: .icloudDrive, migrateData: true)
-        guard case .synced = try await appPass(as: account) else { return XCTFail("Not synced again") }
+        guard case .synced = try await appPass() else { return XCTFail("Not synced again") }
         XCTAssertTrue(FileManager.default.fileExists(atPath: sentNotes.path))
         let notes = try await database.phone.library.verseNotes(moduleID: moduleId)
         XCTAssertEqual(notes.map(\.content), ["In the beginning"])
