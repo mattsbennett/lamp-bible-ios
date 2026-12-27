@@ -1089,14 +1089,12 @@ class SyncCoordinator: ObservableObject {
         var updated = settings
         updated.webdavURL = url
         updated.webdavUsername = username
-        let keychain = database.isAppDatabase ? WebDAVKeychain() : nil
-        let previous = savedPassword
-        try keychain?.save(password, forServerAt: url)
-        do {
+        if database.isAppDatabase {
+            try WebDAVKeychain().save(password, forServerAt: url, insteadOf: settings.webdavURL) {
+                try userDatabase.saveSyncSettings(updated)
+            }
+        } else {
             try userDatabase.saveSyncSettings(updated)
-        } catch {
-            try? keychain?.save(previous ?? "", forServerAt: settings.webdavURL)
-            throw error
         }
         settings = updated
     }

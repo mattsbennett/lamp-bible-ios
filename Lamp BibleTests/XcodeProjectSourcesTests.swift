@@ -759,7 +759,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(coordinator.contains(
             "guarddatabase.isAppDatabase,letaddress=settings.webdavURLelse{returnnil}"
                 + "returnWebDAVKeychain().read()?.password(forSavedAddress:address)"))
-        XCTAssertTrue(coordinator.contains("letkeychain=database.isAppDatabase?WebDAVKeychain():nil"))
+        XCTAssertTrue(coordinator.contains(
+            "ifdatabase.isAppDatabase{tryWebDAVKeychain().save(password,forServerAt:url,insteadOf:settings.webdavURL){"
+                + "tryuserDatabase.saveSyncSettings(updated)}}else"
+        ))
         XCTAssertEqual(coordinator.components(separatedBy: "WebDAVKeychain()").count, 3)
         XCTAssertTrue(coordinator.contains("funcsyncNow()asyncthrows{tryawaitsyncAll(begin:retryMove)}funcsyncAll(waiting:Bool=true,"))
         XCTAssertTrue(coordinator.contains(
@@ -786,7 +789,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         // A saved password is shown, tested and saved only for its own server.
         XCTAssertTrue(settings.contains("WebDAVKeychain().read()?.password(forSavedAddress:provider.url)"))
         XCTAssertEqual(settings.components(separatedBy: "WebDAVKeychain()").count, 2)
-        XCTAssertTrue(settings.contains("guard!isSaving,draft.hasItsPassword()else{return}"))
+        XCTAssertTrue(settings.contains("guard!isSaving,draft.isComplete()else{return}"))
         XCTAssertEqual(settings.components(separatedBy: "WebDAVPasswordField(draft:draft)").count, 3)
         let modules = try code("View/ModuleManagerView.swift")
         XCTAssertTrue(modules.contains("){syncAllModules()}.disabled(isSyncing)"))

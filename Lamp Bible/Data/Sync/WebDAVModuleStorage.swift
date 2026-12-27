@@ -238,8 +238,29 @@ struct WebDAVKeychain {
         ]
     }
 
+    /// Keeps the password while `saveAddress` saves the address it's for, and
+    /// puts back the one that was here if the address can't be saved.
+    func save(
+        _ password: String, forServerAt address: String?, insteadOf savedAddress: String?,
+        saveAddress: () throws -> Void
+    ) throws {
+        let previous = read()
+        try save(password, forServerAt: address)
+        do { try saveAddress() } catch {
+            // One that named no server was for the address saved beside it.
+            try? write(previous?.password ?? "", for: previous?.server ?? Self.server(at: savedAddress))
+            throw error
+        }
+    }
+
     /// An empty password is none: the stored one is removed.
     func save(_ password: String, forServerAt address: String?) throws {
+        try write(password, for: Self.server(at: address))
+    }
+
+    private static func server(at address: String?) -> String { address.flatMap(LampSyncAccount.server) ?? "" }
+
+    private func write(_ password: String, for server: String) throws {
         guard !password.isEmpty else {
             let status = SecItemDelete(item as CFDictionary)
             guard status == errSecSuccess || status == errSecItemNotFound else {
@@ -250,7 +271,7 @@ struct WebDAVKeychain {
         // In place, so that the last password stays where this one can't be stored.
         let value: [String: Any] = [
             kSecValueData as String: Data(password.utf8),
-            kSecAttrGeneric as String: Data((address.flatMap(LampSyncAccount.server) ?? "").utf8),
+            kSecAttrGeneric as String: Data(server.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
         ]
         var status = SecItemUpdate(item as CFDictionary, value as CFDictionary)

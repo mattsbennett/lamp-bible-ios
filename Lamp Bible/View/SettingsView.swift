@@ -1412,9 +1412,11 @@ final class WebDAVDraft {
     var server: WebDAVServer {
         get { WebDAVServer(url: url, username: username, password: typedPassword ?? knownPassword ?? "") }
         set {
-            if newValue.password != server.password { typedPassword = newValue.password }
+            let isTyped = newValue.password != server.password
             url = newValue.url
             username = newValue.username
+            // Typed as it was, it's still the one known for this server.
+            if isTyped { typedPassword = newValue.password == knownPassword ?? "" ? nil : newValue.password }
         }
     }
 
@@ -1426,7 +1428,11 @@ final class WebDAVDraft {
     }
 
     /// Whether the server can be used as typed. If not, says why.
-    func hasItsPassword() -> Bool {
+    func isComplete() -> Bool {
+        guard LampSyncAccount.server(at: url) != nil else {
+            tested = (server, "Enter an address that starts with https:// or http://.")
+            return false
+        }
         guard needsPassword else { return true }
         tested = (server, "This address is on a different server, so Lamp hasn’t filled in your password. "
             + "Check the address, then enter the password for it.")
@@ -1435,6 +1441,8 @@ final class WebDAVDraft {
 
     private func passwordWasUsed(for server: WebDAVServer) {
         guard let there = LampSyncAccount.server(at: server.url) else { return }
+        // None filled in is not none known.
+        guard typedPassword != nil || !server.password.isEmpty else { return }
         passwords[there] = server.password
         if typedPassword == server.password { typedPassword = nil }
     }
@@ -1452,7 +1460,7 @@ final class WebDAVDraft {
         saving save: (WebDAVServer) async throws -> Void = { _ in }, unreached: String,
         reaches: (WebDAVModuleStorage) async -> Bool = { await $0.isAvailable() }
     ) async {
-        guard !isTesting, hasItsPassword() else { return }
+        guard !isTesting, isComplete() else { return }
         let server = server
         passwordWasUsed(for: server)
         isTesting = true
@@ -1596,7 +1604,7 @@ struct WebDAVConfigSheet: View {
     }
 
     private func saveSettings() async {
-        guard !isSaving, draft.hasItsPassword() else { return }
+        guard !isSaving, draft.isComplete() else { return }
         isSaving = true
         defer { isSaving = false }
         let server = draft.server
