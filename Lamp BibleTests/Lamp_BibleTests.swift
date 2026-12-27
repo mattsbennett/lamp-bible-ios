@@ -31189,11 +31189,12 @@ final class FinalConversionTests: XCTestCase {
                 guard guardPlan else { return }
                 let record = try store.libraryRecords(source: source).record(path, in: source)
                 let digest = LampSyncContentRevision.digest(for: data)
-                let local = LampSyncFilePlan.Local(path: path, changedSinceUpload: record?.uploadedDigest != digest,
+                var local = LampSyncFilePlan.Local(path: path, changedSinceUpload: record?.uploadedDigest != digest,
                                                    lastRevision: record?.effectiveRevision, savedAt: nil)
+                local.isApart = !recorded
                 let plan = LampSyncFilePlan.plan(manifest: manifest, local: [local], deletedLocally: [:],
                                                  listing: listed ? [path: revision] : [:])
-                XCTAssertEqual(plan.uploads[path] != nil, state == .new, "\(state)")
+                XCTAssertEqual(plan.uploads[path] != nil, state == .new || state == .deleted, "\(state)")
             }
         }
         let outcome = try await f.run(job)
@@ -31271,12 +31272,12 @@ final class FinalConversionTests: XCTestCase {
 }
 
 extension FinalConversionTests {
-    /// The server deleted the quiz, which it and this phone had shared: with
-    /// no record of that here, one is left as a move leaves it, saying no
-    /// revision. A deletion takes no file the two never shared.
-    private func deletedQuiz(_ f: Fixture, path: String? = nil, at time: Int64? = nil) async throws {
+    /// The server deleted the quiz. Unless the test is of a server that never
+    /// had this one, the two had shared it: with no record of that here, one
+    /// is left as a move leaves it, saying no revision.
+    private func deletedQuiz(_ f: Fixture, path: String? = nil, at time: Int64? = nil, shared: Bool = true) async throws {
         var records = try await f.records()
-        if records.record(path ?? quiz, in: f.source) == nil {
+        if shared, records.record(path ?? quiz, in: f.source) == nil {
             records.sources[f.source, default: .init()].files[path ?? quiz] = .init(uploadedDigest: "previous")
             try records.save(toLibraryAt: f.root)
         }
@@ -31309,7 +31310,8 @@ extension FinalConversionTests {
 
     func testOnlyAnInstalledOrPendingRevisionSkipsTheCopy() async throws {
         for record in [LampSyncFileRecords.Record(installedRevision: "gone"),
-                       .init(pendingRevision: "gone"), .init(uploadedDigest: "previous")] {
+                       .init(pendingRevision: "gone"), .init(uploadedDigest: "previous"),
+                       .init(uploadedDigest: "previous", pendingRevision: "gone")] {
             let (f, _) = try await quizFixture()
             await f.claimOffline()
             let bytes = try await quizArchive(f)
@@ -31319,7 +31321,8 @@ extension FinalConversionTests {
             try await deletedQuiz(f)
             let report = try await f.sync()
             // One sent that no bundle ever named was never shared, and stays.
-            XCTAssertEqual(report.deletedHere, record.installedRevision == nil && record.uploadedDigest == nil ? [] : [quiz])
+            let shared = record.installedRevision != nil || (record.uploadedDigest != nil && record.pendingRevision == nil)
+            XCTAssertEqual(report.deletedHere, shared ? [quiz] : [])
             XCTAssertEqual(try copies(f), record.effectiveRevision == nil ? [bytes] : [])
         }
     }
@@ -31641,9 +31644,12 @@ extension FinalConversionTests {
         let bytes = try await quizArchive(f)
         let other = f.atOtherSource(LibraryServer())
         other.checks.moveSource.withLock { [source = other.source] in $0 = source }
-        try await deletedQuiz(other)
+        try await deletedQuiz(other, shared: false)
         let report = try await other.sync()
-        XCTAssertEqual(report.deletedHere, [quiz])
+        XCTAssertEqual(report.deletedHere, [])
+        XCTAssertEqual(report.sent.filter { $0 == quiz }, [quiz])
+        let kept = try await quizArchive(other)
+        XCTAssertEqual(kept, bytes)
         XCTAssertEqual(try copies(other), [bytes])
     }
 }
