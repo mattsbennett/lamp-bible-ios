@@ -17077,6 +17077,18 @@ final class ICloudLibraryMoveTests: XCTestCase {
         guard case .synced = try await pass.run() else { return XCTFail("expected the library to sync again") }
     }
 
+    /// Moving the library again asks for the folder as a pass does.
+    func testAMoveMakesNoLibraryWhereTheFolderSyncedWithIsMissing() async throws {
+        try seedPhoneLibrary()
+        try await movePhoneLibrary()
+        try FileManager.default.removeItem(at: root)
+        do {
+            try await movePhoneLibrary()
+            XCTFail("Moved")
+        } catch LampSyncDirectoryStore.StoreError.missingRoot {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
     /// An older Lamp Bible on iCloud Drive never reads the bundle and keeps
     /// writing the old settings file; the pass notices the file moving.
     func testAnOlderDeviceStillWritingTheOldSettingsFileIsNoticed() async throws {

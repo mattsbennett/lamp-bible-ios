@@ -878,7 +878,8 @@ extension LibrarySyncPass {
     ///
     /// The claim holds the gate, and a change of server ends it unless its
     /// bundle is on the way, so it can't write to a server left. The pass
-    /// after it takes the gate itself.
+    /// after it takes the gate itself. It claims a folder only where that is
+    /// there, if this device has synced with it, as a pass does.
     @discardableResult
     static func movePhoneLibrary(
         storage: any LibraryEndpoint, modules: ModuleSyncManager = .shared, checks: SyncCoordinator = .shared,
@@ -891,7 +892,9 @@ extension LibrarySyncPass {
             try await withPassGate(modules, waiting: true, schedule: { schedule(on: storage, after: 0) }) {
                 guard isActiveLibraryEndpoint(storage, checks: checks), !checks.endsPasses else { throw CancellationError() }
                 try await untilEnded(of: modules) {
-                    try await claim(storage)
+                    try await claim(LampSyncLibraryPass.requiringItsFolder(
+                        storage, at: storage.librarySource, of: modules.database.phone.library
+                    ))
                 }
             }
         } catch let unconfirmed as LampSyncConditionalWrite.Unconfirmed {
