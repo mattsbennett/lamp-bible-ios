@@ -45,7 +45,8 @@ final class LibraryLaunchGate: ObservableObject {
     private let conversion: @MainActor () -> LibraryConversion
     private let manager: @MainActor () -> ModuleSyncManager
     private let checks: @MainActor () -> SyncCoordinator
-    /// What else reads or writes the old store as the app starts.
+    /// What else reads or writes the library as the app starts. The search
+    /// upkeep starts only once the app may open.
     private let settled: () async -> Void
     private let isInBackground: @MainActor () -> Bool
     private let sleep: (Duration) async throws -> Void
@@ -63,7 +64,6 @@ final class LibraryLaunchGate: ObservableObject {
         checks: @escaping () -> SyncCoordinator = { .shared },
         settled: @escaping () async -> Void = {
             await PhoneLibrary.launchTask.value
-            await SearchIndexMaintenance.waitUntilFinished()
         },
         isInBackground: @escaping () -> Bool = { UIApplication.shared.applicationState == .background },
         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
@@ -157,6 +157,7 @@ final class LibraryLaunchGate: ObservableObject {
     private static let noServer = ""
 
     private func run() async {
+        let start = ContinuousClock.now
         var tries = 0
         var setsAside: Stop?
         var recovers = false, isInFront = false
@@ -174,6 +175,9 @@ final class LibraryLaunchGate: ObservableObject {
             switch ending {
             case .open:
                 state = .open
+                let waited = start.duration(to: .now).components
+                let ms = waited.seconds * 1000 + waited.attoseconds / 1_000_000_000_000_000
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE gate wait ms=\(ms) stopped=\(hasStopped)").write()
                 return
             case .background:
                 tries = 0
@@ -233,6 +237,8 @@ final class LibraryLaunchGate: ObservableObject {
         var job = conversion()
         let store = job.database
         guard !store.isSyncClaimed, !job.kinds.isEmpty else { return .open }
+        job.exceptionDefaults = checks.checkDefaults
+        await job.replayPublication()
         let due = await Task.detached { [job] in Due(job) }.value
         guard !due.kinds.isEmpty else { return .open }
         if let first = due.full.first {
@@ -240,7 +246,6 @@ final class LibraryLaunchGate: ObservableObject {
             if stop == nil { state = .moving(first) }
             await settled()
         }
-        job.exceptionDefaults = checks.checkDefaults
         job.kinds = due.kinds
         let source = due.isSyncOff ? nil : checks.moveSource.withLock { $0 }
         var pause: LibraryConversion.Pause?
@@ -292,7 +297,7 @@ final class LibraryLaunchGate: ObservableObject {
         let store = job.database
         // Before anything is put in the library, which has the only copy of a
         // kind this store lost.
-        do { try await job.recoverClaims(source: source) } catch where !MoveProgress.interrupted(error) {
+        do { try await job.recoverClaims(source: source, orEmpty: true) } catch where !MoveProgress.interrupted(error) {
             job.logDeferred(.init(publicText: "Claim recovery deferred: \(PhoneLibrary.errorCase(error))"))
         }
         var pause: LibraryConversion.Pause?, interrupted: Error?

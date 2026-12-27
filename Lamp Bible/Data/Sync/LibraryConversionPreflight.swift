@@ -464,7 +464,9 @@ enum LibraryConversionPreflight {
         case .commentary:
             return try base + size("commentary_books", "module_id", ["media_json", "front_matter_json"])
                 + size("commentary_units", "module_id", [
-                "introduction_json", "translation_json", "commentary_json", "footnotes_json", "search_text", "blocks_json", "footnotes_text"
+                "introduction_json", "translation_json", "commentary_json", "footnotes_json", "search_text", "blocks_json",
+                // What the file gets in its place is no longer than the notes.
+                "COALESCE(footnotes_text, footnotes_json)"
             ]) + size("commentary_front_matter", "module_id", ["blocks_json", "search_text"])
         case .translation:
             return try base + size("translation_verses", "translation_id", [

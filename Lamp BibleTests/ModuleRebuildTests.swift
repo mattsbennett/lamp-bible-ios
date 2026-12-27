@@ -229,6 +229,84 @@ final class ModuleRebuildTests: XCTestCase {
         }
     }
 
+    /// The old store may not have a row's search text yet. The file gets what
+    /// the search upkeep would write, and the store is left to the upkeep.
+    func testSearchTextNotYetWrittenIsFilledInOnlyInTheFile() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE commentary_units SET footnotes_text = NULL, footnotes_json =
+                    '[{"id":"1","content":{"text":"See Zuntz","annotations":[{"type":"accordance"}]}},{"id":"2","content":"and\\/or"}]';
+                UPDATE commentary_units SET footnotes_json = NULL WHERE title = 'The week';
+                UPDATE commentary_units SET footnotes_text = 'as it came' WHERE title = 'Egypt';
+                UPDATE dictionary_entries SET search_text = NULL, senses_json =
+                    '[{"definition":"scarlet and\\/or red","senses":[{"gloss":"thread"}]}]';
+                UPDATE dictionary_entries SET search_text = 'as it came', senses_json = '[]'
+                    WHERE rowid = (SELECT max(rowid) FROM dictionary_entries);
+                """)
+        }
+        func waiting() throws -> [Int] {
+            try store.read { db in
+                try ["commentary_units WHERE footnotes_text", "dictionary_entries WHERE search_text"].map {
+                    try Int.fetchOne(db, sql: "SELECT count(*) FROM \($0) IS NULL") ?? 0
+                }
+            }
+        }
+        let modules: [(ModuleType, String)] = [(.commentary, "beginnings"), (.commentary, "origins"),
+                                               (.dictionary, "roots"), (.dictionary, "terms")]
+        func files() async throws -> [[String: [Row]]] {
+            var files: [[String: [Row]]] = []
+            for (kind, id) in modules {
+                files.append(try await ModuleRebuild.withDatabase(kind: kind, moduleID: id, from: store.fileURL) { url in
+                    let queue = try DatabaseQueue(path: url.path)
+                    defer { try? queue.close() }
+                    return try await queue.read { db in
+                        func found(_ word: String) throws -> Int {
+                            try kind == .commentary
+                                ? LampModuleSearch.commentary(in: db, modules: [.init(id: id, name: id)],
+                                                              query: LampSearchQuery(word), limit: 9).count
+                                : LampModuleSearch.dictionaryEntries(in: db, dictionaries: [id],
+                                                                     query: LampSearchQuery(word), limit: 9).count
+                        }
+                        // The index has the notes' words, and not the names in their JSON.
+                        if kind == .commentary {
+                            XCTAssertGreaterThan(try found("Zuntz"), 0, id)
+                            XCTAssertEqual(try found("accordance"), 0, id)
+                        }
+                        // Two senses' words make no phrase, and a slash is written plain.
+                        if id == "roots" {
+                            XCTAssertGreaterThan(try found("\"and/or red\""), 0)
+                            XCTAssertEqual(try found("\"red thread\""), 0)
+                        }
+                        let tables = try String.fetchAll(db, sql: """
+                            SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name
+                            """)
+                        return try Dictionary(uniqueKeysWithValues: tables.map {
+                            ($0, try Row.fetchAll(db, sql: "SELECT * FROM \($0.quotedDatabaseIdentifier)"))
+                        })
+                    }
+                })
+            }
+            return files
+        }
+
+        let before = try waiting()
+        XCTAssertGreaterThan(try XCTUnwrap(before.min()), 0)
+        let first = try await files()
+        XCTAssertEqual(try waiting(), before)
+        XCTAssertTrue(first[2...].contains { $0["dictionary_entries"]?.contains { ($0["search_text"] as String?) == "as it came" } == true })
+        XCTAssertTrue(first[1]["commentary_units"]?.contains { ($0["footnotes_text"] as String?) == "as it came" } == true)
+
+        let defaults = TemporaryDefaults()
+        await SearchIndexMaintenance.maintain(store, defaults: defaults.defaults).value
+        XCTAssertEqual(try waiting(), [0, 0])
+        let second = try await files()
+        for (index, module) in modules.enumerated() {
+            XCTAssertEqual(first[index].keys.sorted(), second[index].keys.sorted(), module.1)
+            for (table, rows) in first[index] { XCTAssertEqual(rows, second[index][table], "\(module.1) \(table)") }
+        }
+    }
+
     func testDictionaryArticlesWithoutMediaStillRequire31() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { try $0.execute(sql: "UPDATE dictionary_articles SET media_json = NULL") }

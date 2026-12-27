@@ -409,7 +409,7 @@ final class CommentaryReadsTests: XCTestCase {
     func testFetchSkipsOnlyRebuildChecks() async throws {
         let (store, server, _) = try await UserModulesFixture.agreed(in: self)
         try store.write { db in
-            try db.execute(sql: "UPDATE commentary_units SET footnotes_text = NULL WHERE module_id = 'origins'")
+            try db.execute(sql: "UPDATE commentary_units SET parent_id = 'another:parent' WHERE module_id = 'origins'")
         }
         let fetch = try origins(store, source: UserModulesFixture.source)
         XCTAssertFalse(fetch.noRecord)
@@ -418,16 +418,8 @@ final class CommentaryReadsTests: XCTestCase {
             let rebuild = try origins(store, source: source)
             XCTAssertEqual(rebuild.noRecord, source != nil)
             XCTAssertTrue(rebuild.blockers.contains(.notRebuildable))
-            XCTAssertEqual(rebuild.missingColumn, "commentary_units.footnotes_text")
+            XCTAssertEqual(rebuild.missingColumn, "commentary_units.parent_id")
         }
-        try store.write { db in
-            try db.execute(sql: """
-                UPDATE commentary_units SET footnotes_text = '', parent_id = 'another:parent'
-                WHERE module_id = 'origins'
-                """)
-        }
-        XCTAssertTrue(try origins(store, source: UserModulesFixture.source).blockers.isEmpty)
-        try store.write { try $0.execute(sql: "UPDATE commentary_units SET footnotes_text = NULL WHERE module_id = 'origins'") }
         try await convert(store, fetching: server)
     }
 
@@ -498,17 +490,17 @@ final class CommentaryReadsTests: XCTestCase {
         XCTAssertEqual(book.seriesFull, "Origins")
     }
 
-    func testNullFootnoteTextSetsAsideOnlyTheAffectedModule() async throws {
+    func testAnotherModulesPrefixSetsAsideOnlyTheAffectedModule() async throws {
         let store = try UserModulesFixture.settled(in: self)
-        try store.write { try $0.execute(sql: "UPDATE commentary_units SET footnotes_text = NULL WHERE module_id = 'origins'") }
+        try store.write { try $0.execute(sql: "UPDATE commentary_units SET parent_id = 'another:parent' WHERE module_id = 'origins'") }
         await conversion(store).run(nil)
         XCTAssertTrue(store.isClaimed(.commentary))
-        XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "origins" })
+        XCTAssertEqual(try store.phone.installedModules().map(\.module.id), ["beginnings"])
         do {
             try await ModuleRebuild.withDatabase(kind: .commentary, moduleID: "origins", from: store.fileURL) { _ in
-                XCTFail("Allowed a NULL into a compiled NOT NULL column")
+                XCTFail("Allowed another module's prefix")
             }
-        } catch ModuleRebuild.Failure.notRebuildable(.commentary, "origins", "commentary_units.footnotes_text") {}
+        } catch ModuleRebuild.Failure.notRebuildable(.commentary, "origins", "commentary_units.parent_id") {}
     }
 
     func testSeriesWithoutFormatCannotPassVerification() async throws {

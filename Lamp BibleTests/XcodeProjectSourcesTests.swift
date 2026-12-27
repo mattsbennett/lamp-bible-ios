@@ -848,11 +848,17 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ))
         let app = try compact("LampBibleApp.swift")
         XCTAssertTrue(app.contains("Task(priority:.utility){awaitPhoneLibrary.shared.removeTakenAlongNote()}"))
-        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitSelf.realmMigration.valueawaitgate.pass()awaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
+        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitSelf.realmMigration.valueawaitgate.pass()awaitLibraryRecordsMove.atLaunch()LibraryOpening.open()SearchIndexMaintenance.start()ModuleSyncManager.shared.startReadingConflicts()"))
+        // The search upkeep starts nowhere else, and the gate doesn't wait for it.
+        XCTAssertEqual(app.components(separatedBy: "SearchIndexMaintenance").count, 2)
+        XCTAssertFalse(try compact("Data/LibraryLaunchGate.swift").contains("SearchIndexMaintenance"))
+        // Which nothing else starts for the app's own store.
+        XCTAssertTrue(try compact("Data/ModuleSyncManager.swift").contains("staticletshared=ModuleSyncManager(database:.shared,readsConflicts:false)"))
         // Nothing but the person's confirmed tap goes past what can't move.
         XCTAssertTrue(app.contains(",action:openWithout)"))
         XCTAssertEqual(app.components(separatedBy: "openWithout").count, 5)
         let conversion = try compact("Data/LibraryConversion.swift")
+        XCTAssertTrue(conversion.contains("awaitPhoneLibrary.launchTask.valueawaitSearchIndexMaintenance.waitUntilFinished()"))
         XCTAssertTrue(conversion.contains("guard!database.isSyncClaimed,database.claimedKinds.isSuperset"))
         XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))
         let database = try compact("Data/ModuleDatabase.swift")

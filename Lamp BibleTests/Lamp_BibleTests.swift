@@ -35765,6 +35765,31 @@ extension ModuleDatabaseSetAsideTests {
         XCTAssertEqual(try old.read { try String.fetchAll($0, sql: "SELECT id FROM modules") }, ["old"])
     }
 
+    @discardableResult
+    private func picture(_ path: String, in database: ModuleDatabase) throws -> URL {
+        let url = database.documentsURL.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(path.utf8).write(to: url)
+        return url
+    }
+
+    func testAnUnconvertedStoreGoesWithEveryPicture() throws {
+        let database = try ModuleDatabase(at: temporaryDatabase()), files = FileManager.default
+        // The last is from a build before the folder had its name now.
+        let paths = ["ModuleMediaCache/guide/map.png", "CommentaryMediaCache/origins/map.png", "NoteMedia/notes/1/map.png",
+                     "WritingMedia/writing/1/map.png", "DevotionalMedia/journal/1/map.png"]
+        for path in paths { try picture(path, in: database) }
+        // A link is the person's, and is kept as one.
+        let link = database.documentsURL.appendingPathComponent("DictionaryMediaCache")
+        try files.createSymbolicLink(atPath: link.path, withDestinationPath: "/nowhere")
+        try database.setAsideUnconvertedStore()
+        let folder = try setAsideFolder(for: database)
+        for path in paths { XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(path)), Data(path.utf8), path) }
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: folder.appendingPathComponent(link.lastPathComponent).path), "/nowhere")
+        // A copy, as what had moved is still handed on from there.
+        for path in paths.dropLast() { XCTAssertTrue(files.fileExists(atPath: database.documentsURL.appendingPathComponent(path).path), path) }
+    }
+
     func testAStoreWhoseMoveWasCutShortFinishesWhenItOpens() throws {
         let suffixes = ["", "-wal", "-shm"]
         for moved in 0...3 {
@@ -35792,8 +35817,9 @@ extension ModuleDatabaseSetAsideTests {
 
     func testAStoreThatCannotBeSetAsideGoesOnBeingUsed() throws {
         struct Refused: Error {}
-        for file in ["usermodules.db", "usermodules.db-journal", ModuleDatabase.gatheringName] {
+        for file in ["NoteMedia", "usermodules.db", "usermodules.db-journal", ModuleDatabase.gatheringName] {
             let database = try ModuleDatabase(at: temporaryDatabase())
+            let picture = try picture("NoteMedia/notes/1001001/map.png", in: database)
             try database.write { db in
                 try db.execute(sql: "INSERT INTO modules (id, type, name, file_path) VALUES ('old', 'notes', 'Old', 'old.lamp')")
             }
@@ -35805,6 +35831,7 @@ extension ModuleDatabaseSetAsideTests {
             XCTAssertNil(database.setAsideFolder, file)
             XCTAssertEqual(try modules(database), ["old"], file)
             XCTAssertEqual(try names(in: database.setAsideParent()), [], file)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: picture.path), file)
             // Nothing is left to be taken for a move cut short.
             XCTAssertEqual(try modules(ModuleDatabase(at: database.fileURL)), ["old"], file)
         }

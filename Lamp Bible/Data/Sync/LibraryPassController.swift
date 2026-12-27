@@ -637,7 +637,9 @@ extension LibrarySyncPass {
                               begin: @escaping @MainActor () -> Void = {}) async throws -> Outcome {
         try await atActiveEndpoint(storage, modules: .shared, checks: .shared, waiting: waiting, ready: {
             // A one-time search index rebuild may be running on its own
-            // connection, and this pass writes the content it indexes.
+            // connection, and this pass writes the content it indexes. The
+            // search text it fills in is also part of what a conversion
+            // checks is unchanged.
             await SearchIndexMaintenance.waitUntilFinished()
         }, schedule: { schedule(on: storage, after: 0) }) {
             begin()

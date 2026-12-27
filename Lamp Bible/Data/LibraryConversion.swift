@@ -42,6 +42,7 @@ struct LibraryConversion {
     @MainActor static let launchTask = Task {
         guard !enabledKinds.isEmpty else { return }
         await PhoneLibrary.launchTask.value
+        // The old store may be removed below, and its upkeep may be running.
         await SearchIndexMaintenance.waitUntilFinished()
         @MainActor func schedule() {
             if let storage = libraryEndpoint(for: ModuleSyncManager.shared.getStorage()) {
@@ -482,34 +483,54 @@ struct LibraryConversion {
     /// A replacement usermodules.db has lost the claims as well as its rows.
     /// Recover the claims before staging anything: with nothing of a kind in
     /// the old store, what the library has of it is the only copy.
-    @concurrent func recoverClaims(source: String?) async throws {
-        for kind in kinds where !database.isClaimed(kind) { _ = try await recoverClaim(kind, source: source) }
+    ///
+    /// `orEmpty` also claims those that neither has anything of, which have
+    /// nothing to move or to compare.
+    @concurrent func recoverClaims(source: String?, orEmpty: Bool = false) async throws {
+        var installed: [LampInstalledModuleFile]?
+        for kind in kinds where !database.isClaimed(kind) {
+            guard try database.read({ try ConversionInventory.isEmpty(kind, in: $0) }) else { continue }
+            if installed == nil { installed = try await phone.library.installedModuleFiles() }
+            _ = try await recoverClaim(kind, source: source, installed: installed, orEmpty: orEmpty)
+        }
     }
 
     /// Claims the kind as the library has it, if the old store has nothing of
     /// it and the library has some this store didn't stage.
-    private func recoverClaim(_ kind: ModuleType, source: String?) async throws -> Bool {
+    private func recoverClaim(
+        _ kind: ModuleType, source: String?, installed: [LampInstalledModuleFile]? = nil, orEmpty: Bool = false
+    ) async throws -> Bool {
         try Task.checkCancellation()
         let generation = database.generation
         guard try database.read({ try ConversionInventory.isEmpty(kind, in: $0) }) else { return false }
         let library = phone.library
         let store = try LampFileIdentity(regularFileAt: storeURL)
-        let files = try await library.installedModuleFiles().filter { $0.module.kind == kind }
+        let listing = if let installed { installed } else { try await library.installedModuleFiles() }
+        let files = listing.filter { $0.module.kind == kind }
         let held = try files.map { ($0.fileURL, try LampFileIdentity(regularFileAt: $0.fileURL)) }
         let personal = PersonalConversionPreflight.kinds.contains(kind)
         let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
+        let move = PersonalConversion(database: database, library: library)
+        // Anything the note has of it is for a conversion to settle.
+        func isNowhere() throws -> Bool {
+            guard try orEmpty && files.isEmpty && !(personal && move.hasPersonalRows(kind)) else { return false }
+            let note = try load(), key = kind.rawValue
+            return note.personal?[key] == nil && note.entries[key]?.isEmpty != false && note.placing?[key]?.isEmpty != false
+        }
         func holdsPersonal() throws -> Bool {
-            let move = PersonalConversion(database: database, library: library)
             guard try !files.isEmpty || move.hasPersonalRows(kind) else { return false }
             let pair = PersonalStage(owner: store, destination: try LampFileIdentity(regularFileAt: userData))
             return try load().personal?[kind.rawValue]?.belongs(to: pair) != true
         }
-        if personal {
-            _ = try await library.editableModules()
-            guard try holdsPersonal() else { return false }
-        } else {
-            let note = try load()
-            guard !files.isEmpty, try !files.contains(where: { try isStaged($0, by: store, in: note) }) else { return false }
+        if personal { _ = try await library.editableModules() }
+        let isNew = try isNowhere()
+        if !isNew {
+            if personal {
+                guard try holdsPersonal() else { return false }
+            } else {
+                let note = try load()
+                guard !files.isEmpty, try !files.contains(where: { try isStaged($0, by: store, in: note) }) else { return false }
+            }
         }
         if !files.isEmpty { try await phone.load() }
         try hook(.beforeFlip)
@@ -518,12 +539,15 @@ struct LibraryConversion {
             guard try ConversionInventory.isEmpty(kind, in: db),
                   try LampFileIdentity(regularFileAt: storeURL).place == store.place,
                   try held.allSatisfy({ try LampFileIdentity(regularFileAt: $0.0) == $0.1 }),
-                  try !personal || holdsPersonal()
+                  try isNew ? isNowhere() : !personal || holdsPersonal()
             else { throw Failure.changed }
+            guard !isNew || source != nil || isSyncOff() else { throw ClaimChange.sync }
         }
-        var note = try load()
-        note.finish(kind)
-        try save(note)
+        if try PathKind(at: noteURL) != .nothing {
+            var note = try load()
+            note.finish(kind)
+            try save(note)
+        }
         await notify(kind)
         return true
     }
@@ -679,6 +703,14 @@ struct LibraryConversion {
         note.publication = nil
         note.storeAside = nil
         try save(note)
+    }
+
+    /// For a launch with nothing left to move, where no conversion would.
+    /// What can't be replayed now stays in the note for the next.
+    @concurrent func replayPublication() async {
+        do { try await restorePublication() } catch {
+            logDeferred(.init(publicText: "Set aside list deferred: \(PhoneLibrary.errorCase(error))"))
+        }
     }
 
     /// Puts the whole old store in Set Aside, for someone who would rather
@@ -2502,19 +2534,8 @@ private extension LibraryConversion {
     }
 
     func pictureSource(_ selection: Selection) throws -> URL? {
-        func cache(_ kind: LampBookMediaFiles.Kind) -> URL {
-            PhoneRoots(documents: database.documentsURL, library: nil).pictures("any", kind: kind, among: [])
-                .install.deletingLastPathComponent()
-        }
-        let all: URL? = switch selection.kind {
-        case .notes: database.documentsURL.appendingPathComponent(LampSyncFolderLayout.noteMediaDirectory)
-        case .devotional: database.documentsURL.appendingPathComponent(LampSyncFolderLayout.devotionalMediaDirectory)
-        case .book: cache(.book)
-        case .commentary: cache(.commentary)
-        case .dictionary: cache(.dictionary)
-        default: nil
-        }
-        guard let url = selection.all == true ? all : selection.pictures(in: database.documentsURL) else { return nil }
+        guard let url = selection.all == true ? database.oldPictureFolder(selection.kind) : selection.pictures(in: database.documentsURL)
+        else { return nil }
         var cursor = url
         var chain = [URL]()
         let root = database.documentsURL.standardizedFileURL.path

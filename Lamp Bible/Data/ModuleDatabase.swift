@@ -470,10 +470,10 @@ class ModuleDatabase {
         _ = try newSetAsideFolder { try manager.moveItem(at: place, to: $0) }
     }
 
-    /// Puts the store in Set Aside, whatever is in it, and opens an empty one:
-    /// the last ending for a store that can't move into the library. Renames
-    /// alone, so it needs no space and reads nothing. `LibraryConversion`
-    /// settles what it had half moved first.
+    /// Puts the store in Set Aside, whatever is in it, with its pictures, and
+    /// opens an empty one: the last ending for a store that can't move into
+    /// the library. Clones and renames alone, so it needs no room for the data
+    /// and reads none. `LibraryConversion` settles what it had half moved first.
     func setAsideUnconvertedStore() throws {
         precondition(!readOnly)
         try opening.withLock {
@@ -485,8 +485,10 @@ class ModuleDatabase {
             let manager = FileManager.default, place = gatheringPlace
             var moved: [(from: URL, to: URL)] = []
             do {
-                // The database first, as in `finishSettingStoreAside`.
                 try manager.createDirectory(at: place, withIntermediateDirectories: false)
+                // All that can want room, while the store is still in place.
+                try clonePictures(into: place)
+                // Then the database first, as in `finishSettingStoreAside`.
                 for url in [fileURL] + sidecars where try PathKind(at: url) != .nothing {
                     #if DEBUG
                     try Self.settingStoreAside?(url)
@@ -503,8 +505,8 @@ class ModuleDatabase {
                 // The database goes back last. If its log can't, both stay
                 // gathered and the next launch finishes.
                 for (from, to) in moved.reversed() { try manager.moveItem(at: to, to: from) }
-                // Only if it is empty.
-                rmdir(place.path)
+                // Only clones are left in it.
+                try? manager.removeItem(at: place)
                 try openNew()
                 throw error
             }
@@ -514,8 +516,43 @@ class ModuleDatabase {
         if isAppDatabase { PlanMetaDataCache.shared.invalidate(translationID: nil) }
     }
 
+    /// Where a kind's pictures are until it moves.
+    func oldPictureFolder(_ kind: ModuleType) -> URL? {
+        func cache(_ kind: LampBookMediaFiles.Kind) -> URL {
+            PhoneRoots(documents: documentsURL, library: nil).pictures("any", kind: kind, among: []).install.deletingLastPathComponent()
+        }
+        return switch kind {
+        case .notes: documentsURL.appendingPathComponent(LampSyncFolderLayout.noteMediaDirectory)
+        case .devotional: documentsURL.appendingPathComponent(LampSyncFolderLayout.devotionalMediaDirectory)
+        case .book: cache(.book)
+        case .commentary: cache(.commentary)
+        case .dictionary: cache(.dictionary)
+        default: nil
+        }
+    }
+
+    private var oldPictureFolders: [URL] {
+        ModuleType.allCases.compactMap(oldPictureFolder)
+            // Anything `moveFormatThreeWritingMedia` couldn't move.
+            + [documentsURL.appendingPathComponent(LampSyncFolderLayout.FormatThree.writingMediaDirectory)]
+    }
+
+    /// The old folders stay, as `LibraryRecordsMove` still hands on from them
+    /// the pictures of kinds that had moved. A real copy could fill the disk
+    /// half way, so where there can be no clone this fails.
+    private func clonePictures(into place: URL) throws {
+        for folder in oldPictureFolders where try PathKind(at: folder) != .nothing {
+            #if DEBUG
+            try Self.settingStoreAside?(folder)
+            #endif
+            guard clonefile(folder.path, place.appendingPathComponent(folder.lastPathComponent).path, UInt32(CLONE_NOFOLLOW)) == 0
+            else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+    }
+
     /// Finishes what a kill cut short. The database moves first, so with it
-    /// gathered and none in its place the log still there is its own.
+    /// gathered and none in its place the log still there is its own. Without
+    /// it there are only clones, and the store never went.
     private func finishSettingStoreAside() throws {
         let manager = FileManager.default, place = gatheringPlace
         guard try PathKind(at: place) != .nothing else { return }
@@ -526,7 +563,8 @@ class ModuleDatabase {
                 try manager.moveItem(at: url, to: place.appendingPathComponent(url.lastPathComponent))
             }
         }
-        if try manager.contentsOfDirectory(atPath: place.path).isEmpty { return try manager.removeItem(at: place) }
+        let clones = Set(oldPictureFolders.map(\.lastPathComponent))
+        if try manager.contentsOfDirectory(atPath: place.path).allSatisfy(clones.contains) { return try manager.removeItem(at: place) }
         setAsideFolder = try newSetAsideFolder { try manager.moveItem(at: place, to: $0) }
     }
 
@@ -5866,6 +5904,8 @@ enum SearchIndexRepair {
 /// commentary index, in the background, and lets sync wait for it: sync is
 /// what writes the content these indexes read. Then, and after each sync or
 /// import, makes the word lists of the indexes written since (`SearchWordLists`).
+/// Started once the app is open. The move before that doesn't need it:
+/// `ModuleRebuild` fills in the same text in the files it makes.
 @MainActor
 enum SearchIndexMaintenance {
     private static let completedKey = "SearchIndexRepair.completed.v1"
@@ -5905,7 +5945,9 @@ enum SearchIndexMaintenance {
     static func maintain(_ database: ModuleDatabase? = nil, defaults: UserDefaults) -> Task<Void, Never> {
         let needsRepair = !defaults.bool(forKey: completedKey)
         return Task.detached(priority: .utility) {
-            guard let url = (database ?? .shared).storeURL else { return }
+            let database = database ?? .shared
+            // Once everything has moved, no search reads the old store.
+            guard !database.isSyncClaimed, let url = database.storeURL else { return }
             do {
                 var config = Configuration()
                 config.busyMode = .timeout(10)

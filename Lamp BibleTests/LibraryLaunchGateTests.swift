@@ -141,6 +141,33 @@ final class LibraryLaunchGateTests: XCTestCase {
         return try Dictionary(uniqueKeysWithValues: files.map { ($0.module.id, try Data(contentsOf: $0.fileURL)) })
     }
 
+    private static let pictureFolders = ["ModuleMediaCache", "CommentaryMediaCache", "DictionaryMediaCache", "NoteMedia", "WritingMedia"]
+
+    /// Every picture in the folders the store's kinds keep them in, by its path.
+    private func pictures(in parent: URL) throws -> [String: Data] {
+        var found: [String: Data] = [:]
+        for name in Self.pictureFolders where fm.fileExists(atPath: parent.appendingPathComponent(name).path) {
+            for path in try fm.subpathsOfDirectory(atPath: parent.appendingPathComponent(name).path) {
+                let url = parent.appendingPathComponent(name).appendingPathComponent(path)
+                if try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+                    found["\(name)/\(path)"] = try Data(contentsOf: url)
+                }
+            }
+        }
+        return found
+    }
+
+    /// The disk as a kill leaves it. Whatever the app goes on to do, it does
+    /// elsewhere, until this puts back what there was.
+    nonisolated private static func kill(_ store: ModuleDatabase) throws -> () throws -> Void {
+        let folder = store.documentsURL, kept = folder.appendingPathExtension("killed")
+        try FileManager.default.moveItem(at: folder, to: kept)
+        return {
+            if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+            try FileManager.default.moveItem(at: kept, to: folder)
+        }
+    }
+
     // MARK: Opening
 
     func testNothingOpensOverAnUnclaimedKind() async throws {
@@ -173,7 +200,11 @@ final class LibraryLaunchGateTests: XCTestCase {
             let device = await Device(try UserModulesFixture.empty(in: self), syncOn: syncOn)
             // Nor does it wait to be in front.
             device.inBackground = true
+            // A claim is all it takes.
+            device.job.hook = { XCTAssertTrue([.beforeFlip, .beforeCommit].contains($0), "\($0)") }
             await device.gate.pass()
+            XCTAssertFalse(fm.fileExists(atPath: device.job.noteURL.path))
+            XCTAssertFalse(fm.fileExists(atPath: device.store.setAsidePlace.path))
             XCTAssertEqual(device.states, [.opening, .open])
             XCTAssertEqual(device.settled, 0)
             XCTAssertEqual(device.store.claimedKinds, syncOn == nil ? every : personal)
@@ -186,6 +217,32 @@ final class LibraryLaunchGateTests: XCTestCase {
             XCTAssertEqual(failing.states, [.opening, .open])
             XCTAssertEqual(failing.store.claimedKinds, [])
         }
+    }
+
+    /// With nothing left of it in the store, what the store had half moved
+    /// isn't the library's own.
+    func testAnEmptiedKindIsNotClaimedWithItsStage() async throws {
+        let store = try full()
+        let device = await Device(store)
+        device.job.kinds = [.notes]
+        device.job.hook = { if $0 == .personalStaged { throw Killed() } }
+        _ = await device.gate.start()
+        let staged = try await store.phone.library.verseNotes()
+        XCTAssertFalse(staged.isEmpty)
+        try store.write { db in
+            try db.execute(sql: """
+                DELETE FROM note_entries; DELETE FROM modules WHERE type = 'notes';
+                DELETE FROM personal_sync_ledger WHERE kind = 'note';
+                DELETE FROM sync_file_records; DELETE FROM sync_pending_manifest_changes
+                """)
+            XCTAssertTrue(try ConversionInventory.isEmpty(.notes, in: db))
+        }
+        let next = try await device.relaunched()
+        next.job.kinds = [.notes]
+        await next.gate.pass()
+        XCTAssertTrue(next.store.isClaimed(.notes))
+        let left = try await next.store.phone.library.verseNotes()
+        XCTAssertEqual(left.map(\.id), [])
     }
 
     func testAMovedDeviceAsksNothing() async throws {
@@ -258,21 +315,27 @@ final class LibraryLaunchGateTests: XCTestCase {
         XCTAssertEqual(device.store.claimedKinds, [])
 
         // Its rest isn't over, and nothing but the person cuts it short.
-        let before = device.states.count
+        func comeBack() async -> Bool {
+            let before = device.states.count
+            device.gate.cameToForeground()
+            await Task.yield()
+            return device.states.count > before
+        }
+        let early = await comeBack()
+        XCTAssertFalse(early)
+        let now = ContinuousClock.now + .seconds(4000)
+        device.job.clock = { now }
         device.gate.cameToForeground()
-        await Task.yield()
-        XCTAssertEqual(device.states.count, before)
-        device.gate.tryAgain()
         let again = await next(device.gate)
         XCTAssertEqual(again, .stopped(stop))
         XCTAssertEqual(try setAside(device.store), [])
         XCTAssertNil(try device.exceptions.store)
 
-        // What it says is needed is enough.
+        // What it says is needed is enough, and a tap waits for no rest.
         free.withLock { $0 = needed }
-        let now = ContinuousClock.now + .seconds(4000)
-        device.job.clock = { now }
-        device.gate.cameToForeground()
+        let resting = await comeBack()
+        XCTAssertFalse(resting)
+        device.gate.tryAgain()
         let end = await next(device.gate)
         XCTAssertEqual(end, .open)
         XCTAssertEqual(device.store.claimedKinds, Set(LibraryConversionPreflight.kinds))
@@ -534,6 +597,202 @@ final class LibraryLaunchGateTests: XCTestCase {
         }
     }
 
+    /// The pictures are outside the database, and go with it. Cut off
+    /// anywhere, it leaves the store as it was or a whole copy.
+    func testOpenWithoutOnAFullDiskKeepsEveryPicture() async throws {
+        let steps = [nil, "ModuleMediaCache", "WritingMedia", "usermodules.db", ModuleDatabase.gatheringName, "storeAside"]
+        for syncOn in [nil, source] {
+            for step in steps {
+                let label = "\(syncOn ?? "off") \(step ?? "not killed")"
+                let store = try full(), documents = store.documentsURL
+                let term = documents.appendingPathComponent("DictionaryMediaCache/terms/scroll.png")
+                try fm.createDirectory(at: term.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("Scroll".utf8).write(to: term)
+                var device = await Device(store, syncOn: syncOn)
+                // Moved before. Its pictures are still to be handed on.
+                var moved = device.job
+                moved.kinds = [.quiz, .book]
+                moved.isSyncOff = { true }
+                try await LibrarySyncPass.withPassGate(device.manager, schedule: {}) { [moved] in _ = await moved.run(nil) }
+                XCTAssertEqual(store.claimedKinds, [.quiz, .book], label)
+                let before = try pictures(in: documents)
+                XCTAssertEqual(Set(before.keys.map { $0.prefix { $0 != "/" } }), Set(Self.pictureFolders.map { $0[...] }))
+
+                let isFull = OSAllocatedUnfairLock(initialState: false), restore = OSAllocatedUnfairLock<(() throws -> Void)?>(uncheckedState: nil)
+                let stopHere: @Sendable (String) throws -> Void = { name in
+                    guard name == step, isFull.withLock({ $0 }) else { return }
+                    let back = try Self.kill(store)
+                    restore.withLockUnchecked { $0 = back }
+                    throw Killed()
+                }
+                device.job.hook = {
+                    if [.pruned, .exported].contains($0) { throw POSIXError(.ENOSPC) }
+                    if $0 == .storeAside { try stopHere("storeAside") }
+                }
+                let end = try await ModuleDatabase.$settingStoreAside.withValue({ try stopHere($0.lastPathComponent) }) {
+                    let state = await device.gate.start()
+                    guard case .stopped(let stop) = state, case .lowSpace = stop.reason else { throw Killed() }
+                    isFull.withLock { $0 = true }
+                    device.job.fileDigest = { _ in throw POSIXError(.ENOSPC) }
+                    device.gate.openWithout()
+                    return await next(device.gate)
+                }
+                if step != nil {
+                    guard case .stopped = end else { return XCTFail("\(label) \(end)") }
+                    try XCTUnwrap(restore.withLockUnchecked { $0 }, label)()
+                    device = try await device.relaunched(syncOn: syncOn)
+                    await device.gate.pass()
+                }
+                XCTAssertEqual(device.gate.state, .open, label)
+                XCTAssertFalse(fm.fileExists(atPath: store.setAsidePlace.appendingPathComponent(ModuleDatabase.gatheringName).path), label)
+                XCTAssertEqual(try pictures(in: documents), before, label)
+                let folders = try setAside(store).filter { $0.hasPrefix(store.setAsideName) }
+                if [nil, ModuleDatabase.gatheringName, "storeAside"].contains(step) {
+                    XCTAssertEqual(folders.count, 1, label)
+                    let copy = store.setAsidePlace.appendingPathComponent(try XCTUnwrap(folders.first, label))
+                    XCTAssertTrue(fm.fileExists(atPath: copy.appendingPathComponent(store.fileURL.lastPathComponent).path), label)
+                    XCTAssertEqual(try pictures(in: copy), before, label)
+                    XCTAssertEqual(try device.exceptions.store.map(Set.init), every.subtracting([.quiz, .book]), label)
+                } else {
+                    // The store never went, so it moved at the next launch.
+                    XCTAssertEqual(folders, [], label)
+                    XCTAssertNil(try device.exceptions.store, label)
+                    XCTAssertTrue(device.store.claimedKinds.isSuperset(of: personal), label)
+                }
+                guard syncOn == nil else { continue }
+                let next = try await device.relaunched()
+                await next.job.launch(manager: next.manager, checks: next.checks)
+                XCTAssertTrue(next.store.isSyncClaimed, label)
+                let handedOn = next.store.phone.library.rootURL.appendingPathComponent("Media/Books/guide/map.png")
+                XCTAssertEqual(try Data(contentsOf: handedOn), before["ModuleMediaCache/guide/map.png"], label)
+                guard let kept = folders.first else { continue }
+                // A wipe tells of the copy, and leaves it whole.
+                let leftovers = WipeLeftovers(database: next.store, defaults: next.suite.defaults)
+                let found = await leftovers.find()
+                XCTAssertEqual(found.databases, 1, label)
+                XCTAssertTrue(found.keepsPersonal, label)
+                _ = await leftovers.remove()
+                XCTAssertEqual(try pictures(in: store.setAsidePlace.appendingPathComponent(kept)), before, label)
+            }
+        }
+    }
+
+    /// The claim and its line in Settings are written to two places. A kill
+    /// between them, with nothing left here to move, still gets it listed.
+    func testALineCutOffIsListedAtTheNextLaunch() async throws {
+        for whole in [false, true] {
+            let store = try full()
+            let device = await Device(store, syncOn: source)
+            let defaults = device.suite.defaults
+            let listed = OSAllocatedUnfairLock(initialState: Data?.none), wanted = OSAllocatedUnfairLock(initialState: Data?.none)
+            let fails = OSAllocatedUnfairLock(initialState: whole), restore = OSAllocatedUnfairLock<(() throws -> Void)?>(uncheckedState: nil)
+            device.job.hook = { [personal] step in
+                if fails.withLock({ $0 }), step == .preflight { throw Killed() }
+                if step == .beforeCommit { listed.withLock { $0 = defaults.data(forKey: LibraryExceptions.key) } }
+                guard step == .committed, store.claimedKinds == personal else { return }
+                wanted.withLock { $0 = defaults.data(forKey: LibraryExceptions.key) }
+                let back = try Self.kill(store)
+                restore.withLockUnchecked { $0 = back }
+                throw Killed()
+            }
+            _ = await device.gate.start()
+            if whole {
+                fails.withLock { $0 = false }
+                device.gate.openWithout()
+                _ = await next(device.gate)
+            }
+            try XCTUnwrap(restore.withLockUnchecked { $0 })()
+            let line = try XCTUnwrap(wanted.withLock { $0 }), old = listed.withLock { $0 }
+            XCTAssertNotEqual(line, old)
+            defaults.set(old, forKey: LibraryExceptions.key)
+
+            // One that can't be read now holds no one up, and keeps.
+            let unread = try await device.relaunched(syncOn: source)
+            XCTAssertEqual(unread.store.claimedKinds, personal)
+            unread.job.readNote = { _ in throw POSIXError(.EIO) }
+            await unread.gate.pass()
+            XCTAssertEqual(unread.states, [.opening, .open])
+            XCTAssertEqual(defaults.data(forKey: LibraryExceptions.key), old)
+
+            let next = try await device.relaunched(syncOn: source)
+            await next.gate.pass()
+            XCTAssertEqual(next.states, [.opening, .open])
+            XCTAssertEqual(defaults.data(forKey: LibraryExceptions.key), line)
+            XCTAssertTrue(try next.exceptions.items.contains { $0.kind == .devotional && ($0.whole == true) == whole })
+            XCTAssertEqual(LibraryExceptions.untold(defaults) != nil, whole)
+            let note = String(decoding: try Data(contentsOf: next.job.noteURL), as: UTF8.self)
+            XCTAssertFalse(note.contains("\"publication\":"))
+        }
+    }
+
+    /// What asks for them again meanwhile, as the end of a wipe does, gets an
+    /// answer at once. The gate may be waiting for it.
+    func testConflictsAreFirstReadOnceTheLibraryIsOpen() async throws {
+        for wiped in [false, true] {
+            let store = try UserModulesFixture.make(in: self, editableBook: false)
+            let device = await Device(store)
+            device.job.hook = { _ in throw Killed() }
+            let manager = ModuleSyncManager(database: store, readsConflicts: false)
+            let gate = LibraryLaunchGate(
+                conversion: { [job = device.job] in job }, manager: { manager }, checks: { [checks = device.checks] in checks },
+                settled: {}, isInBackground: { false }, sleep: { _ in }, schedule: {}
+            )
+            let state = await gate.start()
+            guard case .stopped = state else { return XCTFail("\(state)") }
+            try await manager.reloadPendingModuleConflicts()
+            if wiped { try await SyncCoordinator.finishWipe(in: store, manager: manager) }
+            XCTAssertNil(manager.initialConflictLoad)
+            XCTAssertEqual(manager.noteConflictState, .loading)
+            XCTAssertEqual(manager.devotionalConflictState, .loading)
+
+            manager.startReadingConflicts()
+            await manager.initialConflictLoad?.value
+            XCTAssertEqual(manager.noteConflictState, wiped ? .empty : .pending)
+            let shown = manager.pendingConflicts.count
+            try await manager.reloadPendingModuleConflicts()
+            XCTAssertEqual(manager.pendingConflicts.count, shown)
+        }
+    }
+
+    /// The search upkeep hasn't run when a library moves, and has nothing to
+    /// do once it has.
+    func testACommentaryFromBeforeFootnotesWereSearchedMoves() async throws {
+        let store = try full()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE commentary_units SET footnotes_text = NULL, footnotes_json = '[{"id":"1","content":{"text":"See Zuntz"}}]'
+                """)
+        }
+        func waiting(_ store: ModuleDatabase) throws -> Int {
+            try store.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM commentary_units WHERE footnotes_text IS NULL") } ?? 0
+        }
+        let before = try waiting(store)
+        let device = await Device(store)
+        // Shut, with the commentaries made but not yet claimed.
+        device.job.hook = { if $0 == .staged("origins") { throw Killed() } }
+        let state = await device.gate.start()
+        guard case .stopped = state else { return XCTFail("\(state)") }
+        XCTAssertEqual(try waiting(store), before)
+
+        let next = try await device.relaunched()
+        let end = await next.job.launch(manager: next.manager, checks: next.checks)
+        XCTAssertEqual(end, .open)
+        XCTAssertTrue(next.store.isSyncClaimed)
+        XCTAssertEqual(try next.exceptions.items.filter { $0.kind == .commentary }.map(\.name), [])
+        try await Task.detached { [phone = next.store.phone] in
+            for id in ["beginnings", "origins"] {
+                try phone.read(moduleID: id, kind: .commentary) { db in
+                    let hits = try LampModuleSearch.commentary(
+                        in: db, modules: [.init(id: id, name: id)], query: LampSearchQuery("Zuntz"), limit: 5
+                    )
+                    XCTAssertFalse(hits.isEmpty, id)
+                }
+            }
+        }.value
+        await SearchIndexMaintenance.maintain(next.store, defaults: next.suite.defaults).value
+        XCTAssertEqual(try waiting(next.store), before)
+    }
+
     /// The tap always ends at an open app, even with no claim to be had.
     func testOpenWithoutDuringAChangeOfServer() async throws {
         let device = await Device(try full())
@@ -569,6 +828,38 @@ final class LibraryLaunchGateTests: XCTestCase {
         let left = try await store.phone.library.verseNotes()
         XCTAssertTrue(left.isEmpty)
         try assertKept(.notes, as: stamp, by: device)
+    }
+
+    /// One another store staged may be all there is of it.
+    func testOpenWithoutLeavesTheStageOfAnotherStore() async throws {
+        let store = try full()
+        let first = await Device(store)
+        first.job.kinds = [.notes]
+        first.job.hook = { if $0 == .personalStaged { throw Killed() } }
+        _ = await first.gate.start()
+        let staged = try await store.phone.library.verseNotes().map(\.id)
+        XCTAssertFalse(staged.isEmpty)
+
+        // The same rows in another file, as a restored backup is.
+        for path in ["", "-wal", "-shm"].map({ store.fileURL.path + $0 }) where fm.fileExists(atPath: path) {
+            try fm.copyItem(atPath: path, toPath: path + "-copy")
+            try fm.removeItem(atPath: path)
+            try fm.moveItem(atPath: path + "-copy", toPath: path)
+        }
+        let device = try await first.relaunched()
+        device.job.kinds = [.notes]
+        let stamp = try stamp(.notes, in: device.store)
+        let fails = OSAllocatedUnfairLock(initialState: true)
+        device.job.hook = { if $0 == .keptKind, fails.withLock({ $0 }) { throw Killed() } }
+        let state = await device.gate.start()
+        guard case .stopped = state else { return XCTFail("\(state)") }
+        fails.withLock { $0 = false }
+        device.gate.openWithout()
+        let end = await next(device.gate)
+        XCTAssertEqual(end, .open)
+        let left = try await device.store.phone.library.verseNotes().map(\.id)
+        XCTAssertEqual(left, staged)
+        try assertKept(.notes, as: stamp, by: device, libraryHeld: true)
     }
 
     func testOpenWithoutHoldsBackQueuedRemovals() async throws {

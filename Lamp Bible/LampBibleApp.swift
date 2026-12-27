@@ -568,6 +568,10 @@ private struct ContentBootstrapView: View {
             await gate.pass()
             await LibraryRecordsMove.atLaunch()
             LibraryOpening.open()
+            // After the move, which needs nothing of it, and at once, so that
+            // what was held finds it to wait for.
+            SearchIndexMaintenance.start()
+            ModuleSyncManager.shared.startReadingConflicts()
 
             let bundledNS = await bundled.value
             // The reader resolves its stored ID synchronously on first display.
@@ -1336,7 +1340,6 @@ struct LampBibleApp: App {
         // The installed voices, listed once off the main thread: asking the
         // speech service for them is slow, and the speaker button needs them.
         DispatchQueue.global(qos: .utility).async { _ = SpeechVoiceCatalog.installedVoices }
-        SearchIndexMaintenance.start()
     }
 
     var body: some Scene {

@@ -89,7 +89,7 @@ enum ModuleRebuild {
         if let column = try missingColumn(id, in: db, schema: schema, required: [
             ("commentary_books", "module_id", ["id", "book_number"]),
             ("commentary_units", "module_id", ["id", "book", "sv", "unit_type", "level", "search_text",
-                                               "order_index", "footnotes_text"]),
+                                               "order_index"]),
             ("commentary_front_matter", "module_id", ["id", "book_number", "section_id", "title", "depth",
                                                       "order_index", "blocks_json", "search_text"])
         ] + (series ? [("commentary_series", "id", ["name", "abbreviation"])] : [])) { return column }
@@ -133,6 +133,18 @@ enum ModuleRebuild {
                           GROUP BY quiz_module_id, day, sv, ev, age_group, question_index
                           HAVING COUNT(*) > 1)
             """, arguments: [id]) == true
+    }
+
+    // The search text of a row from before its column, which the old store may
+    // not have yet (`SearchIndexMaintenance`). Read one row at a time as the
+    // rows are copied, and written only to the file.
+    private static let footnotesText = searchText("lampFootnotesText", CommentaryFootnoteSearchText.text(fromFootnotesJSON:))
+    private static let sensesText = searchText("lampSensesText", DictionarySearchText.text(fromSensesJSON:))
+
+    private static func searchText(_ name: String, _ text: @escaping @Sendable (String?) -> String) -> DatabaseFunction {
+        DatabaseFunction(name, argumentCount: 1, pure: true) { values in
+            autoreleasepool { text(String.fromDatabaseValue(values[0])) }
+        }
     }
 
     /// The closed database and any sidecars live only for the duration of the call.
@@ -191,6 +203,10 @@ enum ModuleRebuild {
         }
         var configuration = Configuration()
         configuration.busyMode = .timeout(5)
+        configuration.prepareDatabase { db in
+            db.add(function: footnotesText)
+            db.add(function: sensesText)
+        }
         let queue = try DatabaseQueue(path: url.path, configuration: configuration)
         try queue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA main.journal_mode = DELETE")
@@ -241,6 +257,7 @@ enum ModuleRebuild {
                         return "substr(\(column), length(module_id) + 2)"
                     }
                 }
+                if column == "footnotes_text" { return "COALESCE(footnotes_text, \(footnotesText.name)(footnotes_json))" }
                 return column.quotedDatabaseIdentifier
             }.joined(separator: ", ")
             try db.execute(sql: """
@@ -297,7 +314,10 @@ enum ModuleRebuild {
                 ) THEN '3.1' ELSE '3.0' END
                 """
             selection = "WHERE id = ? AND type = 'dictionary'"
-        case (.dictionary, "dictionary_entries"), (.dictionary, "dictionary_articles"):
+        case (.dictionary, "dictionary_entries"):
+            selecting["search_text"] = selecting["search_text"] ?? "COALESCE(search_text, \(sensesText.name)(senses_json))"
+            selection = "WHERE module_id = ? ORDER BY rowid"
+        case (.dictionary, "dictionary_articles"):
             selection = "WHERE module_id = ? ORDER BY rowid"
         case (.plan, "plans"):
             if let column = try missingPlanColumn(moduleID, in: db, schema: "phone") {

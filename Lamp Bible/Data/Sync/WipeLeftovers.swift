@@ -35,7 +35,8 @@ struct WipeLeftovers {
         /// begun to take. They hold nothing of the person's, so one that
         /// won't go holds nothing else up.
         var pictures: [URL] = []
-        /// Whole databases set aside damaged, which hold modules too.
+        /// Whole databases set aside, some with their pictures, which hold
+        /// modules too.
         var databases = 0
         /// Installed modules, which a wipe leaves.
         var modules = 0

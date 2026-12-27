@@ -128,7 +128,7 @@ private final class TranslationImports {
 }
 
 class ModuleSyncManager: ObservableObject {
-    static let shared = ModuleSyncManager(database: .shared)
+    static let shared = ModuleSyncManager(database: .shared, readsConflicts: false)
 
     private let translationImports = TranslationImports()
     #if DEBUG
@@ -270,13 +270,24 @@ class ModuleSyncManager: ObservableObject {
     @MainActor private var resolvingWritings: [LampExactID: Set<LampExactID>] = [:]
     @MainActor private var resolving: [LampExactID: Set<LampExactID>] = [:]
 
-    init(database source: ModuleDatabase, now: @escaping @Sendable () -> Date = { Date() }) {
+    init(database source: ModuleDatabase, readsConflicts: Bool = true, now: @escaping @Sendable () -> Date = { Date() }) {
         self.now = now
         database = source
         moduleMedia = ModuleMediaStorage(database: source, forInstallation: true)
         // The read-only launch diagnostic needs only the exporters.
-        guard !source.readOnly else { return }
-        initialConflictLoad = Task.detached { [weak self] in
+        guard readsConflicts, !source.readOnly else { return }
+        initialConflictLoad = loadInitialConflicts()
+    }
+
+    /// Once the library has opened (`LibraryLaunchGate`). Reading them before
+    /// would read rows about to move, and drop those already settled.
+    @MainActor func startReadingConflicts() {
+        guard initialConflictLoad == nil else { return }
+        initialConflictLoad = loadInitialConflicts()
+    }
+
+    private func loadInitialConflicts() -> Task<Void, Never> {
+        Task.detached { [weak self] in
             do {
                 try await self?.loadConflicts()
             } catch {
@@ -334,6 +345,9 @@ class ModuleSyncManager: ObservableObject {
     }
 
     @concurrent nonisolated func reloadPendingModuleConflicts() async throws {
+        // Until they are first read there are none on screen to replace. It
+        // returns rather than waits, as what is asking can hold up the opening.
+        guard await MainActor.run(body: { initialConflictLoad != nil }) else { return }
         try await enqueueConflictWork { try await self.loadConflicts() }.value
     }
 
