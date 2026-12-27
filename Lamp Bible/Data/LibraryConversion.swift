@@ -496,16 +496,13 @@ struct LibraryConversion {
         }
         if !files.isEmpty { try await phone.load() }
         try hook(.beforeFlip)
-        try claim(kind, paths: [], source: source, generation: generation, recovering: true) { db, _ in
+        // `claim` lists what an earlier run set aside before the store was replaced.
+        try claim(kind, staged: [], source: source, generation: generation, recovering: true) { db, _ in
             guard try ConversionInventory.isEmpty(kind, in: db),
                   try LampFileIdentity(regularFileAt: storeURL).place == store.place,
                   try held.allSatisfy({ try LampFileIdentity(regularFileAt: $0.0) == $0.1 }),
                   try !personal || holdsPersonal()
             else { throw Failure.changed }
-            // An earlier run can have set some of it aside before the store was replaced.
-            if try load().asides?[kind.rawValue]?.isEmpty == false {
-                try remember([], kind: kind, source: source, in: db)
-            }
         }
         var note = try load()
         note.finish(kind)
@@ -522,14 +519,17 @@ struct LibraryConversion {
     }
 
     private func isStaged(_ id: String, kind: ModuleType, by store: LampFileIdentity, in note: Note) throws -> Bool {
-        if note.placing?[kind.rawValue]?.contains(where: { LampExactID.same($0.id, id) && $0.store.place == store.place }) == true {
-            return true
-        }
+        if isPlacing(id, kind: kind, by: store, in: note) { return true }
         guard let entry = note.entries[kind.rawValue]?.first(where: { LampExactID.same($0.id, id) }),
               let origin = entry.stagedIn, origin.place == store.place else { return false }
         // A discard cut short can have taken the archive alone.
         let archive = places(of: id)[0]
         return try PathKind(at: archive) == .nothing || (PathKind(at: archive) == .file && fileDigest(archive) == entry.digest)
+    }
+
+    /// Whether it was about to put it there, and can't say more of the file.
+    private func isPlacing(_ id: String, kind: ModuleType, by store: LampFileIdentity, in note: Note) -> Bool {
+        note.placing?[kind.rawValue]?.contains { LampExactID.same($0.id, id) && $0.store.place == store.place } == true
     }
 
     /// A module's file on a server. An ID no file can have gives none.
@@ -1064,7 +1064,7 @@ struct LibraryConversion {
         progress.moduleID = nil
         try hook(.preflight)
         var identities: [LampExactID: LampFileIdentity] = [:]
-        func checkedDigest(_ file: LampInstalledModuleFile) throws -> String {
+        func pin(_ file: LampInstalledModuleFile) throws {
             // Neither a fetch nor a rebuild is a local save. This includes
             // reused staging after interruption. Date it before pinning its
             // identity and before the claim can expose it to a pass.
@@ -1072,14 +1072,17 @@ struct LibraryConversion {
             if LampFileModification.date(of: file.fileURL) != epoch {
                 try FileManager.default.setAttributes([.modificationDate: epoch], ofItemAtPath: file.fileURL.path)
             }
-            let identity = try LampFileIdentity(regularFileAt: file.fileURL)
-            let digest = try fileDigest(file.fileURL)
-            identities[LampExactID(file.module.id)] = identity
-            return digest
+            identities[LampExactID(file.module.id)] = try LampFileIdentity(regularFileAt: file.fileURL)
         }
         func reusable(_ file: LampInstalledModuleFile, digest: String) throws -> Bool {
-            do { return try checkedDigest(file) == digest }
-            catch {
+            do {
+                // Of a file already placed, this has compared the digest.
+                guard try isStaged(file, by: store, in: note),
+                      try !isPlacing(file.module.id, kind: kind, by: store, in: note) || fileDigest(file.fileURL) == digest
+                else { return false }
+                try pin(file)
+                return true
+            } catch {
                 try checkCancellation(error)
                 return false
             }
@@ -1102,10 +1105,6 @@ struct LibraryConversion {
                 entry.stagedIn = store
                 staged[index] = entry
                 progress.staged += 1
-                if cached.stagedIn != store {
-                    note.replace(entry, kind: kind)
-                    try save(note)
-                }
             } else {
                 pending.append(index)
             }
@@ -1130,7 +1129,8 @@ struct LibraryConversion {
                     guard let file = file(entry.id, kind, in: try await library.installedModuleFiles())
                     else { throw Failure.incomplete }
                     entry.stagedIn = store
-                    entry.digest = try checkedDigest(file)
+                    try pin(file)
+                    entry.digest = try fileDigest(file.fileURL)
                     note.replace(entry, kind: kind)
                     try save(note)
                 }
@@ -1230,7 +1230,6 @@ struct LibraryConversion {
                 guard try database.read({ try fingerprint(kind, entry.id, $0) }) == entry.fingerprint else { throw Failure.changed }
                 // Nothing is wrong with a server's file that only has other rows.
                 let isSound = entry.method == .fetched && error is Failure
-                if isSound { inPlace.insert(LampExactID(entry.id)) }
                 try raw(entry.id, path: isSound ? nil : entry.path)
                 guard let identity = identities[LampExactID(entry.id)],
                       try await library.discardInstalledCopy(moduleID: entry.id, ifUnchangedSince: identity)
@@ -1248,10 +1247,7 @@ struct LibraryConversion {
         try hook(.checked)
         try hook(.beforeFlip)
         try Task.checkCancellation()
-        let paths = inPlace.map { Self.path(of: $0.string, kind) }
-            + report.modules.filter { inPlace.contains(LampExactID($0.id)) }.map(\.path)
-        try flip(kind, staged, report: report, exports: exports, inPlace: Set(paths.compactMap { $0.map(LampExactID.init) }),
-                 source: source, generation: generation, progress: progress)
+        try flip(kind, staged, report: report, exports: exports, source: source, generation: generation, progress: progress)
         try hook(.committed)
         await notify(kind)
         for index in staged.indices { staged[index].stagedIn = nil }
@@ -1520,19 +1516,6 @@ struct LibraryConversion {
         }
     }
 
-    // Check all sources and all rows, including rows hidden by the newest
-    // canonical spelling in libraryRecords. UPDATE uses SQLite's binary path.
-    private func requireExactRecords(_ expectedPaths: [String], in db: Database) throws {
-        var paths: [String: LampExactID] = [:]
-        for path in expectedPaths {
-            guard paths.updateValue(LampExactID(path), forKey: path) == nil else { throw Failure.changed }
-        }
-        let rows = try String.fetchCursor(db, sql: "SELECT DISTINCT path FROM sync_file_records")
-        while let path = try rows.next() {
-            if let expected = paths[path], expected != LampExactID(path) { throw Failure.changed }
-        }
-    }
-
     private func rebase(_ path: String, digest: String, in db: Database) throws {
         try db.execute(sql: "UPDATE sync_file_records SET uploaded_digest = ? WHERE path = ?",
                        arguments: [digest, path])
@@ -1540,16 +1523,12 @@ struct LibraryConversion {
 
     private func flip(
         _ kind: ModuleType, _ staged: [Entry], report: LibraryConversionPreflight.Report, exports: [Export],
-        inPlace: Set<LampExactID>, source: String?, generation: UUID, progress: Progress
+        source: String?, generation: UUID, progress: Progress
     ) throws {
-        try claim(kind, paths: staged.map(\.path), source: source, generation: generation, progress: progress) { db, records in
+        try claim(kind, staged: staged.map(\.path), exports: exports, source: source, generation: generation, progress: progress) { db, records in
             guard try ConversionInventory.registryOwners(in: db) == report.owners,
                   staged.count + exports.filter({ $0.selection.loose != true }).count == report.modules.count else { throw Failure.changed }
             try verifyExports(exports, of: kind, in: db, source: source, records: records)
-            try remember(exports, kind: kind, inPlace: inPlace, source: source, in: db)
-            // No server agreed to what the library kept. An old record would
-            // send it up over the server's copy.
-            try ModuleDatabase.disownRecords(in: db) { inPlace.contains(NotesSyncSnapshot.currentPath($0)) }
             for entry in staged {
                 if let source, let records {
                     let record = records.record(entry.path, in: source)
@@ -1562,8 +1541,11 @@ struct LibraryConversion {
         }
     }
 
+    /// `staged` is the file of each module that is in the library just as the
+    /// old store had it.
     private func claim(
-        _ kind: ModuleType, paths: [String], source: String?, generation: UUID,
+        _ kind: ModuleType, staged: [String], exports: [Export] = [], changed: Bool = false,
+        form: LibraryExceptions.Form? = nil, libraryHeld: Bool = false, source: String?, generation: UUID,
         recovering: Bool = false, progress: Progress? = nil, verify: (Database, LampSyncFileRecords?) throws -> Void
     ) throws {
         try database.writeWithoutTransaction { db in
@@ -1576,7 +1558,7 @@ struct LibraryConversion {
                     let parts = start.duration(to: clock()).components
                     let ms = parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000
                     let label = committed ? "flip" : "flip rolled back"
-                    progress.queue(.init(publicText: "Library conversion \(kind.rawValue) \(label): modules=\(paths.count) ms=\(ms)"),
+                    progress.queue(.init(publicText: "Library conversion \(kind.rawValue) \(label): modules=\(staged.count) ms=\(ms)"),
                                    to: logProgress)
                 }
             }
@@ -1591,12 +1573,16 @@ struct LibraryConversion {
                     try verify(db, nil)
                 } else {
                     guard blockers.allSatisfy(\.settlesByPass) else { throw ClaimChange.settlement }
-                    try requireExactRecords(paths, in: db)
                     let records = try source.map {
                         try database.isSyncClaimed ? database.fileRecords() : ModuleDatabase.libraryRecords(source: $0, in: db)
                     }
                     try verify(db, records)
                 }
+                try remember(exports, kind: kind, changed: changed, form: form, libraryHeld: libraryHeld, source: source, in: db)
+                // No server agreed to any other file the library has. A record
+                // would send it up over the server's, instead of merging them.
+                // `remember` reads them first.
+                try ModuleDatabase.disownRecords(of: kind, except: Set(staged.map(NotesSyncSnapshot.currentPath)), in: db)
                 try database.recordClaim(kind, in: db)
                 try hook(.beforeCommit)
                 // Settings live in the personal database. Check as late as
@@ -1897,9 +1883,6 @@ private extension LibraryConversion {
             }
         }
         scan.modules.removeAll { omitted.contains(LampExactID($0.id)) }
-        let inPlace = Set(installed.filter { $0.module.kind == kind }.compactMap {
-            Self.path(of: $0.module.id, kind).map(LampExactID.init)
-        })
 
         let paths = try scan.modules.map { try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: $0.id) }
         var readOnly = scan.modules.indices.filter { kind != .highlights && scan.modules[$0].role == .readOnly }
@@ -1947,7 +1930,6 @@ private extension LibraryConversion {
         }
         if let server {
             if !readOnly.isEmpty {
-                try database.read { try requireExactRecords(paths, in: $0) }
                 let key = endpoint(server.source)
                 let files: [LampExactID: LampSyncRemoteEntry]
                 do {
@@ -2119,7 +2101,11 @@ private extension LibraryConversion {
         let form = try backup.flatMap { try self.form(of: report.changedForm, in: $0) }
         try hook(.beforeFlip)
         try Task.checkCancellation()
-        try claim(kind, paths: paths, source: source, generation: generation, progress: progress) { db, records in
+        // What was left out of a file comes back from the server's copy.
+        let less = Set(exports.map { LampExactID($0.selection.id) })
+        let whole = scan.modules.compactMap { less.contains(LampExactID($0.id)) ? nil : Self.path(of: $0.id, kind) }
+        try claim(kind, staged: whole, exports: exports, changed: changed, form: form, source: source,
+                  generation: generation, progress: progress) { db, records in
             try PersonalConversion.Snapshot(kind, in: db).verifyUnchanged(from: snapshot)
             guard try LampFileIdentity(regularFileAt: userData).place == stage.destination.place else {
                 throw ClaimChange.userData
@@ -2135,12 +2121,6 @@ private extension LibraryConversion {
             }
             guard try move.libraryFingerprint(kind) == fingerprint else { throw ClaimChange.library }
             try verifyExports(exports, of: kind, in: db, source: source, records: records)
-            try remember(exports, kind: kind, inPlace: inPlace, changed: changed, form: form, source: source, in: db)
-            // What was left out of a file comes back from the server's copy.
-            let less = inPlace.union(exports.flatMap { copy in
-                [copy.path, Self.path(of: copy.selection.id, kind)]
-            }.compactMap { $0.map(NotesSyncSnapshot.currentPath) })
-            try ModuleDatabase.disownRecords(in: db) { less.contains(NotesSyncSnapshot.currentPath($0)) }
             for (id, path) in fetchedIDs {
                 guard let fetched = move.fetchedModules[LampExactID(id)],
                       try LampFileIdentity(regularFileAt: fetched.archive) == fetched.identity else {
@@ -2196,15 +2176,12 @@ private extension LibraryConversion {
         }
         try hook(.keptKind)
         try hook(.beforeFlip)
-        try claim(kind, paths: [], source: source, generation: generation, progress: progress) { db, records in
+        try claim(kind, staged: [], exports: exports, libraryHeld: libraryHeld, source: source,
+                  generation: generation, progress: progress) { db, records in
             try PersonalConversion.Snapshot(kind, in: db).verifyUnchanged(from: snapshot)
             guard try LampFileIdentity(regularFileAt: userData).place == destination.place else { throw ClaimChange.userData }
             guard try move.libraryFingerprint(kind) == fingerprint else { throw ClaimChange.library }
             try verifyExports(exports, of: kind, in: db, source: source, records: records)
-            try remember(exports, kind: kind, libraryHeld: libraryHeld, source: source, in: db)
-            // Nothing here is the file a server agreed to any more, so its copy
-            // comes down as to a new device.
-            try ModuleDatabase.disownRecords(in: db) { ConversionInventory.holds($0, of: kind) }
         }
         progress.queue(.init(publicText: "Library conversion \(kind.rawValue) set aside whole"), to: logBlocker)
     }
@@ -2621,17 +2598,29 @@ private extension LibraryConversion {
         }
     }
 
-    func remember(
-        _ exports: [Export], kind: ModuleType, inPlace: Set<LampExactID> = [], changed: Bool = false,
-        form: LibraryExceptions.Form? = nil, libraryHeld: Bool = false, source: String?, in db: Database
+    private func remember(
+        _ exports: [Export], kind: ModuleType, changed: Bool, form: LibraryExceptions.Form?, libraryHeld: Bool,
+        source: String?, in db: Database
     ) throws {
-        guard let defaults = exceptionDefaults else { throw Failure.incomplete }
         var journal = try load()
         // What the person has since taken out of Set Aside isn't listed.
         let asides = try (journal.asides?[kind.rawValue] ?? []).filter { aside in
             try PathKind(at: exportParent(kind).appendingPathComponent(aside.folder)) == .folder
         }
-        guard !exports.isEmpty || !asides.isEmpty || !inPlace.isEmpty || changed || form != nil else { return }
+        // A removal waiting to go out can be of a module put back since. None
+        // may delete a server's copy of one the store still has, or of what
+        // goes to Set Aside with no module to say whose it was.
+        let swept = exports.contains(where: \.selection.sweeps)
+        let registered = Set(try ConversionInventory.registryOwners(in: db).filter { ($0["type"] as String) == kind.rawValue }.flatMap { row in
+            [Self.path(of: row.exactID("id").string, kind), (row["file_path"] as String?).map { "\(kind.libraryFolder)/\($0)" }]
+                .compactMap { $0.map { NotesSyncSnapshot.currentPath($0).string } }
+        })
+        let held = try Row.fetchAll(db, sql: "SELECT source, path FROM sync_pending_manifest_changes WHERE change = 'delete'").filter { row in
+            let path = NotesSyncSnapshot.currentPath(row["path"]).string
+            return registered.contains(path) || swept && ConversionInventory.holds(path, of: kind)
+        }
+        guard !exports.isEmpty || !asides.isEmpty || !held.isEmpty || changed || form != nil else { return }
+        guard let defaults = exceptionDefaults else { throw Failure.incomplete }
         var state = try LibraryExceptions.load(defaults)
         if let form { state.form = form } else if changed { state.changed.insert(kind) }
         func list(_ item: LibraryExceptions.Item) {
@@ -2639,18 +2628,7 @@ private extension LibraryConversion {
             state.items.append(item)
         }
         for aside in asides { list(.init(name: aside.name, kind: kind, folder: aside.folder, personal: aside.personal)) }
-        // A removal waiting to go out was made with the module here, and may be
-        // queued under an older name for its file. None may delete a server's
-        // copy of what is now only in Set Aside, or of a file the move kept.
-        let swept = exports.contains(where: \.selection.sweeps)
-        let kept = inPlace.union(exports.filter(\.selection.whole).compactMap { copy in
-            (copy.path ?? Self.path(of: copy.selection.id, kind)).map(LampExactID.init)
-        })
-        for change in try Row.fetchAll(db, sql: "SELECT source, path FROM sync_pending_manifest_changes") {
-            let path = NotesSyncSnapshot.currentPath(change["path"])
-            guard swept ? ConversionInventory.holds(path.string, of: kind) : kept.contains(path) else { continue }
-            state.protectRemoval(source: change["source"], path: path.string)
-        }
+        for row in held { state.protectRemoval(source: row["source"], path: row["path"]) }
         for copy in exports {
             let all = copy.selection.all == true
             list(.init(name: copy.name, kind: kind, folder: copy.folder, path: copy.path, source: all ? nil : source,

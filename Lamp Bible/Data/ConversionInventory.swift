@@ -311,7 +311,7 @@ extension ConversionInventory {
             switch kind {
             case .highlights: [("highlight_sets", "module_id"), ("highlights", "set_id"), ("highlight_themes", "set_id")]
             case .notes: [("note_entries", "module_id")]
-            case .devotional: [("devotional_entries", "module_id"), ("devotional_media", "module_id")]
+            case .devotional: [("devotional_entries", "module_id")]
             case .quiz: [("quiz_modules", "id"), ("quiz_questions", "quiz_module_id")]
             case .plan: [("plans", "id"), ("plan_days", "plan_id")]
             case .dictionary: [("dictionary_entries", "module_id"), ("dictionary_articles", "module_id")]
@@ -325,9 +325,9 @@ extension ConversionInventory {
 
         private var isPersonal: Bool { PersonalConversionPreflight.kinds.contains(kind) }
 
-        /// Nothing says whose these are. No version wrote any.
+        /// These move with no writing, not even one they name. No version wrote any.
         private var unowned: [(String, String)] {
-            kind == .devotional ? [("devotional_publications", "1"), ("devotional_subscriptions", "1")] : []
+            kind == .devotional ? ["devotional_media", "devotional_publications", "devotional_subscriptions"].map { ($0, "1") } : []
         }
 
         private var everyTable: [(String, String)] {
@@ -346,7 +346,8 @@ extension ConversionInventory {
         }
 
         /// The negation of what `tables` selects for any one module, cast the
-        /// same way, so that no row is in both or in neither.
+        /// same way, so that no row is in both or in neither. A table it
+        /// selects nothing of is here whole.
         private var tablesOfNoModule: [(String, String)] {
             let registry: String? = switch kind {
             case .quiz: "quiz_modules"
@@ -360,16 +361,17 @@ extension ConversionInventory {
             var tables = owned.map { table, column in
                 (table, outside(column, column == "set_id" ? "SELECT id FROM highlight_sets WHERE module_id IN (\(modules))" : modules))
             }
-            tables.append(("modules", "type = :type" + (registry == nil ? " AND \(outside("id", modules))" : "")))
-            tables += unowned
-            guard isPersonal else { return tables }
+            if registry == nil { tables.append(("modules", "type = :type AND \(outside("id", modules))")) }
             let ledger = kind == .highlights
                 ? Self.highlightLedger(tables.prefix(owned.count).map { "SELECT \($0 == "highlight_sets" ? "id" : "set_id AS id") FROM \($0) WHERE \($1)" }
                     .joined(separator: " UNION "))
                 : "kind = '\(kind == .notes ? "note" : "devotional")' AND item_key IN (SELECT id FROM \(tables[0].0) WHERE \(tables[0].1))"
-            tables.append(("sync_pending_module_conflicts", "type = :type AND \(outside("module_id", modules))"))
-            tables.append(("personal_sync_ledger", ledger))
-            return tables
+            if isPersonal { tables.append(("personal_sync_ledger", ledger)) }
+            if kind == .notes || kind == .devotional {
+                tables.append(("sync_pending_module_conflicts", "type = :type AND \(outside("module_id", modules))"))
+            }
+            let ordinary = Set(Self(kind: kind, id: "").tables.map(\.0))
+            return tables + everyTable.filter { !ordinary.contains($0.0) }
         }
 
         private static func highlightLedger(_ sets: String) -> String {
@@ -421,9 +423,6 @@ extension ConversionInventory {
                 let ledgerKind = kind == .notes ? "note" : "devotional"
                 var result = whole ? [module] : []
                 result.append((entries, selected))
-                if kind == .devotional {
-                    result.append(("devotional_media", whole ? child : "\(child) AND devotional_id = \(key)"))
-                }
                 result.append(("sync_pending_module_conflicts", conflicts))
                 result.append(("personal_sync_ledger", "kind = '\(ledgerKind)' AND item_key IN (SELECT id FROM \(entries) WHERE \(selected))"))
                 return result

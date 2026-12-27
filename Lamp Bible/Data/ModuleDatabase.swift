@@ -4999,10 +4999,9 @@ struct SyncFileRecord: Codable, Equatable, FetchableRecord, PersistableRecord {
     /// Sorted JSON of the last mark offered per row. NULL means no offers recorded.
     var offered: Data? = nil
 
-    /// Whether it still speaks for the file. A blank one is left where the
-    /// library has less of the file than the server agreed to
-    /// (`disownRecords`), and says only that this path was known there. To
-    /// sync there is no record. Sync's own can be as empty, as after an
+    /// Whether it still speaks for the file. A blank one is left of each file
+    /// that didn't move whole with its kind (`disownRecords`), and says only
+    /// that this path was known there. To sync there is no record. Sync's own can be as empty, as after an
     /// upload nobody answered, but always has a date.
     static let vouches = """
         (updated_at != 0 OR last_revision IS NOT NULL OR uploaded_digest IS NOT NULL
@@ -5144,19 +5143,26 @@ extension ModuleDatabase {
         try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ? AND \(SyncFileRecord.vouches)", arguments: [path])
     }
 
-    /// Lets no server's record of these files stand for what the library now
-    /// has, which is less. Without one the next pass merges the server's copy
+    /// Lets no server's record of a kind's module files stand but those of the
+    /// ones moved whole. Without one the next pass merges the server's copy
     /// instead of sending this one over it, or taking what is missing for
     /// deleted. The row stays, blank: which spellings of a path and of an
     /// address were known decides what removals may still go out
     /// (`LibraryRecordsMove.deletions`).
-    static func disownRecords(in db: Database, where isLess: (String) -> Bool) throws {
-        for path in try String.fetchAll(db, sql: "SELECT DISTINCT path FROM sync_file_records") where isLess(path) {
+    static func disownRecords(of kind: ModuleType, except staged: Set<LampExactID>, in db: Database) throws {
+        for bytes in try Data.fetchAll(
+            db, sql: "SELECT DISTINCT CAST(path AS BLOB) FROM sync_file_records WHERE \(SyncFileRecord.vouches)"
+        ) {
+            // Read as text, a path would end at a NUL and be another's.
+            let whole = NotesSyncSnapshot.currentPath(String(decoding: bytes, as: UTF8.self))
+            let read = NotesSyncSnapshot.currentPath(String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self))
+            guard !staged.contains(whole),
+                  [whole, read].contains(where: { LibrarySyncPass.moduleType(of: $0.string) == kind }) else { continue }
             try db.execute(sql: """
                 UPDATE sync_file_records
                 SET last_revision = NULL, uploaded_digest = NULL, pending_revision = NULL, offered = NULL, updated_at = 0
-                WHERE path = ?
-                """, arguments: [path])
+                WHERE CAST(path AS BLOB) = ?
+                """, arguments: [bytes])
         }
     }
 

@@ -587,7 +587,8 @@ struct PersonalConversion {
         var report = Report(kind: kind)
         var exports: [Export] = []
         var records = Records()
-        let pending = try snapshot?.conflicts ?? database.read { try Snapshot.conflictRows(kind, in: $0) }
+        // Core keeps none of highlights, so `Selection.rest` has them all.
+        let pending = try kind == .highlights ? [] : snapshot?.conflicts ?? database.read { try Snapshot.conflictRows(kind, in: $0) }
         for (index, owner) in scan.modules.enumerated() {
             try Task.checkCancellation()
             // A rehearsal has no server. Its export would mark the file editable.

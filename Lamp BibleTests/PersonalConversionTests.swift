@@ -1692,7 +1692,7 @@ final class PersonalConversionTests: XCTestCase {
                     let conflicts = try copies.map { key, copy in
                         let local = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:\(key)"))
                         var cloud = local
-                        cloud.content = "A different reading."
+                        cloud.content = "Another reading of \(key)."
                         switch copy {
                         case .older: cloud.id = "notes:\(key)"
                         case .others:
@@ -1711,7 +1711,7 @@ final class PersonalConversionTests: XCTestCase {
                     let conflicts = try copies.map { key, copy in
                         let local = try XCTUnwrap(store.getDevotionalEntry(id: key)?.toDevotional())
                         var cloud = local
-                        cloud.markdownContent = "Other words."
+                        cloud.markdownContent = "Other words of \(key)."
                         switch copy {
                         case .others: cloud.meta.id = keys.first { $0 != key } ?? ""
                         case .elsewhere, .older: cloud.meta.id = "elsewhere"
@@ -1746,6 +1746,8 @@ final class PersonalConversionTests: XCTestCase {
                 }
                 let pending = try await store.phone.library.pendingSyncConflicts(kind: kind == .notes ? .note : .devotional)
                 XCTAssertEqual(pending.map(\.itemKey).sorted(), moved.map { kind == .notes ? "personal-notes:\($0)" : $0 }, label)
+                XCTAssertEqual(pending.map(\.otherDevicePreview).sorted(),
+                               moved.map { (kind == .notes ? "Another reading of " : "Other words of ") + $0 + "." }, label)
                 // The items they are about all move.
                 let held = try contents(store.phone.library.rootURL.appendingPathComponent("UserData.sqlite"))
                 XCTAssertEqual(held[kind == .notes ? "personal_notes" : "personal_devotionals"]?.count,
@@ -1762,15 +1764,97 @@ final class PersonalConversionTests: XCTestCase {
             try store.write {
                 try $0.execute(sql: "UPDATE sync_pending_module_conflicts SET entry_key = CAST(CAST(entry_key AS BLOB) || x'0078' AS TEXT)")
             }
+            func keys(_ db: Database) throws -> [Data] {
+                try Data.fetchAll(db, sql: "SELECT CAST(entry_key AS BLOB) FROM sync_pending_module_conflicts")
+            }
+            let whole = try store.read(keys)
+            XCTAssertTrue(whole.allSatisfy { $0.contains(0) }, "\(kind)")
             let conversion = job(store, kind)
             await conversion.run(nil)
             XCTAssertTrue(store.isClaimed(kind), "\(kind)")
             let kept = try kept(conversion, kind)
             XCTAssertEqual(kept.items.count, 1, "\(kind)")
             let copy = try XCTUnwrap(kept.folders.first).appendingPathComponent("Rows.sqlite")
-            let rows = try contents(copy)
-            XCTAssertEqual(rows["sync_pending_module_conflicts"]?.count, 1, "\(kind)")
+            let saved = try await DatabaseQueue(path: copy.path).read { try keys($0) }
+            XCTAssertEqual(saved, whole, "\(kind)")
             try await verify(store, kind: kind)
+        }
+    }
+
+    /// What can't be read stops the move, and what is set aside then is for the
+    /// person to ask for. The kind can go whole, but for two IDs that no file
+    /// could tell apart, and the store always can.
+    func testARowThatCannotBeReadSetsNothingAsideByItself() async throws {
+        for fault in ["date", "span", "twins"] {
+            let kind: ModuleType = fault == "span" ? .highlights : .devotional, store = try personal()
+            let bad = fault == "span" ? "verbs" : "journal"
+            try store.write { db in
+                switch fault {
+                case "date":
+                    try db.execute(sql: "UPDATE devotional_entries SET created = NULL WHERE id = 'evening'")
+                case "span":
+                    try db.execute(sql: "UPDATE highlights SET sc = 3, ec = 3 WHERE set_id IN (SELECT id FROM highlight_sets WHERE module_id = 'verbs')")
+                default:
+                    let columns = try db.columns(in: "devotional_entries").map(\.name).filter { $0 != "id" }.joined(separator: ", ")
+                    try db.execute(sql: """
+                        INSERT INTO devotional_entries (id, \(columns))
+                        SELECT CAST(CAST(id AS BLOB) || x'0078' AS TEXT), \(columns) FROM devotional_entries WHERE id = 'evening'
+                        """)
+                }
+                XCTAssertGreaterThan(db.changesCount, 0, fault)
+            }
+            _ = try await store.phone.library.editableModules()
+            let root = store.phone.library.rootURL, userData = root.appendingPathComponent("UserData.sqlite")
+            let aside = store.documentsURL.appendingPathComponent("Set Aside")
+            func state() throws -> [[String: [String]]] {
+                func files(_ folder: URL) throws -> [String: [String]] {
+                    guard try PathKind(at: folder) == .folder else { return [:] }
+                    return try tree(folder).mapValues { [LibrarySyncPass.digest($0)] }
+                }
+                var rows = try contents(userData)
+                // Only counts what has changed.
+                rows["personal_revisions"] = nil
+                return try [rows, contents(store.fileURL), files(aside)] + ["Modules", "Databases", "Media"].map { try files(root.appendingPathComponent($0)) }
+            }
+            let before = try state()
+            var conversion = job(store, kind)
+            for _ in 0..<2 {
+                await conversion.run(nil)
+                XCTAssertFalse(store.isClaimed(kind), fault)
+                XCTAssertEqual(try state(), before, fault)
+                XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.map(\.name), [], fault)
+                store.conversionGate.clearRests()
+            }
+
+            // The kind whole, as it goes when the library has some of its own.
+            // Nothing is staged now, and the note would take this for the move's.
+            try fm.removeItem(at: conversion.noteURL)
+            try writeLibrary(store.phone.library) {
+                try LampPersonalLedgerStore.recordDeletion($0, kind == .highlights ? .highlightSet : .devotional, "theirs", at: 42)
+            }
+            let rows = try UserModulesInventoryTests.rows(of: kind, in: store.fileURL)
+            XCTAssertFalse(rows.isEmpty)
+            await conversion.run(nil)
+            XCTAssertEqual(store.isClaimed(kind), fault != "twins", fault)
+            XCTAssertEqual(try UserModulesInventoryTests.rows(of: kind, in: store.fileURL), rows, fault)
+            if fault == "twins" {
+                XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.map(\.name), [])
+                try await conversion.setStoreAside()
+                let folder = try XCTUnwrap(store.setAsideFolder)
+                XCTAssertEqual(try UserModulesInventoryTests.rows(of: kind, in: folder.appendingPathComponent(store.fileURL.lastPathComponent)), rows)
+                conversion.kinds = LibraryConversion.productionKinds(in: [:])
+                await conversion.run(nil)
+                XCTAssertEqual(store.claimedKinds, Set(ModuleType.allCases))
+                continue
+            }
+            let kept = try kept(conversion, kind)
+            XCTAssertEqual(kept.items.map(\.whole), [true], fault)
+            let copy = try XCTUnwrap(kept.folders.first)
+            XCTAssertEqual(try UserModulesInventoryTests.rows(of: kind, in: copy.appendingPathComponent("Rows.sqlite")), rows, fault)
+            let modules = try store.read { try String.fetchAll($0, sql: "SELECT id FROM modules WHERE type = ?", arguments: [kind.rawValue]) }
+            XCTAssertTrue(modules.contains(bad) && modules.count > 1, fault)
+            let archives = try fm.contentsOfDirectory(atPath: copy.path).filter { $0.hasSuffix(".lamp") }
+            XCTAssertEqual(Set(archives), Set(modules.filter { $0 != bad }.map { $0 + ".lamp" }), fault)
         }
     }
 
