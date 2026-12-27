@@ -205,13 +205,20 @@ final class LibraryConversionTests: XCTestCase {
         try good.write(to: target)
         var records = LampSyncFileRecords()
         records.sources[source, default: .init()].files[path] = .init(uploadedDigest: LibrarySyncPass.digest(good))
-        try move.keepPublishedPictures(remote, records: records)
+        var taken = [Data]()
+        func takeOut(_ file: URL) throws {
+            taken.append(try Data(contentsOf: file))
+            try FileManager.default.removeItem(at: file)
+        }
+        try move.keepPublishedPictures(remote, records: records, placed: [], takeOut: takeOut)
         XCTAssertEqual(try Data(contentsOf: target), good)
+        XCTAssertEqual(taken, [])
 
         try good.write(to: old)
         try Data([1]).write(to: target)
-        try move.keepPublishedPictures(remote, records: .init())
+        try move.keepPublishedPictures(remote, records: .init(), placed: [], takeOut: takeOut)
         XCTAssertEqual(try Data(contentsOf: target), good)
+        XCTAssertEqual(taken, [Data([1])])
     }
 
     @concurrent func testProductionRequiresMatchingReadOnlyNotes() async throws {

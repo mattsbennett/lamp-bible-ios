@@ -297,7 +297,7 @@ enum LibraryRecordsMove {
     }
 
     enum Stop: String, Error, CaseIterable {
-        case disabled, rootsInUse, missingClaims, switchPending, changed, noListing, unplaceable, ambiguous
+        case disabled, rootsInUse, missingClaims, switchPending, changed, noListing, unplaceable
     }
 
     static func marker(in root: URL) -> URL { root.appendingPathComponent(".lamp-phone-library") }
@@ -362,7 +362,7 @@ enum LibraryRecordsMove {
             let wiped = try store.userDatabase.lastWipe()
             let snapshot = try store.read { db in
                 try check(db, source: source, documents: store.documentsURL)
-                return try Snapshot(db, wiped: wiped)
+                return try Snapshot(db, active: source, wiped: wiped)
             }
             try after(.checked)
 
@@ -376,10 +376,9 @@ enum LibraryRecordsMove {
             try collect(old.documentStore.rootURL, into: new.documentStore.rootURL, copies: &copies,
                         path: LampSyncFolderLayout.writingWorkspacesDirectory) { links.insert(LampExactID($0)) }
             let documents = copies.count - reviewFiles
-            let paths = snapshot.records.sources.values.flatMap { $0.files.keys }
             var skippedPictures = Set<LampExactID>()
             var skipped = 0
-            _ = try pictures(store, phone: store.phone, paths: paths, skip: {
+            _ = try pictures(store, phone: store.phone, paths: snapshot.paths, skip: {
                 skipped += 1
                 skippedPictures.insert(LampExactID($0))
             }) {
@@ -647,14 +646,79 @@ enum LibraryRecordsMove {
     /// rows with it, and one since finds them all older, whatever their dates.
     /// A module's removal still goes. A `retired` store with no date lost it to
     /// a power cut, which kept only the marker, so any wipe counts as since.
+    ///
+    /// None goes that could be another server's, or of another file: what it
+    /// was for comes back once.
     static func deletions(
-        in db: Database, source: String, wiped: Int64?, retired: Bool
+        in db: Database, source: String, active: String?, wiped: Int64?, retired: Bool
     ) throws -> [SyncPendingManifestChange] {
         let claimed = try ModuleDatabase.syncClaimed(in: db)
         let over = if let wiped { claimed.map { wiped >= $0 } ?? retired } else { false }
-        return try SyncPendingManifestChange.filter(Column("source") == source)
+        let rows = try SyncPendingManifestChange.filter(Column("source") == source)
             .order(Column("at"), Column("path")).fetchAll(db)
             .filter { $0.change == .delete && !(over && isPersonal($0)) }
+        guard !rows.isEmpty else { return [] }
+        guard try Servers(db, active: active).mayRemove(at: source) else {
+            LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped removals: ambiguous source").write()
+            return []
+        }
+        // The records keep one spelling of a path. The other may be of a file
+        // the server has too.
+        let spellings = try spellings(in: db, source: source)
+        return rows.filter { row in
+            guard spellings[NotesSyncSnapshot.currentPath(row.path).string]?.count == 1 else {
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped removal: ambiguous path").write()
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Every spelling the old store has of each path at one server, by the text
+    /// they are all read as. One that holds a NUL is read only as far as that,
+    /// so what it is read as counts as another.
+    private static func spellings(in db: Database, source: String) throws -> [String: Set<LampExactID>] {
+        var spellings: [String: Set<LampExactID>] = [:]
+        for bytes in try Data.fetchAll(db, sql: """
+            SELECT CAST(path AS BLOB) FROM sync_file_records WHERE source = :source
+            UNION SELECT CAST(path AS BLOB) FROM sync_pending_manifest_changes WHERE source = :source
+            """, arguments: ["source": source]) {
+            let read = NotesSyncSnapshot.currentPath(String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self))
+            spellings[read.string, default: []].insert(read)
+            if bytes.contains(0) { spellings[read.string]?.insert(LampExactID(String(decoding: bytes, as: UTF8.self))) }
+        }
+        return spellings
+    }
+
+    /// The servers the old store names. Core has one key for two addresses
+    /// that are one text, so what is known of one would be taken for the
+    /// other. Of those only the one in use, spelled exactly so, is kept.
+    private struct Servers {
+        let recorded: Set<LampExactID>
+        private let active: String?
+        private var spellings: [String: Set<LampExactID>] = [:]
+
+        init(_ db: Database, active: String?) throws {
+            // Read as text, an address would end at a NUL and be another's.
+            func named(_ table: String) throws -> Set<LampExactID> {
+                Set(try Data.fetchAll(db, sql: "SELECT DISTINCT CAST(source AS BLOB) FROM \(table)")
+                    .filter { !$0.contains(0) }.map { LampExactID(String(decoding: $0, as: UTF8.self)) })
+            }
+            self.active = active
+            recorded = try named("sync_file_records")
+            for server in try recorded.union(named("sync_pending_manifest_changes")).union(active.map { [LampExactID($0)] } ?? []) {
+                spellings[server.string, default: []].insert(server)
+            }
+        }
+
+        func isCertain(_ source: String) -> Bool {
+            LampExactID.same(source, active) || spellings[source]?.count == 1
+        }
+
+        /// With records of only another spelling, nothing says what this one has.
+        func mayRemove(at source: String) -> Bool {
+            isCertain(source) && (recorded.contains(LampExactID(source)) || spellings[source]?.isDisjoint(with: recorded) != false)
+        }
     }
 
     static func isPersonal(_ row: SyncPendingManifestChange) -> Bool {
@@ -669,20 +733,36 @@ enum LibraryRecordsMove {
         /// Every server's, not only the active one's: the old store goes, and
         /// what it still had to tell another would go with it.
         let deletions: [(source: String, rows: [SyncPendingManifestChange])]
+        /// Every file recorded at any server, those whose records aren't kept
+        /// included: its pictures are still here.
+        var paths: [String] = []
 
-        init(_ db: Database, wiped: Int64?) throws {
+        init(_ db: Database, active: String?, wiped: Int64?) throws {
             queue = try Self.queue(in: db)
             deletions = try String.fetchAll(db, sql: """
-                SELECT DISTINCT source FROM sync_pending_manifest_changes WHERE change = 'delete' ORDER BY source
+                SELECT DISTINCT source FROM sync_pending_manifest_changes
+                WHERE change = 'delete' AND instr(CAST(source AS BLOB), x'00') = 0 ORDER BY source
                 """).map {
-                ($0, try LibraryRecordsMove.deletions(in: db, source: $0, wiped: wiped, retired: false))
+                ($0, try LibraryRecordsMove.deletions(in: db, source: $0, active: active, wiped: wiped, retired: false))
             }
             rows = try Self.rows(in: db)
-            for source in try String.fetchAll(db, sql: "SELECT DISTINCT source FROM sync_file_records") {
-                // SQLite can represent two endpoints core's String keys
-                // would collapse. Never silently discard one of them.
-                guard records.sources[source] == nil, !source.utf8.contains(0) else { throw Stop.ambiguous }
-                records.sources[source] = try ModuleDatabase.libraryRecords(source: source, in: db).sources[source]
+            let servers = try Servers(db, active: active)
+            var dropped = 0
+            for source in servers.recorded.sorted().map(\.string) {
+                guard var history = try ModuleDatabase.libraryRecords(source: source, in: db).sources[source] else { continue }
+                paths += history.files.keys
+                // Without them this is a new device to that server: what is
+                // there comes back once, and nothing goes.
+                guard servers.isCertain(source) else {
+                    dropped += 1
+                    continue
+                }
+                let cut = Set(try LibraryRecordsMove.spellings(in: db, source: source).filter { $0.value.contains { $0.string.utf8.contains(0) } }.keys)
+                history.files = history.files.filter { !cut.contains(NotesSyncSnapshot.currentPath($0.key).string) }
+                records.sources[source] = history
+            }
+            if dropped > 0 {
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped records: ambiguous source count=\(dropped)").write()
             }
         }
 

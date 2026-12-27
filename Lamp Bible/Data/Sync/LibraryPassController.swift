@@ -467,7 +467,7 @@ enum MoveProgress: Equatable {
         case .resting(let until, let pause, let name, _, let retry):
             var message = "Lamp couldn’t finish moving your library"
             switch LibraryRecordsMove.Stop(rawValue: pause.reason) {
-            case .disabled, .rootsInUse, .missingClaims, .switchPending, .changed, .noListing, .unplaceable, .ambiguous:
+            case .disabled, .rootsInUse, .missingClaims, .switchPending, .changed, .noListing, .unplaceable:
                 break
             case nil:
                 if pause.reason == "lowSpace" {
@@ -1411,7 +1411,7 @@ extension LibrarySyncPass {
         #endif
         let wiped = try database.userDatabase.lastWipe()
         return try database.frozenRead {
-            try LibraryRecordsMove.deletions(in: $0, source: source, wiped: wiped, retired: database.isRetired)
+            try LibraryRecordsMove.deletions(in: $0, source: source, active: source, wiped: wiped, retired: database.isRetired)
         } ?? []
     }
 

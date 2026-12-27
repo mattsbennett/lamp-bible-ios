@@ -1925,7 +1925,7 @@ private extension LibraryConversion {
 
         if let server, let records = inputs.records {
             move.damagedPicture = { id, path, kept in
-                let action = kept ? "kept published picture" : "blocked"
+                let action = kept ? "kept published picture" : "set aside"
                 progress.queue(.init(publicText: "Library conversion \(kind.rawValue) \(action): local bytes differ from the published copy",
                                      moduleID: id, path: path), to: kept ? logMedia : logBlocker)
             }
@@ -1994,7 +1994,9 @@ private extension LibraryConversion {
         progress.phase = .verifying
         let (report, fingerprint) = try await LampSyncScratchFile.with { file in
             try await move.compare(scan, exporter: .forPass(in: database),
-                                   folder: file.deletingLastPathComponent(), snapshot: snapshot)
+                                   folder: file.deletingLastPathComponent(), snapshot: snapshot) {
+                try takeOutPicture($0, of: kind, note: &note)
+            }
         }
         try hook(.checked)
         let total = report.total
@@ -2018,7 +2020,9 @@ private extension LibraryConversion {
             return (report.differing, exports)
         }
         if kind == .devotional, let server, let records = inputs.records {
-            try move.keepPublishedPictures(server, records: records)
+            try move.keepPublishedPictures(server, records: records, placed: report.placedPictures) {
+                try takeOutPicture($0, of: kind, note: &note)
+            }
         }
         finishedPreparation = true
         prepared(kind, since: preparing, modules: paths.count, staged: paths.count, progress: progress)
@@ -2241,23 +2245,31 @@ private extension LibraryConversion {
 
     // Check every file, including pictures, without following links supplied
     // through Files. Frame the names so different trees cannot hash alike.
-    func treeDigest(_ folder: URL) throws -> String {
-        try directory(folder)
-        let children = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+    func treeDigest(_ place: URL) throws -> String {
+        switch try PathKind(at: place) {
+        case .nothing: throw CocoaError(.fileReadNoSuchFile)
+        case .file: return "f" + (try fileDigest(place))
+        // Where it leads is all there is of it here.
+        case .link: return "l" + LibrarySyncPass.digest(try linkText(place))
+        case .folder: break
+        case .other: throw Failure.changed
+        }
+        let children = try FileManager.default.contentsOfDirectory(at: place, includingPropertiesForKeys: nil)
         var parts = [String]()
         for child in children.sorted(by: { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }) {
             try Task.checkCancellation()
-            let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard values.isSymbolicLink != true else { throw Failure.changed }
             parts.append(child.lastPathComponent)
-            if values.isDirectory == true {
-                parts.append("d" + (try treeDigest(child)))
-            } else {
-                _ = try LampFileIdentity(regularFileAt: child)
-                parts.append("f" + (try fileDigest(child)))
-            }
+            parts.append((try PathKind(at: child) == .folder ? "d" : "") + (try treeDigest(child)))
         }
         return LibrarySyncPass.digest(try JSONEncoder().encode(parts))
+    }
+
+    /// Its bytes, as they need not be text.
+    private func linkText(_ link: URL) throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: Int(PATH_MAX))
+        let count = readlink(link.path, &bytes, bytes.count)
+        guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return Data(bytes.prefix(count))
     }
 
     func pictureSource(_ selection: Selection) throws -> URL? {
@@ -2275,10 +2287,14 @@ private extension LibraryConversion {
             chain.append(cursor)
             cursor.deleteLastPathComponent()
         }
-        for directoryURL in chain.reversed() {
-            do { try directory(directoryURL) }
-            catch CocoaError.fileReadNoSuchFile { return nil }
-            catch CocoaError.fileNoSuchFile { return nil }
+        // One that isn't a folder is as far as this goes, and is kept as it is.
+        for place in chain.reversed() {
+            switch try PathKind(at: place) {
+            case .nothing: return nil
+            case .folder: continue
+            case .file, .link: return place
+            case .other: throw Failure.changed
+            }
         }
         return url
     }
@@ -2470,6 +2486,27 @@ private extension LibraryConversion {
         try hook(.keptFile(file.module.id))
     }
 
+    /// Saves what is in a picture's place in the library, and takes it out.
+    private func takeOutPicture(_ place: URL, of kind: ModuleType, note: inout Note) throws {
+        let fm = FileManager.default, name = place.lastPathComponent
+        let digest = try treeDigest(place)
+        let copy = try keep(as: name, in: try exportParent(kind)) { scratch, _ in
+            let target = scratch.appendingPathComponent(name)
+            try fm.copyItem(at: place, to: target)
+            guard try treeDigest(target) == digest else { throw Failure.counts }
+        }
+        note.keep(Aside(name: name, folder: copy.folder.lastPathComponent, personal: true), kind: kind)
+        try save(note)
+        logProgress(.init(publicText: "Library conversion \(kind.rawValue) set a library picture aside"))
+        try hook(.keptFile(name))
+        guard try treeDigest(place) == digest else { throw Failure.changed }
+        // It leaves whole, so a kill can't leave part of a folder to be saved again.
+        let bin = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.moveItem(at: place, to: bin)
+        try? fm.removeItem(at: bin)
+        try hook(.discardedFile(name))
+    }
+
     /// Saves what the library has of a kind before the old store's replaces
     /// it: the whole of its UserData.sqlite, which has every row, with files
     /// to import and the pictures. The caller saves the note.
@@ -2478,8 +2515,8 @@ private extension LibraryConversion {
         let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
         let pictures = "Pictures"
         let scope: LampMediaScope? = kind == .notes ? .note : kind == .devotional ? .devotional : nil
-        let media = scope.map { library.rootURL.appendingPathComponent("Media/\($0.folder)", isDirectory: true) }
-            .flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+        let media = try scope.map { library.rootURL.appendingPathComponent("Media/\($0.folder)", isDirectory: true) }
+            .flatMap { try PathKind(at: $0) == .nothing ? nil : $0 }
         let rows = try move.readOnly(userData) { try Self.libraryRows(kind, in: $0) }
         let tree = try media.map(treeDigest)
         // Other kinds' rows can change between runs, so an earlier copy is
@@ -2487,7 +2524,7 @@ private extension LibraryConversion {
         func holds(_ folder: URL) throws -> Bool {
             let copy = folder.appendingPathComponent(pictures, isDirectory: true)
             return try move.readOnly(folder.appendingPathComponent(userData.lastPathComponent)) { try Self.libraryRows(kind, in: $0) } == rows
-                && (fm.fileExists(atPath: copy.path) ? treeDigest(copy) : nil) == tree
+                && (PathKind(at: copy) == .nothing ? nil : treeDigest(copy)) == tree
         }
         let name = switch kind {
         case .notes: "Notes found in the library"
@@ -2589,9 +2626,9 @@ private extension LibraryConversion {
     func picturesMatch(_ selection: Selection, folder: URL) throws -> Bool {
         let pictures = folder.appendingPathComponent("Pictures")
         guard let original = try pictureSource(selection) else {
-            return !FileManager.default.fileExists(atPath: pictures.path)
+            return try PathKind(at: pictures) == .nothing
         }
-        guard FileManager.default.fileExists(atPath: pictures.path) else { return false }
+        guard try PathKind(at: pictures) != .nothing else { return false }
         return try treeDigest(original) == treeDigest(pictures)
     }
 

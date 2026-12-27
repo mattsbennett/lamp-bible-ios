@@ -1380,9 +1380,11 @@ final class PersonalConversionTests: XCTestCase {
         return (phone, library)
     }
 
-    func testDamagedLocalPictureUsesPublishedDestinationOrBlocksWithPath() async throws {
+    func testDamagedLocalPictureUsesPublishedDestinationOrSetsItsWritingAside() async throws {
         enum Destination { case absent, damaged, published }
-        for state in [Destination.absent, .damaged, .published] {
+        let stops: [Step?] = [nil, .keptFile("map.png"), .discardedFile("map.png"), .differed]
+        for (state, stop) in [(Destination.absent, nil), (.published, nil)] + stops.map({ (.damaged, $0) }) {
+            let label = "\(state) \(String(describing: stop))"
             let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, claimingWriting: true)
             let path = "WritingMedia/writing/Café/map.png"
             let local = store.documentsURL.appendingPathComponent(path)
@@ -1400,13 +1402,316 @@ final class PersonalConversionTests: XCTestCase {
             var lines: [LibraryConversionPreflight.LogLine] = []
             conversion.logMedia = { lines.append($0) }
             conversion.logBlocker = { lines.append($0) }
+            if let stop {
+                conversion.hook = { if $0 == stop { throw Killed() } }
+                await conversion.synced(source: UserModulesFixture.source, storage: pass.storage, manifest: manifest)
+                XCTAssertFalse(store.isClaimed(.devotional), label)
+                XCTAssertEqual(fm.fileExists(atPath: target.path), stop == .keptFile("map.png"), label)
+                conversion.hook = { _ in }
+                store.conversionGate.clearRests()
+            }
             await conversion.synced(source: UserModulesFixture.source, storage: pass.storage, manifest: manifest)
-            // Without a good copy anywhere the writing is saved, and the rest moves.
-            XCTAssertEqual(store.isClaimed(.devotional), state != .damaged, "\(lines)")
-            XCTAssertTrue(lines.contains { $0.path == path && $0.publicText.contains("local bytes differ from the published copy") }, "\(lines)")
-            XCTAssertEqual(try Data(contentsOf: local), damaged)
-            if state == .published { XCTAssertEqual(try Data(contentsOf: target), original) }
-            if state == .absent { XCTAssertFalse(fm.fileExists(atPath: target.path)) }
+            XCTAssertTrue(store.isClaimed(.devotional), "\(label) \(lines)")
+            XCTAssertTrue(lines.contains { $0.path == path && $0.publicText.contains("local bytes differ from the published copy") }, "\(label) \(lines)")
+            XCTAssertEqual(try Data(contentsOf: local), damaged, label)
+            let held = try await Set(store.phone.library.heldWritingIDs().map { LampExactID($0) })
+            // The two spellings of Café are one folder on this volume, so both
+            // writings have the damaged picture.
+            let both = ["Caf\u{E9}", "Cafe\u{301}"].map { LampExactID($0) }
+            XCTAssertEqual(held, Set((state == .published ? both : []) + [LampExactID("evening")]), label)
+            guard state != .published else {
+                XCTAssertEqual(try Data(contentsOf: target), original, label)
+                continue
+            }
+            // Without a good copy the writing is saved, and what a pass would
+            // have sent over the server's is saved and gone from the library.
+            XCTAssertFalse(fm.fileExists(atPath: target.path), label)
+            let kept = try kept(conversion, .devotional)
+            XCTAssertEqual(kept.folders.count, state == .damaged ? 3 : 2, "\(label) \(kept.items)")
+            let pictures = try kept.folders.compactMap { try? Data(contentsOf: $0.appendingPathComponent("Pictures/map.png")) }
+            XCTAssertEqual(pictures, [damaged, damaged], label)
+            let taken = kept.folders.compactMap { try? Data(contentsOf: $0.appendingPathComponent("map.png")) }
+            XCTAssertEqual(taken, state == .damaged ? [Data([9])] : [], label)
+        }
+    }
+
+    /// Another file, a folder or a link where a picture or its folder goes.
+    func testWhateverHasAPicturesPlaceIsSavedAndTakenOut() async throws {
+        let theirs = Data("theirs".utf8)
+        for kind in [ModuleType.notes, .devotional] {
+            for occupant in ["file", "folder", "link", "folderFile", "folderLink"] {
+                let onFolder = occupant.hasPrefix("folder") && occupant != "folder"
+                let name = onFolder ? (kind == .notes ? "1001001" : "evening") : "remote.png"
+                for stop in [Step?.none, .keptFile(name), .discardedFile(name), .personalStaged] {
+                    let label = "\(kind) \(occupant) \(String(describing: stop))"
+                    let store = try personal()
+                    let folders = try conflictPictures(store, kind: kind, listPhoto: true)
+                    let place = onFolder ? folders.library : folders.library.appendingPathComponent(name)
+                    try fm.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let outside = store.documentsURL.appendingPathComponent("Outside")
+                    try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+                    try theirs.write(to: outside.appendingPathComponent("remote.png"))
+                    switch occupant {
+                    case "file", "folderFile": try theirs.write(to: place)
+                    case "folder":
+                        try fm.createDirectory(at: place, withIntermediateDirectories: false)
+                        try theirs.write(to: place.appendingPathComponent("inside"))
+                    case "link": try fm.createSymbolicLink(atPath: place.path, withDestinationPath: "nowhere")
+                    default: try fm.createSymbolicLink(atPath: place.path, withDestinationPath: outside.path)
+                    }
+                    var conversion = job(store, kind)
+                    if let stop {
+                        conversion.hook = { if $0 == stop { throw Killed() } }
+                        await conversion.run(nil)
+                        XCTAssertFalse(store.isClaimed(kind), label)
+                        conversion.hook = { _ in }
+                        store.conversionGate.clearRests()
+                    }
+                    await conversion.run(nil)
+                    // Its own picture is good, so nothing is left behind.
+                    try await verify(store, kind: kind)
+                    XCTAssertEqual(try Data(contentsOf: folders.library.appendingPathComponent("remote.png")), Data([1]), label)
+                    XCTAssertEqual(try fm.contentsOfDirectory(atPath: outside.path), ["remote.png"], label)
+                    let kept = try kept(conversion, kind)
+                    XCTAssertEqual(kept.items.map(\.name), [name], label)
+                    let copy = try XCTUnwrap(kept.folders.first).appendingPathComponent(name)
+                    switch occupant {
+                    case "file", "folderFile": XCTAssertEqual(try Data(contentsOf: copy), theirs, label)
+                    case "folder": XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("inside")), theirs, label)
+                    default:
+                        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: copy.path),
+                                       occupant == "link" ? "nowhere" : outside.path, label)
+                    }
+                }
+            }
+        }
+    }
+
+    func testAPictureThatCannotBeSavedStaysInTheLibrary() async throws {
+        let store = try personal()
+        let folders = try conflictPictures(store, kind: .notes)
+        try fm.createDirectory(at: folders.library, withIntermediateDirectories: true)
+        let place = folders.library.appendingPathComponent("remote.png")
+        try Data([9]).write(to: place)
+        var conversion = job(store, .notes)
+        // The copy can't be read, or reads back as something else.
+        for unreadable in [true, false] {
+            conversion.fileDigest = {
+                let digest = try LampSyncContentRevision.digest(forFileAt: $0)
+                guard $0.path.contains("Not moved") else { return digest }
+                if unreadable { throw POSIXError(.EIO) }
+                return digest + "0"
+            }
+            await conversion.run(nil)
+            XCTAssertFalse(store.isClaimed(.notes))
+            XCTAssertEqual(try Data(contentsOf: place), Data([9]))
+            store.conversionGate.clearRests()
+        }
+        // Nor does one go that changed after it was saved.
+        conversion.fileDigest = { try LampSyncContentRevision.digest(forFileAt: $0) }
+        conversion.hook = { if $0 == .keptFile("remote.png") { try Data([8]).write(to: place) } }
+        await conversion.run(nil)
+        XCTAssertFalse(store.isClaimed(.notes))
+        XCTAssertEqual(try Data(contentsOf: place), Data([8]))
+    }
+
+    /// Each item that uses a bad picture is saved with it, in one go, and the
+    /// module's others move.
+    func testItemsSharingADamagedPictureAreSetAsideTogether() async throws {
+        let store = try personal(), verse = UserModulesFixture.verse
+        let image = DevotionalMediaReference(id: "map", type: .image, filename: "shared.png", mimeType: "image/png")
+        for (offset, media) in [(3, [image]), (4, [image]), (5, [])] {
+            var note = NoteEntry(id: "group:\(verse + offset)", moduleId: "group", verseId: verse + offset, content: "Note \(offset).")
+            if !media.isEmpty { note.mediaJson = StoredJSON.string(media) }
+            try store.saveImportedNoteEntry(note)
+        }
+        let folder = store.documentsURL.appendingPathComponent("NoteMedia/group")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([0]).write(to: folder.appendingPathComponent("shared.png"))
+        let target = store.phone.library.rootURL
+            .appendingPathComponent("Media/Notes/\(LampLibrary.noteModuleMediaOwnerID("group"))/shared.png")
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([9]).write(to: target)
+        let source = UserModulesFixture.source
+        let path = try NoteMedia.remotePath(filename: "shared.png", moduleId: "group", verseId: verse)
+        var records = LampSyncFileRecords()
+        records.sources[source, default: .init()].files[path] = .init(uploadedDigest: LampSyncContentRevision.digest(for: Data([1])))
+        try store.saveLibraryRecords(records, source: source)
+        let conversion = job(store, .notes)
+        await conversion.synced(source: source, storage: LibraryServerStorage(server: LibraryServer()), manifest: .init())
+        XCTAssertTrue(store.isClaimed(.notes))
+        XCTAssertFalse(fm.fileExists(atPath: target.path))
+        let kept = try kept(conversion, .notes)
+        XCTAssertEqual(kept.items.count, 3, "\(kept.items)")
+        for offset in 3...5 {
+            let notes = try await store.phone.library.verseNotes(reference: verse + offset, moduleID: "group")
+            XCTAssertEqual(notes.map(\.content), offset == 5 ? ["Note 5."] : [])
+        }
+        let copies = kept.folders.compactMap { try? Data(contentsOf: $0.appendingPathComponent("Pictures/shared.png")) }
+        XCTAssertEqual(copies, [Data([0]), Data([0])])
+    }
+
+    /// The server can list a picture of a writing whose ID one in another
+    /// module has. They share a folder in the library, and the picture the
+    /// moved writing has there isn't taken away for the server's.
+    func testAPictureOfAnotherItemsIsNotTakenOut() async throws {
+        let store = try personal()
+        let folders = try conflictPictures(store, kind: .devotional, listPhoto: true)
+        let library = store.phone.library
+        try fm.createDirectory(at: folders.library, withIntermediateDirectories: true)
+        let target = folders.library.appendingPathComponent("remote.png")
+        try Data([1]).write(to: target)
+        let move = PersonalConversion(database: store, library: library)
+        var manifest = LampSyncLibraryManifest()
+        let path = "WritingMedia/\(WritingCollection.id)/evening/remote.png"
+        manifest = try manifest.recordingWrite(path, revision: "1", replacing: nil, at: 1)
+        let server = LibraryConversion.Server(source: UserModulesFixture.source, storage: LibraryServerStorage(server: LibraryServer()),
+                                              manifest: manifest)
+        var records = LampSyncFileRecords()
+        records.sources[server.source, default: .init()].files[path] = .init(uploadedDigest: "another")
+        var taken = [URL]()
+        try move.keepPublishedPictures(server, records: records, placed: [.init(target)]) { taken.append($0) }
+        XCTAssertEqual(taken, [])
+        XCTAssertEqual(try Data(contentsOf: target), Data([1]))
+        // With nobody's there, it must not go to the server over the good copy.
+        try move.keepPublishedPictures(server, records: records, placed: []) { taken.append($0); try fm.removeItem(at: $0) }
+        XCTAssertEqual(taken, [target])
+        XCTAssertFalse(fm.fileExists(atPath: target.path))
+    }
+
+    /// One conflict the app can't read, or whose pictures it can't name, is
+    /// saved as it was. What it is about and every other conflict moves.
+    func testAConflictThatCannotBeReadIsSetAsideAlone() async throws {
+        for kind in [ModuleType.notes, .devotional] {
+            for payload in ["{\"broken", "{}", "media"] {
+                for stop in [Step?.none, .differed] {
+                    let label = "\(kind) \(payload) \(String(describing: stop))"
+                    let store = try personal(), verse = UserModulesFixture.verse
+                    let bad: String, module: String
+                    if kind == .notes {
+                        (bad, module) = (String(verse), "notes")
+                        let conflicts = try [verse, verse + 2].map { verse in
+                            let local = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:\(verse)"))
+                            var cloud = local
+                            cloud.content = "A different reading."
+                            if payload == "media", String(verse) == bad { cloud.mediaJson = "[{}]" }
+                            return NoteConflict(id: String(verse), verseId: verse, localEntry: local, cloudEntry: cloud)
+                        }
+                        try store.replacePendingModuleConflicts(moduleId: module, type: kind, conflicts: conflicts, key: { $0.id })
+                    } else {
+                        (bad, module) = ("evening", "journal")
+                        _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "noon", moduleId: module, title: "Noon", content: "Rest."))
+                        let conflicts = try ["evening", "noon"].map { id in
+                            let local = try XCTUnwrap(store.getDevotionalEntry(id: id)?.toDevotional())
+                            var cloud = local
+                            cloud.markdownContent = "Other words."
+                            if payload == "media", id == bad { cloud.markdownContent = "![Map](lamp-media://noon/map.png)" }
+                            return DevotionalConflict(id: id, localEntry: local, cloudEntry: cloud)
+                        }
+                        try store.replacePendingModuleConflicts(moduleId: module, type: kind, conflicts: conflicts, key: { $0.id })
+                    }
+                    if payload != "media" {
+                        try store.write {
+                            try $0.execute(sql: "UPDATE sync_pending_module_conflicts SET payload = ? WHERE entry_key = ?",
+                                           arguments: [Data(payload.utf8), bad])
+                            XCTAssertEqual($0.changesCount, 1, label)
+                        }
+                    }
+                    let row = { (db: Database) in
+                        try Data.fetchOne(db, sql: "SELECT payload FROM sync_pending_module_conflicts WHERE entry_key = ?", arguments: [bad])
+                    }
+                    let raw = try XCTUnwrap(store.read(row), label)
+                    let items = try store.read {
+                        try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM \(kind == .notes ? "note_entries" : "devotional_entries")")
+                    }
+                    var conversion = job(store, kind)
+                    if let stop {
+                        conversion.hook = { if $0 == stop { throw Killed() } }
+                        await conversion.run(nil)
+                        XCTAssertFalse(store.isClaimed(kind), label)
+                        store.conversionGate.clearRests()
+                    }
+                    var differed = 0
+                    conversion.hook = { if $0 == .differed { differed += 1 } }
+                    await conversion.run(nil)
+                    XCTAssertTrue(store.isClaimed(kind), label)
+                    XCTAssertEqual(differed, 1, label)
+                    let kept = try kept(conversion, kind)
+                    XCTAssertEqual(kept.items.map(\.name), [bad], label)
+                    let copy = try XCTUnwrap(kept.folders.first).appendingPathComponent("Rows.sqlite")
+                    let saved = try await DatabaseQueue(path: copy.path).read { try row($0) }
+                    XCTAssertEqual(saved, raw, label)
+                    let pending = try await store.phone.library.pendingSyncConflicts(kind: kind == .notes ? .note : .devotional)
+                    XCTAssertEqual(pending.map(\.itemKey), [kind == .notes ? "personal-notes:\(verse + 2)" : "noon"], label)
+                    let library = store.phone.library
+                    let held = try PersonalConversion(database: store, library: library)
+                        .readOnly(library.rootURL.appendingPathComponent("UserData.sqlite")) {
+                            try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM \(kind == .notes ? "personal_notes" : "personal_devotionals")")
+                        }
+                    XCTAssertEqual(held, items, label)
+                }
+            }
+        }
+    }
+
+    /// A picture that is a link, a link beside one, and folders that are links.
+    func testALinkAmongPicturesIsKeptAsALink() async throws {
+        for link in ["picture", "beside", "folder", "module"] {
+            let label = link
+            let store = try personal()
+            let folders = try conflictPictures(store, kind: .devotional, listPhoto: true)
+            let outside = store.documentsURL.appendingPathComponent("Outside")
+            try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+            try Data([7]).write(to: outside.appendingPathComponent("secret"))
+            // The writing itself names a picture that isn't there.
+            try store.write {
+                try $0.execute(sql: "UPDATE devotional_entries SET media_json = ? WHERE id = 'evening'", arguments: [
+                    StoredJSON.string([DevotionalMediaReference(id: "gone", type: .image, filename: "gone.png", mimeType: "image/png")])
+                ])
+            }
+            let place = switch link {
+            case "picture": folders.phone.appendingPathComponent("gone.png")
+            case "beside": folders.phone.appendingPathComponent("aside")
+            case "folder": folders.phone
+            default: folders.phone.deletingLastPathComponent()
+            }
+            if link == "folder" || link == "module" { try fm.removeItem(at: place) }
+            let target = link == "picture" ? "nowhere" : outside.path
+            try fm.createSymbolicLink(atPath: place.path, withDestinationPath: target)
+            var conversion = job(store, .devotional)
+            // One that leads elsewhere, or a file with that text, isn't the copy.
+            for change in ["elsewhere", "file"] {
+                conversion.hook = { step in
+                    guard step == .beforeFlip else { return }
+                    let folder = try XCTUnwrap(self.fm.contentsOfDirectory(at: self.notMoved(store, .devotional), includingPropertiesForKeys: nil).first)
+                    var copy = folder.appendingPathComponent("Pictures")
+                    if link == "picture" || link == "beside" { copy.appendPathComponent(place.lastPathComponent) }
+                    try self.fm.removeItem(at: copy)
+                    if change == "file" { try Data(target.utf8).write(to: copy) }
+                    else { try self.fm.createSymbolicLink(atPath: copy.path, withDestinationPath: target + "2") }
+                }
+                await conversion.run(nil)
+                XCTAssertFalse(store.isClaimed(.devotional), "\(label) \(change)")
+                for folder in try fm.contentsOfDirectory(at: notMoved(store, .devotional), includingPropertiesForKeys: nil) {
+                    try fm.removeItem(at: folder)
+                }
+                store.conversionGate.clearRests()
+            }
+            conversion.hook = { _ in }
+            await conversion.run(nil)
+            XCTAssertTrue(store.isClaimed(.devotional), label)
+            let held = try await store.phone.library.heldWritingIDs()
+            XCTAssertFalse(held.contains("evening"), label)
+            XCTAssertEqual(held.count, 2, label)
+            let kept = try kept(conversion, .devotional)
+            XCTAssertEqual(kept.items.map(\.name), ["Evening"], label)
+            var copy = try XCTUnwrap(kept.folders.first).appendingPathComponent("Pictures")
+            if link == "picture" || link == "beside" {
+                XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("photo.png")), Data([2]), label)
+                copy.appendPathComponent(place.lastPathComponent)
+            }
+            XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: copy.path), target, label)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: outside.path), ["secret"], label)
         }
     }
 

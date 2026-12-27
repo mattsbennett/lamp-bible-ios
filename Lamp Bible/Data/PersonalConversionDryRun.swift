@@ -122,6 +122,7 @@ struct PersonalConversionDryRun {
         /// What to leave out for the rest to compare equal. Empty when no
         /// difference could be put down to something in the old store.
         var differing = PersonalConversion.Differing()
+        var placedPictures = Set<PathKind.Place>()
 
         var total: Result {
             var sum = unassigned
@@ -254,6 +255,43 @@ struct PersonalConversionDryRun {
     }
 }
 
+/// What is at a path, never following a link there. Only an absence reads as
+/// nothing: a place that can't be read throws.
+enum PathKind {
+    case nothing, file, folder, link, other
+
+    init(at url: URL) throws {
+        guard let mode = try Self.info(at: url)?.st_mode else { self = .nothing; return }
+        self = switch mode & S_IFMT {
+        case S_IFREG: .file
+        case S_IFDIR: .folder
+        case S_IFLNK: .link
+        default: .other
+        }
+    }
+
+    static func info(at url: URL) throws -> stat? {
+        var info = stat()
+        guard lstat(url.path, &info) != 0 else { return info }
+        // No file can have such a path: a name too long, or no folder on the way.
+        guard [ENOENT, ENOTDIR, ELOOP, ENAMETOOLONG].contains(errno) else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return nil
+    }
+
+    /// A file by where it is on the volume, whatever its name's spelling.
+    struct Place: Hashable {
+        let device: dev_t
+        let number: ino_t
+
+        init(_ url: URL) throws {
+            guard let info = try PathKind.info(at: url) else { throw CocoaError(.fileReadNoSuchFile) }
+            (device, number) = (info.st_dev, info.st_ino)
+        }
+    }
+}
+
 /// The launch rehearsal and the real move use the same input archives,
 /// first-conversion imports and item comparison. The caller owns the
 /// destination and the lifetime of the private working directory.
@@ -294,7 +332,7 @@ struct PersonalConversion {
     static func copyMissingPicture(from source: URL, to target: URL) throws {
         let files = FileManager.default
         guard !files.fileExists(atPath: target.path), files.fileExists(atPath: source.path) else { return }
-        try Picture(source: source, destination: target).install(replacing: false)
+        try Picture(source: source, destination: target).install()
     }
 
     var damagedPicture: (String, String, Bool) -> Void = { _, _, _ in }
@@ -303,7 +341,12 @@ struct PersonalConversion {
     /// The manifest can still own an earlier picture no current row mentions.
     /// After the claim core answers those members from disk. Repair interrupted
     /// copies, but only introduce a new file with bytes agreed at this source.
-    func keepPublishedPictures(_ server: LibraryConversion.Server, records: LampSyncFileRecords) throws {
+    /// `placed` are the moved items' own.
+    func keepPublishedPictures(
+        _ server: LibraryConversion.Server, records: LampSyncFileRecords, placed: Set<PathKind.Place>,
+        takeOut: (URL) throws -> Void
+    ) throws {
+        var pictures = [Picture](), placed = placed
         for member in server.manifest.members where member.kind == .devotionalMedia {
             try Task.checkCancellation()
             let parts = LampPath.components(member.path)
@@ -314,9 +357,32 @@ struct PersonalConversion {
                   ) else { continue }
             let target = folder.appendingPathComponent(parts[3])
             let digest = records.record(member.path, in: server.source)?.uploadedDigest
-            guard digest != nil || FileManager.default.fileExists(atPath: target.path) else { continue }
-            try Picture(source: database.documentsURL.appendingPathComponent(member.path),
-                        destination: target, uploadedDigest: digest).copy()
+            let picture = Picture(source: database.documentsURL.appendingPathComponent(member.path),
+                                  destination: target, uploadedDigest: digest)
+            if try digest != nil || picture.occupant() != nil { pictures.append(picture) }
+        }
+        try place(pictures, placed: &placed, takeOut: takeOut)
+    }
+
+    /// Puts pictures in the library. What is there and isn't a picture's own
+    /// is taken out first, even if nothing can replace it: left, it would go
+    /// to a server as a change to the good copy there. One that suits another
+    /// item stays, and `check` finds it isn't this one's.
+    private func place(_ pictures: [Picture], placed: inout Set<PathKind.Place>, takeOut: (URL) throws -> Void) throws {
+        var waiting = [Picture]()
+        for picture in pictures {
+            try Task.checkCancellation()
+            if try picture.isInPlace() { placed.insert(try .init(picture.destination)) } else { waiting.append(picture) }
+        }
+        for picture in waiting {
+            try Task.checkCancellation()
+            if let occupant = try picture.occupant() {
+                if placed.contains(try .init(occupant)) { continue }
+                try takeOut(occupant)
+            }
+            if try PathKind(at: picture.source) == .file, try picture.install() {
+                placed.insert(try .init(picture.destination))
+            }
         }
     }
 
@@ -327,7 +393,7 @@ struct PersonalConversion {
     }
     var fetchedModules: [LampExactID: FetchedModule] = [:]
 
-    enum Failure: Error { case missingModule, invalidLedger, invalidMediaPath, damagedReplacement, missingSet, readOnly }
+    enum Failure: Error { case missingModule, invalidLedger, missingSet, readOnly }
 
     // Take these before preflight so a change to an owner's role, sets or
     // conflicts during the scan can't invalidate the checks we just made.
@@ -457,7 +523,13 @@ struct PersonalConversion {
         var tiedVerses = Set<Data>()
         var result = Result()
         var differing = Set<Item>()
+        /// The keys of every conflict it had to move, and of those that differ.
+        var conflicts = Set<LampExactID>()
         var differingConflicts = Set<LampExactID>()
+
+        mutating func differs(_ item: Item, ofConflict: Bool) {
+            if ofConflict { differingConflicts.insert(item.conflictKey) } else { differing.insert(item) }
+        }
 
         var owner: String {
             guard role == .collection else { return module.id }
@@ -466,7 +538,8 @@ struct PersonalConversion {
     }
 
     func compare(
-        _ scan: Scan.Report, exporter: ModuleSyncManager, folder: URL, snapshot: Snapshot? = nil
+        _ scan: Scan.Report, exporter: ModuleSyncManager, folder: URL, snapshot: Snapshot? = nil,
+        takeOut: (URL) throws -> Void = { _ in }
     ) async throws -> (report: Report, fingerprint: LibraryFingerprint) {
         try Task.checkCancellation()
         let kind = scan.kind
@@ -508,13 +581,18 @@ struct PersonalConversion {
             try Task.checkCancellation()
             try bytes.write(to: file)
             let before = try unpack(file, to: folder.appendingPathComponent("\(kind.rawValue)-\(index).sqlite"))
-            let cloud = try conflicts(module, pending: pending.filter {
+            let waiting = pending.filter {
                 $0.module == LampExactID(module.id) && (dryRun || !owner.conflictsAside.contains($0.key))
-            },
-                                      backup: snapshot != nil, file: backup.appendingPathComponent("\(index)-cloud.lamp"),
-                                      before: before.appendingPathExtension("cloud"))
+            }
+            let (cloud, unreadable) = try conflicts(
+                module, pending: waiting, backup: snapshot != nil, file: backup.appendingPathComponent("\(index)-cloud.lamp"),
+                before: before.appendingPathExtension("cloud")
+            )
             try Task.checkCancellation()
             var export = Export(module: module, role: role, changes: changes, file: file, cloud: cloud, before: before)
+            export.conflicts = Set(waiting.map(\.key))
+            export.differingConflicts = unreadable
+            export.result.add(.conflictCopy, unreadable.count)
             export.mergingVerses = !dryRun && role != .readOnly && owner.counts[.differingPairs] != nil
             try inspect(&export, root: root, records: &records)
             // The other copy may be the only one that names a picture.
@@ -548,6 +626,9 @@ struct PersonalConversion {
         try await join(rows, into: library, backup: backup)
         try hook(.joined)
 
+        // All of them before any module is staged, so that one run finds every
+        // item with a bad picture. A later run could only set the kind aside.
+        try place(exports.flatMap(\.pictures), placed: &report.placedPictures, takeOut: takeOut)
         let history = try importHistory(for: exports)
         for index in exports.indices {
             try Task.checkCancellation()
@@ -578,23 +659,20 @@ struct PersonalConversion {
                 export.result.add(.ledger)
                 if let item = held.item { export.differing.insert(item) }
             }
-            if export.result.differences[.refused] == nil {
-                for picture in export.pictures {
-                    try Task.checkCancellation()
-                    let check = try picture.check()
-                    if !check.matches || check.damagedLocal {
-                        let path = picture.path(in: database.documentsURL)
-                        if check.damagedLocal { damagedPicture(id, path, check.matches) }
-                        if !check.matches {
-                            export.result.add(.picture)
-                            if let item = picture.item {
-                                if picture.ofConflict { export.differingConflicts.insert(item.conflictKey) }
-                                else { export.differing.insert(item) }
-                            }
-                            export.result.firstPictureMismatch = export.result.firstPictureMismatch ?? path
-                        }
+            for picture in export.pictures {
+                try Task.checkCancellation()
+                let check = try picture.check()
+                if !check.matches || check.damagedLocal {
+                    let path = picture.path(in: database.documentsURL)
+                    if check.damagedLocal { damagedPicture(id, path, check.matches) }
+                    if !check.matches {
+                        export.result.add(.picture)
+                        if let item = picture.item { export.differs(item, ofConflict: picture.ofConflict) }
+                        export.result.firstPictureMismatch = export.result.firstPictureMismatch ?? path
                     }
                 }
+            }
+            if export.result.differences[.refused] == nil {
                 if let cloud = export.cloud {
                     try await compareCopies(cloud, export: &export)
                 }
@@ -653,8 +731,7 @@ struct PersonalConversion {
         }
         // A copy can be of another verse than the conflict it is in. When the
         // store has no conflict under its key, it could be any of them.
-        let pending = Set((export.cloud?.keys.values).map(Array.init) ?? [])
-        let named = export.differingConflicts.isSubset(of: pending) ? export.differingConflicts : pending
+        let named = export.differingConflicts.isSubset(of: export.conflicts) ? export.differingConflicts : export.conflicts
         // Setting an item aside takes the conflict about it too.
         let conflicts = export.role == .readOnly ? [] : named.subtracting(export.differing.map(\.conflictKey))
         guard !rows.isEmpty || !conflicts.isEmpty else {
@@ -699,21 +776,33 @@ struct PersonalConversion {
         }
     }
 
+    /// The other copies, and the keys of any that can't be read. Those will
+    /// never read better, and the others can still move.
     private func conflicts(
         _ module: Module, pending: [Snapshot.Conflict], backup: Bool, file: URL, before: URL
-    ) throws -> Cloud? {
-        guard !pending.isEmpty else { return nil }
-        let payloads = pending.map(\.payload)
+    ) throws -> (cloud: Cloud?, unreadable: Set<LampExactID>) {
+        guard !pending.isEmpty else { return (nil, []) }
         if backup {
-            try JSONEncoder().encode(payloads).write(to: file.appendingPathExtension("json"))
+            try JSONEncoder().encode(pending.map(\.payload)).write(to: file.appendingPathExtension("json"))
         }
         let decoder = JSONDecoder()
+        var unreadable = Set<LampExactID>()
+        func read<T: Decodable>(_ type: T.Type) throws -> [T] {
+            try pending.compactMap { conflict in
+                do { return try decoder.decode(type, from: conflict.payload) } catch is DecodingError {
+                    unreadable.insert(conflict.key)
+                    return nil
+                }
+            }
+        }
         if module.type == .notes {
-            let notes = try payloads.map { try decoder.decode(NoteConflict.self, from: $0).cloudEntry }
+            let notes = try read(NoteConflict.self).map(\.cloudEntry)
+            guard !notes.isEmpty else { return (nil, unreadable) }
             try ModuleSyncManager.notesArchive(notes, moduleID: module.id).write(to: file)
         } else {
-            let writings = try payloads.map {
-                let copy = try decoder.decode(DevotionalConflict.self, from: $0).cloudEntry
+            let copies = try read(DevotionalConflict.self).map(\.cloudEntry)
+            guard !copies.isEmpty else { return (nil, unreadable) }
+            let writings = copies.map { copy in
                 var row = DevotionalEntry(from: copy, moduleId: module.id)
                 // The app initializer dates a new writing now. Preserve absent dates here.
                 row.created = copy.meta.created ?? 0
@@ -722,11 +811,11 @@ struct PersonalConversion {
             }
             try ModuleSyncManager.writingsArchive(writings, moduleID: module.id, name: module.name).write(to: file)
         }
-        let keys = pending.map { conflict -> (LampExactID, LampExactID) in
+        let keys = pending.filter { !unreadable.contains($0.key) }.map { conflict -> (LampExactID, LampExactID) in
             guard module.type == .notes, let verse = Int(conflict.key.string) else { return (conflict.key, conflict.key) }
             return (LampExactID(NoteEntry.panelID(moduleId: module.id, verseId: verse)), conflict.key)
         }
-        return Cloud(file: file, before: try unpack(file, to: before), keys: Dictionary(keys) { first, _ in first })
+        return (Cloud(file: file, before: try unpack(file, to: before), keys: Dictionary(keys) { first, _ in first }), unreadable)
     }
 
     private struct ImportHistory {
@@ -812,15 +901,6 @@ struct PersonalConversion {
 
     private func stage(_ export: inout Export, in library: LampLibrary, history: ImportHistory) async throws {
         let module = export.module
-        for picture in export.pictures {
-            try Task.checkCancellation()
-            do { try picture.copy() }
-            catch Failure.damagedReplacement {
-                // Neither copy is usable. Never stage the damaged destination.
-                damagedPicture(module.id, picture.path(in: database.documentsURL), false)
-                throw LibraryConversion.Failure.blocked
-            }
-        }
         try Task.checkCancellation()
         if module.type == .highlights {
             guard let set = export.setID else { throw Failure.missingSet }
@@ -973,34 +1053,33 @@ private extension PersonalConversion {
         var item: Item?
         var ofConflict = false
 
-        func copy() throws {
-            func regular(_ file: URL) -> Bool {
-                let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                return values?.isRegularFile == true && values?.isSymbolicLink == false
-            }
-            let exists = FileManager.default.fileExists(atPath: destination.path)
-            if exists {
-                guard regular(destination) else { throw Failure.invalidMediaPath }
-                let held = try LampSyncContentRevision.digest(forFileAt: destination)
-                if let uploadedDigest {
-                    if held == uploadedDigest { return }
-                } else if regular(source), try held == LampSyncContentRevision.digest(forFileAt: source) {
-                    return
+        /// What has its name in the library, or the name of a folder it goes in.
+        func occupant() throws -> URL? {
+            let owner = destination.deletingLastPathComponent()
+            for folder in [owner.deletingLastPathComponent(), owner] {
+                switch try PathKind(at: folder) {
+                case .nothing: return nil
+                case .folder: continue
+                default: return folder
                 }
             }
-            guard regular(source) else {
-                // A missing orphan can be fetched. A damaged one must never
-                // become a local edit if there's no good copy to put back.
-                if exists { throw Failure.invalidMediaPath }
-                return
-            }
-            try install(replacing: exists)
+            return try PathKind(at: destination) == .nothing ? nil : destination
+        }
+
+        /// Whether the library has it: as agreed with the server, or else as it
+        /// is here.
+        func isInPlace() throws -> Bool {
+            guard try occupant() == destination, try PathKind(at: destination) == .file else { return false }
+            let held = try LampSyncContentRevision.digest(forFileAt: destination)
+            if let uploadedDigest { return held == uploadedDigest }
+            return try PathKind(at: source) == .file && held == LampSyncContentRevision.digest(forFileAt: source)
         }
 
         /// A crash may leave a private temporary file, never a partial sync
-        /// member. Saves crossing the claim only fill gaps: a library file
-        /// that arrived since the flip can be newer than Documents.
-        func install(replacing: Bool) throws {
+        /// member. It only fills gaps: a library file that arrived since the
+        /// flip can be newer than Documents. False if what is here isn't what
+        /// the server agreed to, and must never become a local edit.
+        @discardableResult func install() throws -> Bool {
             let manager = FileManager.default
             let folder = destination.deletingLastPathComponent()
             try manager.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1009,17 +1088,9 @@ private extension PersonalConversion {
             let temporary = manager.temporaryDirectory.appendingPathComponent(".\(UUID().uuidString).tmp")
             defer { try? manager.removeItem(at: temporary) }
             try manager.copyItem(at: source, to: temporary)
-            if let uploadedDigest, try LampSyncContentRevision.digest(forFileAt: temporary) != uploadedDigest {
-                if replacing { throw Failure.damagedReplacement }
-                return
-            }
-            if replacing {
-                guard rename(temporary.path, destination.path) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-            } else {
-                try manager.moveItem(at: temporary, to: destination)
-            }
+            if let uploadedDigest, try LampSyncContentRevision.digest(forFileAt: temporary) != uploadedDigest { return false }
+            try manager.moveItem(at: temporary, to: destination)
+            return true
         }
 
         func path(in documents: URL) -> String {
@@ -1027,11 +1098,9 @@ private extension PersonalConversion {
         }
 
         func check() throws -> (matches: Bool, damagedLocal: Bool) {
-            let files = FileManager.default
-            let local = files.fileExists(atPath: source.path)
-                ? try LampSyncContentRevision.digest(forFileAt: source) : nil
+            let local = try PathKind(at: source) == .file ? LampSyncContentRevision.digest(forFileAt: source) : nil
             let damaged = uploadedDigest != nil && local != nil && local != uploadedDigest
-            guard let expected = uploadedDigest ?? local, files.fileExists(atPath: destination.path)
+            guard let expected = uploadedDigest ?? local, try PathKind(at: destination) == .file
             else { return (false, damaged) }
             return (try LampSyncContentRevision.digest(forFileAt: destination) == expected, damaged)
         }
@@ -1082,6 +1151,12 @@ private extension PersonalConversion {
         }
     }
 
+    /// A picture list or link in the item's own row that names no file.
+    private static func isBadReference(_ error: Error) -> Bool {
+        error is LampPortableDevotionalMedia.ReferenceError || error is LampPortableDevotionalMedia.MetadataError
+            || error is LampSyncFolderLayout.PathError
+    }
+
     private func inspectEntries(_ db: Database, export: inout Export, root: URL, conflict: Bool) throws {
         let module = export.module
         let notes = module.type == .notes
@@ -1098,34 +1173,26 @@ private extension PersonalConversion {
                     export.held[Key(notes ? .note : .devotional, id)] = Held(modified: row["last_modified"], item: item)
                 }
             }
-            var names = try LampPortableDevotionalMedia.filenames(in: row["media_json"])
-            let owner: String
-            if notes {
-                owner = NoteMedia.isKeptByVerse(module.id) ? NoteMedia.owner(verse)
-                    : LampLibrary.noteModuleMediaOwnerID(module.id)
-            } else {
-                owner = id
-            }
-            // Only writings can name a file directly outside the media list.
-            if !notes {
-                let content: String = row["content_json"]
-                do {
-                    names += try Scan.linkedPictures(content, writingID: owner)
-                } catch is LampPortableDevotionalMedia.ReferenceError {
-                    // Count the remaining rows and listed pictures, but don't stage the module.
-                    if export.result.differences[.refused] == nil { export.result.add(.refused) }
-                    if conflict { export.differingConflicts.insert(item.conflictKey) } else { export.differing.insert(item) }
+            let owner = !notes ? id : NoteMedia.isKeptByVerse(module.id) ? NoteMedia.owner(verse)
+                : LampLibrary.noteModuleMediaOwnerID(module.id)
+            do {
+                var names = try LampPortableDevotionalMedia.filenames(in: row["media_json"])
+                // Only writings can name a file directly outside the media list.
+                if !notes { names += try Scan.linkedPictures(row["content_json"], writingID: owner) }
+                for name in Set(names.map(LampExactID.init)).map(\.string) {
+                    let path = notes ? try NoteMedia.remotePath(filename: name, moduleId: module.id, verseId: verse)
+                        : try LampPortableDevotionalMedia.iOSRemotePath(moduleID: module.id, devotionalID: id, filename: name)
+                    guard let folder = LampPortableDevotionalMedia.folderURL(
+                        rootURL: root, scope: notes ? .note : .devotional, ownerID: owner
+                    ) else { throw LampPortableDevotionalMedia.ReferenceError.unsafeFilename(owner) }
+                    export.pictures.append(Picture(source: database.documentsURL.appendingPathComponent(path),
+                                                   destination: folder.appendingPathComponent(name),
+                                                   uploadedDigest: uploadedDigest(path), item: item, ofConflict: conflict))
                 }
-            }
-            for name in Set(names.map(LampExactID.init)).map(\.string) {
-                let path = notes ? try NoteMedia.remotePath(filename: name, moduleId: module.id, verseId: verse)
-                    : try LampPortableDevotionalMedia.iOSRemotePath(moduleID: module.id, devotionalID: id, filename: name)
-                guard let folder = LampPortableDevotionalMedia.folderURL(
-                    rootURL: root, scope: notes ? .note : .devotional, ownerID: owner
-                ) else { throw Failure.invalidMediaPath }
-                export.pictures.append(Picture(source: database.documentsURL.appendingPathComponent(path),
-                                               destination: folder.appendingPathComponent(name),
-                                               uploadedDigest: uploadedDigest(path), item: item, ofConflict: conflict))
+            } catch where Self.isBadReference(error) {
+                // Count the remaining rows and their pictures, but don't stage the module.
+                if export.result.differences[.refused] == nil { export.result.add(.refused) }
+                export.differs(item, ofConflict: conflict)
             }
         }
     }

@@ -32497,7 +32497,101 @@ extension FinalConversionTests {
             XCTAssertTrue(g.store.isSyncClaimed)
             let named = try await g.waiting(at: active)
             XCTAssertEqual(named, [:])
+            let recorded = try await g.records()
+            XCTAssertNil(recorded.record(document, in: active))
         }
+    }
+
+    /// Records of two servers whose addresses are one text. Those of the one
+    /// in use stay, and what could be either's comes back once.
+    func testClashingServerRecordsNeverStopTheMove() async throws {
+        let spellings = ["https://caf\u{E9}.invalid|reader", "https://cafe\u{301}.invalid|reader"]
+        let third = UserModulesFixture.otherSource, kept = "Quizzes/kept.lamp", gone = "Quizzes/gone.lamp"
+        for active in spellings + [source] {
+            for stop in [nil, LibraryRecordsMove.Step.recordsWritten, .claimed] {
+                let label = "\(active) \(String(describing: stop))"
+                let f = try await fixture(claims: ModuleType.allCases)
+                for server in spellings + [third] {
+                    try await f.agree(kept, revision: "of \(server)", endpoint: server)
+                    try await f.agree(gone, revision: "of \(server)", endpoint: server)
+                    try await f.queue(gone, revision: "of \(server)", at: when, endpoint: server)
+                }
+                f.checks.moveSource.withLock { $0 = active }
+                func move(_ after: @escaping @Sendable (LibraryRecordsMove.Step) throws -> Void = { _ in }) async throws {
+                    try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+                        let pause = await LibraryRecordsMove.run(manager: f.manager, source: active, checks: f.checks, after: after)
+                        XCTAssertNotEqual(pause?.reason, "ambiguous", label)
+                    }
+                }
+                if let stop { try await move { if $0 == stop { throw CancellationError() } } }
+                try await move()
+                XCTAssertTrue(f.store.isSyncClaimed, label)
+                let records = try await f.records()
+                let one = spellings.contains(active)
+                XCTAssertEqual(Set(records.sources.keys.map { LampExactID($0) }),
+                               Set((one ? [active, third] : [third]).map { LampExactID($0) }), label)
+                if one { XCTAssertEqual(records.record(kept, in: active)?.installedRevision, "of \(active)", label) }
+                for server in spellings + [third] {
+                    let waiting = try await f.waiting(at: server)
+                    XCTAssertEqual(waiting, server == third || LampExactID.same(server, active) ? [gone: when] : [:], label)
+                }
+            }
+        }
+    }
+
+    /// A kill right after the claim leaves the queue to a pass, which goes by
+    /// the same rule: only the other spelling had records.
+    func testALaterPassDoesNotHandOverWhatTheMoveLeftOut() async throws {
+        let active = "https://caf\u{E9}.invalid|reader", other = "https://cafe\u{301}.invalid|reader"
+        let f = try await fixture(claims: ModuleType.allCases)
+        try await f.agree(book, revision: "other", endpoint: other)
+        try await f.queue(book, revision: nil, at: when, endpoint: active)
+        f.checks.moveSource.withLock { $0 = active }
+        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+            _ = await LibraryRecordsMove.run(manager: f.manager, source: active, checks: f.checks)
+        }
+        XCTAssertTrue(f.store.isSyncClaimed)
+        f.suite.defaults.removeObject(forKey: LibraryRecordsMove.handOverKey(active))
+        var pass = LibrarySyncPass(storage: LibraryServerStorage(server: f.server), source: active,
+                                   database: f.store, defaults: f.suite.defaults)
+        pass.coordinator = f.checks
+        pass.noticeManager = f.manager
+        let later = pass
+        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) { try await later.handOverQueuedDeletions() }
+        XCTAssertTrue(f.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(active)))
+        let waiting = try await f.waiting(at: active)
+        XCTAssertEqual(waiting, [:])
+    }
+
+    /// Text is read as far as a NUL, which would make another server's address
+    /// or another file's path of it.
+    func testNothingIsTakenFromAnAddressOrPathWithANUL() async throws {
+        let f = try await fixture(claims: ModuleType.allCases), sure = "Quizzes/sure.lamp"
+        try await f.agree(sure, revision: "1")
+        let cut = "Quizzes/cut.lamp", mine = "Quizzes/mine.lamp"
+        try await f.queue(sure, revision: "1", at: when)
+        try await Task.detached { [store = f.store, source, when] in
+            try store.write { db in
+                func text(_ value: String) -> Data { Data(value.utf8) }
+                for (server, path) in [(source + "\0b", mine), (source, cut + "\0b"), ("nul\0b", mine)] {
+                    try db.execute(sql: """
+                        INSERT INTO sync_file_records(source, path, last_revision, updated_at)
+                        VALUES (CAST(? AS TEXT), CAST(? AS TEXT), 'x', 1)
+                        """, arguments: [text(server), text(path)])
+                    try db.execute(sql: """
+                        INSERT INTO sync_pending_manifest_changes(source, path, change, revision, at)
+                        VALUES (CAST(? AS TEXT), CAST(? AS TEXT), 'delete', 'x', ?)
+                        """, arguments: [text(server), text(path), when])
+                }
+            }
+        }.value
+        try await f.move()
+        XCTAssertTrue(f.store.isSyncClaimed)
+        let records = try await f.records()
+        XCTAssertEqual(records.sources.mapValues { $0.files.keys.sorted() }, [source: [sure]])
+        let waiting = try await f.waiting(at: source), cutShort = try await f.waiting(at: "nul")
+        XCTAssertEqual(waiting, [sure: when])
+        XCTAssertEqual(cutShort, [:])
     }
 
     func testDeletedDuringUpload() async throws {
@@ -33134,7 +33228,7 @@ extension FinalConversionTests {
             let wiped = try store.userDatabase.lastWipe()
             return try XCTUnwrap(store.frozenRead { db in
                 func paths(_ wiped: Int64?) throws -> [String] {
-                    try LibraryRecordsMove.deletions(in: db, source: UserModulesFixture.source, wiped: wiped, retired: true)
+                    try LibraryRecordsMove.deletions(in: db, source: UserModulesFixture.source, active: UserModulesFixture.source, wiped: wiped, retired: true)
                         .map(\.path).sorted()
                 }
                 return try (paths(nil), paths(wiped))
@@ -34754,11 +34848,14 @@ extension FinalConversionTests {
     /// doubt it isn't sent, and the module comes back once.
     func testADoubtfulRemovalIsNotHandedOver() async throws {
         let queued = "Quizzes/cafe\u{301}.lamp", twin = "Quizzes/caf\u{E9}.lamp", sure = "Quizzes/sure.lamp"
-        for doubt in ["recorded", "queued", "held"] {
+        for doubt in ["recorded", "recordedTwice", "queued", "held"] {
             let (f, _) = try await quizFixture(claims: ModuleType.allCases, id: "caf\u{E9}")
             for path in [queued, sure] { try await f.queue(path, revision: "old", at: when) }
             switch doubt {
             case "recorded": try await f.agree(twin, revision: "live")
+            case "recordedTwice":
+                // Only the first of these is in the records the library gets.
+                for path in [queued, twin] { try await f.agree(path, revision: "live") }
             case "queued": try await f.queue(twin, revision: "other", at: when - 1)
             default:
                 // Both spellings are one ID in the store, so only the library can hold it.
@@ -34770,7 +34867,7 @@ extension FinalConversionTests {
             XCTAssertEqual(waiting.map { LampExactID($0.key) }, [LampExactID(sure)], doubt)
             let files = try await f.records().sources[source]?.files ?? [:]
             XCTAssertEqual(Set(files.keys.map { LampExactID($0) }),
-                           Set((doubt == "recorded" ? [twin, sure] : [sure]).map { LampExactID($0) }), doubt)
+                           Set((doubt == "recorded" ? [twin, sure] : doubt == "recordedTwice" ? [queued, sure] : [sure]).map { LampExactID($0) }), doubt)
             if doubt == "recorded" { XCTAssertEqual(files[twin]?.installedRevision, "live") }
         }
     }
