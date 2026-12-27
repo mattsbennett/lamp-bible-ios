@@ -470,6 +470,65 @@ class ModuleDatabase {
         _ = try newSetAsideFolder { try manager.moveItem(at: place, to: $0) }
     }
 
+    /// Puts the store in Set Aside, whatever is in it, and opens an empty one:
+    /// the last ending for a store that can't move into the library. Renames
+    /// alone, so it needs no space and reads nothing. `LibraryConversion`
+    /// settles what it had half moved first.
+    func setAsideUnconvertedStore() throws {
+        precondition(!readOnly)
+        try opening.withLock {
+            guard !isRetired, !isSyncClaimed else { throw LibraryRecordsMove.Stop.missingClaims }
+            _ = try setAsideParent()
+            // An earlier one's, which this must not be mixed with.
+            try finishSettingStoreAside()
+            try opened?.close()
+            let manager = FileManager.default, place = gatheringPlace
+            var moved: [(from: URL, to: URL)] = []
+            do {
+                // The database first, as in `finishSettingStoreAside`.
+                try manager.createDirectory(at: place, withIntermediateDirectories: false)
+                for url in [fileURL] + sidecars where manager.fileExists(atPath: url.path) {
+                    #if DEBUG
+                    try Self.settingStoreAside?(url)
+                    #endif
+                    let target = place.appendingPathComponent(url.lastPathComponent)
+                    try manager.moveItem(at: url, to: target)
+                    moved.append((url, target))
+                }
+                #if DEBUG
+                try Self.settingStoreAside?(place)
+                #endif
+                setAsideFolder = try newSetAsideFolder { try manager.moveItem(at: place, to: $0) }
+            } catch {
+                // The database goes back last. If its log can't, both stay
+                // gathered and the next launch finishes.
+                for (from, to) in moved.reversed() { try manager.moveItem(at: to, to: from) }
+                // Only if it is empty.
+                rmdir(place.path)
+                try openNew()
+                throw error
+            }
+            try openNew()
+            observeLegacyTranslationsIfNeeded()
+        }
+        if isAppDatabase { PlanMetaDataCache.shared.invalidate(translationID: nil) }
+    }
+
+    /// Finishes what a kill cut short. The database moves first, so with it
+    /// gathered and none in its place the log still there is its own.
+    private func finishSettingStoreAside() throws {
+        let manager = FileManager.default, place = gatheringPlace
+        guard manager.fileExists(atPath: place.path) else { return }
+        if manager.fileExists(atPath: place.appendingPathComponent(fileURL.lastPathComponent).path),
+           !manager.fileExists(atPath: fileURL.path) {
+            for url in sidecars where manager.fileExists(atPath: url.path) {
+                try manager.moveItem(at: url, to: place.appendingPathComponent(url.lastPathComponent))
+            }
+        }
+        if try manager.contentsOfDirectory(atPath: place.path).isEmpty { return try manager.removeItem(at: place) }
+        setAsideFolder = try newSetAsideFolder { try manager.moveItem(at: place, to: $0) }
+    }
+
     static let gatheringName = ".lamp-setting-aside"
     private var gatheringPlace: URL { setAsidePlace.appendingPathComponent(Self.gatheringName, isDirectory: true) }
 
@@ -815,6 +874,7 @@ class ModuleDatabase {
     private func setupDatabase() throws {
         if try openRetired() { return }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try finishSettingStoreAside()
         // Even a failed open can rewrite the shared memory file and remove
         // the log on close. Keep both when there's no database to open.
         if sidecars.contains(where: { FileManager.default.fileExists(atPath: $0.path) }),
@@ -1081,8 +1141,8 @@ class ModuleDatabase {
     }
 
     /// Reset usermodules.db but leave library files alone. With the sync
-    /// marker the library goes on owning them. Otherwise conversion blocks
-    /// a kind with library-only files after a reset.
+    /// marker the library goes on owning them. Otherwise conversion claims
+    /// each kind as the library has it.
     func forceResetDatabase() throws {
         precondition(!readOnly)
         guard !isRetired else { return }

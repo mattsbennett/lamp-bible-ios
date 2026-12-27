@@ -184,7 +184,7 @@ enum LibraryRecordsMove {
     }
 
     private static func pictures(_ store: ModuleDatabase, phone: PhoneLibrary, paths: [String],
-                                 skip: (String) -> Void = { _ in }, stage: ((URL, URL) -> Void)? = nil) throws -> String {
+                                 skip: (String) -> Void = { _ in }, stage: ((URL, URL, _ path: String) -> Void)? = nil) throws -> String {
         typealias Media = LampBookMediaFiles
         guard let installed = phone.installedModuleFiles else {
             if stage != nil { throw Stop.noListing }
@@ -209,7 +209,7 @@ enum LibraryRecordsMove {
             guard let target = Media.installURL(forRemotePath: file.remotePath, folders: {
                 Media.libraryFolders(libraryRootURL: root, moduleID: $0, kind: .book, otherModulesOfKind: books)
             }) else { skip(file.remotePath); return false }
-            stage?(file.url, target)
+            stage?(file.url, target, file.remotePath)
             return true
         }.count
         refused += pictures.files.count - bookCount
@@ -225,7 +225,7 @@ enum LibraryRecordsMove {
                     ? Media.installURL(forCommentaryRemotePath: file.remotePath, ids: ids, folders: destination)
                     : Media.installURL(forDictionaryRemotePath: file.remotePath, ids: ids, folders: destination)
                 guard let target else { skip(file.remotePath); return false }
-                stage?(file.url, target)
+                stage?(file.url, target, file.remotePath)
                 return true
             }.count
             refused += pictures.unplaceable.count + pictures.files.count - placed
@@ -324,7 +324,8 @@ enum LibraryRecordsMove {
         }
         do {
             let exceptions = try LibraryExceptions.load(checks.checkDefaults)
-            try await move(store, exceptions: exceptions, source: source, selection: checks.moveSource,
+            let aside = OldStoreRemoval(database: store, defaults: checks.checkDefaults)
+            try await move(store, exceptions: exceptions, aside: aside, source: source, selection: checks.moveSource,
                            trackingRoot: trackingRoot ?? store.phone.library.rootURL,
                            afterHeldRead: afterHeldRead, after: after) { milliseconds, handedOver, inventory, skips in
                 await checks.recordsMoveCommitted(handedOver: handedOver)
@@ -349,7 +350,7 @@ enum LibraryRecordsMove {
     }
 
     @concurrent private static func move(
-        _ store: ModuleDatabase, exceptions: LibraryExceptions, source: String?, selection: OSAllocatedUnfairLock<String?>,
+        _ store: ModuleDatabase, exceptions: LibraryExceptions, aside: OldStoreRemoval, source: String?, selection: OSAllocatedUnfairLock<String?>,
         trackingRoot: URL, afterHeldRead: @Sendable () async throws -> Void, after: @Sendable (Step) throws -> Void,
         committed: @MainActor (UInt64, _ handedOver: [String], _ inventory: [String], _ skips: String) async -> Void
     ) async throws {
@@ -382,12 +383,20 @@ enum LibraryRecordsMove {
                 skipped += 1
                 skippedPictures.insert(LampExactID($0))
             }) {
-                copies.append(Copy(from: $0, to: $1))
+                copies.append(Copy(from: $0, to: $1, path: $2))
             }
             try discardAbandonedCopies(in: staging, root: trackingRoot, keeping: copies)
-            for copy in copies { try copy.stage(in: trackingRoot, trackingIn: staging) }
+            for copy in copies { _ = try copy.stage(in: trackingRoot, trackingIn: staging) }
             try after(.staged)
-            for copy in copies { try copy.stage(in: trackingRoot, trackingIn: staging) }
+            // Something else is in its place, and stays there. Neither is a
+            // later version of the other as far as anyone can tell, so the
+            // old one is saved and no server is said to have either.
+            var unplaced = Set<LampExactID>(), kinds = Set<ModuleType>()
+            for copy in copies where try !copy.stage(in: trackingRoot, trackingIn: staging) {
+                kinds.insert(try aside.setAside(copy.from))
+                unplaced.insert(LampExactID(copy.path))
+            }
+            if !kinds.isEmpty { try aside.listOlderFiles(kinds) }
             try after(.verified)
 
             var records = snapshot.records
@@ -400,8 +409,8 @@ enum LibraryRecordsMove {
                     records.sources[source]?.highlightModuleIDsBySet[set.id] = id
                 }
             }
-            // The active server first, to have the records' key where another
-            // is spelled as an equivalent of it: that would stop every move.
+            // The active server first, to keep its removals where another is
+            // spelled as an equivalent of it. Only one of the two can.
             let isActive = { (server: ServerDeletions) in LampExactID.same(server.source, source) }
             let waiting = snapshot.deletions.map {
                 ServerDeletions(source: $0.source, rows: $0.rows, protected: exceptions.excludedRemovals($0.source))
@@ -410,20 +419,21 @@ enum LibraryRecordsMove {
             try await handOver(deletions, active: source, library: store.phone.library,
                                records: &records, afterHeldRead: afterHeldRead)
             // A missing copy must be eligible for download at every source.
-            if !links.isEmpty || !skippedPictures.isEmpty {
+            let absent = links.union(unplaced)
+            if !absent.isEmpty || !skippedPictures.isEmpty {
                 for (source, history) in records.sources {
                     records.sources[source]?.files = history.files.filter { path, _ in
                         if skippedPictures.contains(LampExactID(path)) { return false }
-                        if links.isEmpty { return true }
+                        if absent.isEmpty { return true }
                         if let doc = LampWritingWorkspaceLayout.document(ofPath: path) {
                             let root = LampSyncFolderLayout.writingWorkspacesDirectory
                             let folder = root + "/" + doc.folder
-                            return !links.contains(LampExactID(root)) && !links.contains(LampExactID(folder))
-                                && !links.contains(LampExactID(folder + "/" + doc.name))
+                            return !absent.contains(LampExactID(root)) && !absent.contains(LampExactID(folder))
+                                && !absent.contains(LampExactID(folder + "/" + doc.name))
                         }
                         let root = LampSyncFolderLayout.writingReviewDirectory
-                        return !links.contains(LampExactID(path))
-                            && !(links.contains(LampExactID(root)) && path.utf8.starts(with: (root + "/").utf8))
+                        return !absent.contains(LampExactID(path))
+                            && !(absent.contains(LampExactID(root)) && path.utf8.starts(with: (root + "/").utf8))
                     }
                 }
             }
@@ -453,7 +463,8 @@ enum LibraryRecordsMove {
                 }
             }
             let handedOver = deletions.map(\.source).filter { !LampExactID.same($0, source) } + (source.map { [$0] } ?? [])
-            await committed(milliseconds, handedOver, inventory, "skippedLinks=\(links.count) skippedPictures=\(skipped)")
+            let skips = "skippedLinks=\(links.count) skippedPictures=\(skipped)" + (unplaced.isEmpty ? "" : " setAside=\(unplaced.count)")
+            await committed(milliseconds, handedOver, inventory, skips)
             try after(.claimed)
         }
         // The claim stands without the marker. The next open writes it, and
@@ -549,19 +560,34 @@ enum LibraryRecordsMove {
         records: inout LampSyncFileRecords, merge: Bool = false, afterHeldRead: @Sendable () async throws -> Void
     ) async throws {
         // Only the server in use is worth stopping the move for.
-        let isLenient = { (source: String) in merge || !LampExactID.same(source, active) }
-        let lenient = servers.allSatisfy { isLenient($0.source) || $0.rows.isEmpty }
+        let lenient = servers.allSatisfy { merge || !LampExactID.same($0.source, active) || $0.rows.isEmpty }
         var handed: [(path: String, at: Int64, source: String)] = []
         var seeds: [(source: String, files: [String: LampSyncFileRecords.Record])] = []
         if servers.contains(where: { !$0.rows.isEmpty }) {
             let held = try await heldModules(library, merging: lenient)
             try await afterHeldRead()
-            for server in servers {
+            // Two spellings that are one text can be two files on a server, and
+            // are one key in core's records. A removal of either might take the
+            // other's file. Not handed over, its module comes back once.
+            let heldPaths = Set(held.map(\.string))
+            var seen: [String: LampExactID] = [:]
+            for server in servers where !server.rows.isEmpty {
+                let key = LampExactID(server.source)
+                let earlier = seen[server.source] ?? records.sources.index(forKey: server.source).map { LampExactID(records.sources[$0].key) }
+                guard earlier == nil || earlier == key else {
+                    LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped removals: ambiguous source").write()
+                    continue
+                }
+                seen[server.source] = key
                 // A revision belongs to the exact path. Core carries only
                 // the upload digest from Devotionals/ to Writing/.
                 let found = records.sources.index(forKey: server.source).map { records.sources[$0] }
                 let existing = Set(found?.value.files.keys.map { LampExactID($0) } ?? [])
-                let hasRecords = LampExactID.same(found?.key, server.source)
+                let hasRecords = found != nil
+                var spellings: [String: Set<LampExactID>] = [:]
+                for path in existing.map(\.string) + server.rows.map({ NotesSyncSnapshot.currentPath($0.path).string }) {
+                    spellings[path, default: []].insert(LampExactID(path))
+                }
                 var files = [String: LampSyncFileRecords.Record]()
                 for deletion in server.rows {
                     let key = NotesSyncSnapshot.currentPath(deletion.path)
@@ -569,6 +595,10 @@ enum LibraryRecordsMove {
                     // One held here is here for every server, as in core's queue.
                     guard !server.protected.contains(key), !held.contains(key),
                           LampSyncLocalDeletion.target(of: path) != .collection else { continue }
+                    guard spellings[path]?.count == 1, !heldPaths.contains(path) else {
+                        LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped removal: ambiguous path").write()
+                        continue
+                    }
                     let kind = LampSyncFolderLayout.kind(of: path)
                     // These were queued for the server in use whether or not
                     // it had the file from here. Named without a sign that it
@@ -602,21 +632,11 @@ enum LibraryRecordsMove {
         let nowHeld = try await heldModules(library, merging: lenient)
         let carried = Dictionary(handed.map { ($0.path, $0.at) }, uniquingKeysWith: max)
         try LampSyncRemovedModules.forget(nowHeld.map(\.string), carried: carried, inLibraryAt: root)
+        // Under any spelling, as the queue goes by: a record with neither a
+        // file nor a removal waiting could be taken for one.
+        let heldNow = Set(nowHeld.map(\.string))
         for (source, files) in seeds {
-            // A module removed with no record there comes back from it once.
-            let skips = isLenient(source)
-            if let index = records.sources.index(forKey: source),
-               !LampExactID.same(records.sources[index].key, source) {
-                guard skips else { throw Stop.ambiguous }
-                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped seeds: ambiguous source").write()
-                continue
-            }
-            for (path, seed) in files where !nowHeld.contains(LampExactID(path)) {
-                guard records.record(path, in: source) == nil else {
-                    guard skips else { throw Stop.ambiguous }
-                    LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped seed: ambiguous path").write()
-                    continue
-                }
+            for (path, seed) in files where !heldNow.contains(path) {
                 records.sources[source, default: .init()].files[path] = seed
             }
         }
@@ -704,7 +724,7 @@ enum LibraryRecordsMove {
             } else if info.isDirectory == true {
                 try collect(file, into: target, copies: &copies, path: child, skip: skip)
             } else if info.isRegularFile == true {
-                copies.append(Copy(from: file, to: target))
+                copies.append(Copy(from: file, to: target, path: child))
             }
         }
     }
@@ -724,13 +744,16 @@ enum LibraryRecordsMove {
     private struct Copy {
         let from: URL
         let to: URL
+        /// What sync knows the file by.
+        let path: String
 
         // Only invoked on a pair of paths in the staging tree and the
         // library, never on the person's original in Documents.
         func discardTrackedCopy() throws {
             let fm = FileManager.default
             let tracked = try LampFileIdentity(regularFileAt: from)
-            if fm.fileExists(atPath: to.path), try LampFileIdentity(regularFileAt: to).place == tracked.place {
+            // What isn't a file is never our clone.
+            if let now = try? LampFileIdentity(regularFileAt: to), now.place == tracked.place {
                 try fm.removeItem(at: to)
             }
             try fm.removeItem(at: from)
@@ -741,22 +764,26 @@ enum LibraryRecordsMove {
             return path
         }
 
-        func stage(in root: URL, trackingIn staging: URL) throws {
+        /// False if something this move didn't put there is in the way.
+        func stage(in root: URL, trackingIn staging: URL) throws -> Bool {
             try Task.checkCancellation()
             let fm = FileManager.default
             let source = try LampFileIdentity(regularFileAt: from)
-            if fm.fileExists(atPath: to.path) {
-                let staged = try LampFileIdentity(regularFileAt: to)
-                if source.size == staged.size, fm.contentsEqual(atPath: from.path, andPath: to.path) { return }
-            }
+            if let staged = try? LampFileIdentity(regularFileAt: to),
+               source.size == staged.size, fm.contentsEqual(atPath: from.path, andPath: to.path) { return true }
             let link = staging.appendingPathComponent(try relativePath(in: root))
             if fm.fileExists(atPath: link.path) {
-                try Copy(from: link, to: to).discardTrackedCopy()
+                try Copy(from: link, to: to, path: path).discardTrackedCopy()
             }
+            // Even a link that leads nowhere has the name.
+            var info = stat()
+            if lstat(to.path, &info) == 0 { return false }
+            guard errno == ENOENT || errno == ENOTDIR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             // A kill during a copy must leave no partial file for gather.
             // One scratch file outside the trees, reused under the pass gate.
             let scratch = scratchFile(in: root)
-            try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do { try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true) }
+            catch CocoaError.fileWriteFileExists { return false }
             if fm.fileExists(atPath: scratch.path) { try fm.removeItem(at: scratch) }
             defer { try? fm.removeItem(at: scratch) }
             try fm.copyItem(at: from, to: scratch)
@@ -765,9 +792,14 @@ enum LibraryRecordsMove {
             try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.linkItem(at: scratch, to: link)
             guard renamex_np(scratch.path, to.path, UInt32(RENAME_EXCL)) == 0 else {
-                if errno == EEXIST { throw Stop.unplaceable }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                let failure = errno
+                if failure == EEXIST {
+                    try fm.removeItem(at: link)
+                    return false
+                }
+                throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
             }
+            return true
         }
     }
 }

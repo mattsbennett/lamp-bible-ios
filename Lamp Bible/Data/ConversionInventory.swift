@@ -241,6 +241,62 @@ enum ConversionInventory {
         default: throw LibraryConversion.Failure.unsupported
         }
     }
+
+    /// Whether the store holds nothing of the kind: no module, no row of one
+    /// left without it, and no word for a server about either.
+    static func isEmpty(_ kind: ModuleType, in db: Database) throws -> Bool {
+        let tables: [String]
+        switch kind {
+        case .highlights: tables = ["highlight_sets", "highlights", "highlight_themes"]
+        case .notes: tables = ["note_entries"]
+        case .devotional: tables = ["devotional_entries", "devotional_media"]
+        case .quiz: tables = ["quiz_modules", "quiz_questions"]
+        case .plan: tables = ["plans", "plan_days"]
+        case .dictionary: tables = ["dictionary_entries", "dictionary_articles"]
+        case .book: tables = ["book_modules", "book_sections"]
+        case .commentary: tables = ["commentary_series", "commentary_books", "commentary_units", "commentary_front_matter"]
+        case .translation: tables = ["translations", "translation_books", "translation_verses", "translation_headings"]
+        }
+        for table in tables {
+            // The app's own translations can be rows here, and don't move.
+            let bundled = "(SELECT id FROM translations WHERE is_bundled != 0)"
+            let own = kind != .translation ? "" : " WHERE \(table == "translations" ? "id" : "translation_id") NOT IN \(bundled)"
+            if try Int.fetchOne(db, sql: "SELECT 1 FROM \(table)\(own) LIMIT 1") != nil { return false }
+        }
+        for table in ["modules", "sync_pending_module_conflicts", "sync_pending_module_publications"] {
+            if try Int.fetchOne(db, sql: "SELECT 1 FROM \(table) WHERE type = ? LIMIT 1",
+                                arguments: [kind.rawValue]) != nil { return false }
+        }
+        for item in PersonalConversionPreflight.kinds.contains(kind) ? PersonalConversionPreflight.ledgerKinds(kind) : [] {
+            if try Int.fetchOne(db, sql: "SELECT 1 FROM personal_sync_ledger WHERE kind = ? LIMIT 1",
+                                arguments: [item.rawValue]) != nil { return false }
+        }
+        let paths = try String.fetchCursor(db, sql: "SELECT path FROM sync_file_records UNION ALL SELECT path FROM sync_pending_manifest_changes")
+        while let path = try paths.next() {
+            if holds(path, of: kind) { return false }
+            switch (kind, LampSyncFolderLayout.kind(of: path)) {
+            case (.devotional, .writingDocument), (.devotional, .writingReview): return false
+            default: break
+            }
+        }
+        return true
+    }
+
+    /// Whether a sync path is for one of the kind's modules or its pictures.
+    static func holds(_ path: String, of kind: ModuleType) -> Bool {
+        if LibrarySyncPass.moduleType(of: path) == kind { return true }
+        return switch (kind, LampSyncFolderLayout.kind(of: path)) {
+        case (.notes, .noteMedia), (.devotional, .devotionalMedia), (.book, .bookMedia),
+             (.commentary, .commentaryMedia), (.dictionary, .dictionaryMedia): true
+        default: false
+        }
+    }
+
+    /// The notes a module has on a verse. It can have several.
+    static func notes(of module: String, onVerse verse: Int, in db: Database) throws -> Set<LampExactID> {
+        Set(try String.fetchAll(db, sql: "SELECT id FROM note_entries WHERE module_id = CAST(? AS TEXT) AND verse_id = ?",
+                                arguments: [Data(module.utf8), verse]).map(LampExactID.init))
+    }
 }
 
 extension ConversionInventory {

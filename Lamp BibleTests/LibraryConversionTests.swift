@@ -648,10 +648,10 @@ final class LibraryConversionTests: XCTestCase {
             try store.deleteModuleAndEntries(id: "terms")
             let reopened = try ModuleDatabase(at: store.fileURL)
             await conversion(reopened, kind: .dictionary).run(nil)
-            XCTAssertEqual(reopened.isClaimed(.dictionary), !replace)
+            XCTAssertTrue(reopened.isClaimed(.dictionary))
             let files = try reopened.phone.installedModules()
-            XCTAssertEqual(files.map(\.module.id).sorted(), replace ? ["roots", "terms"] : ["roots"])
-            if replace { XCTAssertEqual(files.first { $0.module.id == "terms" }?.module.name, "Replacement") }
+            XCTAssertEqual(files.map(\.module.id), ["roots"])
+            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), replace ? ["Replacement"] : [])
         }
     }
 
@@ -758,8 +758,9 @@ final class LibraryConversionTests: XCTestCase {
             try store.deleteModuleAndEntries(id: "beginnings")
             let reopened = try ModuleDatabase(at: store.fileURL)
             await conversion(reopened, kind: .commentary).run(nil)
-            XCTAssertEqual(reopened.isClaimed(.commentary), !replace)
-            XCTAssertEqual(try reopened.phone.installedModules().map(\.module.id), replace ? ["beginnings"] : ["origins"])
+            XCTAssertTrue(reopened.isClaimed(.commentary))
+            XCTAssertEqual(try reopened.phone.installedModules().map(\.module.id), ["origins"])
+            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.count, replace ? 1 : 0)
         }
     }
 
@@ -800,7 +801,8 @@ final class LibraryConversionTests: XCTestCase {
             try store.deleteModuleAndEntries(id: "guide")
             let reopened = try ModuleDatabase(at: store.fileURL)
             await conversion(reopened, kind: .book).run(nil)
-            XCTAssertEqual(reopened.isClaimed(.book), !replace)
+            // The only book, so with it gone the library's is claimed as it is.
+            XCTAssertTrue(reopened.isClaimed(.book))
             let files = try reopened.phone.installedModules()
             XCTAssertEqual(files.map(\.module.id).sorted(), replace ? ["guide"] : [])
             if replace { XCTAssertEqual(files.first { $0.module.id == "guide" }?.module.name, "Replacement") }
@@ -1418,7 +1420,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertFalse(try store.moduleIDs(otherThan: .book).contains("review"))
     }
 
-    func testResetLeavesClaimedFilesAndBlocksAnEmptyFlip() async throws {
+    func testResetClaimsAgainWithTheFilesAsTheyAre() async throws {
         let store = try UserModulesFixture.settled(in: self)
         var job = conversion(store)
         await job.run(nil)
@@ -1430,9 +1432,10 @@ final class LibraryConversionTests: XCTestCase {
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.logBlocker = { lines.append($0) }
         await job.run(nil)
-        XCTAssertFalse(store.isClaimed(.quiz))
-        XCTAssertEqual(lines.map(\.publicText), ["Library conversion quiz blocked: libraryOnly"])
+        XCTAssertTrue(store.isClaimed(.quiz))
+        XCTAssertEqual(lines, [])
         XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
+        XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [])
     }
 
     func testInterruptions() async throws {
@@ -1897,13 +1900,14 @@ final class LibraryConversionTests: XCTestCase {
             retry.logBlocker = { lines.append($0) }
             await retry.run(nil)
             let prune = state == "staged" || state == "rolledBack"
-            XCTAssertEqual(retry.database.isClaimed(.plan), prune, state)
+            // With nothing of the kind left, a file nobody staged here is the
+            // library's own and is claimed with it.
+            XCTAssertTrue(retry.database.isClaimed(.plan), state)
+            XCTAssertTrue(lines.isEmpty, state)
             if prune {
-                XCTAssertTrue(lines.isEmpty, state)
                 XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path), state)
                 XCTAssertNil(retry.phone.library.installedDatabaseURL(moduleID: "start"), state)
             } else {
-                XCTAssertEqual(lines, [.init(publicText: "Library conversion plan blocked: libraryOnly", moduleID: "start")], state)
                 XCTAssertEqual(try Data(contentsOf: archive), before, state)
             }
         }
@@ -1943,20 +1947,13 @@ final class LibraryConversionTests: XCTestCase {
         var job = conversion(fresh, budget: budget, kind: .plan)
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.logBlocker = { lines.append($0) }
-        for partial in [false, true] {
-            if partial {
-                budget.advance(60)
-                try fresh.write { db in
-                    try db.execute(sql: "INSERT INTO plans (id, name, duration) VALUES ('alpha', 'Refilled', 1)")
-                }
-            }
-            lines.removeAll()
-            await job.run(nil)
-            XCTAssertFalse(fresh.isClaimed(.plan))
-            XCTAssertEqual(lines.map(\.publicText), ["Library conversion plan blocked: libraryOnly"])
-            if partial { XCTAssertEqual(lines.first?.moduleID, "start") }
-            XCTAssertEqual(try archives.map { try Data(contentsOf: $0) }, before)
+        try fresh.write { db in
+            try db.execute(sql: "INSERT INTO plans (id, name, duration) VALUES ('alpha', 'Refilled', 1)")
         }
+        await job.run(nil)
+        XCTAssertTrue(fresh.isClaimed(.plan), "\(lines)")
+        XCTAssertEqual(try fresh.phone.installedModules().map { $0.module.name }, ["Refilled"])
+        XCTAssertEqual(try keptFiles(fresh, .plan), before.sorted { $0.lexicographicallyPrecedes($1) })
     }
 
     func testVerifiedCacheHitRestoresStagingPermission() async throws {
@@ -1994,7 +1991,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertNil(kept.first?["stagedIn"])
     }
 
-    func testResetAtSamePathBlocksPruningUnclaimedStagedFiles() async throws {
+    func testResetAtSamePathKeepsUnclaimedStagedFiles() async throws {
         let store = try UserModulesFixture.settled(in: self)
         var job = conversion(store)
         job.hook = { if $0 == .staged("review") { throw Stop() } }
@@ -2015,15 +2012,166 @@ final class LibraryConversionTests: XCTestCase {
         job.logBlocker = { lines.append($0) }
         store.conversionGate.clearRests()
         await job.run(nil)
-        XCTAssertFalse(store.isClaimed(.quiz))
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: libraryOnly", moduleID: "review")])
-        let server = LibraryServer()
-        lines.removeAll()
-        await job.synced(source: source, storage: LibraryServerStorage(server: server), manifest: .init())
-        let listings = await server.listings
-        XCTAssertEqual(listings, [])
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: libraryOnly", moduleID: "review")])
-        XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
+        XCTAssertTrue(store.isClaimed(.quiz), "\(lines)")
+        XCTAssertEqual(try store.phone.installedModules().map { $0.module.name }, ["Refilled"])
+        XCTAssertEqual(try keptFiles(store, .quiz), before.sorted { $0.lexicographicallyPrecedes($1) })
+    }
+
+    /// Nothing says how either file got there: one under the ID of a module
+    /// the old store has, and one that it doesn't have.
+    func testUnexplainedFilesAreSetAsideOnceWhereverItStops() async throws {
+        let steps: [Step?] = [nil, .keptFile("practice"), .replacing("practice"), .installed("practice"), .staged("practice"),
+                              .keptFile("review"), .discardedFile("review"), .pruned, .beforeCommit, .committed]
+        for stop in steps {
+            let label = String(describing: stop)
+            let store = try UserModulesFixture.settled(in: self)
+            var job = conversion(store)
+            job.hook = { if $0 == .staged("review") { throw Stop() } }
+            await job.run(nil)
+            let files = try await job.phone.library.installedModuleFiles()
+            XCTAssertEqual(files.count, 2)
+            let before = try files.map { try Data(contentsOf: $0.fileURL) }.sorted { $0.lexicographicallyPrecedes($1) }
+            try FileManager.default.removeItem(at: job.noteURL)
+            try store.deleteQuizModule(id: "review")
+            try store.write { try $0.execute(sql: "UPDATE quiz_modules SET name = 'Changed' WHERE id = 'practice'") }
+            let parent = try store.setAsideParent().appendingPathComponent("Not moved/quiz")
+            func everywhere() throws -> Set<Data> {
+                let library = try job.phone.library.rootURL.appendingPathComponent("Modules")
+                return try Set([library, parent].flatMap { folder -> [Data] in
+                    let found = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? []
+                    return try found.filter { $0.pathExtension == "lamp" }.map { try Data(contentsOf: $0) }
+                })
+            }
+            if let stop {
+                var reached = false
+                job.hook = {
+                    // Each is in the library or in Set Aside at every step.
+                    XCTAssertTrue(try everywhere().isSuperset(of: before), "\(label) at \($0)")
+                    if $0 == stop { reached = true; throw Stop() }
+                }
+                store.conversionGate.clearRests()
+                await job.run(nil)
+                XCTAssertTrue(reached, label)
+                XCTAssertEqual(store.isClaimed(.quiz), stop == .committed, label)
+            }
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            await conversion(reopened).run(nil)
+            XCTAssertTrue(reopened.isClaimed(.quiz), label)
+            let left = try await job.phone.library.installedModuleFiles()
+            XCTAssertEqual(left.map { $0.module.name }, ["Changed"], label)
+            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name).sorted(), ["Day one", "Practice"], label)
+            XCTAssertEqual(try keptFiles(reopened, .quiz), before, label)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parent.path).count, 2, label)
+            exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
+        }
+    }
+
+    func testAnEmptyStoreClaimsEveryContentKindAsItIs() async throws {
+        let store = try UserModulesFixture.settled(in: self, editableBook: false)
+        let kinds = ModuleType.allCases.filter { !PersonalConversionPreflight.kinds.contains($0) }
+        for kind in kinds { await conversion(store, kind: kind).run(nil) }
+        XCTAssertEqual(store.claimedKinds, Set(kinds))
+        let files = try await store.phone.library.installedModuleFiles()
+        XCTAssertEqual(Set(files.map { $0.module.kind }), Set(kinds))
+        let before = try files.map { try LampFileIdentity(regularFileAt: $0.fileURL) }
+        try store.forceResetDatabase()
+        XCTAssertEqual(store.claimedKinds, [])
+        for kind in kinds { await conversion(store, kind: kind).run(nil) }
+        XCTAssertEqual(store.claimedKinds, Set(kinds))
+        XCTAssertEqual(try files.map { try LampFileIdentity(regularFileAt: $0.fileURL) }, before)
+        XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [])
+    }
+
+    /// Only a store with nothing of the kind may claim what the library has,
+    /// and it is asked again inside the claim.
+    func testAStoreWithAnyRowOfTheKindDoesNotAdoptItsFiles() async throws {
+        for obstruction in ["question", "record", "removal", "race"] {
+            let store = try UserModulesFixture.settled(in: self)
+            await conversion(store).run(nil)
+            let files = try await store.phone.library.installedModuleFiles()
+            let before = try files.map { try Data(contentsOf: $0.fileURL) }.sorted { $0.lexicographicallyPrecedes($1) }
+            try store.forceResetDatabase()
+            func leave() throws {
+                try store.writeWithoutTransaction { db in
+                    try db.execute(sql: "PRAGMA foreign_keys = OFF")
+                    switch obstruction {
+                    case "record":
+                        try SyncFileRecord(source: other, path: review, lastRevision: "1", updatedAt: 1).insert(db)
+                    case "removal":
+                        try SyncPendingManifestChange(source: other, path: review, change: .delete, revision: "1", at: 1).insert(db)
+                    case "race":
+                        try db.execute(sql: "INSERT INTO quiz_modules (id, plan_id, name, age_groups_json) VALUES ('late', 'start', 'Late', '[]')")
+                    default:
+                        let columns = try db.columns(in: "quiz_questions").filter { $0.isNotNull }.map(\.name)
+                        let values = columns.map { $0 == "quiz_module_id" ? "'gone'" : "1" }
+                        try db.execute(sql: "INSERT INTO quiz_questions (\(columns.joined(separator: ","))) VALUES (\(values.joined(separator: ",")))")
+                    }
+                    try db.execute(sql: "PRAGMA foreign_keys = ON")
+                }
+            }
+            var job = conversion(store)
+            if obstruction == "race" { job.hook = { if $0 == .beforeFlip { try leave() } } } else { try leave() }
+            await job.run(nil)
+            if obstruction == "race" {
+                XCTAssertFalse(store.isClaimed(.quiz))
+                XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [])
+                XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }.sorted { $0.lexicographicallyPrecedes($1) }, before)
+                job.hook = { _ in }
+                store.conversionGate.clearRests()
+                await job.run(nil)
+            }
+            XCTAssertTrue(store.isClaimed(.quiz), obstruction)
+            XCTAssertEqual(try keptFiles(store, .quiz), before, obstruction)
+            exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
+        }
+    }
+
+    /// A copy that isn't what was in the library leaves the library alone.
+    func testAFileThatCannotBeSavedStaysInTheLibrary() async throws {
+        // One about to be replaced, and one the old store no longer has.
+        for replaced in [true, false] {
+            let store = try UserModulesFixture.settled(in: self)
+            var job = conversion(store)
+            job.hook = { if $0 == .staged("review") { throw Stop() } }
+            await job.run(nil)
+            let library = job.phone.library
+            if !replaced {
+                let held = try await library.installedModuleFiles()
+                let practice = try XCTUnwrap(held.first { $0.module.id == "practice" })
+                let isGone = try await library.discardInstalledCopy(
+                    moduleID: "practice", ifUnchangedSince: LampFileIdentity(regularFileAt: practice.fileURL)
+                )
+                XCTAssertTrue(isGone)
+            }
+            let files = try await library.installedModuleFiles()
+            XCTAssertEqual(files.count, replaced ? 2 : 1)
+            let before = try files.map { try LampFileIdentity(regularFileAt: $0.fileURL) }
+            try FileManager.default.removeItem(at: job.noteURL)
+            try store.write { try $0.execute(sql: "DELETE FROM quiz_questions; DELETE FROM quiz_modules WHERE id = 'review'") }
+            let aside = try store.setAsideParent().path
+            job.hook = { _ in }
+            job.fileDigest = {
+                try $0.path.contains(aside) || $0.path.contains("/Not moved/") ? "damaged" : LampSyncContentRevision.digest(forFileAt: $0)
+            }
+            for _ in 0..<3 {
+                store.conversionGate.clearRests()
+                await job.run(nil)
+                XCTAssertFalse(store.isClaimed(.quiz), "\(replaced)")
+            }
+            for (file, identity) in zip(files, before) {
+                XCTAssertEqual(try LampFileIdentity(regularFileAt: file.fileURL), identity, "\(replaced)")
+            }
+            XCTAssertEqual(try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name), [], "\(replaced)")
+        }
+    }
+
+    /// The files of the kind in Set Aside that Settings lists.
+    private func keptFiles(_ store: ModuleDatabase, _ kind: ModuleType) throws -> [Data] {
+        let parent = try store.setAsideParent().appendingPathComponent("Not moved/\(kind.rawValue)")
+        return try LibraryExceptions.load(exceptionSuite.defaults).items.filter { $0.kind == kind }.flatMap { item in
+            try FileManager.default.contentsOfDirectory(at: parent.appendingPathComponent(item.folder), includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "lamp" }.map { try Data(contentsOf: $0) }
+        }.sorted { $0.lexicographicallyPrecedes($1) }
     }
 
     func testSetAsideAndPartialRefillPreserveLibraryCopies() async throws {
@@ -2044,23 +2192,16 @@ final class LibraryConversionTests: XCTestCase {
         var job = conversion(fresh, budget: budget)
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.logBlocker = { lines.append($0) }
-        for partial in [false, true] {
-            if partial {
-                budget.advance(60)
-                try fresh.write { db in
-                    try db.execute(sql: """
-                        INSERT INTO quiz_modules (id, plan_id, name, age_groups_json)
-                        VALUES ('practice', 'start', 'Practice', '[]')
-                        """)
-                }
-            }
-            lines.removeAll()
-            await job.run(nil)
-            XCTAssertFalse(fresh.isClaimed(.quiz))
-            XCTAssertEqual(lines.map(\.publicText), ["Library conversion quiz blocked: libraryOnly"])
-            if partial { XCTAssertEqual(lines.first?.moduleID, "review") }
-            XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
+        try fresh.write { db in
+            try db.execute(sql: """
+                INSERT INTO quiz_modules (id, plan_id, name, age_groups_json)
+                VALUES ('practice', 'start', 'Practice', '[]')
+                """)
         }
+        await job.run(nil)
+        XCTAssertTrue(fresh.isClaimed(.quiz), "\(lines)")
+        XCTAssertEqual(try fresh.phone.installedModules().map { $0.module.id }, ["practice"])
+        XCTAssertEqual(try keptFiles(fresh, .quiz), before.sorted { $0.lexicographicallyPrecedes($1) })
     }
 
     func testPrunesOnlyUnchangedStagedExtras() async throws {
@@ -2082,9 +2223,13 @@ final class LibraryConversionTests: XCTestCase {
             job.hook = { _ in }
             store.conversionGate.clearRests()
             await job.run(nil)
-            XCTAssertEqual(store.isClaimed(.quiz), state == "staged", state)
+            XCTAssertTrue(store.isClaimed(.quiz), state)
             let files = try await job.phone.library.installedModuleFiles()
-            XCTAssertEqual(files.map { $0.module.id }.sorted(), state == "staged" ? ["practice"] : ["practice", "review"])
+            XCTAssertEqual(files.map { $0.module.id }, ["practice"], state)
+            // Without the note neither file is known to be the conversion's.
+            let kept = try LibraryExceptions.load(exceptionSuite.defaults).items.map(\.name).sorted()
+            XCTAssertEqual(kept, state == "staged" ? [] : state == "replaced" ? ["New"] : ["Day one", "Practice"], state)
+            exceptionSuite.defaults.removeObject(forKey: LibraryExceptions.key)
         }
     }
 
@@ -2157,12 +2302,24 @@ final class LibraryConversionTests: XCTestCase {
                 INSERT INTO quiz_modules (id, plan_id, name, age_groups_json) VALUES ('start', 'start', 'Quiz', '[]')
                 """)
         }
-        let job = conversion(store)
+        var job = conversion(store)
         _ = try await job.phone.library.installReporting(from: plan)
+        let held = try await job.phone.library.installedModuleFiles()
+        let before = try held.map { try Data(contentsOf: $0.fileURL) }
+        // The plan's place isn't even tried.
+        job.hook = { XCTAssertNotEqual($0, .replacing("start")) }
         await job.run(nil)
-        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertTrue(store.isClaimed(.quiz))
         let files = try await job.phone.library.installedModuleFiles()
-        XCTAssertEqual(files.map { $0.module.kind }, [.plan])
+        XCTAssertEqual(Set(files.map { $0.module.id }), ["start", "review", "practice"])
+        XCTAssertEqual(files.first { $0.module.id == "start" }?.module.kind, .plan)
+        XCTAssertEqual(try files.filter { $0.module.kind == .plan }.map { try Data(contentsOf: $0.fileURL) }, before)
+        let items = try LibraryExceptions.load(exceptionSuite.defaults).items
+        XCTAssertEqual(items.map(\.name), ["Quiz"])
+        let folder = try store.setAsideParent().appendingPathComponent("Not moved/quiz").appendingPathComponent(items[0].folder)
+        let rows = try DatabaseQueue(path: folder.appendingPathComponent("Rows.sqlite").path)
+        let saved = try await rows.read { try String.fetchAll($0, sql: "SELECT id FROM quiz_modules") }
+        XCTAssertEqual(saved, ["start"])
     }
 
     // Only one remote is active at a time. A timer may register after the
@@ -3078,7 +3235,8 @@ final class LibraryConversionTests: XCTestCase {
         }
         await job.run(online)
         let fetches = await server.fetches
-        XCTAssertEqual(reads, 2)
+        // Read again before it is replaced, to know whose it is.
+        XCTAssertEqual(reads, 3)
         XCTAssertEqual(fetches, [practice])
         XCTAssertEqual(installed, ["practice"])
         XCTAssertTrue(store.isClaimed(.quiz))
@@ -3123,7 +3281,8 @@ final class LibraryConversionTests: XCTestCase {
             job.hook = { step in
                 switch (point, step) {
                 case ("pictures", .placingMedia), ("install", .beforeInstall("guide")): throw Stop()
-                case ("note", .installed("guide")), ("refusalNote", .preflight):
+                case ("note", .installed("guide")), ("refusalNote", .replacing("guide")):
+                    try FileManager.default.removeItem(at: note)
                     try FileManager.default.createDirectory(at: note, withIntermediateDirectories: true)
                 default: break
                 }

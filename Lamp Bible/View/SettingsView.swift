@@ -2265,12 +2265,25 @@ private struct AgentTurnNotificationSettingsSection: View {
 private struct NotMovedSection: View {
     let notices: LibraryExceptions
 
+    static func wholeKind(_ kind: ModuleType) -> String {
+        let (name, them) = switch kind {
+        case .notes: ("notes", "them")
+        case .devotional: ("writing", "it")
+        default: ("highlights", "them")
+        }
+        return "Lamp couldn’t move your \(name), so your library started without \(them). Everything that was here is in Set Aside."
+    }
+
     var body: some View {
         if !notices.items.isEmpty || !notices.refusals.isEmpty || !notices.changed.isEmpty {
             Section {
                 ForEach(notices.items.indices, id: \.self) { index in
                     let item = notices.items[index]
-                    LabeledContent(item.name, value: item.kind.displayName)
+                    if item.whole == true {
+                        Text(NotMovedSection.wholeKind(item.kind))
+                    } else {
+                        LabeledContent(item.name, value: item.kind.displayName)
+                    }
                 }
                 let paths = notices.refusedPaths
                 ForEach(paths.indices, id: \.self) { index in

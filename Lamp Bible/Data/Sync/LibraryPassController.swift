@@ -826,7 +826,7 @@ extension LibrarySyncPass {
         }
         try Task.checkCancellation()
         if snapshot == nil, let pause = try await Self.missingBundlePause(database, source: source) { return .moving(pause) }
-        guard try await conversion.recoverPersonalClaims(source: source) else { return .moving(.failed) }
+        try await conversion.recoverClaims(source: source)
         let server = LibraryConversion.Server(source: source, storage: storage, manifest: snapshot?.bundle.manifest ?? .init())
         let pause = try await conversion.runAttempt(server)
         try Task.checkCancellation()
@@ -1711,6 +1711,8 @@ struct LibraryExceptions: Codable, Sendable {
         /// Whether it is the person's own rather than an installed module's,
         /// kept for a wipe once the old store that could say is gone.
         var personal: Bool?
+        /// Whether it is everything there was of its kind.
+        var whole: Bool?
     }
     struct Refused: Codable, Sendable {
         let member: Member

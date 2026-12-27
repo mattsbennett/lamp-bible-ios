@@ -466,9 +466,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("saveNoteChoice")
                 try allow("exportNoteModuleToSQLite")
             // Conversion compares the old rows and archives before the flip.
-            case "Lamp Bible/Data/LibraryConversion.swift":
-                try allow("empty")
             case "Lamp Bible/Data/ConversionInventory.swift":
+                // Whether a kind has anything left to move, and the rows a
+                // note that couldn't be moved has.
+                try allow("isEmpty")
+                try allow("notes")
                 // Set-aside exports copy a module's own old rows, or all a
                 // kind has from a retired store.
                 try allow("tables", 2)
@@ -546,7 +548,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "WritingImporter": ["saveImportedWriting": 2, "importableWritings": 1,
                                 "writingRefusal": 1, "deleteImportedWriting": 1, "moduleID": 1],
             "PersonalConversionPreflight": ["writings": 1, "conflicts": 1],
-            "PersonalConversionDryRun": ["writingFileForImport": 1],
+            "PersonalConversionDryRun": ["blankWritings": 2, "writingFileForImport": 1],
         ])
     }
 
@@ -858,7 +860,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 else { clearers.append(owner) }
             }
         }
-        XCTAssertEqual(erasers.sorted(), ["LibraryConversion.swift:discard", "ModuleDatabase.swift:debugReset",
+        XCTAssertEqual(erasers.sorted(), ["LibraryConversion.swift:discardStage", "ModuleDatabase.swift:debugReset",
                                           "ModuleDatabase.swift:wipeAllSyncableData"])
         XCTAssertEqual(clearers.sorted(), erasers.sorted())
     }

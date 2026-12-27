@@ -745,6 +745,20 @@ struct OldStoreRemoval {
         guard matches(target) else { throw CocoaError(.fileWriteUnknown) }
     }
 
+    /// Saves a file of an old folder's that the library has no place for,
+    /// where `remove` would, so that it finds the copy already there.
+    func setAside(_ file: URL) throws -> ModuleType {
+        for kind in OldFolder.allCases {
+            let folder = database.documentsURL.appendingPathComponent(kind.name(in: database), isDirectory: true)
+            guard let path = LampPath.relativePath(of: file, under: folder) else { continue }
+            try setAside(Entry(path: path, identity: try LampFileIdentity(regularFileAt: file)), in: folder, of: kind)
+            return kind.kind
+        }
+        throw Stop.folder
+    }
+
+    func listOlderFiles(_ kinds: Set<ModuleType>) throws { _ = try list(kinds) }
+
     /// Settings lists what was set aside, and a wipe goes by whose it is.
     private func list(_ kinds: Set<ModuleType>) throws -> (told: Int, untold: Int) {
         var state = try LibraryExceptions.load(defaults)

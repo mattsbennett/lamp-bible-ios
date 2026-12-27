@@ -245,7 +245,8 @@ final class PersonalWriteDoorTests: XCTestCase {
         // Under the pass gate, which a wipe waits for.
         // The others are private, called from one that says.
         "NotesStore": ["adoptInstalledModules", "applyVerseNoteOperations", "libraryConflicts"],
-        "LibraryConversion": ["install", "attempt", "fetch", "fetchReadOnlyModule", "discardArchive", "discard"],
+        "LibraryConversion": ["install", "attempt", "fetch", "fetchReadOnlyModule", "discardArchive", "discardStage",
+                              "setWholeAside"],
         // The wipe itself, and the debug reset.
         "ModuleDatabase": ["wipeAllSyncableData", "debugReset"],
         // An installed module's file, and a notice read.

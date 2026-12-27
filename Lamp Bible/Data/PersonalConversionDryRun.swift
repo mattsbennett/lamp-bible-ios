@@ -42,6 +42,21 @@ struct PersonalConversionDryRun {
         var firstPictureMismatch: String?
         var differingColumns = Set<String>()
         var differences: [Difference: Int] = [:]
+        /// Columns whose flattening lost more than how their words looked.
+        var lostStructure = Set<String>()
+
+        /// The columns that can differ with every word still in the library.
+        /// The first is a CloudKit token no current code reads. The other two
+        /// lose bold, italic and underline, and a footnote its number while
+        /// its words stay in order. A loss of more is in `lostStructure`.
+        static let formOnly: Set = ["record_change_tag", "footnotes_json", "summary_json"]
+
+        /// Whether anything but form differs. Whatever isn't known to be form
+        /// is taken for words.
+        var losesWords: Bool {
+            !lostStructure.isEmpty || differences.keys.contains { $0 != .notKept }
+                || (differences[.notKept] != nil && !differingColumns.isSubset(of: Self.formOnly))
+        }
 
         mutating func add(_ difference: Difference, _ count: Int = 1) {
             if count > 0 { differences[difference, default: 0] += count }
@@ -64,6 +79,7 @@ struct PersonalConversionDryRun {
             flattenedFootnotes += result.flattenedFootnotes
             richSummary += result.richSummary
             searchTextChanged += result.searchTextChanged
+            lostStructure.formUnion(result.lostStructure)
             includeDifferences(result)
         }
 
@@ -77,6 +93,7 @@ struct PersonalConversionDryRun {
             add(.notKept, losses)
             if richSummary > 0 { differingColumns.insert("summary_json") }
             if flattenedFootnotes > 0 { differingColumns.insert("footnotes_json") }
+            add(.json, lostStructure.count)
         }
 
         func fields(for kind: ModuleType) -> String {
@@ -102,6 +119,9 @@ struct PersonalConversionDryRun {
         var modules: [(id: String, result: Result)] = []
         // A deletion can outlive its entire module.
         var unassigned = Result()
+        /// What to leave out for the rest to compare equal. Empty when no
+        /// difference could be put down to something in the old store.
+        var differing = PersonalConversion.Differing()
 
         var total: Result {
             var sum = unassigned
@@ -392,11 +412,34 @@ struct PersonalConversion {
         }
     }
 
+    /// What a comparison found different, by the keys the old store has.
+    struct Differing {
+        var modules = Set<LampExactID>()
+        var items: [LampExactID: Set<LampExactID>] = [:]
+        var conflicts: [LampExactID: Set<LampExactID>] = [:]
+        /// The ledger's keys for the items, where a note's isn't its row's ID.
+        var ledger = Set<Key>()
+    }
+
     private struct Cloud {
         let file: URL
         let before: URL
-        let keys: Set<LampExactID>
+        /// The keys core has the copies under, each with the old store's.
+        let keys: [LampExactID: LampExactID]
         var setAside = Set<LampExactID>()
+    }
+
+    fileprivate enum Item: Hashable {
+        case verse(Int)
+        case writing(LampExactID)
+
+        /// What a pending conflict about it is kept under.
+        var conflictKey: LampExactID {
+            switch self {
+            case .verse(let verse): LampExactID(String(verse))
+            case .writing(let id): id
+            }
+        }
     }
 
     private struct Export {
@@ -413,6 +456,8 @@ struct PersonalConversion {
         var mergingVerses = false
         var tiedVerses = Set<Data>()
         var result = Result()
+        var differing = Set<Item>()
+        var differingConflicts = Set<LampExactID>()
 
         var owner: String {
             guard role == .collection else { return module.id }
@@ -444,6 +489,7 @@ struct PersonalConversion {
                 var result = Result(items: owner.items)
                 result.add(.refused)
                 report.modules.append((owner.id, result))
+                report.differing.modules.insert(LampExactID(owner.id))
                 continue
             }
             let changes = try snapshot?.changes[LampExactID(owner.id)] ?? database.devotionalCollectionChanges(moduleID: owner.id)
@@ -511,9 +557,11 @@ struct PersonalConversion {
             do {
                 try await stage(&exports[index], in: library, history: history[id] ?? ImportHistory())
                 try hook(.staged(exports[index].module.id))
-            } catch LampLibraryError.unsafeModuleIdentifier, LampLibraryError.reservedModuleIdentifier,
-                    LampLibraryError.invalidPersonalContent("Add devotional content before saving.") {
+            } catch LampLibraryError.unsafeModuleIdentifier, LampLibraryError.reservedModuleIdentifier {
                 exports[index].result.add(.refused)
+            } catch LampLibraryError.invalidPersonalContent("Add devotional content before saving.") {
+                exports[index].result.add(.refused)
+                exports[index].differing.formUnion(try blankWritings(in: exports[index].before))
             }
         }
         try hook(.personalStaged)
@@ -526,7 +574,10 @@ struct PersonalConversion {
         for var export in exports {
             try Task.checkCancellation()
             let id = export.module.id
-            for key in export.held.keys where remaining.remove(key) != nil { export.result.add(.ledger) }
+            for (key, held) in export.held where remaining.remove(key) != nil {
+                export.result.add(.ledger)
+                if let item = held.item { export.differing.insert(item) }
+            }
             if export.result.differences[.refused] == nil {
                 for picture in export.pictures {
                     try Task.checkCancellation()
@@ -536,6 +587,10 @@ struct PersonalConversion {
                         if check.damagedLocal { damagedPicture(id, path, check.matches) }
                         if !check.matches {
                             export.result.add(.picture)
+                            if let item = picture.item {
+                                if picture.ofConflict { export.differingConflicts.insert(item.conflictKey) }
+                                else { export.differing.insert(item) }
+                            }
                             export.result.firstPictureMismatch = export.result.firstPictureMismatch ?? path
                         }
                     }
@@ -545,15 +600,17 @@ struct PersonalConversion {
                 }
                 do {
                     try await compareArchive(&export, in: library)
-                } catch LampWebDAVCompatibilityError.missingDevotionalMedia {
-                    // Core refuses to export a writing with a missing picture.
-                    // Count the refusal without losing the other modules.
+                } catch LampWebDAVCompatibilityError.missingDevotionalMedia, LampWebDAVCompatibilityError.archiveConversionFailed {
+                    // Core refuses to export a writing with a missing picture
+                    // or a media list it can't read. Count the refusal
+                    // without losing the other modules.
                     export.result.add(.refused)
                 }
             }
             // The projection measures these changes even when all the
             // flattened words match. Only a rehearsal can accept them.
             if !dryRun { export.result.refuseLosses() }
+            if export.result.losesWords { try name(export, in: &report.differing) }
             if try database.devotionalCollectionChanges(moduleID: id) != export.changes {
                 export.result.add(.changedDuringRead)
             }
@@ -565,6 +622,47 @@ struct PersonalConversion {
             return try LibraryFingerprint(kind, in: db)
         }
         return (report, fingerprint)
+    }
+
+    /// Core refuses the whole file for a writing with nothing in it.
+    private func blankWritings(in file: URL) throws -> Set<Item> {
+        try readOnly(file) { db in
+            Set(try DevotionalEntry.fetchAll(db, sql: "SELECT * FROM devotional_entries").filter {
+                !LampLibrary.hasAuthoredContent(LampPersonalWritingFile.writing(from: $0.writingFileRow(moduleID: $0.moduleId)))
+            }.map { .writing(LampExactID($0.id)) })
+        }
+    }
+
+    /// Names what differs in a module by its rows in the old store, or the
+    /// whole module if no row there accounts for it.
+    private func name(_ export: Export, in differing: inout Differing) throws {
+        let id = LampExactID(export.module.id)
+        var rows = Set<LampExactID>()
+        // A read-only module moves as the server's own file or not at all.
+        for item in export.role == .readOnly ? [] : export.differing {
+            switch item {
+            case .verse(let verse):
+                rows.formUnion(try database.read {
+                    try ConversionInventory.notes(of: export.module.id, onVerse: verse, in: $0)
+                })
+                differing.ledger.insert(Key(.note, NoteEntry.panelID(moduleId: export.module.id, verseId: verse)))
+            case .writing(let writing):
+                // The library can have one the old store doesn't.
+                if export.held[Key(.devotional, writing.string)] != nil { rows.insert(writing) }
+            }
+        }
+        // A copy can be of another verse than the conflict it is in. When the
+        // store has no conflict under its key, it could be any of them.
+        let pending = Set((export.cloud?.keys.values).map(Array.init) ?? [])
+        let named = export.differingConflicts.isSubset(of: pending) ? export.differingConflicts : pending
+        // Setting an item aside takes the conflict about it too.
+        let conflicts = export.role == .readOnly ? [] : named.subtracting(export.differing.map(\.conflictKey))
+        guard !rows.isEmpty || !conflicts.isEmpty else {
+            differing.modules.insert(id)
+            return
+        }
+        if !rows.isEmpty { differing.items[id] = rows }
+        if !conflicts.isEmpty { differing.conflicts[id] = conflicts }
     }
 
     func libraryFingerprint(_ kind: ModuleType) throws -> LibraryFingerprint {
@@ -624,11 +722,11 @@ struct PersonalConversion {
             }
             try ModuleSyncManager.writingsArchive(writings, moduleID: module.id, name: module.name).write(to: file)
         }
-        let keys = pending.map { conflict -> LampExactID in
-            guard module.type == .notes, let verse = Int(conflict.key.string) else { return conflict.key }
-            return LampExactID(NoteEntry.panelID(moduleId: module.id, verseId: verse))
+        let keys = pending.map { conflict -> (LampExactID, LampExactID) in
+            guard module.type == .notes, let verse = Int(conflict.key.string) else { return (conflict.key, conflict.key) }
+            return (LampExactID(NoteEntry.panelID(moduleId: module.id, verseId: verse)), conflict.key)
         }
-        return Cloud(file: file, before: try unpack(file, to: before), keys: Set(keys))
+        return Cloud(file: file, before: try unpack(file, to: before), keys: Dictionary(keys) { first, _ in first })
     }
 
     private struct ImportHistory {
@@ -776,6 +874,7 @@ extension PersonalConversion {
 private extension PersonalConversion {
     struct Held {
         let modified: Int?
+        var item: Item?
     }
 
     struct LedgerRow: Equatable {
@@ -871,6 +970,8 @@ private extension PersonalConversion {
         let source: URL
         let destination: URL
         var uploadedDigest: String?
+        var item: Item?
+        var ofConflict = false
 
         func copy() throws {
             func regular(_ file: URL) -> Bool {
@@ -990,10 +1091,11 @@ private extension PersonalConversion {
             try Task.checkCancellation()
             let verse: Int = notes ? row["verse_id"] : 0
             let id: String = notes ? NoteEntry.panelID(moduleId: module.id, verseId: verse) : row["id"]
+            let item = notes ? Item.verse(verse) : .writing(LampExactID(id))
             if !conflict {
                 export.result.items += 1
                 if export.role != .readOnly {
-                    export.held[Key(notes ? .note : .devotional, id)] = Held(modified: row["last_modified"])
+                    export.held[Key(notes ? .note : .devotional, id)] = Held(modified: row["last_modified"], item: item)
                 }
             }
             var names = try LampPortableDevotionalMedia.filenames(in: row["media_json"])
@@ -1012,6 +1114,7 @@ private extension PersonalConversion {
                 } catch is LampPortableDevotionalMedia.ReferenceError {
                     // Count the remaining rows and listed pictures, but don't stage the module.
                     if export.result.differences[.refused] == nil { export.result.add(.refused) }
+                    if conflict { export.differingConflicts.insert(item.conflictKey) } else { export.differing.insert(item) }
                 }
             }
             for name in Set(names.map(LampExactID.init)).map(\.string) {
@@ -1022,7 +1125,7 @@ private extension PersonalConversion {
                 ) else { throw Failure.invalidMediaPath }
                 export.pictures.append(Picture(source: database.documentsURL.appendingPathComponent(path),
                                                destination: folder.appendingPathComponent(name),
-                                               uploadedDigest: uploadedDigest(path)))
+                                               uploadedDigest: uploadedDigest(path), item: item, ofConflict: conflict))
             }
         }
     }
@@ -1083,7 +1186,7 @@ extension PersonalConversion {
         }
         let conflict: LampSyncConflict.Kind = kind == .notes ? .note : .devotional
         let stashes = try ids("SELECT CAST(id AS BLOB) FROM sync_conflicts WHERE kind = ?", [conflict.rawValue])
-        let keys = staged.compactMap(\.cloud).flatMap { $0.keys.map { Data($0.string.utf8) } }
+        let keys = staged.compactMap(\.cloud).flatMap { $0.keys.keys.map { Data($0.string.utf8) } }
         let ties = Set(staged.flatMap(\.tiedVerses))
         let expected = Set(keys)
         result.add(.conflicts, expected.subtracting(stashes).count + stashes.subtracting(expected).subtracting(ties).count)
@@ -1099,9 +1202,10 @@ extension PersonalConversion {
         for row in rows {
             try Task.checkCancellation()
             let key = LampExactID(row["id"])
-            guard expected.remove(key) != nil else { continue }
+            guard let pending = expected.removeValue(forKey: key) else { continue }
             guard cloud.setAside.contains(key) else {
                 export.result.add(.conflictCopy)
+                export.differingConflicts.insert(pending)
                 continue
             }
             let id = LampSyncConflict.identifier(kind: notes ? .note : .devotional, itemKey: key.string)
@@ -1120,6 +1224,7 @@ extension PersonalConversion {
                     )
                 default:
                     export.result.add(.conflictCopy)
+                    export.differingConflicts.insert(pending)
                     continue
                 }
                 try await LampSyncScratchFile.with { file in
@@ -1135,17 +1240,33 @@ extension PersonalConversion {
                 }
             } catch is CancellationError {
                 throw CancellationError()
-            } catch {
+            } catch where dryRun || Self.isInCopy(error) {
                 try Task.checkCancellation()
                 export.result.add(.conflictCopy)
                 export.result.add(.refused)
+                export.differingConflicts.insert(pending)
                 continue
             }
             if !dryRun { result.refuseLosses() }
-            if !result.differences.isEmpty { result.add(.conflictCopy) }
+            // Its words are all there, and the backup has how they looked.
+            if result.losesWords {
+                result.add(.conflictCopy)
+                export.differingConflicts.insert(pending)
+            }
             export.result.includeDifferences(result)
         }
         export.result.add(.conflictCopy, expected.count)
+        export.differingConflicts.formUnion(expected.values)
+    }
+
+    /// Whether the copy itself is what couldn't be read. A failure that could
+    /// come from the device, such as low space, is never put down to it.
+    private static func isInCopy(_ error: Error) -> Bool {
+        switch error {
+        case is DecodingError, is LampPortableDevotionalMedia.ReferenceError,
+             LampWebDAVCompatibilityError.missingDevotionalMedia, LampWebDAVCompatibilityError.archiveConversionFailed: true
+        default: false
+        }
     }
 
     private enum RowKey: Comparable {
@@ -1223,6 +1344,14 @@ extension PersonalConversion {
                         default: return .id(LampExactID(row["id"]))
                         }
                     }
+                    func item(_ row: Row) -> Item? {
+                        switch module.type {
+                        case _ where table == "module_meta": nil
+                        case .notes: .verse(row["verse_id"])
+                        case .devotional: .writing(LampExactID(row["id"]))
+                        default: nil
+                        }
+                    }
                     let old: RowCursor
                     if table == "note_entries", export.mergingVerses {
                         // Core reads by verse and ID. The newest row wins,
@@ -1246,13 +1375,17 @@ extension PersonalConversion {
                     while a != nil || b != nil {
                         try Task.checkCancellation()
                         if let left = a, let right = b, key(left) == key(right) {
+                            var result = Result()
                             try Self.compare(left, right, table: table, role: export.role, renamedAt: export.renamedAt,
-                                             result: &export.result)
+                                             result: &result)
+                            if result.losesWords, let item = item(left) { export.differing.insert(item) }
+                            export.result.include(result)
                             a = try old.next()
                             b = try new.next()
                         } else {
                             export.result.add(.item)
                             if let left = a, b.map({ key(left) < key($0) }) ?? true {
+                                if let item = item(left) { export.differing.insert(item) }
                                 a = try old.next()
                             } else {
                                 b = try new.next()
@@ -1318,9 +1451,11 @@ extension PersonalConversion {
         var flattenedFootnotes = false
         if repeated {
             // Core can rebuild the words, but not spans or references on them.
-            flattenedFootnotes = (decoded(row.footnotesJSON) as? [Any])?.contains { note in
+            let notes = decoded(row.footnotesJSON) as? [Any]
+            flattenedFootnotes = notes?.contains { note in
                 hasMarkup((note as? [String: Any])?["content"] ?? note)
             } == true
+            if flattenedFootnotes, let notes, !keepsWords(notes, in: nil) { result.lostStructure.insert("footnotes_json") }
             row.footnotesJSON = nil
             if !flattenedFootnotes { result.markdownFootnotes += 1 }
         }
@@ -1338,7 +1473,10 @@ extension PersonalConversion {
             if let object = structuredSummary {
                 _ = trimmed(object["text"] as? String)
                 richSummary = hasMarkup(object)
-                if richSummary { result.richSummary += 1 }
+                if richSummary {
+                    result.richSummary += 1
+                    if !keepsWords(object, in: writing.summary) { result.lostStructure.insert("summary_json") }
+                }
                 row.summaryJSON = try LampPersonalFile.jsonFragment(writing.summary)
             }
             if let definitions, !definitions.isEmpty {
@@ -1348,6 +1486,7 @@ extension PersonalConversion {
                     _ = trimmed(content as? String ?? (content as? [String: Any])?["text"] as? String)
                 }
                 flattenedFootnotes = true
+                if !keepsWords(definitions, in: writing.footnotes) { result.lostStructure.insert("footnotes_json") }
             }
             if definitions != nil { row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes) }
         }
@@ -1371,6 +1510,47 @@ extension PersonalConversion {
             }
         }
         return values
+    }
+
+    /// Whether text flattened from JSON has all of its words, in order, and
+    /// lost only how they looked. A link, a reference, a source or anything
+    /// not known here says something the words don't. With no flat text, the
+    /// writing's body is already known to have the words.
+    static func keepsWords(_ value: Any, in flat: String?) -> Bool {
+        var words: [String] = []
+        func absent(_ value: Any?) -> Bool { value == nil || value is NSNull || (value as? [Any])?.isEmpty == true }
+        func looks(_ mark: [String: Any], _ text: String) -> Bool {
+            guard Set(mark.keys).isSubset(of: ["type", "start", "end", "data", "text"]),
+                  let type = mark["type"] as? String, ["emphasis", "bold", "italic", "underline"].contains(type)
+            else { return false }
+            if !absent(mark["text"]) {
+                guard let part = mark["text"] as? String, text.range(of: part, options: .literal) != nil else { return false }
+            }
+            return absent(mark["data"]) || (mark["data"] as? [String: Any]).map { Set($0.keys).isSubset(of: ["style"]) } == true
+        }
+        func plain(_ value: Any) -> Bool {
+            if let text = value as? String {
+                words.append(text)
+                return true
+            }
+            guard let object = value as? [String: Any], let text = object["text"] as? String,
+                  Set(object.keys).isSubset(of: ["text", "annotations", "footnote_refs"]), absent(object["footnote_refs"])
+            else { return false }
+            words.append(text)
+            return absent(object["annotations"]) || (object["annotations"] as? [[String: Any]])?.allSatisfy { looks($0, text) } == true
+        }
+        func definition(_ value: Any) -> Bool {
+            guard let object = value as? [String: Any], let content = object["content"] else { return plain(value) }
+            return Set(object.keys).isSubset(of: ["id", "content"]) && plain(content)
+        }
+        guard (value as? [Any]).map({ $0.allSatisfy(definition) }) ?? plain(value) else { return false }
+        guard let flat else { return value is [Any] }
+        var rest = flat[...]
+        for text in words.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !text.isEmpty {
+            guard let found = rest.range(of: text, options: .literal) else { return false }
+            rest = rest[found.upperBound...]
+        }
+        return true
     }
 
     private static func compare(

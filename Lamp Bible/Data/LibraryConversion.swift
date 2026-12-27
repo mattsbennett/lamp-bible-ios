@@ -118,9 +118,9 @@ struct LibraryConversion {
             return isSyncOff()
         }.value
         guard off else { return nil }
-        do { guard try await recoverPersonalClaims(source: nil) else { return nil } }
+        do { try await recoverClaims(source: nil) }
         catch {
-            logDeferred(.init(publicText: "Personal recovery deferred: \(PhoneLibrary.errorCase(error))"))
+            logDeferred(.init(publicText: "Claim recovery deferred: \(PhoneLibrary.errorCase(error))"))
             return .failure(error)
         }
         let pause = await run(nil)
@@ -279,6 +279,7 @@ struct LibraryConversion {
         case preflight, installed(String), staged(String), pruned, checked, beforeFlip, beforeCommit, committed, notified
         case exported, backedUp, joined, personalStaged
         case placingMedia([String]), beforeInstall(String), beforeRecordingIdentity(String)
+        case replacing(String), keptFile(String), discardedFile(String), keptRows, erasedRows, differed, keptKind
     }
 
     enum Failure: Error {
@@ -338,12 +339,31 @@ struct LibraryConversion {
         let data: Data
     }
 
+    /// What the library held of a kind with nothing to say how it got there,
+    /// copied to Set Aside before it left. Settings lists it at the claim, and
+    /// until then only the note knows of it.
+    private struct Aside: Codable {
+        let name: String
+        let folder: String
+        var personal: Bool?
+    }
+
+    /// A file about to be put in the library under this ID. Whatever was
+    /// there is in Set Aside by then, so what a kill leaves is this
+    /// conversion's or saved already.
+    private struct Placing: Codable {
+        let id: String
+        let store: LampFileIdentity
+    }
+
     private struct Note: Codable {
         var entries: [String: [Entry]] = [:]
         var personal: [String: PersonalStage]?
         var refused: [String: [Refused]]?
         var exports: [String: [Export]]?
         var publication: Publication?
+        var asides: [String: [Aside]]?
+        var placing: [String: [Placing]]?
 
         mutating func refuse(
             _ reason: Refusal, kind: ModuleType, id: String, path: String, endpoint: String?, recorded: Bool, revision: String?
@@ -360,6 +380,20 @@ struct LibraryConversion {
             refused?[kind.rawValue]?.removeAll { $0.endpoint == entry.endpoint && LampExactID.same($0.id, entry.id) }
             entries[kind.rawValue]?.removeAll { LampExactID.same($0.id, entry.id) }
             entries[kind.rawValue, default: []].append(entry)
+            placing?[kind.rawValue]?.removeAll { LampExactID.same($0.id, entry.id) }
+        }
+
+        mutating func keep(_ aside: Aside, kind: ModuleType) {
+            if asides == nil { asides = [:] }
+            guard asides?[kind.rawValue]?.contains(where: { $0.folder == aside.folder }) != true else { return }
+            asides?[kind.rawValue, default: []].append(aside)
+        }
+
+        /// Once claimed, the kind's list is in Settings.
+        mutating func finish(_ kind: ModuleType) {
+            refused?[kind.rawValue] = nil
+            asides?[kind.rawValue] = nil
+            placing?[kind.rawValue] = nil
         }
     }
 
@@ -396,20 +430,27 @@ struct LibraryConversion {
     private var library: LampLibrary { phone.conversionLibrary }
     var noteURL: URL { support.appendingPathComponent(".lamp-conversion-staging.json") }
 
-    private func load(recovering: Bool = false) throws -> Note {
-        do {
-            let data = try readNote(noteURL)
-            return try JSONDecoder().decode(Note.self, from: data)
-        } catch CocoaError.fileReadNoSuchFile {
-            return Note()
-        } catch where recovering {
-            try Task.checkCancellation()
-            throw UnreadableStagingNote()
-        } catch is DecodingError {
-            // Claims live in usermodules.db.
-            Logger().error("Library conversion ignored an unreadable staging note")
+    private func load() throws -> Note {
+        let data: Data
+        do { data = try readNote(noteURL) }
+        catch CocoaError.fileReadNoSuchFile { return Note() }
+        do { return try JSONDecoder().decode(Note.self, from: data) }
+        catch is DecodingError {
+            // It will never read better, and waiting for it would end the
+            // move. Without it nothing in the library counts as staged, so
+            // what is there is adopted or set aside, never erased.
+            try keepDamagedNote()
             return Note()
         }
+    }
+
+    /// The names it is kept under, beside the one it had.
+    static let damagedNotePrefix = ".lamp-conversion-staging damaged "
+
+    private func keepDamagedNote() throws {
+        let kept = support.appendingPathComponent(Self.damagedNotePrefix + UUID().uuidString + ".json")
+        try FileManager.default.moveItem(at: noteURL, to: kept)
+        logDeferred(.init(publicText: "Library conversion set a damaged staging note aside"))
     }
 
     private func save(_ note: Note) throws {
@@ -421,77 +462,68 @@ struct LibraryConversion {
         LibrarySyncPass.digest(Data(source.utf8))
     }
 
-    private struct UnreadableStagingNote: Error {}
-
-    // A damaged note may belong to these stores. Neither recovery nor the
-    // conversion after the pass may replace it, even on the transaction recheck.
-    @discardableResult
-    @concurrent func recoverPersonalClaims(source: String?) async throws -> Bool {
-        do {
-            try await recoverUnstagedKinds(source: source)
-            return true
-        } catch is UnreadableStagingNote {
-            logDeferred(.init(publicText: "Personal recovery deferred: unreadable staging note"))
-            return false
-        }
+    /// A replacement usermodules.db has lost the claims as well as its rows.
+    /// Recover the claims before staging anything: with nothing of a kind in
+    /// the old store, what the library has of it is the only copy.
+    @concurrent func recoverClaims(source: String?) async throws {
+        for kind in kinds where !database.isClaimed(kind) { _ = try await recoverClaim(kind, source: source) }
     }
 
-    // A replacement usermodules.db has lost the claims as well as its rows.
-    // Recover the claims before staging any personal data.
-    private func recoverUnstagedKinds(source: String?) async throws {
-        for kind in kinds where PersonalConversionPreflight.kinds.contains(kind) && !database.isClaimed(kind) {
-            try Task.checkCancellation()
-            let generation = database.generation
-            guard try database.read({ try Self.empty(kind, in: $0) }) else { continue }
-            let library = phone.library
-            _ = try await library.editableModules()
+    /// Claims the kind as the library has it, if the old store has nothing of
+    /// it and the library has some this store didn't stage.
+    private func recoverClaim(_ kind: ModuleType, source: String?) async throws -> Bool {
+        try Task.checkCancellation()
+        let generation = database.generation
+        guard try database.read({ try ConversionInventory.isEmpty(kind, in: $0) }) else { return false }
+        let library = phone.library
+        let store = try LampFileIdentity(regularFileAt: storeURL)
+        let files = try await library.installedModuleFiles().filter { $0.module.kind == kind }
+        let held = try files.map { ($0.fileURL, try LampFileIdentity(regularFileAt: $0.fileURL)) }
+        let personal = PersonalConversionPreflight.kinds.contains(kind)
+        let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
+        func holdsPersonal() throws -> Bool {
             let move = PersonalConversion(database: database, library: library)
-            guard try move.hasPersonalRows(kind) else { continue }
-            let file = library.rootURL.appendingPathComponent("UserData.sqlite")
-            func stores() throws -> PersonalStage {
-                try PersonalStage(owner: LampFileIdentity(regularFileAt: storeURL),
-                                  destination: LampFileIdentity(regularFileAt: file))
-            }
-            let pair = try stores()
-            guard try load(recovering: true).personal?[kind.rawValue]?.belongs(to: pair) != true else { continue }
-            try hook(.beforeFlip)
-            try claim(kind, paths: [], source: source, generation: generation, recovering: true) { db, _ in
-                guard try Self.empty(kind, in: db), try stores().belongs(to: pair),
-                      try move.hasPersonalRows(kind),
-                      try load(recovering: true).personal?[kind.rawValue]?.belongs(to: pair) != true
-                else { throw Failure.changed }
-            }
-            await notify(kind)
+            guard try !files.isEmpty || move.hasPersonalRows(kind) else { return false }
+            let pair = PersonalStage(owner: store, destination: try LampFileIdentity(regularFileAt: userData))
+            return try load().personal?[kind.rawValue]?.belongs(to: pair) != true
         }
+        if personal {
+            _ = try await library.editableModules()
+            guard try holdsPersonal() else { return false }
+        } else {
+            let note = try load()
+            guard !files.isEmpty, try !files.contains(where: { try isStaged($0, by: store, in: note) }) else { return false }
+        }
+        if !files.isEmpty { try await phone.load() }
+        try hook(.beforeFlip)
+        try claim(kind, paths: [], source: source, generation: generation, recovering: true) { db, _ in
+            guard try ConversionInventory.isEmpty(kind, in: db),
+                  try LampFileIdentity(regularFileAt: storeURL).place == store.place,
+                  try held.allSatisfy({ try LampFileIdentity(regularFileAt: $0.0) == $0.1 }),
+                  try !personal || holdsPersonal()
+            else { throw Failure.changed }
+            // An earlier run can have set some of it aside before the store was replaced.
+            if try load().asides?[kind.rawValue]?.isEmpty == false {
+                try remember([], kind: kind, changed: false, source: source, in: db)
+            }
+        }
+        var note = try load()
+        note.finish(kind)
+        try save(note)
+        await notify(kind)
+        return true
     }
 
-    private static func empty(_ kind: ModuleType, in db: Database) throws -> Bool {
-        let tables: [String]
-        switch kind {
-        case .highlights: tables = ["highlight_sets", "highlights", "highlight_themes"]
-        case .notes: tables = ["note_entries"]
-        case .devotional: tables = ["devotional_entries", "devotional_media"]
-        default: return false
+    /// Whether the note says this store put the file there. Without that it
+    /// may be the only copy, even under the ID of a module the store has.
+    private func isStaged(_ file: LampInstalledModuleFile, by store: LampFileIdentity, in note: Note) throws -> Bool {
+        let kind = file.module.kind.rawValue
+        if note.placing?[kind]?.contains(where: { LampExactID.same($0.id, file.module.id) && $0.store.place == store.place }) == true {
+            return true
         }
-        for table in tables where try Int.fetchOne(db, sql: "SELECT 1 FROM \(table) LIMIT 1") != nil { return false }
-        for table in ["modules", "sync_pending_module_conflicts", "sync_pending_module_publications"] {
-            if try Int.fetchOne(db, sql: "SELECT 1 FROM \(table) WHERE type = ? LIMIT 1",
-                                arguments: [kind.rawValue]) != nil { return false }
-        }
-        for item in PersonalConversionPreflight.ledgerKinds(kind) {
-            if try Int.fetchOne(db, sql: "SELECT 1 FROM personal_sync_ledger WHERE kind = ? LIMIT 1",
-                                arguments: [item.rawValue]) != nil { return false }
-        }
-        let paths = try String.fetchCursor(db, sql: "SELECT path FROM sync_file_records UNION ALL SELECT path FROM sync_pending_manifest_changes")
-        while let path = try paths.next() {
-            if LibrarySyncPass.moduleType(of: path) == kind { return false }
-            switch (kind, LampSyncFolderLayout.kind(of: path)) {
-            case (.notes, .noteMedia), (.devotional, .devotionalMedia), (.devotional, .writingDocument),
-                 (.devotional, .writingReview): return false
-            default: break
-            }
-        }
-        return true
+        guard let entry = note.entries[kind]?.first(where: { LampExactID.same($0.id, file.module.id) }),
+              let origin = entry.stagedIn, origin.place == store.place else { return false }
+        return try fileDigest(file.fileURL) == entry.digest
     }
 
     // A failure ends only its own kind's turn. Until a module is staged,
@@ -573,7 +605,7 @@ struct LibraryConversion {
         var job = self
         job.kinds = kinds.filter(PersonalConversionPreflight.kinds.contains)
         job.offlineSource = source
-        guard try await job.recoverPersonalClaims(source: source) else { return .failed }
+        try await job.recoverClaims(source: source)
         return try await job.runAttempt(nil)
     }
 
@@ -590,6 +622,45 @@ struct LibraryConversion {
         }
         note.publication = nil
         try save(note)
+    }
+
+    /// Puts the whole old store in Set Aside, for someone who would rather
+    /// start without it than go on waiting. The next run claims every kind as
+    /// the library then has it. Call it under the pass gate, as `run`.
+    ///
+    /// A kind half moved would look like the library's own to that run, so it
+    /// is taken out again first. Content is whole files, each checked as it
+    /// went in, and stays.
+    @concurrent func setStoreAside() async throws {
+        try await restorePublication()
+        let library = phone.library
+        let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
+        for kind in PersonalConversionPreflight.kinds where !database.isClaimed(kind) {
+            try Task.checkCancellation()
+            _ = try await library.editableModules()
+            let stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: storeURL),
+                                      destination: try LampFileIdentity(regularFileAt: userData))
+            var note = try load()
+            if note.personal?[kind.rawValue]?.belongs(to: stage) != true {
+                // Nothing says whose these are. With none of the kind in the
+                // old store they are the library's, to be claimed as they are.
+                // One that can't be read may have some.
+                let move = PersonalConversion(database: database, library: library)
+                let empty = (try? database.read { try ConversionInventory.isEmpty(kind, in: $0) }) ?? false
+                guard !empty, try move.hasPersonalRows(kind) else { continue }
+                try await keepLibraryRows(kind, move: move, note: &note)
+                if note.personal == nil { note.personal = [:] }
+                note.personal?[kind.rawValue] = stage
+                try save(note)
+                try hook(.keptRows)
+            }
+            guard let staged = note.personal?[kind.rawValue] else { continue }
+            try await discardStage(staged, of: kind)
+            try hook(.erasedRows)
+        }
+        try Task.checkCancellation()
+        try database.setAsideUnconvertedStore()
+        database.conversionGate.clearRests()
     }
 
     @discardableResult
@@ -781,6 +852,7 @@ struct LibraryConversion {
             progress.retryAfter = remaining.seconds
             throw remaining.pause
         }
+        if try await recoverClaim(kind, source: source) { return }
         if PersonalConversionPreflight.kinds.contains(kind) {
             var note: Note
             do {
@@ -798,7 +870,7 @@ struct LibraryConversion {
             try hook(.committed)
             await notify(kind)
             note.personal?[kind.rawValue] = nil
-            note.refused?[kind.rawValue] = nil
+            note.finish(kind)
             try save(note)
             try hook(.notified)
             return
@@ -832,36 +904,37 @@ struct LibraryConversion {
 
         var exports = [Export]()
         report.modules.removeAll(where: \.leaveOut)
+        let installed = try await library.installedModuleFiles()
+        // The library has one file to an ID, whatever its kind. The one there
+        // stays, and this module is saved in Set Aside.
+        let taken = Set(installed.filter { $0.module.kind != kind }.map { LampExactID($0.module.id) })
+        for index in report.modules.indices
+        where !report.modules[index].needsRawCopy && taken.contains(LampExactID(report.modules[index].id)) {
+            report.modules[index].blockers.append(.idCollision)
+        }
         var eligibleReport = report
         eligibleReport.modules.removeAll(where: \.needsRawCopy)
         try requireClear(eligibleReport)
-        let installed = try await library.installedModuleFiles()
         let eligible = report.modules.filter { !$0.needsRawCopy }
         let ids = Set(eligible.map { LampExactID($0.id) })
         guard ids.count == eligible.count else { throw Failure.changed }
-        guard !installed.contains(where: { $0.module.kind != kind && ids.contains(LampExactID($0.module.id)) })
-        else { throw Failure.identity }
 
-        // A reset or set-aside can leave the only copy in the library,
-        // even if the staging note survived it too.
         let store = try LampFileIdentity(regularFileAt: storeURL)
         var extraIdentities: [LampExactID: LampFileIdentity] = [:]
         var extras: [LampInstalledModuleFile] = []
-        func proveStaged(_ extra: LampInstalledModuleFile) throws {
+        // A reset or set-aside can leave the only copy in the library,
+        // even if the staging note survived it too.
+        var unexplained = Set<LampExactID>()
+        func takeOut(_ extra: LampInstalledModuleFile) throws {
             try Task.checkCancellation()
-            let id = extra.module.id
-            extraIdentities[LampExactID(id)] = try LampFileIdentity(regularFileAt: extra.fileURL)
-            guard let cached = note.entries[kind.rawValue]?.first(where: { LampExactID.same($0.id, id) }),
-                  let origin = cached.stagedIn, origin.place == store.place,
-                  try fileDigest(extra.fileURL) == cached.digest else {
-                logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: libraryOnly", moduleID: id))
-                throw Pause(reason: "libraryOnly", moduleID: id)
-            }
+            let id = LampExactID(extra.module.id)
+            extraIdentities[id] = try LampFileIdentity(regularFileAt: extra.fileURL)
+            if try !isStaged(extra, by: store, in: note) { unexplained.insert(id) }
             extras.append(extra)
         }
         let reported = Set(report.modules.map { LampExactID($0.id) })
         for file in installed where file.module.kind == kind && !reported.contains(LampExactID(file.module.id)) {
-            try proveStaged(file)
+            try takeOut(file)
         }
 
         // Only a locally eligible kind needs a fresh listing.
@@ -1046,6 +1119,16 @@ struct LibraryConversion {
                     try save(note)
                 }
             }
+            // Installing replaces what is there. A run cut short in between
+            // must neither lose that nor take this conversion's file for it.
+            if let held = file(entry.id, kind, in: installed), try !isStaged(held, by: store, in: note) {
+                try keepLibraryFile(held, identity: try LampFileIdentity(regularFileAt: held.fileURL), note: &note)
+            }
+            if note.placing == nil { note.placing = [:] }
+            note.placing?[kind.rawValue]?.removeAll { LampExactID.same($0.id, entry.id) }
+            note.placing?[kind.rawValue, default: []].append(Placing(id: entry.id, store: store))
+            try save(note)
+            try hook(.replacing(entry.id))
             do {
                 do { try await install() }
                 catch where entry.method == .fetched && Self.shouldRebuild(error) {
@@ -1081,7 +1164,7 @@ struct LibraryConversion {
         // including a fetch refused or a rebuild rejected during this run.
         let aside = Set(exports.map { LampExactID($0.selection.id) })
         for file in installed where file.module.kind == kind && aside.contains(LampExactID(file.module.id)) {
-            try proveStaged(file)
+            try takeOut(file)
         }
         // Once everything is staged the claim must be able to finish this pass.
         progress.phase = .verifying
@@ -1093,9 +1176,13 @@ struct LibraryConversion {
             guard database.generation == generation,
                   try LampFileIdentity(regularFileAt: extra.fileURL) == extraIdentities[LampExactID(extra.module.id)]
             else { throw Failure.changed }
-            guard let observed = extraIdentities[LampExactID(extra.module.id)],
-                  try await library.discardInstalledCopy(moduleID: extra.module.id, ifUnchangedSince: observed)
+            guard let observed = extraIdentities[LampExactID(extra.module.id)] else { throw Failure.changed }
+            if unexplained.contains(LampExactID(extra.module.id)) {
+                try keepLibraryFile(extra, identity: observed, note: &note)
+            }
+            guard try await library.discardInstalledCopy(moduleID: extra.module.id, ifUnchangedSince: observed)
             else { throw Failure.changed }
+            try hook(.discardedFile(extra.module.id))
         }
         // A failed flip leaves these files staged, even if the person
         // removes the last module from the old store before the next pass.
@@ -1135,7 +1222,7 @@ struct LibraryConversion {
         await notify(kind)
         for index in staged.indices { staged[index].stagedIn = nil }
         note.entries[kind.rawValue] = staged
-        note.refused?[kind.rawValue] = nil
+        note.finish(kind)
         try save(note)
         try hook(.notified)
     }
@@ -1559,9 +1646,60 @@ private extension LibraryConversion {
         }
     }
 
+    /// Takes back out of the library what a stage of the kind put there.
+    private func discardStage(_ stage: PersonalStage, of kind: ModuleType) async throws {
+        if let installs = stage.installs, !installs.isEmpty {
+            let files = try await library.installedModuleFiles()
+            for install in installs {
+                try Task.checkCancellation()
+                guard let archive = file(install.id, kind, in: files)?.fileURL else { continue }
+                let current = try LampFileIdentity(regularFileAt: archive)
+                if current != install.identity {
+                    // A kill can leave just the intent. A later local choice
+                    // can have the same bytes, but not the download date.
+                    guard current.modifiedSeconds == 0, current.modifiedNanoseconds == 0,
+                          let digest = install.digest, try fileDigest(archive) == digest else { continue }
+                }
+                try Task.checkCancellation()
+                try await discardArchive(kind, install.id, identity: current)
+            }
+            try await phone.load()
+        }
+        // Until the claim, this kind's entire ledger derives from the phone.
+        let group: LampPersonalDataKind = kind == .highlights ? .highlights : kind == .notes ? .notes : .writing
+        try await library.erasePersonalData(kinds: [group], includingLedger: true, keepingModules: false)
+        // The queue may also hold an earlier wipe. Keep the unclaimed
+        // kind's agreements because they still describe the old store.
+        let pending = try await library.pendingErasure()
+        try database.forgetErasedRecords(pending.paths, claims: database.claimedKinds)
+        try await library.clearPendingErasure(pending)
+    }
+
+    /// Each comparison that finds more than form changed gives its reason up:
+    /// first what it could name, and then the kind, whole. Nothing but a
+    /// comparison counts, and only of rows that were still the same after it.
     private func convertPersonal(
         _ kind: ModuleType, server: Server?, note: inout Note, progress: Progress, preparing: ContinuousClock.Instant
     ) async throws {
+        guard let first = try await attemptPersonal(
+            kind, server: server, leavingOut: .init(), note: &note, progress: progress, preparing: preparing
+        ) else { return }
+        try hook(.differed)
+        guard let second = try await attemptPersonal(
+            kind, server: server, leavingOut: first.differing, note: &note, progress: progress, preparing: clock()
+        ) else { return }
+        try hook(.differed)
+        try await setKindAside(kind, exports: second.exports, server: server, note: &note, progress: progress)
+    }
+
+    /// Claims the kind, or says what a comparison found once the library is
+    /// as it was before.
+    private func attemptPersonal(
+        _ kind: ModuleType, server: Server?, leavingOut differing: PersonalConversion.Differing,
+        note: inout Note, progress: Progress, preparing: ContinuousClock.Instant
+    ) async throws -> (differing: PersonalConversion.Differing, exports: [Export])? {
+        progress.phase = .preparing
+        progress.moduleID = nil
         var finishedPreparation = false
         defer {
             if !finishedPreparation {
@@ -1576,7 +1714,6 @@ private extension LibraryConversion {
         let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
         var stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: storeURL),
                                  destination: try LampFileIdentity(regularFileAt: userData))
-        let group: LampPersonalDataKind = kind == .highlights ? .highlights : kind == .notes ? .notes : .writing
         func requireSameStores() throws {
             guard database.generation == generation,
                   try LampFileIdentity(regularFileAt: storeURL).place == stage.owner.place,
@@ -1586,30 +1723,7 @@ private extension LibraryConversion {
             guard let prior = note.personal?[kind.rawValue], prior.belongs(to: stage) else { throw Failure.changed }
             try requireSameStores()
             try database.read { try ModuleDatabase.requireUnclaimed(kind, in: $0) }
-            if let installs = prior.installs, !installs.isEmpty {
-                let files = try await library.installedModuleFiles()
-                for install in installs {
-                    try Task.checkCancellation()
-                    guard let archive = file(install.id, kind, in: files)?.fileURL else { continue }
-                    let current = try LampFileIdentity(regularFileAt: archive)
-                    if current != install.identity {
-                        // A kill can leave just the intent. A later local choice
-                        // can have the same bytes, but not the download date.
-                        guard current.modifiedSeconds == 0, current.modifiedNanoseconds == 0,
-                              let digest = install.digest, try fileDigest(archive) == digest else { continue }
-                    }
-                    try Task.checkCancellation()
-                    try await discardArchive(kind, install.id, identity: current)
-                }
-                try await phone.load()
-            }
-            // Until the claim, this kind's entire ledger derives from the phone.
-            try await library.erasePersonalData(kinds: [group], includingLedger: true, keepingModules: false)
-            // The queue may also hold an earlier wipe. Keep the unclaimed
-            // kind's agreements because they still describe the old store.
-            let pending = try await library.pendingErasure()
-            try database.forgetErasedRecords(pending.paths, claims: database.claimedKinds)
-            try await library.clearPendingErasure(pending)
+            try await discardStage(prior, of: kind)
         }
         try Task.checkCancellation()
         guard database.generation == generation else { throw Failure.changed }
@@ -1636,8 +1750,24 @@ private extension LibraryConversion {
         let registered = scan.modules.filter { $0.role != nil }
         let ids = Set(registered.map { LampExactID($0.id) })
         guard ids.count == registered.count, ids == Set(snapshot.changes.keys) else { throw Failure.changed }
+        for index in scan.modules.indices {
+            let id = LampExactID(scan.modules[index].id)
+            let conflicts = differing.conflicts[id] ?? []
+            scan.modules[index].orphans.formUnion(conflicts)
+            scan.modules[index].conflictsAside.formUnion(conflicts)
+            guard let items = differing.items[id] else { continue }
+            scan.modules[index].rejected.formUnion(items)
+            // An item's own conflict is set aside with it.
+            scan.modules[index].conflictsAside.formUnion(try items.map { item in
+                guard kind == .notes else { return item }
+                var note = Selection(kind: kind, id: id.string, item: item.string)
+                try database.read { try note.resolveVerse(in: $0) }
+                guard let verse = note.verseID else { throw Failure.changed }
+                return LampExactID(String(verse))
+            })
+        }
         var exports = [Export]()
-        var withheldLedger = Set<PersonalConversion.Key>()
+        var withheldLedger = differing.ledger
         var omitted = Set<LampExactID>()
         var changed = false
         func setAside(_ selection: Selection, path: String? = nil, withholding keys: Set<PersonalConversion.Key>? = nil) throws {
@@ -1645,12 +1775,15 @@ private extension LibraryConversion {
                                       note: &note))
             withheldLedger.formUnion(try keys ?? database.read { try selection.ledgerKeys(in: $0) })
         }
+        func setWholeAside(_ module: PersonalConversionPreflight.Module) throws {
+            let path = module.path ?? (try? LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: module.id))
+            try setAside(Selection(kind: kind, id: module.id), path: path)
+            omitted.insert(LampExactID(module.id))
+        }
         for module in scan.modules {
             try Task.checkCancellation()
-            if module.needsCopy(kind) {
-                let path = module.path ?? (try? LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: module.id))
-                try setAside(Selection(kind: kind, id: module.id), path: path)
-                omitted.insert(LampExactID(module.id))
+            if module.needsCopy(kind) || differing.modules.contains(LampExactID(module.id)) {
+                try setWholeAside(module)
                 continue
             }
             for key in module.orphans.sorted() {
@@ -1665,11 +1798,23 @@ private extension LibraryConversion {
             }
         }
         scan.modules.removeAll { omitted.contains(LampExactID($0.id)) }
+        // What this conversion put in the library is gone by now, so a file
+        // of the kind still there can be the only copy.
         let installed = try await library.installedModuleFiles()
-        let folded = Set(scan.modules.map { LampBookMediaFiles.fileSystemKey($0.id) })
-        if let file = installed.first(where: {
-            $0.module.kind == kind || folded.contains(LampBookMediaFiles.fileSystemKey($0.module.id))
-        }) { try block("libraryOnly", id: file.module.id) }
+        let strangers = installed.filter { $0.module.kind == kind }
+        for file in strangers {
+            try Task.checkCancellation()
+            let identity = try LampFileIdentity(regularFileAt: file.fileURL)
+            try keepLibraryFile(file, identity: identity, note: &note)
+            guard try await library.discardInstalledCopy(moduleID: file.module.id, ifUnchangedSince: identity)
+            else { throw Failure.changed }
+            try hook(.discardedFile(file.module.id))
+        }
+        if !strangers.isEmpty { try await phone.load() }
+        // The library has one module to a folded ID. Another kind's stays.
+        let taken = Set(installed.filter { $0.module.kind != kind }.map { LampBookMediaFiles.fileSystemKey($0.module.id) })
+        for module in scan.modules where taken.contains(LampBookMediaFiles.fileSystemKey(module.id)) { try setWholeAside(module) }
+        scan.modules.removeAll { omitted.contains(LampExactID($0.id)) }
 
         let paths = try scan.modules.map { try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: $0.id) }
         var readOnly = scan.modules.indices.filter { kind != .highlights && scan.modules[$0].role == .readOnly }
@@ -1759,7 +1904,18 @@ private extension LibraryConversion {
         move.lastSyncedSource = exceptionDefaults.flatMap(UserSettingsSyncManager.lastSyncedSource)
         move.activeSource = source
         try requireSameStores()
-        if try move.hasPersonalRows(kind) { try block("libraryOnly") }
+        // One write names the copy and lets the rows it was made from go, so a
+        // kill leaves either both rows and copy or a stage to discard.
+        if try move.hasPersonalRows(kind) {
+            try await keepLibraryRows(kind, move: move, note: &note)
+            if note.personal == nil { note.personal = [:] }
+            note.personal?[kind.rawValue] = stage
+            try save(note)
+            try hook(.keptRows)
+            try await discard()
+            try hook(.erasedRows)
+            guard try !move.hasPersonalRows(kind) else { throw Failure.changed }
+        }
         if kind == .notes || kind == .devotional {
             try move.sweepTemporaryPictures(kind == .notes ? .note : .devotional)
         }
@@ -1842,17 +1998,24 @@ private extension LibraryConversion {
         }
         try hook(.checked)
         let total = report.total
-        let tokenOnly = total.differences.keys.allSatisfy { $0 == .notKept }
-            && total.differingColumns == ["record_change_tag"]
-        changed = changed || tokenOnly
-        guard total.differences.isEmpty || tokenOnly else {
+        changed = changed || !total.differences.isEmpty
+        if total.losesWords {
+            // Rows or a library that moved under the comparison say nothing
+            // of the rows themselves, so those only try again.
+            let unmoved = Result {
+                try requireSameStores()
+                guard try move.libraryFingerprint(kind) == fingerprint else { throw ClaimChange.library }
+                try database.read { try PersonalConversion.Snapshot(kind, in: $0).verifyUnchanged(from: snapshot) }
+                guard total.differences[.changedDuringRead] == nil else { throw ClaimChange.modules }
+            }
             try await discard()
             let failure = report.modules.first { $0.result.firstPictureMismatch != nil }
-                ?? report.modules.first { !$0.result.differences.isEmpty }
-            let message = "Library conversion \(kind.rawValue) blocked: \(total.fields(for: kind))\(total.columns)"
+                ?? report.modules.first { $0.result.losesWords }
+            let message = "Library conversion \(kind.rawValue) differs: \(total.fields(for: kind))\(total.columns)"
             progress.queue(.init(publicText: message, moduleID: failure?.id, path: failure?.result.firstPictureMismatch),
                            to: logBlocker)
-            throw Pause(reason: "comparison", moduleID: failure?.id)
+            try unmoved.get()
+            return (report.differing, exports)
         }
         if kind == .devotional, let server, let records = inputs.records {
             try move.keepPublishedPictures(server, records: records)
@@ -1887,6 +2050,46 @@ private extension LibraryConversion {
                 try rebase(path, digest: fetched.digest, in: db)
             }
         }
+        return nil
+    }
+
+    /// The last ending: every row and picture of the kind goes to Set Aside
+    /// and the library starts without it.
+    private func setKindAside(
+        _ kind: ModuleType, exports: [Export], server: Server?, note: inout Note, progress: Progress
+    ) async throws {
+        let source = server?.source ?? offlineSource
+        let generation = database.generation
+        let move = PersonalConversion(database: database, library: library)
+        let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
+        let destination = try LampFileIdentity(regularFileAt: userData)
+        func requireNoneInLibrary() throws {
+            guard try LampFileIdentity(regularFileAt: userData).place == destination.place else { throw ClaimChange.userData }
+            guard try !move.hasPersonalRows(kind) else { throw ClaimChange.library }
+        }
+        try requireNoneInLibrary()
+        guard try await !library.installedModuleFiles().contains(where: { $0.module.kind == kind }) else { throw ClaimChange.library }
+        let snapshot = try database.read { try PersonalConversion.Snapshot(kind, in: $0) }
+        let everything = Selection.everything(of: kind)
+        var exports = exports
+        if try database.read({ try everything.stamp(in: $0) }).counts.values.contains(where: { $0 > 0 }) {
+            exports.append(try export(everything, path: nil, server: server, records: nil, note: &note))
+        }
+        try hook(.keptKind)
+        try hook(.beforeFlip)
+        try claim(kind, paths: [], source: source, generation: generation, progress: progress) { db, records in
+            try PersonalConversion.Snapshot(kind, in: db).verifyUnchanged(from: snapshot)
+            try requireNoneInLibrary()
+            try verifyExports(exports, in: db, source: source, records: records)
+            try remember(exports, kind: kind, changed: false, source: source, in: db)
+            // Nothing here is the file a server agreed to any more. Without a
+            // record its copy comes down, as to a new device. With one, a
+            // missing file could be taken for a deletion.
+            for path in try String.fetchAll(db, sql: "SELECT DISTINCT path FROM sync_file_records") where ConversionInventory.holds(path, of: kind) {
+                try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ?", arguments: [path])
+            }
+        }
+        progress.queue(.init(publicText: "Library conversion \(kind.rawValue) set aside whole"), to: logBlocker)
     }
 
     private func saveBackup(_ folder: URL, kind: ModuleType) throws {
@@ -2058,7 +2261,12 @@ private extension LibraryConversion {
     }
 
     func pictureSource(_ selection: Selection) throws -> URL? {
-        guard let url = selection.pictures(in: database.documentsURL) else { return nil }
+        let all: URL? = switch selection.kind {
+        case .notes: database.documentsURL.appendingPathComponent(LampSyncFolderLayout.noteMediaDirectory)
+        case .devotional: database.documentsURL.appendingPathComponent(LampSyncFolderLayout.devotionalMediaDirectory)
+        default: nil
+        }
+        guard let url = selection.all == true ? all : selection.pictures(in: database.documentsURL) else { return nil }
         var cursor = url
         var chain = [URL]()
         let root = database.documentsURL.standardizedFileURL.path
@@ -2088,7 +2296,7 @@ private extension LibraryConversion {
         var selection = selection
         let (stamp, name) = try database.read { db in
             try selection.resolveVerse(in: db)
-            return (try selection.stamp(in: db), try selection.name(in: db))
+            return (try selection.stamp(in: db), selection.all == true ? kind.displayName : try selection.name(in: db))
         }
         guard expected == nil || expected == stamp, stamp.counts.values.contains(where: { $0 > 0 }) else { throw Failure.changed }
         let parent = try exportParent(kind)
@@ -2109,7 +2317,7 @@ private extension LibraryConversion {
         }
         if let cached = note.exports?[kind.rawValue]?.last(where: {
             $0.stamp == stamp && $0.rebuilt == (rebuilt != nil) && Selection.component($0.folder)
-                && LampExactID.same($0.selection.id, selection.id)
+                && $0.selection.all == selection.all && LampExactID.same($0.selection.id, selection.id)
                 && LampExactID.same($0.selection.item, selection.item)
                 && LampExactID.same($0.selection.conflict, selection.conflict)
         }) {
@@ -2118,62 +2326,264 @@ private extension LibraryConversion {
                 return try publish(folder, digest: cached.digest)
             }
         }
+        let id = selection.all == true ? kind.displayName : selection.item ?? selection.conflict ?? selection.id
+        let copy = try keep(as: id, in: parent) { scratch, name in
+            let archive = scratch.appendingPathComponent(name + ".lamp")
+            if let rebuilt {
+                try LampZlib.compress(fileAt: rebuilt, to: archive)
+                guard try LampZlib.sha256OfDecompressed(fileAt: archive, maximumBytes: LampZlib.largestModule) == fileDigest(rebuilt)
+                else { throw Failure.counts }
+                try PersonalConversion(database: database, library: library).readOnly(rebuilt) { db in
+                    for shape in LampModuleCompiledSchema.tables(for: kind) {
+                        guard let table = CompiledModuleLanding.table(shape.table, of: kind)?.destination,
+                              let count = stamp.counts[table], try db.tableExists(shape.table) else { continue }
+                        guard try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(shape.table.quotedDatabaseIdentifier)") == count
+                        else { throw Failure.counts }
+                    }
+                }
+            } else {
+                try selection.copy(from: storeURL, to: scratch.appendingPathComponent("Rows.sqlite"), expected: stamp)
+                if selection.all == true {
+                    try archiveModules(of: kind, in: scratch)
+                } else if selection.whole, kind == .notes || kind == .devotional {
+                    guard var module = try database.read({ try Module.fetchOne($0,
+                        sql: "SELECT * FROM modules WHERE id = CAST(? AS TEXT)", arguments: [Data(selection.id.utf8)]) }),
+                        module.type == kind else { throw Failure.changed }
+                    module.id = selection.id
+                    try write(try self.archive(of: module), to: archive)
+                }
+            }
+            if let pictures = try pictureSource(selection) {
+                try copyTree(pictures, to: scratch.appendingPathComponent("Pictures", isDirectory: true))
+            }
+        }
+        return try publish(copy.folder, digest: copy.digest)
+    }
+
+    /// Fills a folder out of sight, which checks what it copies there, and
+    /// only then gives it a name in Set Aside. A kill can fall between that
+    /// and saving the note, so one already there with the same contents is it.
+    private func keep(as id: String, in parent: URL, fill: (URL, String) throws -> Void) throws -> (folder: URL, digest: String) {
+        let fm = FileManager.default
         let scratch = parent.appendingPathComponent("." + UUID().uuidString, isDirectory: true)
         try directory(scratch, create: true)
         defer { try? fm.removeItem(at: scratch) }
-        let id = selection.item ?? selection.conflict ?? selection.id
-        let safe = Selection.component(id) && id.utf8.count <= 175 && !id.hasPrefix(".")
-            ? id : "Item-" + LibrarySyncPass.digest(Data(id.utf8))
-        let archive = scratch.appendingPathComponent(safe + ".lamp")
-        if let rebuilt {
-            try LampZlib.compress(fileAt: rebuilt, to: archive)
-            guard try LampZlib.sha256OfDecompressed(fileAt: archive, maximumBytes: LampZlib.largestModule) == fileDigest(rebuilt)
-            else { throw Failure.counts }
-            try PersonalConversion(database: database, library: library).readOnly(rebuilt) { db in
-                for shape in LampModuleCompiledSchema.tables(for: kind) {
-                    guard let table = CompiledModuleLanding.table(shape.table, of: kind)?.destination,
-                          let count = stamp.counts[table], try db.tableExists(shape.table) else { continue }
-                    guard try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(shape.table.quotedDatabaseIdentifier)") == count
-                    else { throw Failure.counts }
-                }
-            }
-        } else {
-            try selection.copy(from: storeURL, to: scratch.appendingPathComponent("Rows.sqlite"), expected: stamp)
-            if selection.whole, kind == .notes || kind == .devotional {
-                guard var module = try database.read({ try Module.fetchOne($0,
-                    sql: "SELECT * FROM modules WHERE id = CAST(? AS TEXT)", arguments: [Data(selection.id.utf8)]) }),
-                    module.type == kind else { throw Failure.changed }
-                module.id = selection.id
-                let writer = ModuleSyncManager.forPass(in: database)
-                let data = try kind == .notes ? writer.exportNoteModuleToSQLite(module) : writer.exportDevotionalModuleToSQLite(module)
-                try data.write(to: archive)
-                guard try fileDigest(archive) == LampSyncContentRevision.digest(for: data) else { throw Failure.counts }
-            }
-        }
-        if let pictures = try pictureSource(selection) {
-            let digest = try treeDigest(pictures)
-            let copy = scratch.appendingPathComponent("Pictures", isDirectory: true)
-            try fm.copyItem(at: pictures, to: copy)
-            guard try treeDigest(copy) == digest else { throw Failure.counts }
-        }
+        let safe = Self.fileStem(id)
+        try fill(scratch, safe)
         try Task.checkCancellation()
         let digest = try treeDigest(scratch)
-        // A crash can also fall between the atomic rename and saving the note.
         let prefix = safe + " "
         let siblings = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
-        let destination: URL
         if let existing = siblings.first(where: {
             $0.lastPathComponent.utf8.starts(with: prefix.utf8) && (try? treeDigest($0)) == digest
-        }) {
-            destination = existing
-        } else {
-            let format = ISO8601DateFormatter()
-            format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let stamp = format.string(from: Date()).replacingOccurrences(of: ":", with: "-")
-            destination = parent.appendingPathComponent(prefix + stamp, isDirectory: true)
-            try fm.moveItem(at: scratch, to: destination)
+        }) { return (existing, digest) }
+        let destination = parent.appendingPathComponent(prefix + Self.stamp(), isDirectory: true)
+        try fm.moveItem(at: scratch, to: destination)
+        return (destination, digest)
+    }
+
+    private static func fileStem(_ id: String) -> String {
+        Selection.component(id) && id.utf8.count <= 175 && !id.hasPrefix(".")
+            ? id : "Item-" + LibrarySyncPass.digest(Data(id.utf8))
+    }
+
+    private static func stamp() -> String {
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return format.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+    }
+
+    private func copyTree(_ source: URL, to copy: URL) throws {
+        let digest = try treeDigest(source)
+        try FileManager.default.copyItem(at: source, to: copy)
+        guard try treeDigest(copy) == digest else { throw Failure.counts }
+    }
+
+    private func write(_ data: Data, to file: URL) throws {
+        try data.write(to: file)
+        guard try fileDigest(file) == LampSyncContentRevision.digest(for: data) else { throw Failure.counts }
+    }
+
+    private func archive(of module: Module) throws -> Data {
+        let writer = ModuleSyncManager.forPass(in: database)
+        return switch module.type {
+        case .notes: try writer.exportNoteModuleToSQLite(module)
+        case .devotional: try writer.exportDevotionalModuleToSQLite(module)
+        default: try writer.exportHighlightModuleToSQLite(module)
         }
-        return try publish(destination, digest: digest)
+    }
+
+    /// The archives are for importing. The rows beside them are the whole
+    /// copy, so one that can't be made must not hold up the others.
+    private func addArchive(_ id: String, to folder: URL, _ make: (URL) throws -> Void) throws {
+        let file = newArchive(id, in: folder)
+        do { try make(file) } catch { try skipArchive(id, at: file, after: error) }
+    }
+
+    private func addArchive(_ id: String, to folder: URL, _ make: (URL) async throws -> Void) async throws {
+        let file = newArchive(id, in: folder)
+        do { try await make(file) } catch { try skipArchive(id, at: file, after: error) }
+    }
+
+    /// IDs that differ only in case are one name on this volume.
+    private func newArchive(_ id: String, in folder: URL) -> URL {
+        let stem = Self.fileStem(id)
+        var file = folder.appendingPathComponent(stem + ".lamp"), number = 2
+        while FileManager.default.fileExists(atPath: file.path) {
+            file = folder.appendingPathComponent("\(stem) \(number).lamp")
+            number += 1
+        }
+        return file
+    }
+
+    private func skipArchive(_ id: String, at file: URL, after error: Error) throws {
+        try? FileManager.default.removeItem(at: file)
+        try checkCancellation(error)
+        if error is GRDB.DatabaseError || Pause.failure(error).reason == "lowSpace" { throw error }
+        logDeferred(.init(publicText: "Library conversion set-aside archive skipped: \(PhoneLibrary.errorCase(error))", moduleID: id))
+    }
+
+    private func archiveModules(of kind: ModuleType, in folder: URL) throws {
+        let modules = try database.read {
+            try Module.fetchAll($0, sql: "SELECT * FROM modules WHERE type = ? ORDER BY id", arguments: [kind.rawValue])
+        }
+        for module in modules {
+            try Task.checkCancellation()
+            try addArchive(module.id, to: folder) { try write(try archive(of: module), to: $0) }
+        }
+    }
+
+    /// Saves a file of the library's that nothing explains. Its pictures stay
+    /// in the library, where discarding it leaves them.
+    private func keepLibraryFile(_ file: LampInstalledModuleFile, identity: LampFileIdentity, note: inout Note) throws {
+        let kind = file.module.kind
+        let digest = try fileDigest(file.fileURL)
+        let copy = try keep(as: file.module.id, in: try exportParent(kind)) { scratch, name in
+            let target = scratch.appendingPathComponent(name + ".lamp")
+            try FileManager.default.copyItem(at: file.fileURL, to: target)
+            guard try fileDigest(target) == digest else { throw Failure.counts }
+        }
+        guard try LampFileIdentity(regularFileAt: file.fileURL) == identity else { throw Failure.changed }
+        note.keep(Aside(name: file.module.name, folder: copy.folder.lastPathComponent, personal: false), kind: kind)
+        try save(note)
+        logProgress(.init(publicText: "Library conversion \(kind.rawValue) set a library file aside", moduleID: file.module.id))
+        try hook(.keptFile(file.module.id))
+    }
+
+    /// Saves what the library has of a kind before the old store's replaces
+    /// it: the whole of its UserData.sqlite, which has every row, with files
+    /// to import and the pictures. The caller saves the note.
+    private func keepLibraryRows(_ kind: ModuleType, move: PersonalConversion, note: inout Note) async throws {
+        let parent = try exportParent(kind), fm = FileManager.default
+        let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
+        let pictures = "Pictures"
+        let scope: LampMediaScope? = kind == .notes ? .note : kind == .devotional ? .devotional : nil
+        let media = scope.map { library.rootURL.appendingPathComponent("Media/\($0.folder)", isDirectory: true) }
+            .flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+        let rows = try move.readOnly(userData) { try Self.libraryRows(kind, in: $0) }
+        let tree = try media.map(treeDigest)
+        // Other kinds' rows can change between runs, so an earlier copy is
+        // known by this kind's.
+        func holds(_ folder: URL) throws -> Bool {
+            let copy = folder.appendingPathComponent(pictures, isDirectory: true)
+            return try move.readOnly(folder.appendingPathComponent(userData.lastPathComponent)) { try Self.libraryRows(kind, in: $0) } == rows
+                && (fm.fileExists(atPath: copy.path) ? treeDigest(copy) : nil) == tree
+        }
+        let name = switch kind {
+        case .notes: "Notes found in the library"
+        case .devotional: "Writing found in the library"
+        default: "Highlights found in the library"
+        }
+        func listed(_ folder: URL) { note.keep(Aside(name: name, folder: folder.lastPathComponent, personal: true), kind: kind) }
+        let earlier = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil).first {
+            $0.lastPathComponent.hasPrefix(name + " ") && (try? holds($0)) == true
+        }
+        if let earlier { return listed(earlier) }
+
+        let scratch = parent.appendingPathComponent("." + UUID().uuidString, isDirectory: true)
+        try directory(scratch, create: true)
+        defer { try? fm.removeItem(at: scratch) }
+        try Self.copyDatabase(userData, to: scratch.appendingPathComponent(userData.lastPathComponent))
+        try await archiveLibrary(kind, in: scratch)
+        if let media { try copyTree(media, to: scratch.appendingPathComponent(pictures, isDirectory: true)) }
+        try Task.checkCancellation()
+        guard try holds(scratch) else { throw Failure.counts }
+        guard try move.readOnly(userData, { try Self.libraryRows(kind, in: $0) }) == rows else { throw ClaimChange.library }
+        let destination = parent.appendingPathComponent(name + " " + Self.stamp(), isDirectory: true)
+        try fm.moveItem(at: scratch, to: destination)
+        listed(destination)
+        logProgress(.init(publicText: "Library conversion \(kind.rawValue) set the library's rows aside"))
+    }
+
+    /// SQLite's own copy includes what is still in the log. One file is left
+    /// to keep, with no log beside it to lose.
+    private static func copyDatabase(_ file: URL, to copy: URL) throws {
+        var config = Configuration()
+        config.readonly = true
+        config.busyMode = .timeout(5)
+        let source = try DatabaseQueue(path: file.path, configuration: config)
+        let target = try DatabaseQueue(path: copy.path)
+        try source.backup(to: target)
+        try target.writeWithoutTransaction { try $0.execute(sql: "PRAGMA journal_mode = DELETE") }
+        try target.close()
+        try source.close()
+    }
+
+    private func archiveLibrary(_ kind: ModuleType, in folder: URL) async throws {
+        if kind == .highlights {
+            for set in try await library.highlightSets() {
+                try Task.checkCancellation()
+                try await addArchive(set.moduleID ?? set.id, to: folder) { file in
+                    let document = try await library.personalHighlightsDocument(
+                        translationID: set.translationID, moduleID: set.moduleID, name: set.name, setID: set.id
+                    )
+                    _ = try LampModuleCompiler().compile(
+                        data: document.jsonData, sourceFilename: document.suggestedJSONFilename, destinationURL: file
+                    )
+                }
+            }
+            return
+        }
+        let notes = kind == .notes
+        // Named as a server has it, which is what an import knows it by.
+        let collection = notes ? LampSyncLocalDeletion.notesCollectionID : LampSyncLocalDeletion.writingCollectionID
+        try await addArchive(collection, to: folder) {
+            try write(try await library.personalArchive(notes ? .notes : .writing, moduleID: collection), to: $0)
+        }
+        for module in try await library.editableModules(kind: kind) {
+            try Task.checkCancellation()
+            try await addArchive(module.id, to: folder) {
+                try await library.exportModule(moduleID: module.id, format: .lamp, to: $0)
+            }
+        }
+    }
+
+    /// Everything the library has of a kind that an erase takes, or a digest
+    /// of it, whatever order the rows are in.
+    private static func libraryRows(_ kind: ModuleType, in db: Database) throws -> String {
+        var tables: [(name: String, filter: String)]
+        switch kind {
+        case .highlights:
+            tables = ["highlight_sets", "highlights", "highlight_themes", "highlight_set_folds"].map { ($0, "1") }
+        default:
+            let notes = kind == .notes, item = notes ? "note" : "devotional"
+            tables = [(notes ? "personal_notes" : "personal_devotionals", "1"), ("editable_modules", "kind = '\(kind.rawValue)'"),
+                      ("sync_conflicts", "kind = '\(item)'"), ("items_held_elsewhere", "kind = '\(item)'"),
+                      ("rescued_items", "kind = '\(kind.rawValue)'")]
+        }
+        let kinds = PersonalConversionPreflight.ledgerKinds(kind).map { "'\($0.rawValue)'" }.joined(separator: ",")
+        tables.append(("personal_sync_ledger", "kind IN (\(kinds))"))
+        var parts: [String] = []
+        for (table, filter) in tables where try db.tableExists(table) {
+            try Task.checkCancellation()
+            let columns = try db.columns(in: table).map { column in
+                let name = column.name.quotedDatabaseIdentifier
+                return "typeof(\(name)), CASE typeof(\(name)) WHEN 'real' THEN printf('%!.26g', \(name)) ELSE hex(\(name)) END"
+            }
+            parts.append(table)
+            parts += try String.fetchAll(db, sql: "SELECT json_array(\(columns.joined(separator: ","))) FROM \(table) WHERE \(filter)").sorted()
+        }
+        return LibrarySyncPass.digest(try JSONEncoder().encode(parts))
     }
 
     func picturesMatch(_ selection: Selection, folder: URL) throws -> Bool {
@@ -2201,13 +2611,32 @@ private extension LibraryConversion {
 
     func remember(_ exports: [Export], kind: ModuleType, changed: Bool, source: String?, in db: Database) throws {
         guard let defaults = exceptionDefaults else { throw Failure.incomplete }
-        guard !exports.isEmpty || changed else { return }
+        var journal = try load()
+        // What the person has since taken out of Set Aside isn't listed.
+        let asides = try (journal.asides?[kind.rawValue] ?? []).filter { aside in
+            let folder = try exportParent(kind).appendingPathComponent(aside.folder)
+            return (try? directory(folder)) != nil
+        }
+        guard !exports.isEmpty || !asides.isEmpty || changed else { return }
         var state = try LibraryExceptions.load(defaults)
         if changed { state.changed.insert(kind) }
+        func list(_ item: LibraryExceptions.Item) {
+            guard !state.items.contains(where: { $0.kind == kind && $0.folder == item.folder }) else { return }
+            state.items.append(item)
+        }
+        for aside in asides { list(.init(name: aside.name, kind: kind, folder: aside.folder, personal: aside.personal)) }
         for copy in exports {
-            if !state.items.contains(where: { $0.kind == kind && $0.folder == copy.folder }) {
-                state.items.append(.init(name: copy.name, kind: kind, folder: copy.folder, path: copy.path, source: source))
+            if copy.selection.all == true {
+                list(.init(name: copy.name, kind: kind, folder: copy.folder, personal: true, whole: true))
+                // The removals waiting to go out were made with the kind here.
+                for change in try Row.fetchAll(db, sql: "SELECT source, path FROM sync_pending_manifest_changes")
+                where try LibrarySyncPass.moduleType(of: change["path"]) == kind
+                    && isRegistered(LampSyncFolderLayout.remoteModuleID(of: change["path"]), kind, in: db) {
+                    state.protectRemoval(source: change["source"], path: NotesSyncSnapshot.currentPath(change["path"]).string)
+                }
+                continue
             }
+            list(.init(name: copy.name, kind: kind, folder: copy.folder, path: copy.path, source: source))
             guard copy.selection.whole, let path = copy.path ?? (try? LampSyncFolderLayout.modulePath(
                 kind: .init(kind), moduleID: copy.selection.id
             )) else { continue }
@@ -2242,9 +2671,14 @@ private extension LibraryConversion {
             }
         }
         let data = try JSONEncoder().encode(state)
-        var journal = try load(recovering: true)
         journal.publication = try Publication(kind: kind, owner: LampFileIdentity(regularFileAt: storeURL), data: data)
         try save(journal)
         db.afterNextTransaction(onCommit: { _ in defaults.set(data, forKey: LibraryExceptions.key) })
+    }
+
+    private func isRegistered(_ id: String?, _ kind: ModuleType, in db: Database) throws -> Bool {
+        guard let id else { return false }
+        return try Int.fetchOne(db, sql: "SELECT 1 FROM modules WHERE id = CAST(? AS TEXT) AND type = ?",
+                                arguments: [Data(id.utf8), kind.rawValue]) != nil
     }
 }

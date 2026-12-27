@@ -102,7 +102,7 @@ final class PersonalConversionTests: XCTestCase {
             default: break
             }
             do {
-                try await conversion.recoverPersonalClaims(source: nil)
+                try await conversion.recoverClaims(source: nil)
                 XCTAssertNotEqual(obstruction, "race")
             } catch LibraryConversion.Failure.changed {
                 XCTAssertEqual(obstruction, "race")
@@ -123,7 +123,7 @@ final class PersonalConversionTests: XCTestCase {
         let manager = ModuleSyncManager.forPass(in: store)
         await launch.runAtLaunch(manager: manager, schedule: {})
         XCTAssertFalse(store.isClaimed(.highlights))
-        try await launch.recoverPersonalClaims(source: nil)
+        try await launch.recoverClaims(source: nil)
         XCTAssertFalse(store.isClaimed(.highlights))
         try fm.removeItem(at: launch.noteURL)
         await launch.runAtLaunch(manager: manager, schedule: {})
@@ -538,7 +538,7 @@ final class PersonalConversionTests: XCTestCase {
         XCTAssertTrue(changed.first?.total.differingColumns.contains("footnotes_json") == true)
     }
 
-    func testUnmatchedFootnoteWordsOrderAndCountBlockWriting() async throws {
+    func testUnmatchedFootnoteWordsAreAllKept() async throws {
         for field in ["First|Changed", "Second|First", "First"] {
             let store = try personal()
             try repeatedFootnotes(store)
@@ -547,11 +547,20 @@ final class PersonalConversionTests: XCTestCase {
             try store.write {
                 try $0.execute(sql: "UPDATE devotional_entries SET footnotes_json = ? WHERE id = 'evening'", arguments: [json])
             }
-            try await refusal(store, .devotional, fields: ["flattenedFootnotes=1", "notKept=1", "columns=footnotes_json"])
+            // The body's words and the list's differ, and the library has both.
+            let conversion = job(store, .devotional)
+            await conversion.run(nil)
+            try await verify(store, kind: .devotional)
+            XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).changed, [.devotional], field)
+            let flat = try PersonalConversion(database: store, library: store.phone.library)
+                .readOnly(store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")) {
+                    try XCTUnwrap(Row.fetchOne($0, sql: "SELECT * FROM personal_devotionals WHERE id = 'evening'")).description
+                }
+            for word in field.components(separatedBy: "|") + ["First", "Second"] { XCTAssertTrue(flat.contains(word), "\(word) in \(flat)") }
         }
     }
 
-    func testWritingLossBlocksOnlyTheRealMove() async throws {
+    func testWritingLossOfFormConvertsWithABackup() async throws {
         let annotated = #"{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}"#
         let cases = [
             ("flattenedFootnotes", "footnotes_json = '[{\"id\":\"1\",\"content\":\(annotated)}]'"),
@@ -573,17 +582,36 @@ final class PersonalConversionTests: XCTestCase {
             var blocked: [LibraryConversionPreflight.LogLine] = []
             conversion.logBlocker = { blocked.append($0) }
             await conversion.run(nil)
-            XCTAssertFalse(store.isClaimed(.devotional), field)
-            XCTAssertEqual(blocked.compactMap(\.moduleID), ["journal"], field)
-            let line = blocked.first?.publicText ?? ""
-            XCTAssertTrue(line.contains(" \(field)=1 ") && line.contains(" notKept=1 "), line)
-            try await assertEmpty(store, .devotional)
+            XCTAssertEqual(blocked, [], field)
+            try await verify(store, kind: .devotional)
+            let saved = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults))
+            XCTAssertEqual(saved.changed, [.devotional], field)
+            XCTAssertEqual(saved.items.map(\.name), [], field)
+            XCTAssertEqual(try backups(store, .devotional).count, 1, field)
         }
     }
 
-    func testSharedFixtureStillExercisesPlainFootnoteLoss() async throws {
+    func testSharedFixtureLosesOnlyAFootnotesNumber() async throws {
         let (store, _) = try UserModulesFixture.personal(in: self)
-        try await refusal(store, .devotional, fields: ["flattenedFootnotes=1", "notKept=1", "columns=footnotes_json"])
+        try await convertedWithForm(store)
+    }
+
+    /// Everything of the writing's moves, and Settings says there is a backup.
+    private func convertedWithForm(_ store: ModuleDatabase, _ label: String = "") async throws {
+        let conversion = job(store, .devotional)
+        await conversion.run(nil)
+        XCTAssertTrue(store.isClaimed(.devotional), label)
+        try await verify(store, kind: .devotional)
+        let saved = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults))
+        XCTAssertEqual(saved.changed, [.devotional], label)
+        XCTAssertEqual(saved.items.map(\.name), [], label)
+        XCTAssertEqual(try backups(store, .devotional).count, 1, label)
+    }
+
+    private func conflictMoved(_ store: ModuleDatabase, _ label: String) async throws {
+        try await convertedWithForm(store, label)
+        let pending = try await store.phone.library.pendingSyncConflicts(kind: .devotional)
+        XCTAssertEqual(pending.map(\.itemKey), ["evening"], label)
     }
 
     private func writingConflict(_ store: ModuleDatabase, change: (inout Devotional) -> Void = { _ in }) throws {
@@ -632,13 +660,19 @@ final class PersonalConversionTests: XCTestCase {
     @discardableResult
     private func refusal(
         _ store: ModuleDatabase, _ kind: ModuleType, fields: [String] = ["conflictCopy=1"],
-        configure: (inout LibraryConversion) throws -> Void = { _ in },
+        ends: Bool = true, configure: (inout LibraryConversion) throws -> Void = { _ in },
         file: StaticString = #filePath, line: UInt = #line
     ) async throws -> String {
         var conversion = job(store, kind)
         try configure(&conversion)
         var blocked: [String] = []
         conversion.logBlocker = { blocked.append($0.publicText) }
+        // What a comparison finds and undoes, before the next attempt.
+        let hook = conversion.hook
+        conversion.hook = {
+            try hook($0)
+            if $0 == .differed { throw Killed() }
+        }
         await conversion.run(nil)
         XCTAssertFalse(store.isClaimed(kind), "\(fields)", file: file, line: line)
         let message = try XCTUnwrap(blocked.first, "\(fields)", file: file, line: line)
@@ -646,7 +680,386 @@ final class PersonalConversionTests: XCTestCase {
             XCTAssertTrue(message.split(separator: " ").contains(Substring(field)), "\(field) in \(message)", file: file, line: line)
         }
         try await assertEmpty(store, kind)
+        guard ends else { return message }
+        // However it goes on, the kind is claimed with what differed saved.
+        let old = try store.read { try ConversionInventory.Selection.everything(of: kind).stamp(in: $0) }
+        conversion.hook = hook
+        store.conversionGate.clearRests()
+        await conversion.run(nil)
+        XCTAssertTrue(store.isClaimed(kind), "\(fields) \(blocked)", file: file, line: line)
+        let saved = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults))
+        XCTAssertFalse(saved.items.isEmpty, "\(fields)", file: file, line: line)
+        for item in saved.items {
+            let folder = try notMoved(store, kind).appendingPathComponent(item.folder)
+            XCTAssertTrue(fm.fileExists(atPath: folder.appendingPathComponent("Rows.sqlite").path), item.name, file: file, line: line)
+        }
+        XCTAssertEqual(try store.read { try ConversionInventory.Selection.everything(of: kind).stamp(in: $0) }, old, file: file, line: line)
         return message
+    }
+
+    private func notMoved(_ store: ModuleDatabase, _ kind: ModuleType) throws -> URL {
+        try store.setAsideParent().appendingPathComponent("Not moved/\(kind.rawValue)", isDirectory: true)
+    }
+
+    // MARK: Endings
+
+    private struct Kept {
+        let store: ModuleDatabase
+        let conversion: LibraryConversion
+        let items: [LibraryExceptions.Item]
+        let folders: [URL]
+    }
+
+    /// What Settings lists of the kind, and every folder there is for it.
+    private func kept(_ conversion: LibraryConversion, _ kind: ModuleType) throws -> Kept {
+        let store = conversion.database
+        let items = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.filter { $0.kind == kind }
+        let folders = try fm.contentsOfDirectory(at: notMoved(store, kind), includingPropertiesForKeys: nil)
+        XCTAssertEqual(Set(folders.map(\.lastPathComponent)), Set(items.map(\.folder)))
+        return Kept(store: store, conversion: conversion, items: items, folders: folders)
+    }
+
+    /// Every table of a database, but what a search index is built of.
+    private func contents(_ file: URL) throws -> [String: [String]] {
+        let queue = try DatabaseQueue(path: file.path)
+        defer { try? queue.close() }
+        return try queue.read { db in
+            let names = try String.fetchAll(db, sql: """
+                SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%fts%'
+                """)
+            return try Dictionary(uniqueKeysWithValues: names.map { name in
+                (name, try Row.fetchAll(db, sql: "SELECT * FROM \(name.quotedDatabaseIdentifier)").map(\.description).sorted())
+            })
+        }
+    }
+
+    /// A library with several modules, footnotes, tombstones, a conflict and
+    /// pictures of each kind, whose old store was then replaced and used.
+    private func usedLibraryWithNewStore() async throws -> ModuleDatabase {
+        let store = try personal()
+        try store.saveModule(Module(id: "second", type: .notes, name: "Second", filePath: "second.lamp", isEditable: true))
+        var note = NoteEntry(id: "second:1001001", moduleId: "second", verseId: UserModulesFixture.verse, content: "Again.[^1]\n[^1]: Words")
+        note.footnotesJson = #"[{"id":"1","content":"Words"}]"#
+        try store.saveImportedNoteEntry(note)
+        try addConflict(store)
+        try writingConflict(store)
+        for kind in PersonalConversionPreflight.kinds {
+            await job(store, kind).run(nil)
+            XCTAssertTrue(store.isClaimed(kind))
+        }
+        let library = store.phone.library
+        try writeLibrary(library) {
+            for kind in PersonalConversionPreflight.kinds {
+                for item in PersonalConversionPreflight.ledgerKinds(kind) {
+                    try LampPersonalLedgerStore.recordDeletion($0, item, "gone", at: 42)
+                }
+            }
+        }
+        try store.forceResetDatabase()
+        for (kind, id) in [(ModuleType.notes, "late"), (.devotional, "later"), (.highlights, "latest")] {
+            try store.saveModule(Module(id: id, type: kind, name: id, filePath: "\(id).lamp", isEditable: true))
+        }
+        try store.saveImportedNoteEntry(NoteEntry(id: "late:1001001", moduleId: "late", verseId: UserModulesFixture.verse, content: "Late."))
+        _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: "late", moduleId: "later", title: "Late", content: "Late."))
+        try store.saveHighlightSet(HighlightSet(id: "late", moduleId: "latest", name: "Late", translationId: "HEB1"))
+        return store
+    }
+
+    private func media(_ kind: ModuleType) -> String? {
+        switch kind {
+        case .notes: "Media/Notes"
+        case .devotional: "Media/Devotionals"
+        default: nil
+        }
+    }
+
+    func testLibraryRowsAreSavedWholeBeforeTheOldStoresReplaceThem() async throws {
+        for kind in PersonalConversionPreflight.kinds {
+            for stop in [nil, Step.keptRows, .erasedRows, .personalStaged, .beforeCommit] {
+                let label = "\(kind) \(String(describing: stop))"
+                let store = try await usedLibraryWithNewStore()
+                let root = store.phone.library.rootURL, userData = root.appendingPathComponent("UserData.sqlite")
+                let before = try contents(userData)
+                let pictures = store.documentsURL.appendingPathComponent("before")
+                if let media = media(kind) { try fm.copyItem(at: root.appendingPathComponent(media), to: pictures) }
+                var conversion = job(store, kind)
+                if let stop {
+                    var reached = false
+                    conversion.hook = { step in
+                        if step == .keptRows { XCTAssertEqual(try self.contents(userData), before, label) }
+                        if step == stop { reached = true; throw Killed() }
+                    }
+                    await conversion.run(nil)
+                    XCTAssertTrue(reached, label)
+                    XCTAssertFalse(store.isClaimed(kind), label)
+                    conversion = LibraryConversion(database: try ModuleDatabase(at: store.fileURL), phone: store.phone, support: conversion.support,
+                                                   kinds: [kind], exceptionDefaults: conversion.exceptionDefaults)
+                }
+                await conversion.run(nil)
+                XCTAssertTrue(conversion.database.isClaimed(kind), label)
+                let kept = try kept(conversion, kind)
+                XCTAssertEqual(kept.items.count, 1, label)
+                XCTAssertEqual(kept.items.first?.personal, true, label)
+                let folder = try XCTUnwrap(kept.folders.first)
+                // The whole of the library's database, log and all.
+                let copy = try contents(folder.appendingPathComponent("UserData.sqlite"))
+                XCTAssertEqual(copy, before, label)
+                XCTAssertTrue(copy.values.contains { !$0.isEmpty }, label)
+                XCTAssertFalse(fm.fileExists(atPath: folder.appendingPathComponent("UserData.sqlite-wal").path), label)
+                if media(kind) != nil {
+                    XCTAssertTrue(fm.contentsEqual(atPath: folder.appendingPathComponent("Pictures").path, andPath: pictures.path), label)
+                }
+                try await checkImport(folder, kind: kind, label: label)
+                // And the library has the old store's.
+                let modules = try await store.phone.library.editableModules(kind: kind == .highlights ? .notes : kind)
+                switch kind {
+                case .highlights:
+                    let sets = try await store.phone.library.highlightSets()
+                    XCTAssertEqual(sets.map(\.id), ["late"], label)
+                case .notes: XCTAssertEqual(modules.map(\.id), ["late"], label)
+                default:
+                    let ids = try await store.phone.library.heldWritingIDs()
+                    XCTAssertEqual(ids, ["late"], label)
+                }
+            }
+        }
+    }
+
+    /// Imports the files beside the copy into a library of their own.
+    private func checkImport(_ folder: URL, kind: ModuleType, label: String) async throws {
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let library = LampLibrary(rootURL: root)
+        let files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.pathExtension == "lamp" }
+        for file in files { try await library.install(from: file) }
+        let ids = Set(try await library.installedModuleFiles().map { $0.module.id })
+        switch kind {
+        case .notes: XCTAssertTrue(ids.isSuperset(of: ["group", "second"]), "\(label) \(ids)")
+        case .devotional: XCTAssertTrue(ids.contains("journal"), "\(label) \(ids)")
+        default: XCTAssertEqual(files.count, 4, "\(label) \(ids)")
+        }
+        XCTAssertEqual(ids.count, files.count, label)
+    }
+
+    private func tamper(_ store: ModuleDatabase, _ kind: ModuleType) throws {
+        let sql = switch kind {
+        case .notes: "UPDATE personal_notes SET content = 'Different' WHERE module_id = 'group'"
+        case .devotional: "UPDATE personal_devotionals SET content = 'Different' WHERE id = 'evening'"
+        default: "UPDATE highlight_themes SET name = 'Different'"
+        }
+        try writeLibrary(store.phone.library) { try $0.execute(sql: sql) }
+    }
+
+    func testTwoDifferencesSetTheKindAsideWhole() async throws {
+        for kind in PersonalConversionPreflight.kinds {
+            for stop in [nil, Step.differed, .keptKind, .beforeCommit] {
+                let label = "\(kind) \(String(describing: stop))"
+                let store = try personal()
+                if kind == .notes { try addConflict(store) }
+                let path = kind == .notes ? "Notes/group.lamp" : kind == .devotional ? "Writing/journal.lamp" : "Highlights/empty.lamp"
+                let other = kind == .notes ? "Writing/journal.lamp" : "Notes/group.lamp"
+                try store.write { db in
+                    for path in [path, other] {
+                        try SyncFileRecord(source: "server", path: path, lastRevision: "1", updatedAt: 1).insert(db)
+                    }
+                }
+                let everything = ConversionInventory.Selection.everything(of: kind)
+                let old = try store.read { try everything.stamp(in: $0) }
+                var conversion = job(store, kind)
+                var differences = 0
+                conversion.logBlocker = { if $0.publicText.contains(" differs: ") { differences += 1 } }
+                conversion.hook = { step in
+                    guard step == .personalStaged else { return }
+                    // One the first attempt can name, and one neither can.
+                    try self.tamper(store, kind)
+                    try self.writeLibrary(store.phone.library) {
+                        try LampPersonalLedgerStore.recordDeletion($0, PersonalConversionPreflight.ledgerKinds(kind)[0], "extra", at: 42)
+                    }
+                }
+                if let stop {
+                    let staged = conversion.hook
+                    conversion.hook = {
+                        try staged($0)
+                        if $0 == stop { throw Killed() }
+                    }
+                    await conversion.run(nil)
+                    XCTAssertFalse(store.isClaimed(kind), label)
+                    try await assertEmpty(store, kind)
+                    XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.map(\.name), [], label)
+                    conversion.hook = staged
+                    store.conversionGate.clearRests()
+                }
+                differences = 0
+                await conversion.run(nil)
+                XCTAssertEqual(differences, 2, label)
+                XCTAssertTrue(store.isClaimed(kind), label)
+                try await assertEmpty(store, kind)
+                let items = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.filter { $0.whole == true }
+                XCTAssertEqual(items.count, 1, label)
+                let folders = try fm.contentsOfDirectory(at: notMoved(store, kind), includingPropertiesForKeys: nil)
+                    .filter { $0.lastPathComponent.hasPrefix(kind.displayName + " ") }
+                XCTAssertEqual(folders.map(\.lastPathComponent), items.map(\.folder), label)
+                let folder = try XCTUnwrap(folders.first)
+                let move = PersonalConversion(database: store, library: store.phone.library)
+                XCTAssertEqual(try move.readOnly(folder.appendingPathComponent("Rows.sqlite")) {
+                    try everything.stamp(in: $0, exported: true)
+                }, old, label)
+                XCTAssertEqual(try store.read { try everything.stamp(in: $0) }, old, label)
+                let archives = try fm.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".lamp") }
+                XCTAssertEqual(archives.count, kind == .highlights ? 4 : 2, "\(label) \(archives)")
+                if kind != .highlights {
+                    let pictures = store.documentsURL.appendingPathComponent(kind == .notes ? "NoteMedia" : "WritingMedia")
+                    XCTAssertTrue(fm.contentsEqual(atPath: folder.appendingPathComponent("Pictures").path, andPath: pictures.path), label)
+                }
+                // The server's copy of the kind comes down as to a new device.
+                XCTAssertNil(try store.syncFileRecord(source: "server", path: path), label)
+                XCTAssertNotNil(try store.syncFileRecord(source: "server", path: other), label)
+            }
+        }
+    }
+
+    /// Two failures end a kind only if a comparison found both.
+    func testOnlyComparisonsSetAnythingAside() async throws {
+        let failures: [Error] = [GRDB.DatabaseError(resultCode: .SQLITE_BUSY), GRDB.DatabaseError(resultCode: .SQLITE_IOERR),
+                                 GRDB.DatabaseError(resultCode: .SQLITE_FULL), CocoaError(.fileWriteOutOfSpace), CancellationError(), Killed()]
+        for failure in failures {
+            let store = try personal()
+            var conversion = job(store, .notes)
+            var attempts = 0, differed = 0
+            conversion.hook = { step in
+                if step == .differed { differed += 1 }
+                guard step == .personalStaged else { return }
+                attempts += 1
+                if attempts == 1 { try self.tamper(store, .notes) } else { throw failure }
+            }
+            for _ in 0..<3 {
+                store.conversionGate.clearRests()
+                await conversion.run(nil)
+                XCTAssertFalse(store.isClaimed(.notes), "\(failure)")
+            }
+            XCTAssertEqual(differed, 1, "\(failure)")
+            XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.map(\.name), [], "\(failure)")
+            conversion.hook = { _ in }
+            store.conversionGate.clearRests()
+            await conversion.run(nil)
+            try await verify(store, kind: .notes)
+            XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.map(\.name), [], "\(failure)")
+        }
+    }
+
+    func testADifferenceFoundWhileRowsMovedDoesNotCount() async throws {
+        for moved in ["store", "library"] {
+            let store = try personal()
+            var conversion = job(store, .notes)
+            conversion.hook = { step in
+                XCTAssertNotEqual(step, .differed, moved)
+                guard step == .personalStaged else { return }
+                try self.tamper(store, .notes)
+                if moved == "store" {
+                    try store.write { try LampPersonalLedgerStore.recordDeletion($0, .note, "late", at: 55) }
+                } else {
+                    let file = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+                    let other = file.appendingPathExtension("original")
+                    try self.fm.moveItem(at: file, to: other)
+                    try self.fm.copyItem(at: other, to: file)
+                }
+            }
+            await conversion.run(nil)
+            XCTAssertFalse(store.isClaimed(.notes), moved)
+            XCTAssertEqual(try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items.map(\.name), [], moved)
+        }
+    }
+
+    /// What a flat text can lose and still have every word is a closed list.
+    func testOnlyStyleIsLostWithoutSettingWritingAside() async throws {
+        func text(_ marks: String, _ more: String = "") -> String { #"{"text":"Read John.","annotations":[\#(marks)]\#(more)}"# }
+        let cases: [(String, Bool)] = [
+            (text(#"{"type":"italic","start":0,"end":4}"#), true),
+            (text(#"{"type":"bold","start":0,"end":4,"text":"Read"},{"type":"underline","start":5,"end":9}"#), true),
+            (text(#"{"type":"emphasis","start":0,"end":4,"data":{"style":"bold"}}"#), true),
+            (text(#"{"type":"link","start":0,"end":4,"data":{"url":"https://example.invalid"}}"#), false),
+            (text(#"{"type":"scripture","start":5,"end":9,"data":{"sv":43001001}}"#), false),
+            (text(#"{"type":"emphasis","start":0,"end":4,"data":{"url":"https://example.invalid"}}"#), false),
+            (text(#"{"type":"italic","start":0,"end":4,"text":"Other"}"#), false),
+            (text(#"{"type":"italic","start":0,"end":4,"note":"Other"}"#), false),
+            (text("", #","footnote_refs":[{"id":"1","offset":4}]"#), false),
+            (text(#"{"type":"italic","start":0,"end":4}"#, #","source":"A. Reader""#), false)
+        ]
+        for (json, form) in cases {
+            for column in ["summary_json", "footnotes_json"] {
+                let label = "\(column) \(json)"
+                let store = try personal()
+                try store.write {
+                    try $0.execute(sql: "UPDATE devotional_entries SET \(column) = ? WHERE id = 'evening'",
+                                   arguments: [column == "summary_json" ? json : #"[{"id":"1","content":\#(json)}]"#])
+                }
+                let conversion = job(store, .devotional)
+                await conversion.run(nil)
+                XCTAssertTrue(store.isClaimed(.devotional), label)
+                let ids = try await store.phone.library.heldWritingIDs()
+                XCTAssertEqual(ids.contains("evening"), form, label)
+                XCTAssertEqual(ids.count, form ? 3 : 2, label)
+                let saved = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults))
+                XCTAssertEqual(saved.items.map(\.name), form ? [] : ["Evening"], label)
+                if form { XCTAssertEqual(saved.changed, [.devotional], label) }
+                // Nothing says it was deleted, or that it is here.
+                let ledger = try await store.phone.library.personalDeletionLedger()
+                if !form { XCTAssertNil(ledger.entry(.devotional, "evening"), label) }
+            }
+        }
+    }
+
+    /// The whole store, with one kind half moved and another with rows of the
+    /// library's own.
+    func testAWholeStoreAsideTakesBackWhatItHalfMoved() async throws {
+        for stop in [nil, Step.keptRows, .erasedRows] {
+            let label = String(describing: stop)
+            let store = try await usedLibraryWithNewStore()
+            let userData = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+            let before = try contents(userData)
+            var conversion = job(store, .devotional)
+            conversion.hook = { if $0 == .personalStaged { throw Killed() } }
+            await conversion.run(nil)
+            conversion.hook = { if $0 == stop { throw Killed() } }
+            // Keeps its log, as on a device that was killed.
+            let reader = try DatabaseQueue(path: store.fileURL.path)
+            defer { try? reader.close() }
+            _ = try await reader.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM modules") }
+            let old = try ModuleDatabase.oldStore(at: store.fileURL)
+            XCTAssertNotNil(old["-wal"])
+            if stop != nil {
+                do {
+                    try await conversion.setStoreAside()
+                    XCTFail("Not reached \(label)")
+                } catch is Killed {}
+                XCTAssertEqual(try ModuleDatabase.oldStore(at: store.fileURL), old, label)
+                XCTAssertNil(store.setAsideFolder, label)
+                conversion.hook = { _ in }
+            }
+            try await conversion.setStoreAside()
+            let folder = try XCTUnwrap(store.setAsideFolder)
+            XCTAssertEqual(try ModuleDatabase.oldStore(at: folder.appendingPathComponent(store.fileURL.lastPathComponent)), old, label)
+            XCTAssertEqual(store.claimedKinds, [], label)
+            for kind in PersonalConversionPreflight.kinds {
+                XCTAssertFalse(try PersonalConversion(database: store, library: store.phone.library).hasPersonalRows(kind), "\(label) \(kind)")
+            }
+            conversion.kinds = LibraryConversion.productionKinds(in: [:])
+            await conversion.run(nil)
+            XCTAssertEqual(store.claimedKinds, Set(ModuleType.allCases), label)
+            let items = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items
+            XCTAssertEqual(Set(items.map(\.name)), ["Notes found in the library", "Writing found in the library", "Highlights found in the library"], label)
+            XCTAssertEqual(items.count, 3, label)
+            for item in items {
+                let copy = try notMoved(store, item.kind).appendingPathComponent(item.folder).appendingPathComponent("UserData.sqlite")
+                let rows = try contents(copy)
+                // Each was copied as its kind's turn came. The writing went before.
+                switch item.kind {
+                case .devotional: XCTAssertEqual(rows, before, label)
+                case .notes: XCTAssertEqual(rows["personal_notes"], before["personal_notes"], label)
+                default: XCTAssertEqual(rows["highlights"], before["highlights"], label)
+                }
+            }
+        }
     }
 
     func testMalformedConflictMediaRefusesOnlyItsWritingModule() async throws {
@@ -681,23 +1094,30 @@ final class PersonalConversionTests: XCTestCase {
             }
         }
 
+        var blocked: [LibraryConversionPreflight.LogLine] = []
+        var differed = false
         var conversion = job(store, .devotional)
         conversion.kinds = [.devotional, .notes, .highlights]
         conversion.hook = { step in
-            if step == .staged("journal") { try damage(store.phone.library) }
+            if step == .differed { differed = true }
+            if step == .staged("journal"), !differed { try damage(store.phone.library) }
         }
-        var blocked: [LibraryConversionPreflight.LogLine] = []
         conversion.logBlocker = { blocked.append($0) }
         await conversion.run(nil)
-        XCTAssertEqual(store.claimedKinds, [.notes, .highlights])
+        // The conflict is saved, and the writing it was about moves.
+        XCTAssertEqual(store.claimedKinds, [.devotional, .notes, .highlights])
         XCTAssertEqual(blocked.compactMap(\.moduleID), ["journal"])
         let fields = try XCTUnwrap(blocked.first).publicText.split(separator: " ")
         XCTAssertTrue(fields.contains("conflictCopy=1"))
         XCTAssertTrue(fields.contains("refused=1"))
-        try await assertEmpty(store, .devotional)
+        let ids = try await store.phone.library.heldWritingIDs()
+        XCTAssertTrue(ids.contains("evening"))
+        let left = try await store.phone.library.pendingSyncConflicts(kind: .devotional)
+        XCTAssertEqual(left.map(\.itemKey), [])
+        XCTAssertEqual(try kept(conversion, .devotional).items.count, 1)
     }
 
-    func testWritingConflictFlatteningRefusesEachLoss() async throws {
+    func testWritingConflictMovesWithoutItsForm() async throws {
         let rich = DevotionalAnnotatedText(text: "Read.", annotations: [.init(type: .emphasis, start: 0, end: 4)])
         let cases: [(String, String, (inout Devotional) -> Void)] = [
             ("richSummary", "summary_json", { $0.summary = .annotated(rich) }),
@@ -722,7 +1142,7 @@ final class PersonalConversionTests: XCTestCase {
             XCTAssertEqual(pending.markdownFootnotes, held.markdownFootnotes, field)
             XCTAssertEqual(pending.flattenedFootnotes, held.flattenedFootnotes, field)
             XCTAssertEqual(pending.richSummary, held.richSummary, field)
-            try await refusal(store, .devotional, fields: ["conflictCopy=1", "\(field)=0", "notKept=1", "columns=\(column)"])
+            try await conflictMoved(store, "\(field) \(column)")
         }
     }
 
@@ -736,10 +1156,18 @@ final class PersonalConversionTests: XCTestCase {
                 if column == "related_ids" { $0.relatedDevotionals = ["other"] }
                 if column == "series_id" { $0.meta.series = .init(id: "different", name: "Series", order: 1) }
             }
-            try await refusal(store, .devotional, fields: ["conflictCopy=1", "notKept=1", "columns=\(column)"]) { job in
+            if column == "record_change_tag" {
+                try store.replacePendingModuleConflicts(moduleId: "journal", type: .devotional, conflicts: [DevotionalConflict](), key: { $0.id })
+                try store.write { try $0.execute(sql: "UPDATE devotional_entries SET record_change_tag = 'tag' WHERE id = 'evening'") }
+                try await convertedWithForm(store, column)
+                continue
+            }
+            let isPlanted = column != "related_ids" && column != "series_id"
+            // What is planted is planted once, so the next run has none of it.
+            try await refusal(store, .devotional, fields: ["conflictCopy=1", "notKept=1", "columns=\(column)"], ends: !isPlanted) { job in
                 // DevotionalConflict can't express these three portable fields.
                 // Plant each in the unpacked input the compare reads.
-                guard column != "related_ids", column != "series_id" else { return }
+                guard isPlanted else { return }
                 job.copyBackup = { source, target in
                     try self.fm.copyItem(at: source, to: target)
                     let files = try self.fm.contentsOfDirectory(at: source.deletingLastPathComponent(),
@@ -762,6 +1190,14 @@ final class PersonalConversionTests: XCTestCase {
         for (column, change) in cases {
             let store = try personal()
             try addConflict(store, change: change)
+            if column == "record_change_tag" {
+                // A token of CloudKit's, with none of the person's words.
+                await job(store, .notes).run(nil)
+                try await verify(store, kind: .notes)
+                let pending = try await store.phone.library.pendingSyncConflicts(kind: .note)
+                XCTAssertEqual(pending.count, 1)
+                continue
+            }
             let message = try await refusal(store, .notes)
             XCTAssertTrue(message.contains(" columns=\(column)"), message)
         }
@@ -838,7 +1274,7 @@ final class PersonalConversionTests: XCTestCase {
         let store = try personal()
         let local = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:1001001"))
         try addConflict(store) { $0 = local }
-        try await refusal(store, .notes, fields: ["alreadyMatching=1", "conflictCopy=1"])
+        try await refusal(store, .notes, fields: ["alreadyMatching=1", "conflictCopy=1"], ends: false)
         try store.replacePendingModuleConflicts(moduleId: "notes", type: .notes, conflicts: [NoteConflict](), key: { $0.id })
         let reopened = try ModuleDatabase(at: store.fileURL)
         await job(reopened, .notes).run(nil)
@@ -899,9 +1335,11 @@ final class PersonalConversionTests: XCTestCase {
     func testWritingMarkdownOnlyPictureIsCopiedAndItsAddedMetadataDiffers() async throws {
         let store = try personal()
         let folders = try conflictPictures(store, kind: .devotional)
+        var differed = false
         try await refusal(store, .devotional, fields: ["conflictCopy=1", "picture=0", "columns=media_json"]) {
             $0.hook = { step in
-                if step == .personalStaged {
+                if step == .differed { differed = true }
+                if step == .personalStaged, !differed {
                     XCTAssertEqual(try Data(contentsOf: folders.library.appendingPathComponent("photo.png")), Data([2]))
                 }
             }
@@ -963,7 +1401,8 @@ final class PersonalConversionTests: XCTestCase {
             conversion.logMedia = { lines.append($0) }
             conversion.logBlocker = { lines.append($0) }
             await conversion.synced(source: UserModulesFixture.source, storage: pass.storage, manifest: manifest)
-            XCTAssertEqual(store.isClaimed(.devotional), state == .published, "\(lines)")
+            // Without a good copy anywhere the writing is saved, and the rest moves.
+            XCTAssertEqual(store.isClaimed(.devotional), state != .damaged, "\(lines)")
             XCTAssertTrue(lines.contains { $0.path == path && $0.publicText.contains("local bytes differ from the published copy") }, "\(lines)")
             XCTAssertEqual(try Data(contentsOf: local), damaged)
             if state == .published { XCTAssertEqual(try Data(contentsOf: target), original) }
@@ -1041,6 +1480,7 @@ final class PersonalConversionTests: XCTestCase {
                     if !missing, step == .personalStaged {
                         try Data([3]).write(to: folders.library.appendingPathComponent(name))
                     }
+                    if step == .differed { throw Killed() }
                 }
                 await conversion.run(nil)
                 XCTAssertFalse(store.isClaimed(kind))
@@ -1084,7 +1524,7 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
-    func testInstalledKindOrFoldedIDBlocksBeforeBackup() async throws {
+    func testInstalledKindOrFoldedIDIsKeptAndTheRestConverts() async throws {
         for id in ["class", "daily"] {
             let (store, files) = try UserModulesFixture.personal(in: self)
             if id == "daily" {
@@ -1093,16 +1533,26 @@ final class PersonalConversionTests: XCTestCase {
             let file = store.documentsURL.appendingPathComponent(id + ".lamp")
             try XCTUnwrap(files.first { $0.0.hasSuffix("/\(id).lamp") }).1.write(to: file)
             try await store.phone.library.install(from: file)
-            var conversion = job(store, .notes)
-            var blocked: [LibraryConversionPreflight.LogLine] = []
-            conversion.logBlocker = { blocked.append($0) }
-            conversion.hook = { XCTFail("Unexpected step \($0)") }
+            var installed = try await store.phone.library.installedModuleFiles()
+            let bytes = try Data(contentsOf: XCTUnwrap(installed.first).fileURL)
+            let conversion = job(store, .notes)
             await conversion.run(nil)
-            XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: libraryOnly", moduleID: id)])
-            XCTAssertFalse(store.isClaimed(.notes))
-            XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
-            let installed = try await store.phone.library.installedModuleFiles()
-            XCTAssertEqual(installed.map { $0.module.id }, [id])
+            XCTAssertTrue(store.isClaimed(.notes))
+            installed = try await store.phone.library.installedModuleFiles()
+            let items = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items
+            if id == "class" {
+                // A file of this kind that nothing explains leaves the library.
+                XCTAssertEqual(installed.map { $0.module.id }, [])
+                let folder = try notMoved(store, .notes).appendingPathComponent(XCTUnwrap(items.first).folder)
+                XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("class.lamp")), bytes)
+            } else {
+                // Another kind's stays, and the module it is in the way of doesn't move.
+                XCTAssertEqual(installed.map { $0.module.id }, [id])
+                XCTAssertEqual(try installed.map { try Data(contentsOf: $0.fileURL) }, [bytes])
+                XCTAssertEqual(items.map(\.name), ["New"])
+            }
+            let kept = try await store.phone.library.verseNotes(reference: UserModulesFixture.verse, moduleID: "group")
+            XCTAssertEqual(kept.map(\.content), ["Read together."])
         }
     }
 
@@ -1203,7 +1653,7 @@ final class PersonalConversionTests: XCTestCase {
         XCTAssertEqual(after.map(\.itemKey), [key])
     }
 
-    func testSameCountDifferentTextDiscardsOnlyThisKind() async throws {
+    func testSameCountDifferentTextSetsOnlyThatNoteAside() async throws {
         let store = try personal()
         await job(store, .highlights).run(nil)
         var conversion = job(store, .notes)
@@ -1219,13 +1669,16 @@ final class PersonalConversionTests: XCTestCase {
         }
         await conversion.run(nil)
         XCTAssertTrue(reached)
-        XCTAssertEqual(store.claimedKinds, [.highlights])
+        // The one that differs is saved, and the second attempt has the rest.
+        XCTAssertEqual(store.claimedKinds, [.highlights, .notes])
         let modules = try await library.editableModules()
         let notes = try await library.verseNotes(reference: UserModulesFixture.verse)
         let sets = try await library.highlightSets()
-        XCTAssertTrue(modules.isEmpty)
-        XCTAssertTrue(notes.isEmpty)
+        XCTAssertEqual(modules.map(\.id), ["group"])
+        XCTAssertFalse(notes.contains { $0.moduleID == "group" || $0.content == "Different" })
+        XCTAssertEqual(notes.count, 1)
         XCTAssertEqual(sets.count, 4)
+        XCTAssertEqual(try kept(conversion, .notes).items.count, 1)
         XCTAssertEqual(try store.getNoteEntry(id: "group:1001001")?.content, "Read together.")
     }
 
@@ -1238,16 +1691,23 @@ final class PersonalConversionTests: XCTestCase {
         XCTAssertFalse(before.entries(of: .note).isEmpty)
         try store.forceResetDatabase()
         let reopened = try ModuleDatabase(at: store.fileURL)
-        var retry = job(reopened, .notes)
-        var blocked: [String] = []
-        retry.logBlocker = { blocked.append($0.publicText) }
+        try reopened.saveModule(Module(id: "late", type: .notes, name: "Late", filePath: "late.lamp", isEditable: true))
+        let retry = job(reopened, .notes)
         await retry.run(nil)
-        XCTAssertEqual(blocked, ["Library conversion notes blocked: libraryOnly"])
-        XCTAssertFalse(reopened.isClaimed(.notes))
-        let notes = try await reopened.phone.library.verseNotes(reference: UserModulesFixture.verse, moduleID: "group")
-        XCTAssertEqual(notes.map(\.content), ["Read together."])
-        let after = try await reopened.phone.library.personalDeletionLedger()
-        XCTAssertEqual(after, before)
+        XCTAssertTrue(reopened.isClaimed(.notes))
+        let modules = try await reopened.phone.library.editableModules()
+        XCTAssertEqual(modules.map(\.id), ["late"])
+        let item = try XCTUnwrap(LibraryExceptions.load(XCTUnwrap(retry.exceptionDefaults)).items.first)
+        XCTAssertEqual(item.name, "Notes found in the library")
+        let copy = try notMoved(reopened, .notes).appendingPathComponent(item.folder).appendingPathComponent("UserData.sqlite")
+        let queue = try DatabaseQueue(path: copy.path)
+        let (texts, after) = try await queue.read { db in
+            (try String.fetchAll(db, sql: "SELECT content FROM personal_notes WHERE module_id = 'group'"),
+             try ModuleDatabase.personalDeletionLedger(in: db))
+        }
+        try queue.close()
+        XCTAssertEqual(texts, ["Read together."])
+        XCTAssertEqual(after.entries(of: .note), before.entries(of: .note))
     }
 
     func testStagingNoteForAnotherLibraryCannotAuthorizeDiscard() async throws {
@@ -1264,32 +1724,35 @@ final class PersonalConversionTests: XCTestCase {
         let reopened = try ModuleDatabase(at: store.fileURL)
         var retry = LibraryConversion(database: reopened, phone: replacement.phone, support: conversion.support,
                                       kinds: [.notes], exceptionDefaults: conversionDefaults())
-        var blocked: [String] = []
-        retry.logBlocker = { blocked.append($0.publicText) }
+        retry.hook = { step in
+            guard step == .keptRows else { return }
+            // Nothing is erased before there is a copy.
+            let folders = try self.fm.contentsOfDirectory(at: self.notMoved(reopened, .notes), includingPropertiesForKeys: nil)
+            let queue = try DatabaseQueue(path: XCTUnwrap(folders.first).appendingPathComponent("UserData.sqlite").path)
+            XCTAssertEqual(try queue.read { try ModuleDatabase.personalDeletionLedger(in: $0) }, foreign)
+            try queue.close()
+            throw Killed()
+        }
         await retry.run(nil)
-        XCTAssertEqual(blocked, ["Library conversion notes blocked: libraryOnly"])
         XCTAssertFalse(reopened.isClaimed(.notes))
         let after = try await replacement.phone.library.personalDeletionLedger()
         XCTAssertEqual(after, foreign)
     }
 
-    func testForeignLedgerAloneBlocksBeforeBackup() async throws {
+    func testForeignLedgerAloneIsSetAsideBeforeConversion() async throws {
         for kind in PersonalConversionPreflight.kinds {
             for item in PersonalConversionPreflight.ledgerKinds(kind) {
                 let store = try personal()
                 var foreign = LampPersonalDeletionLedger()
                 foreign.recordDeletion(item, "foreign", at: 42)
                 try await store.phone.library.mergePersonalDeletionLedger(foreign)
-                var conversion = job(store, kind)
-                var blocked: [String] = []
-                conversion.logBlocker = { blocked.append($0.publicText) }
-                await conversion.run(nil)
-                XCTAssertEqual(blocked, ["Library conversion \(kind.rawValue) blocked: libraryOnly"])
-                XCTAssertFalse(store.isClaimed(kind))
-                XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
-                XCTAssertFalse(fm.fileExists(atPath: store.documentsURL.appendingPathComponent("Set Aside").path))
+                await job(store, kind).run(nil)
+                try await verify(store, kind: kind)
                 let after = try await store.phone.library.personalDeletionLedger()
-                XCTAssertEqual(after, foreign)
+                XCTAssertNil(after.entry(item, "foreign"))
+                let folder = try XCTUnwrap(fm.contentsOfDirectory(at: notMoved(store, kind), includingPropertiesForKeys: nil).first)
+                XCTAssertEqual(try PersonalConversion(database: store, library: store.phone.library)
+                    .readOnly(folder.appendingPathComponent("UserData.sqlite")) { try ModuleDatabase.personalDeletionLedger(in: $0) }, foreign)
             }
         }
     }
@@ -1459,7 +1922,7 @@ final class PersonalConversionTests: XCTestCase {
         XCTAssertEqual(fetches.filter { $0 == classPath }.count, 2)
     }
 
-    func testRetryPreservesNotesWithDifferentBytesOrDate() async throws {
+    func testRetryKeepsNotesWithDifferentBytesOrDate() async throws {
         for sameBytes in [false, true] {
             let (store, _, remote) = try await agreedNotes()
             var conversion = job(store, .notes)
@@ -1473,16 +1936,14 @@ final class PersonalConversionTests: XCTestCase {
             }
             let date = Date(timeIntervalSince1970: sameBytes ? 42 : 0)
             try fm.setAttributes([.modificationDate: date], ofItemAtPath: archive.path)
-            let identity = try LampFileIdentity(regularFileAt: archive)
+            let bytes = try Data(contentsOf: archive)
             let reopened = try ModuleDatabase(at: store.fileURL)
-            var retry = job(reopened, .notes)
-            var blocked: [LibraryConversionPreflight.LogLine] = []
-            retry.logBlocker = { blocked.append($0) }
+            let retry = job(reopened, .notes)
             await retry.run(remote)
-            XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: libraryOnly", moduleID: "class")],
-                           "same bytes: \(sameBytes)")
-            XCTAssertEqual(try LampFileIdentity(regularFileAt: archive), identity)
-            XCTAssertFalse(reopened.isClaimed(.notes))
+            XCTAssertTrue(reopened.isClaimed(.notes), "same bytes: \(sameBytes)")
+            let item = try XCTUnwrap(LibraryExceptions.load(XCTUnwrap(retry.exceptionDefaults)).items.first)
+            let kept = try notMoved(reopened, .notes).appendingPathComponent(item.folder).appendingPathComponent("class.lamp")
+            XCTAssertEqual(try Data(contentsOf: kept), bytes)
         }
     }
 
@@ -1498,16 +1959,23 @@ final class PersonalConversionTests: XCTestCase {
         var lines: [LibraryConversionPreflight.LogLine] = []
         retry.logDeferred = { lines.append($0) }
         // A local choice lands after the digest check, before core takes its lock.
+        var chosen = false
         retry.fileDigest = { url in
             let digest = try LampSyncContentRevision.digest(forFileAt: url)
-            try self.fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 42)], ofItemAtPath: archive.path)
+            if !chosen {
+                chosen = true
+                try self.fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 42)], ofItemAtPath: archive.path)
+            }
             return digest
         }
         await retry.run(remote)
         XCTAssertEqual(lines, [.init(publicText: "Library conversion notes discard skipped: archive changed or missing",
                                      moduleID: "class")])
-        XCTAssertEqual(try LampFileIdentity(regularFileAt: archive).modifiedSeconds, 42)
-        XCTAssertFalse(reopened.isClaimed(.notes))
+        // Not ours to erase any more, so it is set aside before it is replaced.
+        XCTAssertTrue(reopened.isClaimed(.notes))
+        let item = try XCTUnwrap(LibraryExceptions.load(XCTUnwrap(retry.exceptionDefaults)).items.first)
+        XCTAssertTrue(fm.fileExists(atPath: try notMoved(reopened, .notes).appendingPathComponent(item.folder)
+            .appendingPathComponent("class.lamp").path))
     }
 
     func testReadOnlyNotesRefuseCarriedMediaBeforeInstall() async throws {
@@ -1973,7 +2441,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testEarlyFailuresRestBeforeRepeatingPreflight() async throws {
-        for reason in ["libraryOnly", "changed", "discard"] {
+        for reason in ["changed", "discard"] {
             let store: ModuleDatabase
             if reason == "discard" {
                 store = try await interruptedNotes()
@@ -1985,11 +2453,6 @@ final class PersonalConversionTests: XCTestCase {
                 }
             } else {
                 store = try personal()
-                if reason == "libraryOnly" {
-                    var ledger = LampPersonalDeletionLedger()
-                    ledger.recordDeletion(.note, "foreign", at: 1)
-                    try await store.phone.library.mergePersonalDeletionLedger(ledger)
-                }
             }
             var conversion = job(store, .notes)
             let time = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
@@ -2096,7 +2559,6 @@ final class PersonalConversionTests: XCTestCase {
                 if step == .personalStaged {
                     try self.writeLibrary(store.phone.library) {
                         try $0.execute(sql: "UPDATE editable_modules SET renamed_at = 9999 WHERE id = 'group'")
-                        XCTAssertEqual($0.changesCount, 1)
                     }
                 }
             }
@@ -2105,9 +2567,12 @@ final class PersonalConversionTests: XCTestCase {
         let fetches = await server.fetches
         XCTAssertEqual(fetches, agreed ? [path] : [])
         if tamper {
+            // The module is saved and doesn't move, and the rest does.
             XCTAssertTrue(blocked.contains { $0.contains(" column=1 ") }, "\(blocked)")
-            XCTAssertFalse(store.isClaimed(.notes))
-            try await assertEmpty(store, .notes)
+            XCTAssertTrue(store.isClaimed(.notes))
+            let modules = try await store.phone.library.editableModules()
+            XCTAssertEqual(modules.map(\.id), [])
+            XCTAssertEqual(try kept(conversion, .notes).items.count, 1)
         } else {
             XCTAssertEqual(blocked, [])
             try await verify(store, kind: .notes)
@@ -2123,7 +2588,7 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
-    func testChangedStagedRenameTimeBlocksClaim() async throws {
+    func testChangedStagedRenameTimeIsNeverClaimed() async throws {
         _ = try await convertWithServerRecord(tamper: true)
     }
 
@@ -2167,7 +2632,7 @@ final class PersonalConversionTests: XCTestCase {
         XCTAssertEqual(ledger.entries, phone.entries.filter { PersonalConversionPreflight.ledgerKinds(.highlights).contains($0.key) })
     }
 
-    func testExtraStagedLedgerKeyBlocksDiscardsAndRetries() async throws {
+    func testExtraStagedLedgerKeySetsTheKindAside() async throws {
         let store = try personal()
         var conversion = job(store, .notes)
         var blocked: [String] = []
@@ -2181,11 +2646,11 @@ final class PersonalConversionTests: XCTestCase {
         }
         await conversion.run(nil)
         XCTAssertTrue(blocked.contains { $0.contains(" ledger=1 ") }, "\(blocked)")
-        XCTAssertFalse(store.isClaimed(.notes))
+        // Neither attempt can name a row for it.
+        XCTAssertEqual(store.claimedKinds, [.notes])
         try await assertEmpty(store, .notes)
-        let reopened = try ModuleDatabase(at: store.fileURL)
-        await job(reopened, .notes).run(nil)
-        try await verify(reopened, kind: .notes)
+        let items = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults)).items
+        XCTAssertEqual(items.map(\.whole), [true])
     }
 
     func testUnmatchedSetRecordAndRowsOutsideExportsRefuse() async throws {
@@ -2286,6 +2751,7 @@ final class PersonalConversionTests: XCTestCase {
                     try $0.execute(sql: "UPDATE editable_modules SET renamed_at = 9999 WHERE id = 'group'")
                 }
             }
+            if step == .differed { throw Killed() }
         }
         await conversion.run(nil)
         let parent = try store.setAsideParent()

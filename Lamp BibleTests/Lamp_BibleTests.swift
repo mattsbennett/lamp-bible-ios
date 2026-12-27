@@ -29606,7 +29606,7 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), draft)
     }
 
-    func testMoveRefusesReplacedStagedFile() async throws {
+    func testMoveSavesTheOldCopyOfAReplacedStagedFile() async throws {
         let f = try await fixture(core: false)
         let old = LibrarySyncPass.documentStore(in: f.store.documentsURL)
         XCTAssertTrue(try old.write(draft, writingID: "w", name: documentName, replacing: nil))
@@ -29617,9 +29617,13 @@ final class LibraryPassControllerTests: XCTestCase {
         try await attemptRecordsMove(f.store, source: source, suite: f.suite, after: { step in
             if step == .staged { try replacement.write(to: file, options: .atomic) }
         }, log: { lines.append($0) })
+        // The library's file stays and the old one is saved.
         XCTAssertEqual(try Data(contentsOf: file), replacement)
-        XCTAssertFalse(f.store.isSyncClaimed)
-        XCTAssertEqual(lines, ["LIBRARY MOVE sync deferred=unplaceable"])
+        XCTAssertTrue(f.store.isSyncClaimed)
+        XCTAssertTrue(lines.contains { $0.contains(" setAside=1") }, "\(lines)")
+        let workspace = file.deletingLastPathComponent().lastPathComponent
+        let kept = try f.store.setAsideParent().appendingPathComponent("Not moved/devotional/Older files/WritingWorkspaces/\(workspace)/\(documentName)")
+        XCTAssertEqual(try Data(contentsOf: kept), draft)
     }
 
     func testMoveOpenWithUnwritableMarkerKeepsClaims() async throws {
@@ -32067,15 +32071,29 @@ extension FinalConversionTests {
         XCTAssertTrue(writes.isEmpty)
     }
 
-    func testUnreadableStagingNoteFlagsLibrary() async throws {
+    func testDamagedStagingNoteIsKeptAndEveryKindMoves() async throws {
         let f = try await fixture()
         try await f.seed(.init())
         try await f.library.saveHighlightSet(.init(id: "only", name: "Only copy", translationID: "HEB1"))
         try FileManager.default.createDirectory(at: f.job.support, withIntermediateDirectories: true)
         try Data("unreadable".utf8).write(to: f.job.noteURL)
-        let outcome = try await f.run()
-        assertProblem(outcome, f, "Lamp couldn’t finish moving your library")
+        // Unreadable for good, unlike a file that can't be read just now.
+        var job = f.job
+        job.readNote = { _ in throw CocoaError(.fileReadNoPermission) }
+        do {
+            let outcome = try await f.run(job)
+            XCTFail("\(outcome)")
+        } catch CocoaError.fileReadNoPermission {}
         XCTAssertTrue(f.store.claimedKinds.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: f.job.noteURL), Data("unreadable".utf8))
+        f.store.conversionGate.clearRests()
+        _ = try await f.run()
+        XCTAssertEqual(f.store.claimedKinds, Set(ModuleType.allCases))
+        let kept = try FileManager.default.contentsOfDirectory(at: f.job.support, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(LibraryConversion.damagedNotePrefix) }
+        XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, [Data("unreadable".utf8)])
+        let sets = try await f.library.highlightSets()
+        XCTAssertEqual(sets.map(\.name), ["Only copy"])
     }
 
     func testSaveDuringScheduledConversionLeavesFetchRunningAndQueuesAnotherPass() async throws {
@@ -32466,7 +32484,7 @@ extension FinalConversionTests {
             XCTAssertEqual(records.record(book, in: active)?.installedRevision, "active")
             let here = try await f.waiting(at: active), there = try await f.waiting(at: other)
             XCTAssertEqual(here, [book: when])
-            XCTAssertEqual(there, [book: when - 1])
+            XCTAssertEqual(there, [:])
 
             // Nor does what one had say anything of the other.
             let g = try await fixture(claims: ModuleType.allCases), document = try Removal.document.path()
@@ -33302,7 +33320,7 @@ extension FinalConversionTests {
         XCTAssertEqual(keptThere?.data, copies[book])
     }
 
-    func testDeferredCanonicalTwinKeepsAgreementAndRemoval() async throws {
+    func testDeferredCanonicalTwinKeepsAgreementWithoutItsRemoval() async throws {
         let f = try await fixture(claims: ModuleType.allCases)
         let queued = "Books/cafe\u{301}.lamp"
         let live = "Books/café.lamp"
@@ -33320,7 +33338,9 @@ extension FinalConversionTests {
         let records = try await f.records()
         XCTAssertEqual(records.record(live, in: source)?.installedRevision, "live")
         XCTAssertEqual(records.record(book, in: source)?.installedRevision, "second")
-        XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt[queued], when)
+        // Which of the two it was for isn't certain, so it isn't handed over.
+        let waiting = try await f.waiting(at: source)
+        XCTAssertEqual(waiting, [book: when])
         XCTAssertTrue(f.suite.defaults.bool(forKey: LibraryRecordsMove.handOverKey(source)))
         try await f.sync()
     }
@@ -33442,8 +33462,9 @@ extension FinalConversionTests {
         let records = try await f.records()
         XCTAssertEqual(records.record(recorded, in: other)?.installedRevision, "live")
         XCTAssertEqual(records.record(book, in: other)?.installedRevision, "old")
+        // The path spelled two ways comes back once.
         let waiting = try await f.waiting(at: other)
-        XCTAssertEqual(waiting, [queued: when, book: when])
+        XCTAssertEqual(waiting, [book: when])
     }
 
     func testActiveClaimHandsOverTheOtherServersQueue() async throws {
@@ -33903,10 +33924,16 @@ final class CollectionMatrixTests: XCTestCase {
         var row = note("Keep")
         row.recordChangeTag = "legacy"
         try store.write { try row.insert($0) }
-        try await probe(store, .notes, nil) { rows, _ in
-            XCTAssertEqual(rows[0].map { $0["content"] as String }, ["Keep"])
-        }
-        try checkSavedNotesBackup(store, old: store.read { try rows($0, old: true) })
+        let pause = await job(store, .notes).run(nil)
+        XCTAssertNil(pause)
+        XCTAssertTrue(store.isClaimed(.notes))
+        let old = try store.read { try rows($0, old: true) }
+        let live = try inspect(store, label: "comparison", old: old)
+        XCTAssertEqual(live[0].map { $0["content"] as String }, ["Keep"])
+        try checkSavedNotesBackup(store, old: old)
+        let saved = try LibraryExceptions.load(exceptionSuite.defaults)
+        XCTAssertEqual(saved.changed, [.notes])
+        XCTAssertEqual(saved.items.map(\.name), [])
     }
 
     private func checkSavedNotesBackup(_ store: ModuleDatabase, old: [[Row]]) throws {
@@ -34609,15 +34636,32 @@ extension FinalConversionTests {
 }
 
 extension CollectionMatrixTests {
-    func testOtherComparisonStillPauses() async throws {
+    func testOtherComparisonSetsTheItemAside() async throws {
         let store = try fixture(.devotional, "writing")
         try store.write { db in
             try writing("writing").insert(db)
-            try db.execute(sql: "UPDATE devotional_entries SET record_change_tag = 'legacy', related_ids = 'other'")
+            var other = writing("writing")
+            other.id = "noon"
+            other.title = "Noon"
+            try other.insert(db)
+            try db.execute(sql: "UPDATE devotional_entries SET record_change_tag = 'legacy', related_ids = 'other' WHERE id = 'dawn'")
         }
+        let old = try store.read { try rows($0, old: true) }
         let pause = await job(store, .devotional).run(nil)
-        XCTAssertEqual(pause?.reason, "comparison")
-        XCTAssertFalse(store.isClaimed(.devotional))
+        XCTAssertNil(pause)
+        XCTAssertTrue(store.isClaimed(.devotional))
+        let live = try inspect(store, label: "otherComparison", old: old)
+        XCTAssertEqual(live[1].map { $0["id"] as String }, ["noon"])
+        let saved = try LibraryExceptions.load(exceptionSuite.defaults)
+        XCTAssertEqual(saved.items.map(\.name), ["Dawn"])
+        XCTAssertNil(saved.items.first?.whole)
+        let folder = try store.setAsideParent().appendingPathComponent("Not moved/devotional")
+            .appendingPathComponent(XCTUnwrap(saved.items.first).folder)
+        let kept = try PersonalConversion(database: store, library: store.phone.conversionLibrary)
+            .readOnly(folder.appendingPathComponent("Rows.sqlite")) {
+                try Row.fetchAll($0, sql: "SELECT id, related_ids, content_json FROM devotional_entries")
+            }
+        XCTAssertEqual(kept.map { [$0["id"], $0["related_ids"], $0["content_json"]] as [String?] }, [["dawn", "other", "Read."]])
     }
 
     func testUnimportablePersonalModules() async throws {
@@ -34701,6 +34745,232 @@ extension CollectionMatrixTests {
                 try rows($0, old: false)
             }
             XCTAssertEqual(live[kind == .notes ? 0 : 1].count, 1, reason)
+        }
+    }
+}
+
+extension FinalConversionTests {
+    /// A removal goes to a server only when it can be of one file alone. In
+    /// doubt it isn't sent, and the module comes back once.
+    func testADoubtfulRemovalIsNotHandedOver() async throws {
+        let queued = "Quizzes/cafe\u{301}.lamp", twin = "Quizzes/caf\u{E9}.lamp", sure = "Quizzes/sure.lamp"
+        for doubt in ["recorded", "queued", "held"] {
+            let (f, _) = try await quizFixture(claims: ModuleType.allCases, id: "caf\u{E9}")
+            for path in [queued, sure] { try await f.queue(path, revision: "old", at: when) }
+            switch doubt {
+            case "recorded": try await f.agree(twin, revision: "live")
+            case "queued": try await f.queue(twin, revision: "other", at: when - 1)
+            default:
+                // Both spellings are one ID in the store, so only the library can hold it.
+                _ = try await f.library.install(from: f.store.documentsURL.appendingPathComponent("caf\u{E9}.lamp"))
+            }
+            try await f.move()
+            XCTAssertTrue(f.store.isSyncClaimed, doubt)
+            let waiting = try await f.waiting(at: source)
+            XCTAssertEqual(waiting.map { LampExactID($0.key) }, [LampExactID(sure)], doubt)
+            let files = try await f.records().sources[source]?.files ?? [:]
+            XCTAssertEqual(Set(files.keys.map { LampExactID($0) }),
+                           Set((doubt == "recorded" ? [twin, sure] : [sure]).map { LampExactID($0) }), doubt)
+            if doubt == "recorded" { XCTAssertEqual(files[twin]?.installedRevision, "live") }
+        }
+    }
+
+    /// Another file, a folder or a link has the name an old file would take.
+    func testWhateverHasAnOldFilesPlaceStaysAndTheOldFileIsSaved() async throws {
+        let mine = Data("mine".utf8), theirs = Data("theirs".utf8), name = "outline.md"
+        let elsewhere = UserModulesFixture.otherSource
+        for occupant in ["file", "folder", "link"] {
+            for stop in [nil, LibraryRecordsMove.Step.staged, .verified, .recordsWritten, .claimed] {
+                let label = "\(occupant) \(String(describing: stop))"
+                let f = try await fixture(claims: ModuleType.allCases)
+                let old = PhoneRoots(documents: f.store.documentsURL, library: nil).documentStore
+                let new = PhoneRoots(documents: f.store.documentsURL, library: f.root).documentStore
+                for file in [name, "free.md"] { XCTAssertTrue(try old.write(mine, writingID: "w", name: file, replacing: nil)) }
+                let target = try new.url(writingID: "w", name: name), fm = FileManager.default
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                switch occupant {
+                case "file": try theirs.write(to: target)
+                case "folder":
+                    try fm.createDirectory(at: target, withIntermediateDirectories: false)
+                    try theirs.write(to: target.appendingPathComponent("inside"))
+                default: try fm.createSymbolicLink(atPath: target.path, withDestinationPath: "nowhere")
+                }
+                let path = try LampWritingWorkspaceLayout.documentPath(writingID: "w", name: name)
+                let free = try LampWritingWorkspaceLayout.documentPath(writingID: "w", name: "free.md")
+                for server in [source, elsewhere] {
+                    for path in [path, free] { try await f.agree(path, revision: "1", endpoint: server) }
+                }
+                if let stop {
+                    try await f.move(after: { if $0 == stop { throw CancellationError() } })
+                    XCTAssertEqual(f.store.isSyncClaimed, stop == .claimed, label)
+                    XCTAssertEqual(try Data(contentsOf: old.url(writingID: "w", name: name)), mine, label)
+                }
+                try await f.move()
+                XCTAssertTrue(f.store.isSyncClaimed, label)
+                switch occupant {
+                case "file": XCTAssertEqual(try Data(contentsOf: target), theirs, label)
+                case "folder": XCTAssertEqual(try Data(contentsOf: target.appendingPathComponent("inside")), theirs, label)
+                default: XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: target.path), "nowhere", label)
+                }
+                XCTAssertEqual(try Data(contentsOf: new.url(writingID: "w", name: "free.md")), mine, label)
+                let workspace = target.deletingLastPathComponent().lastPathComponent
+                let folder = try f.store.setAsideParent().appendingPathComponent("Not moved/devotional/Older files/WritingWorkspaces/\(workspace)")
+                XCTAssertEqual(try fm.contentsOfDirectory(atPath: folder.path), [name], label)
+                XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(name)), mine, label)
+                XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.folder), ["Older files"], label)
+                let records = try await f.records()
+                for server in [source, elsewhere] {
+                    XCTAssertNil(records.record(path, in: server), label)
+                    XCTAssertEqual(records.record(free, in: server)?.installedRevision, "1", label)
+                }
+            }
+        }
+    }
+
+    func testAnOldPictureWhosePlaceIsTakenIsSaved() async throws {
+        let store = try await Task.detached { [self] in
+            try UserModulesFixture.settled(in: self, editableBook: false)
+        }.value
+        let f = try await fixture(existing: store)
+        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+            var job = f.job
+            job.isSyncOff = { true }
+            let pause = await job.run(nil)
+            XCTAssertNil(pause)
+        }
+        XCTAssertEqual(store.claimedKinds, Set(ModuleType.allCases))
+        let other = Data([1, 2, 3])
+        var places: [(kind: ModuleType, old: URL, new: URL)] = []
+        for (id, media, kind) in [("guide", LampBookMediaFiles.Kind.book, ModuleType.book), ("beginnings", .commentary, .commentary)] {
+            let old = PhoneRoots(documents: store.documentsURL, library: nil).pictures(id, kind: media, among: []).install
+            let new = PhoneRoots(documents: store.documentsURL, library: f.root).pictures(id, kind: media, among: []).install
+            try FileManager.default.createDirectory(at: new, withIntermediateDirectories: true)
+            try other.write(to: new.appendingPathComponent("map.png"))
+            places.append((kind, old, new))
+        }
+        try await f.move()
+        XCTAssertTrue(store.isSyncClaimed)
+        for (kind, old, new) in places {
+            XCTAssertEqual(try Data(contentsOf: new.appendingPathComponent("map.png")), other)
+            let kept = try store.setAsideParent().appendingPathComponent("Not moved/\(kind.rawValue)/Older files")
+                .appendingPathComponent(old.deletingLastPathComponent().lastPathComponent)
+                .appendingPathComponent(old.lastPathComponent).appendingPathComponent("map.png")
+            XCTAssertEqual(try Data(contentsOf: kept), try Data(contentsOf: old.appendingPathComponent("map.png")))
+        }
+    }
+
+    /// The last ending, and the move after it.
+    func testAFreshStoreAfterTheOldOneWasSetAsideClaimsTenTimes() async throws {
+        let store = try await Task.detached { [self] in try UserModulesFixture.settled(in: self) }.value
+        let f = try await fixture(existing: store)
+        try await f.seed(.init())
+        var job = f.job
+        // Some of it moved, a kind of each sort is half moved, and the rest is as it was.
+        job.kinds = [.quiz, .plan, .notes]
+        job.isSyncOff = { true }
+        job.hook = { if $0 == .staged("start") || $0 == .personalStaged { throw CancellationError() } }
+        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) { await job.run(nil) }
+        XCTAssertEqual(store.claimedKinds, [.quiz])
+        let quizzes = try await f.library.installedModuleFiles().filter { $0.module.kind == .quiz }
+        let before = try quizzes.map { try LampFileIdentity(regularFileAt: $0.fileURL) }
+        job.hook = { _ in }
+        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) { [job] in try await job.setStoreAside() }
+        XCTAssertNotNil(store.setAsideFolder)
+        XCTAssertEqual(store.claimedKinds, [])
+        let modules = try await f.library.editableModules()
+        XCTAssertEqual(modules.map(\.id), [])
+        _ = try await f.run()
+        XCTAssertTrue(store.isSyncClaimed)
+        XCTAssertEqual(try quizzes.map { try LampFileIdentity(regularFileAt: $0.fileURL) }, before)
+        let old = try XCTUnwrap(store.setAsideFolder).appendingPathComponent(store.fileURL.lastPathComponent)
+        let queue = try DatabaseQueue(path: old.path)
+        let notes = try await queue.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM note_entries") }
+        try queue.close()
+        XCTAssertGreaterThan(notes ?? 0, 0)
+        XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.name), [])
+    }
+}
+
+extension ModuleDatabaseSetAsideTests {
+    private func names(in folder: URL) throws -> Set<String> { try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)) }
+
+    /// One whose log another connection still has open, so that it stays.
+    private func storeWithLog() throws -> (ModuleDatabase, DatabaseQueue, [String: Data]) {
+        let url = try temporaryDatabase()
+        let database = try ModuleDatabase(at: url)
+        let reader = try DatabaseQueue(path: url.path)
+        _ = try reader.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM modules") }
+        try database.write { db in
+            try db.execute(sql: "INSERT INTO modules (id, type, name, file_path) VALUES ('old', 'notes', 'Old', 'old.lamp')")
+        }
+        let files = try ModuleDatabase.oldStore(at: url)
+        XCTAssertNotNil(files["-wal"])
+        return (database, reader, files)
+    }
+
+    private func modules(_ database: ModuleDatabase) throws -> [String] {
+        try database.read { try String.fetchAll($0, sql: "SELECT id FROM modules") }
+    }
+
+    func testAnUnconvertedStoreGoesToSetAsideWithItsLog() throws {
+        let (database, reader, files) = try storeWithLog()
+        try database.write { try database.recordClaim(.quiz, in: $0) }
+        let last = try ModuleDatabase.oldStore(at: database.fileURL)
+        XCTAssertNotEqual(last, files)
+        try database.setAsideUnconvertedStore()
+        let folder = try setAsideFolder(for: database)
+        XCTAssertEqual(try ModuleDatabase.oldStore(at: folder.appendingPathComponent("usermodules.db")), last)
+        XCTAssertEqual(try modules(database), [])
+        XCTAssertEqual(database.claimedKinds, [])
+        try reader.close()
+        // The one set aside still opens, with what only its log had.
+        let old = try DatabaseQueue(path: folder.appendingPathComponent("usermodules.db").path)
+        defer { try? old.close() }
+        XCTAssertEqual(try old.read { try String.fetchAll($0, sql: "SELECT id FROM modules") }, ["old"])
+    }
+
+    func testAStoreWhoseMoveWasCutShortFinishesWhenItOpens() throws {
+        let suffixes = ["", "-wal", "-shm"]
+        for moved in 0...3 {
+            let (first, reader, files) = try storeWithLog()
+            defer { try? reader.close() }
+            let url = first.fileURL
+            let place = url.deletingLastPathComponent().appendingPathComponent("Set Aside/\(ModuleDatabase.gatheringName)")
+            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+            for suffix in suffixes.prefix(moved) {
+                try FileManager.default.moveItem(atPath: url.path + suffix, toPath: place.appendingPathComponent("usermodules.db" + suffix).path)
+            }
+            let database = try ModuleDatabase(at: url)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: place.path), "\(moved)")
+            if moved == 0 {
+                XCTAssertNil(database.setAsideFolder)
+                XCTAssertEqual(try modules(database), ["old"])
+                continue
+            }
+            let folder = try setAsideFolder(for: database)
+            XCTAssertEqual(try names(in: folder), Set(suffixes.map { "usermodules.db" + $0 }), "\(moved)")
+            XCTAssertEqual(try ModuleDatabase.oldStore(at: folder.appendingPathComponent("usermodules.db")), files, "\(moved)")
+            XCTAssertEqual(try modules(database), [], "\(moved)")
+        }
+    }
+
+    func testAStoreThatCannotBeSetAsideGoesOnBeingUsed() throws {
+        struct Refused: Error {}
+        for file in ["usermodules.db", "usermodules.db-journal", ModuleDatabase.gatheringName] {
+            let database = try ModuleDatabase(at: temporaryDatabase())
+            try database.write { db in
+                try db.execute(sql: "INSERT INTO modules (id, type, name, file_path) VALUES ('old', 'notes', 'Old', 'old.lamp')")
+            }
+            // SQLite goes by the log alone, and leaves this where it is.
+            try Data("journal".utf8).write(to: URL(fileURLWithPath: database.fileURL.path + "-journal"))
+            XCTAssertThrowsError(try ModuleDatabase.$settingStoreAside.withValue({
+                if $0.lastPathComponent == file { throw Refused() }
+            }) { try database.setAsideUnconvertedStore() }) { XCTAssertTrue($0 is Refused, file) }
+            XCTAssertNil(database.setAsideFolder, file)
+            XCTAssertEqual(try modules(database), ["old"], file)
+            XCTAssertEqual(try names(in: database.setAsideParent()), [], file)
+            // Nothing is left to be taken for a move cut short.
+            XCTAssertEqual(try modules(ModuleDatabase(at: database.fileURL)), ["old"], file)
         }
     }
 }
@@ -34879,7 +35149,7 @@ extension FinalConversionTests {
         }
     }
 
-    func testTargetCollisionBacksOffAndEqualBytesArePlaced() async throws {
+    func testTargetCollisionSavesTheOldCopy() async throws {
         let f = try await fixture(claims: ModuleType.allCases)
         try await f.seed(.init())
         let docs = f.store.readRoots.documentStore
@@ -34896,17 +35166,13 @@ extension FinalConversionTests {
         for url in [file, try docs.url(writingID: "w", name: name)] {
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 42)], ofItemAtPath: url.path)
         }
-        for _ in 0..<2 {
-            let outcome = try await f.run(job)
-            XCTAssertEqual(outcome, .moving(.init(reason: "unplaceable", moduleID: nil)))
-            assertProblem(outcome, f, "Lamp couldn’t finish moving your library")
-            XCTAssertEqual(try Data(contentsOf: file), other)
-        }
-        let due = await poll(f, at: now + .seconds(30))
-        XCTAssertFalse(due)
-        try data.write(to: file, options: .atomic)
-        try await f.move()
+        _ = try await f.run(job)
         XCTAssertTrue(f.store.isSyncClaimed)
+        XCTAssertEqual(try Data(contentsOf: file), other)
+        let workspace = file.deletingLastPathComponent().lastPathComponent
+        let kept = try f.store.setAsideParent().appendingPathComponent("Not moved/devotional/Older files/WritingWorkspaces/\(workspace)/\(name)")
+        XCTAssertEqual(try Data(contentsOf: kept), data)
+        XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.folder), ["Older files"])
     }
 
     func testClaimedPollAndPassIgnoreStoredMovePause() async throws {
