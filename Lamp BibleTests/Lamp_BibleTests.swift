@@ -39290,11 +39290,18 @@ extension PersonalLibraryTests {
 extension FinalConversionTests {
     @MainActor private final class Notices {
         var names: [Notification.Name] = []
+        /// What each notice of changed modules says changed.
+        var kinds: [Set<ModuleType>] = []
+        let center = NotificationCenter()
         /// Each translation notice's object, and what the library lists then.
         var translations: [(id: String?, listed: [String])] = []
         func take() -> [Notification.Name] {
-            defer { names = [] }
+            defer { (names, kinds) = ([], []) }
             return names
+        }
+        func takeKinds() -> [Set<ModuleType>] {
+            defer { (names, kinds) = ([], []) }
+            return kinds
         }
     }
 
@@ -39321,7 +39328,13 @@ extension FinalConversionTests {
     @MainActor private func watching(_ f: Fixture) -> (Fixture, Notices) {
         let notices = Notices()
         var pass = f.pass
-        pass.postNotice = { name, _ in notices.names.append(name) }
+        pass.postNotice = { name, info in
+            notices.names.append(name)
+            if name == .libraryModulesDidChange {
+                notices.kinds.append(LibraryModulesChange.types(in: Notification(name: name, userInfo: info)))
+            }
+            notices.center.post(name: name, object: nil, userInfo: info)
+        }
         let watched = Fixture(store: f.store, server: f.server, suite: f.suite, manager: f.manager, checks: f.checks, pass: pass)
         let phone = f.store.phone
         let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { notice in
@@ -39546,6 +39559,131 @@ extension FinalConversionTests {
         XCTAssertEqual(notices.translations.map(\.id), ["WEB1"])
         let read = try await metadata(in: f)
         XCTAssertEqual(read.readingTime, 2)
+    }
+
+    /// Another device on the same server, with everything on it.
+    @MainActor private func anotherDevice(beside f: Fixture) async throws -> Fixture {
+        let there = try await fixture(claims: ModuleType.allCases, server: f.server)
+        try await there.move()
+        XCTAssertTrue(there.store.isSyncClaimed)
+        try await there.sync()
+        return there
+    }
+
+    /// Later than any save before it, so the deletion stands.
+    private func deleting(_ delete: (LampLibrary) async throws -> Void, on there: Fixture) async throws {
+        let library = await there.library
+        try await LampLibrary.$fixedMilliseconds.withValue(ModuleDatabase.nowMilliseconds() + 5_000) { try await delete(library) }
+        try await there.sync()
+    }
+
+    private func writing(_ id: String) -> LampDevotional {
+        LampDevotional(id: id, moduleID: LampPersonalModule.writing.id, moduleName: "Writing", title: id, content: "Words of \(id)")
+    }
+
+    /// The server's record of deletions takes them before any file is
+    /// compared, and this device's file can then be the one the server has.
+    @MainActor func testACorePassTellsScreensOfWhatAnotherDeviceDeleted() async throws {
+        let (f, notices) = try await claimedFixture()
+        for verse in [1_001_001, 1_001_002] { _ = try await f.library.setPersonalVerseNote(reference: verse, content: "Note") }
+        for id in ["kept", "gone"] {
+            _ = try await f.library.savePersonalDevotional(writing(id))
+            _ = try await f.library.saveHighlightSet(.init(id: id, name: id, translationID: "DEMO"))
+            for verse in [1_001_001, 1_001_002] {
+                _ = try await f.library.saveVerseHighlight(
+                    translationID: "DEMO", reference: verse, startOffset: 0, endOffset: 4, setID: id)
+            }
+            _ = try await f.library.saveHighlightTheme(.init(setID: id, color: "FFCC00", style: .highlight, name: "Promises"))
+        }
+        _ = try await f.library.saveHighlightSet(.init(id: "empty", name: "empty", translationID: "DEMO"))
+        try await f.sync()
+        let there = try await anotherDevice(beside: f)
+        try await f.sync()
+        _ = notices.take()
+
+        let deletions: [(kind: LampPersonalItemKind, told: ModuleType, delete: (LampLibrary) async throws -> Void)] = [
+            (.note, .notes, { try await $0.applyVerseNoteOperations([.delete(reference: 1_001_001)]) }),
+            (.devotional, .devotional, { _ = try await $0.deletePersonalDevotional(id: "gone") }),
+            (.highlight, .highlights, { try await $0.deleteVerseHighlights(setID: "kept", reference: 1_001_001) }),
+            (.highlightTheme, .highlights, { try await $0.deleteHighlightTheme(setID: "kept", color: "FFCC00", style: .highlight) }),
+            (.highlightSet, .highlights, { _ = try await $0.deleteHighlightSet(id: "gone") }),
+            (.highlightSet, .highlights, { _ = try await $0.deleteHighlightSet(id: "empty") }),
+        ]
+        var last: [String] = []
+        for (kind, told, delete) in deletions {
+            try await deleting(delete, on: there)
+            let report = try await f.sync()
+            XCTAssertTrue(report.removedItems.contains { $0.hasPrefix("\(kind.rawValue) ") }, "\(kind) \(report.line)")
+            XCTAssertEqual(report.broughtDown + report.deletedHere + report.changedDuringPass, [], "\(kind)")
+            XCTAssertEqual(notices.takeKinds(), [[told]], "\(kind)")
+            try await f.quiet()
+            XCTAssertEqual(notices.take(), [], "\(kind)")
+            last = report.removedItems
+        }
+        // With no marks or themes to be told of beside it.
+        XCTAssertEqual(last, ["highlightSet empty"])
+    }
+
+    /// Core tells of those with the next pass that finishes.
+    @MainActor func testACorePassTellsScreensOfWhatOneThatThrewRemoved() async throws {
+        let (f, notices) = try await claimedFixture()
+        _ = try await f.library.savePersonalDevotional(writing("gone"))
+        try await f.sync()
+        let there = try await anotherDevice(beside: f)
+        try await f.sync()
+        try await deleting({ _ = try await $0.deletePersonalDevotional(id: "gone") }, on: there)
+        // Something to send, for the write that fails.
+        _ = try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Note")
+        await f.server.failNextWrite(of: bundle)
+        do {
+            try await f.sync()
+            XCTFail("The pass should have stopped")
+        } catch {}
+        let left = try await f.library.personalDevotionals()
+        XCTAssertEqual(left.map(\.id), [])
+        _ = notices.take()
+
+        let report = try await f.sync()
+        XCTAssertEqual(report.removedItems, [])
+        XCTAssertEqual(report.removedItemsEarlier, ["devotional gone"])
+        XCTAssertEqual(notices.takeKinds(), [[.devotional]])
+        try await f.quiet()
+        XCTAssertEqual(notices.take(), [])
+    }
+
+    @MainActor func testAHighlightAnotherDeviceDeletedLeavesAnOpenReader() async throws {
+        let (f, notices) = try await claimedFixture()
+        for id in ["first", "second"] {
+            _ = try await f.library.saveHighlightSet(.init(id: id, name: id, translationID: "DEMO"))
+            for verse in [1_001_001, 1_001_002] {
+                _ = try await f.library.saveVerseHighlight(
+                    translationID: "DEMO", reference: verse, startOffset: 0, endOffset: 4, setID: id)
+            }
+        }
+        try await f.sync()
+        let there = try await anotherDevice(beside: f)
+        try await f.sync()
+        let writes = HighlightWrites(database: f.store, notices: notices.center)
+        let reader = HighlightManager(writes: writes)
+        await reader.loadHighlights(forChapters: [.init(book: 1, chapter: 1)], translation: "DEMO")
+        reader.selectSet("first")
+        XCTAssertEqual(reader.highlightsByVerse.keys.sorted(), [1_001_001, 1_001_002])
+        func settled(_ condition: () -> Bool) async throws {
+            for _ in 0..<100 where !condition() { try await Task.sleep(for: .milliseconds(20)) }
+        }
+
+        try await deleting({ try await $0.deleteVerseHighlights(setID: "first", reference: 1_001_001) }, on: there)
+        try await f.sync()
+        try await settled { reader.highlightsByVerse.count == 1 }
+        XCTAssertEqual(reader.highlightsByVerse.keys.sorted(), [1_001_002])
+        XCTAssertEqual(reader.activeSetId, "first")
+
+        try await deleting({ _ = try await $0.deleteHighlightSet(id: "first") }, on: there)
+        try await f.sync()
+        try await settled { reader.activeSetId == "second" }
+        XCTAssertEqual(reader.availableSets.map(\.id), ["second"])
+        XCTAssertEqual(reader.activeSetId, "second")
+        XCTAssertEqual(reader.highlightsByVerse.keys.sorted(), [1_001_001, 1_001_002])
     }
 
     /// The folder core stages a pass in, by the name core gives it.

@@ -3473,6 +3473,35 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(words, "Text of Theirs Mine.")
     }
 
+    /// The page stays, for an edit to put back, but nothing goes back by
+    /// itself: not as the notice comes, nor as the view closes.
+    @MainActor func testAWritingDeletedElsewhereStaysGoneUntilItIsEdited() async throws {
+        for mode in ["Read", "Visual Edit"] {
+            var store = try await claimedStore()
+            let missed = OSAllocatedUnfairLock(initialState: 0)
+            store.afterRefreshRead = { read in if read == nil { missed.withLock { $0 += 1 } } }
+            let (hosted, line) = try await openHeld(store)
+            defer { hosted.close() }
+            if mode != "Read" { try await startEditing(hosted, mode) }
+            try await loseWritingElsewhere(store)
+            NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+                                            userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.devotional])])
+            try await hosted.eventually("the view to look, \(mode)") { missed.withLock { $0 } > 0 }
+            // Another read, so the view has had its turn with that one.
+            _ = await line.load(id: "abc", moduleId: "journal", store: store)
+            let page = await hosted.pageText()
+            XCTAssertEqual(page, "Text of Held", mode)
+            XCTAssertFalse(line.access.isStopped, mode)
+            hosted.close()
+            try await hosted.eventually("the view to go, \(mode)") { line.putBack == nil }
+            // Held until the page's last read, and any save it led to, is over.
+            try await hosted.eventually("the last read, \(mode)") { !OpenFiles.writings.contains("abc") }
+            await line.drained()
+            let words = try await text(store)
+            XCTAssertNil(words, mode)
+        }
+    }
+
     /// A save asks whether its writing was deleted, then stores it. A module
     /// deleted in between would leave the answer wrong.
     @MainActor func testAModulesDeletionWaitsForASaveUnderWay() async throws {

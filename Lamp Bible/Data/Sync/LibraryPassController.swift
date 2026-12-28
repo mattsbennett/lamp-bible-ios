@@ -1725,6 +1725,10 @@ extension LibrarySyncPass {
         if let result {
             let paths = result.broughtDown + result.outcome.deletedLocally + result.outcome.changedDuringPass
             changed.formUnion(paths.compactMap(Self.moduleType(of:)))
+            // The server's ledger takes these before any file is compared, so
+            // no path need name them.
+            let removed = result.removed.items + result.removedByFailedPasses.items
+            changed.formUnion(removed.map { Self.moduleType(of: $0.kind) })
             changed.formUnion(result.adoption.filter { $0.verdict.madeEditable }.map(\.kind))
             if !result.foldedHighlightSets.isEmpty {
                 let writes = highlightManager?.writes ?? (database.isAppDatabase ? .shared : nil)

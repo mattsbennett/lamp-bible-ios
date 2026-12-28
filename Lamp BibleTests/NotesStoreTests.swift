@@ -2387,6 +2387,66 @@ final class NotesStoreTests: XCTestCase {
         }
     }
 
+    /// A pass takes the note from the library, then says that notes changed.
+    @MainActor func testTheOpenPanelLetsGoOfANoteAnotherDeviceDeleted() async throws {
+        for typed in ["", "in another note", "in the note itself"] {
+            let suite = TemporaryDefaults()
+            defer { withExtendedLifetime(suite) {} }
+            let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+            tools.mode = .notes
+            let store = try await claimedNotes(), library = store.database.phone.library
+            for (verse, words) in [(1, "Gone"), (2, "Kept")] {
+                _ = try await library.setPersonalVerseNote(reference: scope.verseId(verse), content: words)
+            }
+            try await store.database.phone.refreshEditableNotes()
+            var watched = store
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            watched.beforeRead = { reads.withLock { $0 += 1 } }
+            let reader = Reader(watched, tools: tools), pane = reader.pane
+            reader.module = "notes"
+            pane.debounce = { try await Task.sleep(for: .seconds(60)) }
+            let shown = Hosted(ReaderView(reader: reader))
+            defer { shown.close() }
+            try await shown.eventually("the notes") {
+                pane.sections.map(\.content) == ["Gone", "Kept"] && !pane.modules.isEmpty
+            }
+            if !typed.isEmpty {
+                pane.sections[typed == "in another note" ? 1 : 0].content += " and more"
+                pane.scheduleSave(store: store)
+            }
+            let before = pane.sections.map(\.content)
+
+            var ledger = LampPersonalDeletionLedger()
+            ledger.recordDeletion(.note, "personal-notes:\(scope.verseId(1))", at: ModuleDatabase.nowMilliseconds() + 1_000)
+            try await library.mergePersonalDeletionLedger(ledger)
+            try await library.applyPersonalDeletionLedger()
+            let left = try await store.readChapter(scope, creatingMyNotes: false)
+            XCTAssertEqual(left.sections.map(\.content), ["Kept"], typed)
+            // In the picker once the panel has taken the notice up.
+            _ = try await library.createEditableModule(kind: .notes, name: "Study", id: "study")
+            try await store.database.phone.refreshEditableNotes()
+            let read = reads.withLock { $0 }
+            NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+                                            userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
+            if !typed.isEmpty {
+                try await shown.eventually("the notice taken up, \(typed)") { pane.modules.contains { $0.id == "study" } }
+                // As long as the panel's own read would take, had it begun one.
+                _ = try await store.readChapter(scope, creatingMyNotes: false)
+                XCTAssertEqual(reads.withLock { $0 }, read, "Read under words not saved yet, \(typed)")
+                XCTAssertEqual(pane.sections.map(\.content), before, "Words not saved yet stay, \(typed)")
+                pane.flushNotes(store: store)
+            }
+            let after = switch typed {
+            case "": ["Kept"]
+            case "in another note": ["Kept and more"]
+            default: ["Gone and more", "Kept"]
+            }
+            try await shown.eventually("the notes left, \(typed)") { pane.sections.map(\.content) == after && !pane.holdsNotes }
+            let stored = try await store.readChapter(scope, creatingMyNotes: false)
+            XCTAssertEqual(stored.sections.map(\.content), after, typed)
+        }
+    }
+
     // MARK: Links that wait for notes
 
     /// A plan over the reader, with the notes of `panes` on it, and a link

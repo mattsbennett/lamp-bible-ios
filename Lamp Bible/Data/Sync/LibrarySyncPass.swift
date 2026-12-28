@@ -483,6 +483,14 @@ struct LibrarySyncPass {
         }
     }
 
+    nonisolated static func moduleType(of kind: LampPersonalItemKind) -> ModuleType {
+        switch kind {
+        case .note: .notes
+        case .devotional: .devotional
+        case .highlightSet, .highlight, .highlightTheme: .highlights
+        }
+    }
+
     /// Whether a wipe erases what this path holds. A notes or writing module
     /// counts by its folder: an installed one can't be told apart here.
     nonisolated static func isPersonal(_ path: String) -> Bool {
