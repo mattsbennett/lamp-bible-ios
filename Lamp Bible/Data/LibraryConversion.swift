@@ -39,6 +39,9 @@ struct LibraryConversion {
         { (settings() ?? .default).backend == .none }
     }
 
+    /// Not the store's own, which would log it as an old branch.
+    private func isClaimed(_ kind: ModuleType) -> Bool { database.claimedKinds.contains(kind) }
+
     @MainActor static let launchTask = Task {
         guard !enabledKinds.isEmpty else { return }
         await PhoneLibrary.launchTask.value
@@ -107,13 +110,13 @@ struct LibraryConversion {
 
     /// With sync on the pass does this.
     @concurrent private func adoptInstalled() async {
-        if database.isClaimed(.devotional) {
+        if isClaimed(.devotional) {
             do { try await database.adoptInstalledWriting() }
             catch {
                 logDeferred(.init(publicText: "Writing adoption deferred: \(PhoneLibrary.errorCase(error))"))
             }
         }
-        if database.isClaimed(.notes) {
+        if isClaimed(.notes) {
             do { try await database.adoptInstalledNotes() }
             catch {
                 logDeferred(.init(publicText: "Notes adoption deferred: \(PhoneLibrary.errorCase(error))"))
@@ -499,7 +502,7 @@ struct LibraryConversion {
         // A claim here writes its list over the last one's.
         try await restorePublication()
         var installed: [LampInstalledModuleFile]?
-        for kind in kinds where !database.isClaimed(kind) {
+        for kind in kinds where !isClaimed(kind) {
             // One being imported or removed by hand is left for later.
             do { try database.conversionGate.begin(kind) } catch { continue }
             defer { database.conversionGate.end() }
@@ -722,7 +725,7 @@ struct LibraryConversion {
         var note = try load()
         guard note.publication != nil || note.storeAside != nil else { return }
         let store = try LampFileIdentity(regularFileAt: storeURL).place
-        if let pending = note.publication, database.isClaimed(pending.kind), store == pending.owner.place {
+        if let pending = note.publication, isClaimed(pending.kind), store == pending.owner.place {
             defaults.set(pending.data, forKey: LibraryExceptions.key)
         }
         // With another store in its place, that one went.
@@ -756,10 +759,10 @@ struct LibraryConversion {
     /// went in, and stays. So does all that this store didn't put there.
     @concurrent func setStoreAside() async throws {
         try await restorePublication()
-        for kind in PersonalConversionPreflight.kinds where !database.isClaimed(kind) { try await takeBackStage(of: kind) }
+        for kind in PersonalConversionPreflight.kinds where !isClaimed(kind) { try await takeBackStage(of: kind) }
         try Task.checkCancellation()
         var note = try load()
-        note.storeAside = StoreAside(kinds: Self.order.filter { !database.isClaimed($0) && holdsRows(of: $0) },
+        note.storeAside = StoreAside(kinds: Self.order.filter { !isClaimed($0) && holdsRows(of: $0) },
                                      owner: try LampFileIdentity(regularFileAt: storeURL))
         try save(note)
         try database.setAsideUnconvertedStore()
@@ -800,7 +803,7 @@ struct LibraryConversion {
         database.conversionGate.clearRests()
         do {
             try await job.restorePublication()
-            for kind in kinds where !database.isClaimed(kind) { try await job.setKindAside(kind) }
+            for kind in kinds where !isClaimed(kind) { try await job.setKindAside(kind) }
             return
         } catch {
             try checkCancellation(error)
@@ -814,7 +817,7 @@ struct LibraryConversion {
                 var one = job
                 one.kinds = [kind]
                 try await one.recoverClaims(source: source)
-                if kinds.contains(kind), !database.isClaimed(kind) { try await job.setKindAside(kind) }
+                if kinds.contains(kind), !isClaimed(kind) { try await job.setKindAside(kind) }
             } catch {
                 // The new store is empty, so the next launch can claim it.
                 try checkCancellation(error)
@@ -835,11 +838,11 @@ struct LibraryConversion {
         do { try await restorePublication() }
         catch { return .failure(error) }
         var budget = Budget(now: clock())
-        for kind in kinds where !database.isClaimed(kind) {
+        for kind in kinds where !isClaimed(kind) {
             guard !Task.isCancelled else { return pause }
             let progress = Progress()
             func stop(_ reason: Pause, attempt: Gate.Attempt = .other) {
-                if progress.retryAfter == nil, !database.isClaimed(kind) {
+                if progress.retryAfter == nil, !isClaimed(kind) {
                     do {
                         progress.retryAfter = try database.conversionGate.failed(
                             kind, endpoint: (server?.source ?? offlineSource).map(endpoint), to: clock(),

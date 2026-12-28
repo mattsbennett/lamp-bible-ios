@@ -34918,7 +34918,7 @@ extension FinalConversionTests {
             job.hook = { step in
                 if step == .differed { differed.withLock { $0 += 1 } }
                 let earlier = PersonalConversionPreflight.kinds.prefix { $0 != item.kind }
-                guard step == .personalStaged, !store.isClaimed(item.kind), earlier.allSatisfy(store.isClaimed) else { return }
+                guard step == .personalStaged, !store.isClaimed(item.kind), earlier.allSatisfy({ store.isClaimed($0) }) else { return }
                 let staged = try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
                 try staged.write { db in for sql in item.tampering { try db.execute(sql: sql) } }
             }

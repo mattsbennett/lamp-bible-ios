@@ -708,8 +708,26 @@ class ModuleDatabase {
             userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
     }
 
-    func isClaimed(_ kind: ModuleType) -> Bool {
-        ownership.withLock { $0.claims.contains(kind) }
+    /// A no once the app is open is an old branch still in use, and is logged
+    /// as one. The conversion asks what is left to move, so it reads
+    /// `claimedKinds`.
+    func isClaimed(_ kind: ModuleType, file: StaticString = #fileID, line: UInt = #line) -> Bool {
+        if ownership.withLock({ $0.claims.contains(kind) }) { return true }
+        noteOldBranch("kind=\(kind.rawValue) at=\(file):\(line)")
+        return false
+    }
+
+    struct OldBranches {
+        var seen = Set<String>()
+        let log: @Sendable (LibraryConversionPreflight.LogLine) -> Void
+    }
+    /// Nil until the app is open. Apart from `ownership`, which starts anew
+    /// with another file.
+    let oldBranches = OSAllocatedUnfairLock<OldBranches?>(initialState: nil)
+
+    private func noteOldBranch(_ branch: String) {
+        let log = oldBranches.withLock { $0?.seen.insert(branch).inserted == true ? $0?.log : nil }
+        log?(.init(publicText: "LIBRARY OLD BRANCH \(branch)"))
     }
 
     enum PersonalWriteError: LocalizedError, Equatable {
@@ -5946,7 +5964,9 @@ enum SearchIndexMaintenance {
         let previous = wordListTask ?? task
         let task = Task.detached(priority: .utility) {
             await previous?.value
-            guard let url = (database ?? .shared).storeURL else { return }
+            let database = database ?? .shared
+            // As in `maintain`.
+            guard !database.isSyncClaimed, let url = database.storeURL else { return }
             do {
                 var config = Configuration()
                 config.busyMode = .timeout(10)

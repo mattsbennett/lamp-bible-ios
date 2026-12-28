@@ -82,7 +82,7 @@ enum LibraryConversionPreflight {
 
         do {
             let database = try ModuleDatabase(readOnlyAt: modules)
-            claimed = Set(remaining.filter(database.isClaimed))
+            claimed = Set(remaining.filter { database.isClaimed($0) })
             let inputs = try Inputs(database, source: source)
             let reports = try read(database, inputs: inputs, availableBytes: availableBytes(modules), excluding: claimed)
             logKinds(kinds) { kind, elapsed in

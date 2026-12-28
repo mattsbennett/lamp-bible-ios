@@ -48,6 +48,9 @@ final class LibraryLaunchGate: ObservableObject {
     private let isInBackground: @MainActor () -> Bool
     private let sleep: (Duration) async throws -> Void
     private let schedule: @MainActor () -> Void
+    /// Nil for the app's own log, which hears of old branches only in the
+    /// app's own database.
+    private let log: (@Sendable (LibraryConversionPreflight.LogLine) -> Void)?
 
     private var gate: Task<Void, Never>?
     private var attempt: Task<Ending, Never>?
@@ -70,7 +73,8 @@ final class LibraryLaunchGate: ObservableObject {
             if let storage = libraryEndpoint(for: ModuleSyncManager.shared.getStorage()) {
                 LibrarySyncPass.schedule(on: storage, after: 0)
             }
-        }
+        },
+        log: (@Sendable (LibraryConversionPreflight.LogLine) -> Void)? = nil
     ) {
         self.conversion = conversion
         self.manager = manager
@@ -79,6 +83,7 @@ final class LibraryLaunchGate: ObservableObject {
         self.isInBackground = isInBackground
         self.sleep = sleep
         self.schedule = schedule
+        self.log = log
     }
 
     /// Returns once the app may open.
@@ -187,10 +192,10 @@ final class LibraryLaunchGate: ObservableObject {
             let stop: Stop
             switch ending {
             case .open:
-                state = .open
                 let waited = start.duration(to: .now).components
                 let ms = waited.seconds * 1000 + waited.attoseconds / 1_000_000_000_000_000
-                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE gate wait ms=\(ms) stopped=\(hasStopped)").write()
+                logOpening(of: conversion().database, milliseconds: ms)
+                state = .open
                 return
             case .background:
                 tries = 0
@@ -219,6 +224,18 @@ final class LibraryLaunchGate: ObservableObject {
                 state = .opening
             }
         }
+    }
+
+    /// Says what is still in the old store, and has it name what uses it from
+    /// here on. None of that code can go while anything does.
+    private func logOpening(of store: ModuleDatabase, milliseconds: Int64) {
+        let write = log ?? { $0.write() }
+        let left = Set(ModuleType.allCases).subtracting(store.claimedKinds).map(\.rawValue).sorted()
+        write(.init(publicText: "LIBRARY MOVE gate wait ms=\(milliseconds) stopped=\(hasStopped)"
+            + " unclaimed=\(left.isEmpty ? "none" : left.joined(separator: ","))"
+            + " sync=\(store.isSyncClaimed ? "claimed" : "unclaimed")"))
+        guard store.isAppDatabase || log != nil else { return }
+        store.oldBranches.withLock { $0 = .init(log: write) }
     }
 
     private struct Due {

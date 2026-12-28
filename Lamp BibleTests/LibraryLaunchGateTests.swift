@@ -75,15 +75,21 @@ final class LibraryLaunchGateTests: XCTestCase {
         var inBackground = false
         var settled = 0
         var sleeps = 0
+        /// Off, its gate is as the app's: told nothing of who asks.
+        var logs = true
+        private let log = OSAllocatedUnfairLock(initialState: [String]())
+        var lines: [String] { log.withLock { $0 } }
         private var watching: AnyCancellable?
         private(set) var states: [LibraryLaunchGate.State] = []
         lazy var gate: LibraryLaunchGate = {
+            let hears: @Sendable (LibraryConversionPreflight.LogLine) -> Void = { [log] line in log.withLock { $0.append(line.publicText) } }
             let gate = LibraryLaunchGate(
                 // One that stops waits for its answer for good. It may keep no
                 // store open once the device has gone.
                 conversion: { [unowned self] in job }, manager: { [unowned self] in manager }, checks: { [unowned self] in checks },
                 settled: { [unowned self] in settled += 1 }, isInBackground: { [unowned self] in inBackground },
-                sleep: { [unowned self] _ in sleeps += 1; await Task.yield() }, schedule: {}
+                sleep: { [unowned self] _ in sleeps += 1; await Task.yield() }, schedule: {},
+                log: logs ? hears : nil
             )
             watching = gate.$state.sink { [unowned self] in states.append($0) }
             return gate
@@ -305,6 +311,112 @@ final class LibraryLaunchGateTests: XCTestCase {
         await next.gate.pass()
         XCTAssertTrue(next.store.isClaimed(.notes))
         XCTAssertEqual(try placed(), [])
+    }
+
+    // MARK: What the log says
+
+    /// The line at the opening, without how long it took.
+    private func opening(_ device: Device, file: StaticString = #filePath, line: UInt = #line) throws -> String {
+        let said = try XCTUnwrap(device.lines.first, file: file, line: line)
+        return try XCTUnwrap(said.wholeMatch(of: /LIBRARY MOVE gate wait ms=\d+ (.*)/), said, file: file, line: line).1.description
+    }
+
+    func testTheOpeningSaysWhatIsUnclaimed() async throws {
+        let moved = await Device(try full())
+        await moved.gate.pass()
+        XCTAssertEqual(try opening(moved), "stopped=false unclaimed=none sync=claimed")
+        // Nor does one with nothing left to do go without it.
+        let again = try await moved.relaunched()
+        await again.gate.pass()
+        XCTAssertEqual(try opening(again), "stopped=false unclaimed=none sync=claimed")
+
+        // Nothing to lose, so it opens without the claims.
+        let failing = await Device(try UserModulesFixture.empty(in: self))
+        failing.job.hook = { if $0 == .beforeCommit { throw POSIXError(.ENOSPC) } }
+        await failing.gate.pass()
+        XCTAssertEqual(failing.store.claimedKinds, [])
+        XCTAssertEqual(try opening(failing), "stopped=false unclaimed="
+            + "book,commentary,devotional,dictionary,highlights,notes,plan,quiz,translation sync=unclaimed")
+
+        // Set aside, then with one claim that still can't be made.
+        for refuses in [false, true] {
+            let device = await Device(try full())
+            device.job.hook = { if $0 == .personalStaged { throw Killed() } }
+            let state = await device.gate.start()
+            guard case .stopped = state else { return XCTFail("\(state)") }
+            XCTAssertEqual(device.lines, [])
+            let store = device.store
+            device.job.hook = { step in
+                if refuses, step == .beforeCommit, store.claimedKinds.count == 8 { throw POSIXError(.ENOSPC) }
+            }
+            device.gate.openWithout()
+            let end = await next(device.gate)
+            XCTAssertEqual(end, .open)
+            let left = every.subtracting(store.claimedKinds).map(\.rawValue)
+            XCTAssertEqual(left.count, refuses ? 1 : 0)
+            XCTAssertEqual(try opening(device), "stopped=true unclaimed=\(left.first ?? "none") sync=\(refuses ? "unclaimed" : "claimed")")
+        }
+    }
+
+    func testAnOldBranchIsNamedOnceForEachPlaceAfterTheOpening() async throws {
+        let device = await Device(try UserModulesFixture.empty(in: self)), store = device.store
+        // One kind is left behind.
+        device.job.hook = { if $0 == .beforeCommit, store.claimedKinds.count == 8 { throw POSIXError(.ENOSPC) } }
+        XCTAssertFalse(store.isClaimed(.quiz))
+        await device.gate.pass()
+        XCTAssertEqual(device.lines.count, 1, "What was asked before the opening isn't one: \(device.lines)")
+        let left = try XCTUnwrap(every.subtracting(store.claimedKinds).first)
+        XCTAssertEqual(try opening(device), "stopped=false unclaimed=\(left.rawValue) sync=unclaimed")
+
+        for _ in 0..<3 { XCTAssertFalse(store.isClaimed(left)) }; let first = #line
+        XCTAssertFalse(store.isClaimed(left)); let second = #line
+        for kind in every where kind != left { XCTAssertTrue(store.isClaimed(kind)) }
+        let named = [first, second].map { "LIBRARY OLD BRANCH kind=\(left.rawValue) at=Lamp_BibleTests/LibraryLaunchGateTests.swift:\($0)" }
+        XCTAssertEqual(Array(device.lines.dropFirst()), named)
+
+        // Another file in the store's place starts the claims anew, not this.
+        try await Task.detached { try store.forceResetDatabase() }.value
+        for kind in every { XCTAssertFalse(store.isClaimed(kind)) }; let third = #line
+        let asked = device.lines.dropFirst(3).filter { $0.contains("LibraryLaunchGateTests") }
+        XCTAssertEqual(asked.sorted(), every.map {
+            "LIBRARY OLD BRANCH kind=\($0.rawValue) at=Lamp_BibleTests/LibraryLaunchGateTests.swift:\(third)"
+        }.sorted())
+
+        // The conversion asks what is left to move, and uses nothing old.
+        let before = device.lines
+        device.job.hook = { _ in }
+        try await device.job.recoverClaims(source: nil, orEmpty: true)
+        XCTAssertEqual(store.claimedKinds, every)
+        XCTAssertEqual(device.lines, before)
+
+        // A store that isn't the app's says nothing in the app's log.
+        let other = await Device(try UserModulesFixture.empty(in: self))
+        other.logs = false
+        other.job.hook = { if $0 == .beforeCommit { throw POSIXError(.ENOSPC) } }
+        await other.gate.pass()
+        XCTAssertFalse(other.store.isClaimed(.quiz))
+        XCTAssertNil(other.store.oldBranches.withLock { $0?.seen })
+    }
+
+    /// Every kind's search reads its own files once all are claimed. The lists
+    /// kept for a search of the old store's have no reader then.
+    func testAClaimedStoreKeepsNoWordLists() async throws {
+        func unlisted(_ store: ModuleDatabase) throws -> [String] {
+            try store.read { db in try LampSearchWords.indexes(in: db).filter { try !LampSearchWords.isCurrent(index: $0, in: db) } }
+        }
+        let old = try full()
+        XCTAssertFalse(try unlisted(old).isEmpty)
+        await SearchIndexMaintenance.refreshWordLists(in: old).value
+        XCTAssertEqual(try unlisted(old), [])
+
+        let device = await Device(try full())
+        await device.gate.pass()
+        XCTAssertTrue(device.store.isSyncClaimed)
+        let before = try unlisted(device.store), opens = ModuleDatabase.opens(of: device.store.fileURL).count
+        XCTAssertFalse(before.isEmpty)
+        await SearchIndexMaintenance.refreshWordLists(in: device.store).value
+        XCTAssertEqual(try unlisted(device.store), before)
+        XCTAssertEqual(ModuleDatabase.opens(of: device.store.fileURL).count, opens)
     }
 
     // MARK: Pictures left in the older folder

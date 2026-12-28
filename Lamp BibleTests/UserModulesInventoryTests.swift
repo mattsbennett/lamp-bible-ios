@@ -181,7 +181,7 @@ final class LibraryClaimsTests: XCTestCase {
             XCTAssertTrue(try XCTUnwrap(columns.last).isNotNull)
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM library_claims"), 0)
         }
-        XCTAssertFalse(ModuleType.allCases.contains(where: store.isClaimed))
+        XCTAssertFalse(ModuleType.allCases.contains { store.isClaimed($0) })
     }
 
     func testMigrationKeepsClaimsFromAnEarlierIdentifier() throws {

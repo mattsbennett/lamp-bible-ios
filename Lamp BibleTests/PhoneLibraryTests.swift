@@ -15,7 +15,7 @@ func assertSharedLibraryIsEmpty(file: StaticString = #filePath, line: UInt = #li
     let store = ModuleDatabase.shared
     XCTAssertEqual(try store.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM library_claims") },
                    0, file: file, line: line)
-    XCTAssertFalse(ModuleType.allCases.contains(where: store.isClaimed), file: file, line: line)
+    XCTAssertFalse(ModuleType.allCases.contains { store.isClaimed($0) }, file: file, line: line)
     for name in ["Modules", "Databases"] {
         let folder = PhoneLibrary.shared.library.rootURL.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: folder.path) {

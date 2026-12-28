@@ -4031,9 +4031,9 @@ final class NotesStoreTests: XCTestCase {
         // ownership check before the first database access in each operation.
         final class Probe: ModuleDatabase {
             let calls = OSAllocatedUnfairLock(initialState: [Bool]())
-            override func isClaimed(_ kind: ModuleType) -> Bool {
+            override func isClaimed(_ kind: ModuleType, file: StaticString, line: UInt) -> Bool {
                 if kind == .notes { calls.withLock { $0.append(Thread.isMainThread) } }
-                return super.isClaimed(kind)
+                return super.isClaimed(kind, file: file, line: line)
             }
         }
         let fixture = try await claimedNotes()
