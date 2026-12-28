@@ -3372,25 +3372,32 @@ final class CompiledModuleLandingTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let source = try Self.carrying(Self.bookNamingPictures(id: id), id: id, files: [("two.png", Self.secondPicture)], in: folder)
-        let database = folder.appendingPathComponent("unpacked.sqlite")
-        try LampZlib.decompress(fileAt: source, to: database)
-        let prepared = try LampModuleMedia.prepare(
-            databaseAt: database, moduleID: id, kind: .book, stagingFolder: folder.appendingPathComponent("staging")
-        )
 
-        let copy = try ModuleSyncManager.libraryCopy(
-            of: source, carried: .init(strippedDatabaseURL: prepared.strippedDatabaseURL), in: folder
-        )
+        let report = try await manager.importDocument(ModuleSyncManager.readDocument(at: source))
 
-        XCTAssertNotEqual(copy, source)
-        let unpacked = folder.appendingPathComponent("copy.sqlite")
-        try LampZlib.decompress(fileAt: copy, to: unpacked)
+        XCTAssertEqual(report.files.map(\.outcome), [.placed])
+        let root = database.phone.library.rootURL
+        let unpacked = folder.appendingPathComponent("stored.sqlite")
+        try LampZlib.decompress(fileAt: LibraryConversion.archive(of: id, in: root), to: unpacked)
         let queue = try DatabaseQueue(path: unpacked.path)
         let tables = try await queue.read { try String.fetchAll($0, sql: "SELECT name FROM sqlite_master WHERE type = 'table'") }
         try queue.close()
         XCTAssertFalse(tables.contains("module_media"))
         XCTAssertTrue(tables.contains("book_modules"))
-        XCTAssertEqual(try ModuleSyncManager.libraryCopy(of: source, carried: .init(), in: folder), source)
+        // Core strips the table too, but would add a second copy of the picture.
+        XCTAssertNotNil(bookPicture("two.png", of: id))
+        XCTAssertFalse(try FileManager.default.subpathsOfDirectory(atPath: root.path).contains { $0.hasSuffix("two.png") })
+
+        // Last written by an older SQLite, so packing it again would change its bytes.
+        let bare = id + "-bare", plain = folder.appendingPathComponent("\(bare).lamp")
+        _ = try LampModuleCompiler().compile(
+            data: Data(XCTUnwrap(Self.minimalSource(.book, id: bare)).utf8), sourceFilename: "\(bare).json", destinationURL: plain
+        )
+        var older = try LampZlib.decompress(Data(contentsOf: plain))
+        older.replaceSubrange(96..<100, with: withUnsafeBytes(of: UInt32(3_045_001).bigEndian) { Data($0) })
+        try LampZlib.compress(older).write(to: plain)
+        try await manager.importDocument(ModuleSyncManager.readDocument(at: plain))
+        XCTAssertEqual(try Data(contentsOf: LibraryConversion.archive(of: bare, in: root)), try Data(contentsOf: plain))
     }
 
     /// A `.lamp` of a database `build` makes, named `name`, in a folder of
@@ -29668,13 +29675,6 @@ final class LibraryPassControllerTests: XCTestCase {
         try data.write(to: url)
         await f.server.resetLog()
         try await manager.importModuleFromFile(url: url, moduleType: .notes)
-        // Fixtures never consult the app's active storage. Supply the endpoint
-        // explicitly to the same publication step a live import reaches.
-        try await manager.publishImportedFile(type: .notes, moduleId: "study", fileName: "study.lamp",
-                                               to: LibraryServerStorage(server: f.server)) {
-            XCTFail("Already held in the library")
-            return data
-        }
         let early = await f.server.writes
         XCTAssertTrue(early.isEmpty)
         let report = try await f.run()

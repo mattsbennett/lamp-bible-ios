@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import GRDB
 @testable import LampCore
@@ -501,6 +502,124 @@ final class LibraryLaunchGateTests: XCTestCase {
             XCTAssertTrue(landed, "\(kind)")
             XCTAssertEqual(try contents(of: store).rows, rows, "\(kind)")
         }
+    }
+
+    /// A module of `source`'s JSON, or an empty database, with `change` made to
+    /// it, as the file it is shared as.
+    private func file(_ id: String, source: String? = nil, _ change: (Database) throws -> Void) throws -> Data {
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        let archive = folder.appendingPathComponent("\(id).lamp"), database = folder.appendingPathComponent("\(id).sqlite")
+        if let source {
+            _ = try LampModuleCompiler().compile(data: Data(source.utf8), sourceFilename: "\(id).json", destinationURL: archive)
+            try LampZlib.decompress(fileAt: archive, to: database)
+            try fm.removeItem(at: archive)
+        }
+        let queue = try DatabaseQueue(path: database.path)
+        try queue.write(change)
+        try queue.close()
+        try LampZlib.compress(fileAt: database, to: archive)
+        return try Data(contentsOf: archive)
+    }
+
+    private func book(_ id: String) -> String {
+        #"""
+        {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "book", "title": "Study", "language": "en"},
+         "sections": [{"id": "one", "type": "chapter", "title": "One",
+           "content": [{"type": "paragraph", "content": {"text": "T."}}]}],
+         "media": [{"id": "map", "type": "image", "filename": "map.png", "mimeType": "image/png"}]}
+        """#
+    }
+
+    /// The import asks for the claim of the kind it reads a file as, and core
+    /// writes the kind that it does. The file here is one to the first and
+    /// `other`, unclaimed, to the second. `folders` may stay, empty.
+    private func assertRefused(
+        _ file: Data, id: String, as kind: ModuleType, orAs other: ModuleType, on device: Device, saying: String,
+        folders: [String] = [], line: UInt = #line
+    ) async throws {
+        let store = device.store, library = store.phone.library
+        func held() async throws -> [String] {
+            let modules = try await library.checkedModuleFiles()
+            var all = try modules.map { "\($0.module) \(LibrarySyncPass.digest(try Data(contentsOf: $0.fileURL)))" }
+            all += try await library.highlightSets().map { "\($0)" }
+            all += try await library.verseNotes().map { "\($0)" }
+            all += try await library.editableModules().map { "\($0)" }
+            return all
+        }
+        XCTAssertTrue(store.isClaimed(kind), line: line)
+        XCTAssertFalse(store.isClaimed(other), line: line)
+        let before = try contents(of: store), had = try await held()
+        XCTAssertFalse(had.isEmpty, line: line)
+        let heard = await hearing {
+            do {
+                try await device.manager.takeIn(file, id: id, type: kind)
+                XCTFail("It went in", line: line)
+            } catch { XCTAssertEqual(error.localizedDescription, saying, line: line) }
+        }
+        XCTAssertEqual(heard, [], line: line)
+        let after = try contents(of: store)
+        XCTAssertEqual(after.files.filter { !folders.contains($0) }, before.files, line: line)
+        XCTAssertEqual(after.rows, before.rows, line: line)
+        let has = try await held()
+        XCTAssertEqual(has, had, line: line)
+        XCTAssertEqual(store.personalWrites.insideCount, 0, line: line)
+    }
+
+    func testABookThatCoreReadsAsACommentaryIsRefused() async throws {
+        let device = try await opened(leaving: .commentary), picture = Data("a map".utf8)
+        try await device.manager.takeIn(file("kept", source: book("kept")) { _ in }, id: "kept", type: .book)
+        let study = try file("study", source: book("study")) { db in
+            try db.execute(sql: """
+                DROP TABLE module_format;
+                CREATE TABLE series_meta (id TEXT, name TEXT, abbreviation TEXT);
+                INSERT INTO series_meta VALUES ('study', 'Study', 'S');
+                CREATE TABLE module_media (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL, bytes BLOB NOT NULL);
+                """)
+            let sha = SHA256.hash(data: picture).map { String(format: "%02x", $0) }.joined()
+            try db.execute(sql: "INSERT INTO module_media VALUES ('map.png', ?, ?, ?)", arguments: [picture.count, sha, picture])
+        }
+        let folders = ModuleMediaStorage(database: device.store).bookFolders(for: "study")
+        let placed = OSAllocatedUnfairLock(initialState: false)
+        try await ModuleSyncManager.$afterPlacingMedia.withValue({
+            placed.withLock { $0 = LampBookMediaFiles.url(for: "map.png", in: folders) != nil }
+        }) {
+            try await assertRefused(
+                study, id: "study", as: .book, orAs: .commentary, on: device,
+                saying: "Import failed: study.lamp isn't a module Lamp Bible can read: it could be a Book module or a Commentary module.",
+                folders: ["ModuleMediaCache", "ModuleMediaCache/study"]
+            )
+        }
+        XCTAssertTrue(placed.withLock { $0 })
+        XCTAssertNil(LampBookMediaFiles.url(for: "map.png", in: folders))
+    }
+
+    func testHighlightsThatCoreReadsAsNotesAreRefused() async throws {
+        let device = try await opened(leaving: .notes)
+        try await device.store.phone.library.saveHighlightSet(
+            .init(id: "kept", name: "Kept", description: nil, translationID: "BSBs")
+        )
+        let marks = try file("marks") { db in
+            try db.execute(sql: """
+                CREATE TABLE module_meta (id TEXT, name TEXT);
+                INSERT INTO module_meta VALUES ('marks', 'Marks');
+                CREATE TABLE highlight_sets (id TEXT PRIMARY KEY, module_id TEXT, name TEXT, description TEXT,
+                    translation_id TEXT, created INTEGER, last_modified INTEGER);
+                INSERT INTO highlight_sets VALUES ('set', 'marks', 'Marks', NULL, 'BSBs', 1700000000, 1700000000);
+                CREATE TABLE highlights (id INTEGER PRIMARY KEY, set_id TEXT, ref INTEGER, sc INTEGER, ec INTEGER,
+                    style INTEGER, color TEXT);
+                INSERT INTO highlights VALUES (1, 'set', 1001001, 0, 5, 0, '#FFCC00');
+                CREATE VIEW note_entries AS SELECT 'marks:1001001' AS id, 'marks' AS module_id, 1001001 AS verse_id,
+                    1 AS book, 1 AS chapter, 1 AS verse, 'Note' AS title, 'Daybreak' AS content,
+                    NULL AS verse_refs_json, 1700000000 AS last_modified, NULL AS footnotes_json;
+                """)
+        }
+        try await assertRefused(
+            marks, id: "marks", as: .highlights, orAs: .notes, on: device,
+            saying: "Import failed: marks.lamp isn't a module Lamp Bible can read: it could be a Highlights module or a Notes module."
+        )
     }
 
     func testAPlanInTheAppsOwnUnclaimedStoreIsNotRemoved() async throws {

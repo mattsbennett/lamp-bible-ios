@@ -428,7 +428,7 @@ struct HighlightStore {
                 ? LampLibrary.canonicalHighlightSetID(id, translationID: translation) : id
         }
         let free = try !database.registry.contains(id: moduleID)
-        _ = try await library.importPersonalStudyData(from: url, forSync: false)
+        _ = try await library.importPersonalStudyData(from: url, forSync: false, expectedKind: .highlights)
         defer { database.personalMarksDidChange() }
         guard free, let id else { return }
         let sets = try await library.highlightSets()

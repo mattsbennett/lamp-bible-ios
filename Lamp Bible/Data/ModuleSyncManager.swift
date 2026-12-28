@@ -448,9 +448,9 @@ class ModuleSyncManager: ObservableObject {
         do {
             // One copy of the file as picked, a plain file whatever a link
             // pointed at, which everything reads: the ID, the unpack, the
-            // digest, the import and the publish, so a file changed in Files
-            // while the overwrite question is open can't be installed or
-            // published in place of the one asked about.
+            // digest and the import, so a file changed in Files while the
+            // overwrite question is open can't be installed in place of the
+            // one asked about.
             let isJSON = url.pathExtension.lowercased() == "json"
             let snapshot = folder.appendingPathComponent(isJSON ? "picked.json" : "picked.lamp")
             try FileManager.default.copyItem(at: url.resolvingSymlinksInPath(), to: snapshot)
@@ -579,8 +579,7 @@ class ModuleSyncManager: ObservableObject {
                 // The pass this asks for sends it, and settles it with one
                 // the server may hold already.
                 _ = try await importLamp(
-                    document, snapshot: snapshot, databaseURL: databaseURL, inspected: inspected,
-                    publishing: false
+                    document, snapshot: snapshot, databaseURL: databaseURL, inspected: inspected
                 )
                 return true
             }
@@ -705,14 +704,6 @@ class ModuleSyncManager: ObservableObject {
         try await importModuleFromFile(url: compiled.outputURL, moduleType: .translation)
     }
 
-    /// What taking in a module did with the media it carried
-    /// (`LampModuleMedia`): what became of each file, and the module
-    /// without its table, in the import's work folder, when it carried one.
-    struct CarriedMediaImport {
-        var report = LampModuleMediaReport()
-        var strippedDatabaseURL: URL?
-    }
-
     #if DEBUG
     @TaskLocal static var afterPlacingMedia: (@Sendable () async throws -> Void)?
     #endif
@@ -737,7 +728,7 @@ class ModuleSyncManager: ObservableObject {
         snapshot: URL,
         workFolder: URL,
         integrityChecked: Bool
-    ) async throws -> CarriedMediaImport {
+    ) async throws -> LampModuleMediaReport {
         try database.beginEdit(type)
         defer { database.endEdit(type) }
         defer {
@@ -769,7 +760,7 @@ class ModuleSyncManager: ObservableObject {
                 try FileManager.default.copyItem(at: snapshot, to: source)
             }
             try await HighlightStore(database: database).importFile(source, unpacked: tempURL, moduleID: id)
-            return CarriedMediaImport()
+            return LampModuleMediaReport()
         }
         // Core names the installation by its content. A filename fallback
         // could put it under another ID, or leave it out of the inventory.
@@ -803,10 +794,10 @@ class ModuleSyncManager: ObservableObject {
             stagingFolder: workFolder.appendingPathComponent("media", isDirectory: true),
             beforeStaging: { try Self.requireFreeSpace($0, at: workFolder, here: here) }
         )
-        var carried = CarriedMediaImport(strippedDatabaseURL: prepared.strippedDatabaseURL)
+        let report: LampModuleMediaReport
         var placed: [LampModuleMedia.Placed] = []
         do {
-            carried.report = try placeCarriedMedia(
+            report = try placeCarriedMedia(
                 prepared, of: id, type: type, libraryPaths: [], claims: claims,
                 stagingFolder: workFolder.appendingPathComponent("placing", isDirectory: true), placed: &placed
             )
@@ -823,7 +814,9 @@ class ModuleSyncManager: ObservableObject {
             // Core copies the source date. A hand pick dates the private
             // copy, but the pass ignores that date for already agreed bytes.
             try FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: installing.path)
-            try await library.installReporting(from: installing)
+            // Core works the kind out for itself, and only `type` is known
+            // to be claimed.
+            try await library.installReporting(from: installing, expectedKind: type)
         } catch {
             placed.forEach { $0.removeIfStillHere() }
             throw error
@@ -835,7 +828,7 @@ class ModuleSyncManager: ObservableObject {
             database.phone.planMetadata.invalidate(translationID: id)
         }
         print("Imported \(type.rawValue) module \(id) from SQLite")
-        return carried
+        return report
     }
 
     /// Core uses the filename as its fallback ID. Pack in a separate
@@ -847,17 +840,6 @@ class ModuleSyncManager: ObservableObject {
         let archive = folder.appendingPathComponent("\(id).lamp")
         try LampPublishedSQLite.pack(fileAt: database, to: archive)
         return archive
-    }
-
-    /// The file a module taken in from `snapshot` goes into the library as:
-    /// the very file, when it carried no media, or the module without its
-    /// table, packed again in `folder`, so the library never holds the
-    /// table and each picture goes up once, as itself.
-    nonisolated static func libraryCopy(of snapshot: URL, carried: CarriedMediaImport, in folder: URL) throws -> URL {
-        guard let stripped = carried.strippedDatabaseURL else { return snapshot }
-        let packed = folder.appendingPathComponent("stripped-\(UUID().uuidString).lamp")
-        try LampZlib.compress(fileAt: stripped, to: packed)
-        return packed
     }
 
     /// The name in `url`'s folder that the volume takes for `url`'s own but
@@ -1532,8 +1514,7 @@ class ModuleSyncManager: ObservableObject {
     }
 
     /// Imports the `.lamp` at `url`, which must hold a module of
-    /// `moduleType`, read once (`readDocument`). If cloud storage is
-    /// available, also writes it to the library for sync.
+    /// `moduleType`, read once (`readDocument`).
     func importModuleFromFile(url: URL, moduleType: ModuleType) async throws {
         let since = database.personalWrites.count
         let document = try await Self.readDocument(at: url, since: since)
@@ -1545,14 +1526,13 @@ class ModuleSyncManager: ObservableObject {
         try await importDocument(document)
     }
 
-    /// A `.lamp` read into `databaseURL`, taken in under the ID it holds,
-    /// then published under that ID's file name, without any media it
-    /// carried: the pictures go up from where they were placed, in the pass.
+    /// A `.lamp` read into `databaseURL`, taken in under the ID it holds. The
+    /// next pass sends it, and the pictures it carried from where they were
+    /// placed.
     private func importLamp(
-        _ document: ModuleDocument, snapshot: URL, databaseURL: URL, inspected: Bool,
-        publishing: Bool = true
+        _ document: ModuleDocument, snapshot: URL, databaseURL: URL, inspected: Bool
     ) async throws -> LampModuleMediaReport {
-        // Keep the edit open through publication too.
+        // Kept open past the install, until its module is adopted.
         try database.beginEdit(document.type)
         defer { database.endEdit(document.type) }
         #if DEBUG
@@ -1561,44 +1541,42 @@ class ModuleSyncManager: ObservableObject {
         // The document's own folder, which it removes when it is let go.
         let folder = snapshot.deletingLastPathComponent()
         let since = document.since
-        let fileName = "\(document.id).lamp"
-        func install() async throws -> CarriedMediaImport {
-            try await importModule(
-                fromDatabaseAt: databaseURL, id: document.id, type: document.type,
-                snapshot: snapshot, workFolder: folder, integrityChecked: inspected
-            )
+        func install() async throws -> LampModuleMediaReport {
+            do {
+                return try await importModule(
+                    fromDatabaseAt: databaseURL, id: document.id, type: document.type,
+                    snapshot: snapshot, workFolder: folder, integrityChecked: inspected
+                )
+            } catch LampPortableModuleInspector.InspectionError.wrongKind(let expected, let actual) {
+                throw ModuleSyncError.importFailed(
+                    "\(document.source.lastPathComponent) isn't a module Lamp Bible can read: "
+                        + "it could be a \(expected.displayName) module or a \(actual.displayName) module."
+                )
+            }
         }
-        let carried: CarriedMediaImport
+        let report: LampModuleMediaReport
         if [.notes, .devotional].contains(document.type) {
-            carried = try await installAndAdopt(id: document.id, kind: document.type, since: since, install)
+            report = try await installAndAdopt(id: document.id, kind: document.type, since: since, install)
         } else if PersonalConversionPreflight.kinds.contains(document.type) {
-            carried = try await database.personalWrites.write(since: since) { try await install() }
+            report = try await database.personalWrites.write(since: since) { try await install() }
         } else {
-            carried = try await install()
+            report = try await install()
         }
 
-        guard database.isAppDatabase else { return carried.report }
+        guard database.isAppDatabase else { return report }
         if let endpoint = libraryEndpoint(for: await getStorage()), await LibrarySyncPass.isInUse(at: endpoint) {
-            // Sent from here, not by a pass: a wipe since took what it says.
-            if PersonalConversionPreflight.kinds.contains(document.type) { try database.personalWrites.check(since: since) }
-            if publishing {
-                try await publishImportedFile(type: document.type, moduleId: document.id, fileName: fileName, to: endpoint) {
-                    let published = try Self.libraryCopy(of: snapshot, carried: carried, in: folder)
-                    return try Data(contentsOf: published, options: .mappedIfSafe)
-                }
-            }
             await LibrarySyncPass.schedule(on: endpoint)
         }
 
         print("[ModuleSyncManager] Imported module from file: \(document.id)")
         await SearchIndexMaintenance.refreshWordLists()
-        return carried.report
+        return report
     }
 
     // Keep a pass from seeing the dated hand pick before it becomes editable.
     @MainActor private func installAndAdopt(
-        id: String, kind: ModuleType, since: Int, _ install: () async throws -> CarriedMediaImport
-    ) async throws -> CarriedMediaImport {
+        id: String, kind: ModuleType, since: Int, _ install: () async throws -> LampModuleMediaReport
+    ) async throws -> LampModuleMediaReport {
         // The one write that waits for the gate, which a wipe holds while it
         // waits for the door. Holding it keeps a wipe off, so it only asks.
         assert(!database.personalWrites.isInside, "An import inside the door is waiting for the pass gate")
@@ -1610,10 +1588,10 @@ class ModuleSyncManager: ObservableObject {
             try database.personalWrites.check(since: since, holdingGate: true)
             let path = try LampExactID(LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: id))
             let snapshot = try await database.notesOutsidePass(importing: path, kind: kind)
-            let carried = try await install()
+            let report = try await install()
             let endpoint = database.isAppDatabase ? libraryEndpoint(for: getStorage()) : nil
             await database.finishModuleImport(path, kind: kind, snapshot: snapshot, source: endpoint?.librarySource ?? "")
-            return carried
+            return report
         }
     }
 

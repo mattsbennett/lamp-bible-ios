@@ -1156,7 +1156,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "ModuleDatabase.swift": ["TranslationRows.getAllTranslations"],
             // Preflight's unclaimed inventory and the claim-aware readers.
             "LibraryConversionPreflight.swift": ["database.getAllTranslations"],
-            "LibrarySyncPass.swift": ["database.getTranslation"],
             "ModuleSharing.swift": ["reads.getTranslation", "reads.getAllTranslations"],
             "ModuleSyncManager.swift": ["reads.getAllTranslations", "BundledModuleDatabase.shared.getAllTranslations"]
         ])

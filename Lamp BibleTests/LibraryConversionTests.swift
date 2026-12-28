@@ -1123,13 +1123,6 @@ final class LibraryConversionTests: XCTestCase {
         }
         XCTAssertEqual(notices, 1)
         XCTAssertEqual(try manager.translationImportLibrary().namesByTranslationID["HEB1"], "Revised Genesis")
-        // Fixtures keep automatic sync off. Exercise the publication step
-        // against just this server, without scheduling a background pass.
-        try await manager.publishImportedFile(type: .translation, moduleId: "HEB1", fileName: "HEB1.lamp",
-                                              to: LibraryServerStorage(server: server)) {
-            XCTFail("A claimed import must leave publication to the pass")
-            return bytes
-        }
         let before = await server.file(translationPath)
         XCTAssertNotEqual(before?.data, bytes)
         let report = try await runPass(store, server)
