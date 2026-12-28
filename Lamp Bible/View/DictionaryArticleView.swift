@@ -58,7 +58,6 @@ struct DictionaryArticleSheet: View {
     @Environment(\.leaveStudySheet) private var leaveStudySheet
     @Environment(\.studyNavigator) private var studyNavigator
     @Environment(\.readerLexicon) private var readerLexicon
-    @State private var revision = 0
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -89,12 +88,6 @@ struct DictionaryArticleSheet: View {
                     }
                     .navigationDestination(for: DictionaryArticlePlace.self) { page($0) }
                 }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
-            if (pinned != nil || lexiconID != nil) && DictionariesView.shouldRefresh(for: notice) {
-                places.cancel()
-                revision &+= 1
             }
         }
         .lampSheet(item: $preview) { _ in
@@ -169,7 +162,6 @@ struct DictionaryArticleSheet: View {
         }
         .id(place)
         .id(text.size)
-        .id(revision)
     }
 
     private var articleActions: StudyArticleActions? {
@@ -432,12 +424,23 @@ struct DictionaryArticlePageView: View {
     let expectedID: LampPinnedItem.ID?
     let closeSheet: (() -> Void)?
     let back: (() -> Void)?
+    var user = ModuleDatabase.shared
+    var pictures: (LampPictureEdition) -> PictureEditionDownload = PictureEditionDownload.of
     let onSenses: (LampDictionaryResult) -> Void
 
-    private struct Loaded {
+    /// What is read again: another entry, or this one after the dictionaries changed.
+    private struct Reading: Hashable {
         let place: DictionaryArticlePlace
+        let revision: Int
+    }
+
+    private struct Loaded {
+        let reading: Reading
         let page: DictionaryArticlePage?
-        let serial = UUID()
+        /// The same for an entry read again, so the page isn't sent to its
+        /// top. Pictures that come in above still push the text down.
+        let serial: UUID
+        var place: DictionaryArticlePlace { reading.place }
     }
 
     private var place: DictionaryArticlePlace { selection?.place ?? opening }
@@ -446,6 +449,7 @@ struct DictionaryArticlePageView: View {
     @State private var chipFrame = ChipFrame()
     @State private var loaded: Loaded?
     @State private var landed: UUID?
+    @State private var revision = 0
     private var style: BookTextStyle { .tool(text) }
 
     @ViewBuilder var body: some View {
@@ -468,7 +472,7 @@ struct DictionaryArticlePageView: View {
         ZStack {
             if let loaded, loaded.place == place {
                 if let page = loaded.page, expectedID == nil || page.pin.id == expectedID {
-                    article(page, serial: loaded.serial)
+                    article(page, serial: loaded.serial, revision: loaded.reading.revision)
                         .environment(\.openURL, OpenURLAction { onOpen($0, page.document?.references ?? []) })
                 } else {
                     VStack {
@@ -481,12 +485,20 @@ struct DictionaryArticlePageView: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: place) { [place] in
-            guard loaded?.place != place else { return }
-            let page = try? await DictionaryArticlePages.read(place, fontSize: style.fontSize, user: .shared)
+        .task(id: Reading(place: place, revision: revision)) { [place, revision] in
+            let reading = Reading(place: place, revision: revision)
+            guard loaded?.reading != reading else { return }
+            let page = try? await DictionaryArticlePages.read(place, fontSize: style.fontSize, user: user)
             guard !Task.isCancelled, place == self.place else { return }
-            loaded = Loaded(place: place, page: page)
+            if let edition = page?.pictureEdition { pictures(edition).isOfferedAgain() }
+            let serial = loaded?.place == place ? loaded?.serial : nil
+            loaded = Loaded(reading: reading, page: page, serial: serial ?? UUID())
             onTitle?(page?.title ?? place.key.string)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
+            guard DictionariesView.shouldRefresh(for: notice) else { return }
+            cancelLinks()
+            revision &+= 1
         }
     }
 
@@ -503,7 +515,7 @@ struct DictionaryArticlePageView: View {
         }
     }
 
-    private func article(_ page: DictionaryArticlePage, serial: UUID) -> some View {
+    private func article(_ page: DictionaryArticlePage, serial: UUID, revision: Int) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: style.paragraphSpacing) {
@@ -536,6 +548,9 @@ struct DictionaryArticlePageView: View {
                             title.id(-1)
                             chips
                         }
+                        if let edition = page.pictureEdition {
+                            PictureEditionRow(download: pictures(edition))
+                        }
                         if let actions, actions.offers(page.pin) {
                             StudyArticleButtons(actions: actions, item: page.pin, place: place)
                             Divider()
@@ -548,12 +563,18 @@ struct DictionaryArticlePageView: View {
                     }
                     if let document = page.document {
                         ForEach(document.blocks.indices, id: \.self) { index in
-                            BookContentBlockView(
-                                index: index, document: document, moduleId: page.entry.moduleID,
-                                mediaByID: page.mediaByID, style: style
-                            )
-                            .equatable()
-                            .environment(\.moduleMediaLookup, page.mediaLookup)
+                            // In a stack of its own: the lazy one would take the
+                            // inner id for the row's, the same for every row.
+                            VStack(spacing: 0) {
+                                BookContentBlockView(
+                                    index: index, document: document, moduleId: page.entry.moduleID,
+                                    mediaByID: page.mediaByID, style: style
+                                )
+                                .equatable()
+                                .environment(\.moduleMediaLookup, page.mediaLookup)
+                                // A picture looked for before is looked for again.
+                                .id(revision)
+                            }
                             .id(index)
                         }
                     }

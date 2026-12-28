@@ -39,7 +39,6 @@ struct DictionariesView: View {
                         onTitle: { title = $0 }, opensBooksInSheet: close != nil
                     )
                 }
-                .id(revision)
             } else if let catalog {
                 let scope = scope(in: catalog)
                 DictionaryIndexView(catalog: catalog, scope: scope, lastArticle: lastArticle) { entry, selection in

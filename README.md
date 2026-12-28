@@ -25,6 +25,8 @@ The Library lists a dictionary’s articles by division, including dictionaries 
 
 Article pictures sync under `DictionaryMedia/<module>/<file>` and stay in `DictionaryMediaCache/<module>` on the phone. A shared `.lamp` file carries only the references. Figure captions remain visible while a picture is missing.
 
+The app holds the three UBS handbooks (animals, plants and human-made things) without their pictures. **Download Pictures**, at the head of their articles, gets the edition with them, 64 to 109 MB, and installs it in place of the app’s own copy. The download goes on when you leave the article, for as long as iOS lets Lamp run.
+
 A link such as `lampbible://dictionary?module=sample&entry=wheel&anchor=plate` opens the named entry. An anchor can name a block or a part of a figure. If the anchor is absent or missing, the entry opens at the top. When both the entry and its article match a search, Search shows just the article. Strong’s lookups skip articles.
 
 ## Repository layout

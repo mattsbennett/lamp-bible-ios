@@ -37,6 +37,9 @@ struct DictionaryArticlePage: Sendable {
     let anchor: LampBlockAnchor?
     let mediaByID: [String: MediaReference]
     let mediaLookup: ModuleMediaLookup
+    /// The edition with pictures that this dictionary, read from the app's own
+    /// copy, can be replaced by.
+    let pictureEdition: LampPictureEdition?
 }
 
 extension LampPinnedItem {
@@ -109,11 +112,15 @@ enum DictionaryArticlePages {
             for: found.entry.moduleID, among: try reads.dictionaryIDs()
         )
         try Task.checkCancellation()
+        let edition = resolution.bundled == nil ? nil : LampPictureEdition.named(found.entry.moduleID)
+        let isOffered = (try? edition?.isOffered(in: user, bundle: reads.bundle)) == true
+        try Task.checkCancellation()
         return DictionaryArticlePage(
             entry: entry, lexicon: lexicon, senses: parseUserSensesStatic(found.sensesJSON),
             title: found.article?.summary.title ?? found.entry.lemma,
             document: document, anchor: found.anchor,
-            mediaByID: mediaByID, mediaLookup: .dictionary(folders)
+            mediaByID: mediaByID, mediaLookup: .dictionary(folders),
+            pictureEdition: isOffered ? edition : nil
         )
     }
 

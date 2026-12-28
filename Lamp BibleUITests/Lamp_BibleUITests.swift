@@ -437,9 +437,16 @@ final class Lamp_BibleUITests: XCTestCase {
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(study.app.wait(for: .runningBackground, timeout: 10) || study.app.state == .runningBackgroundSuspended)
         study.app.activate()
-        XCTAssertTrue(study.maryChip(2).wait(for: \.isHittable, toEqual: true, timeout: 10),
-                      "The remounted article must start at the top")
-        XCTAssertTrue(study.maryChip(2).isSelected, "Restore the chosen entry after refresh")
+        // By its frame: XCTest fails a test that asks whether a block can be
+        // tapped just as the article read again puts a new one in its place.
+        let end = study.app.staticTexts["She returned to the disciples with the news."].firstMatch
+        XCTAssertTrue(end.waitForExistence(timeout: 10))
+        for _ in 0..<20 where end.frame.isEmpty { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+        XCTAssertTrue(study.app.frame.contains(end.frame), "The article read again isn't sent to its top")
+        for _ in 0..<4 where !study.secondChipVisible {
+            study.dragArticleVertically(from: 0.25, to: 0.85)
+        }
+        XCTAssertTrue(study.maryChip(2).isHittable && study.maryChip(2).isSelected, "Keep the chosen entry after refresh")
         XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
         study.tap("lamp.header.back")
         XCTAssertTrue(study.maryRow.wait(for: \.isHittable, toEqual: true, timeout: 10))
