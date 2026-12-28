@@ -27347,11 +27347,14 @@ final class WritingSaveLineTests: XCTestCase {
 /// clock stands in for one synced from a device whose clock is fast.
 final class NoteSaveStampTests: XCTestCase {
     private var database: ModuleDatabase!
-    private let ahead = Int(Date().timeIntervalSince1970) + 600
+    /// Set as each test begins: XCTest makes them all before the first runs,
+    /// and a long run would leave this in the past.
+    private var ahead = 0
     private let verse = 43_011_035
     private var moduleID = ""
 
     override func setUpWithError() throws {
+        ahead = Int(Date().timeIntervalSince1970) + 600
         database = try UserModulesFixture.empty(in: self)
         moduleID = "note-stamp-\(UUID().uuidString)"
         try database.saveModule(Module(

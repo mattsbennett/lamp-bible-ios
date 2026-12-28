@@ -130,11 +130,17 @@ final class PhoneLibraryTests: XCTestCase {
         for _ in 0..<2 { try await phone.load() }
         XCTAssertEqual(looks.withLock { $0 }, .init(again: 3, said: [line, line]))
         // The app's own log has it as often as the test was told.
-        let log = try OSLogStore(scope: .currentProcessIdentifier)
-        let logged = try log.getEntries(at: log.position(date: started), matching: NSPredicate(format: "composedMessage == %@", line))
-            .compactMap { $0 as? OSLogEntryLog }
-            // The position is only near, and other tests log this too.
-            .filter { $0.date >= started }
+        // A busy machine can be behind with it.
+        var logged: [OSLogEntryLog] = []
+        for _ in 0..<50 {
+            let log = try OSLogStore(scope: .currentProcessIdentifier)
+            logged = try log.getEntries(at: log.position(date: started), matching: NSPredicate(format: "composedMessage == %@", line))
+                .compactMap { $0 as? OSLogEntryLog }
+                // The position is only near, and other tests log this too.
+                .filter { $0.date >= started }
+            if logged.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
         XCTAssertEqual(logged.map(\.level), [.error, .error])
 
         // So is one whose archive alone has changed, as the database is no
