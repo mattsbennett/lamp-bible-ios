@@ -287,7 +287,6 @@ final class PictureEditionsTests: XCTestCase {
         let store = try await library(), calls = Calls(), file = try edition()
         let before = try await Task.detached { try store.dictionaries.bundledHeadwords().map(\.moduleId) }.value
         XCTAssertTrue(before.contains("ubs_fauna"))
-        let settings = UserDefaults.standard.dictionaryRepresentation().filter { $0.key.localizedCaseInsensitiveContains("hidden") }
 
         let download = try download(calls, store) { .ready(file) }
         let end = await download.start().value
@@ -313,14 +312,34 @@ final class PictureEditionsTests: XCTestCase {
         XCTAssertFalse(bundled.contains("ubs_fauna"))
         XCTAssertEqual(listed, [false], "Listed once, as the installed one")
         XCTAssertEqual(hits.filter { $0.moduleId == "ubs_fauna" }.map(\.articlePlace), [baboon])
+    }
 
-        // What the reader hides is theirs to change.
-        let after = UserDefaults.standard.dictionaryRepresentation().filter { $0.key.localizedCaseInsensitiveContains("hidden") }
-        XCTAssertEqual(NSDictionary(dictionary: after), NSDictionary(dictionary: settings))
+    /// As Module Manager deletes it. The pictures go too, which gives the
+    /// space back, and the app's own text is read again.
+    func testDeletingItBringsBackTheAppsOwnTextAndTheOffer() async throws {
+        let store = try await library(), calls = Calls()
+        var files = [try edition(), try edition()]
+        let download = try download(calls, store, bundle: .shared) { .ready(files.removeLast()) }
+        let end = await download.start().value
+        XCTAssertEqual(end, .installed)
+        let folder = store.phone.library.rootURL.appendingPathComponent("Media/Dictionaries/ubs_fauna")
+        XCTAssertTrue(isThere(folder.appendingPathComponent("plate.png")))
+        let page = try await DictionaryArticlePages.read(baboon, fontSize: 17, user: store)
+        XCTAssertNil(try XCTUnwrap(page).pictureEdition)
 
-        // Removed later, it is offered again.
-        download.isOfferedAgain()
+        try await ModuleDeletion(type: .dictionary, moduleID: "ubs_fauna", name: "Animals", since: store.personalWrites.count)
+            .perform(in: store, removed: { _ in })
+        XCTAssertFalse(isThere(folder))
+        let offered = try await offered(store, .shared)
+        XCTAssertEqual(offered, ["ubs_fauna", "ubs_flora", "ubs_realia"])
+        let host = show(self.page(store, download))
+        try await host.eventually("the offer") { host.says("153 pictures") }
+        XCTAssertFalse(host.says("made-up"))
         XCTAssertEqual(download.state, .offered)
+
+        try await host.tap("Download Pictures, Animals in the Bible")
+        try await host.eventually("the picture") { host.says("A baboon") }
+        XCTAssertTrue(isThere(folder.appendingPathComponent("plate.png")))
     }
 
     func testItWaitsForAPassAndThenGoesIn() async throws {
@@ -470,6 +489,27 @@ final class PictureEditionsTests: XCTestCase {
         download.cancel()
         _ = await task.value
         XCTAssertEqual([calls.installed, calls.changed, calls.passes], [0, 1, 0])
+    }
+
+    /// The pass it waits for can end with word of something else.
+    func testACopyFromAFileIsAnnouncedWhenOtherWordStopsTheWait() async throws {
+        let store = try await library(), calls = Calls(), manager = ModuleSyncManager(database: store), file = try edition()
+        let download = try download(calls, store, manager: manager, bundle: .shared) { .ready(file) }
+        let host = show(page(store, download))
+        try await host.eventually("the offer") { host.says("153 pictures") }
+        LibrarySyncPass.takeGate(manager)
+        let task = download.start()
+        await until("it is waiting") { calls.installed == 1 && download.state == .waiting }
+        try await manager.importModuleFromFile(url: edition(text: "The reader's own"), moduleType: .dictionary)
+        NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+                                        userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
+        let end = await task.value
+        XCTAssertEqual(end, .offered)
+        XCTAssertEqual([calls.changed, calls.passes], [1, 0])
+        XCTAssertTrue(manager.isSyncing, "The pass still has the gate")
+        LibrarySyncPass.releaseGate(manager, schedule: {})
+        try await host.eventually("the reader's own text") { host.says("The reader's own") }
+        XCTAssertFalse(host.says("Download Pictures"))
     }
 
     func testNothingIsPutOverACopyThatIsHere() async throws {

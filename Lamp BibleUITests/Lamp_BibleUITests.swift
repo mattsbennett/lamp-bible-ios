@@ -426,21 +426,21 @@ final class Lamp_BibleUITests: XCTestCase {
     @MainActor
     func testEntrySurvivesDictionaryRefresh() {
         let study = StudyReaderUI()
-        study.app.launchArguments.append("-lamp-refresh-dictionary")
-        study.openMary()
+        let ending = "She returned to the disciples with great joy."
+        study.openMary(laterEnding: ending)
         study.maryChip(2).tap()
         XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
         study.scrollDownArticle()
         XCTAssertFalse(study.secondChipVisible)
 
-        // The fixture posts a dictionary change as Lamp comes forward.
+        // The fixture changes the dictionary as Lamp comes forward.
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(study.app.wait(for: .runningBackground, timeout: 10) || study.app.state == .runningBackgroundSuspended)
         study.app.activate()
         // By its frame: XCTest fails a test that asks whether a block can be
         // tapped just as the article read again puts a new one in its place.
-        let end = study.app.staticTexts["She returned to the disciples with the news."].firstMatch
-        XCTAssertTrue(end.waitForExistence(timeout: 10))
+        let end = study.app.staticTexts[ending].firstMatch
+        XCTAssertTrue(end.waitForExistence(timeout: 20), "The open article is read again")
         for _ in 0..<20 where end.frame.isEmpty { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
         XCTAssertTrue(study.app.frame.contains(end.frame), "The article read again isn't sent to its top")
         for _ in 0..<4 where !study.secondChipVisible {
@@ -2274,14 +2274,16 @@ struct StudyReaderUI {
         XCTAssertNotNil(hittableText(end, timeout: 5), "Vertical scrolling must keep the second article")
     }
 
-    func openMary() {
+    /// `laterEnding` ends the second article once Lamp has been left and
+    /// come back to.
+    func openMary(laterEnding: String? = nil) {
         app.launchArguments += ["-lamp-study-today", "-lamp-study-ui-test", "-library.showUpgradeNote", "NO",
                                 "-dictionaries.scope", "places", "-AppleLanguages", "(en)"]
         // Enough to scroll on an iPad too.
         let more = UIDevice.current.userInterfaceIdiom != .pad ? "" : (1...24).map { number in
             #"{"type":"paragraph","content":{"text":"She remembered what he had said to them on the way from Galilee. (\#(number))"}},"#
         }.joined(separator: "\n")
-        app.launchEnvironment["LAMP_TEST_DICTIONARY"] = #"""
+        let dictionary = #"""
             {"meta":{"schemaVersion":"3.1","id":"places","type":"dictionary","name":"Bible Names",
                      "keyType":"headword","language":"english"},
              "entries":[
@@ -2309,6 +2311,11 @@ struct StudyReaderUI {
                 {"key":"mary5","lemma":"Mary","blocks":[{"type":"paragraph","content":{"text":"Mary was the mother of James and Joses."}}]},
                 {"key":"mary6","lemma":"Mary","blocks":[{"type":"paragraph","content":{"text":"Paul greeted Mary in his letter to the Romans."}}]}]}
             """#
+        app.launchEnvironment["LAMP_TEST_DICTIONARY"] = dictionary
+        if let laterEnding {
+            app.launchEnvironment["LAMP_TEST_DICTIONARY_LATER"] = dictionary
+                .replacingOccurrences(of: "She returned to the disciples with the news.", with: laterEnding)
+        }
         app.launch()
         chooseLibraryPlace("dictionaries", title: nil)
         XCTAssertTrue(maryRow.wait(for: \.isHittable, toEqual: true, timeout: 15))

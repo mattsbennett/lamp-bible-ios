@@ -143,7 +143,14 @@ final class PictureEditionDownload {
         let watch = NotificationCenter.default.publisher(for: .libraryModulesDidChange)
             .merge(with: NotificationCenter.default.publisher(for: .personalDataWiped))
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in MainActor.assumeIsolated { _ = self?.stopIfOver(since: since) } }
+            .sink { [weak self] notice in
+                MainActor.assumeIsolated {
+                    guard let self, self.stopIfOver(since: since) else { return }
+                    // Word of something else tells an open article nothing of
+                    // a file the reader opened, which is listed without any.
+                    if self.isHere(), !DictionariesView.shouldRefresh(for: notice) { self.isUnannounced = true }
+                }
+            }
         let task = Task { [attempt] in
             let end = await run(attempt, since: since)
             watch.cancel()

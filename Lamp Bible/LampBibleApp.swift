@@ -1118,6 +1118,23 @@ struct StudyUITestLibrary {
         content.verses[0].footnoteRefsJson = #"[{"id":"a","offset":20}]"#
     }
 
+    private func put(_ source: String, id: String) async throws {
+        let module = try LampModuleCompiler().compile(
+            data: Data(source.utf8), sourceFilename: "\(id).json",
+            destinationURL: root.appendingPathComponent("\(id).lamp")
+        )
+        _ = try await ModuleDatabase.shared.phone.conversionLibrary.install(from: module.outputURL)
+    }
+
+    /// Puts the test's later dictionary, if it sent one, in the first one's
+    /// place, and says so as a sync pass does.
+    @concurrent func replaceDictionary() async throws {
+        guard let later = ProcessInfo.processInfo.environment["LAMP_TEST_DICTIONARY_LATER"] else { return }
+        try await put(later, id: "places")
+        await ModuleDatabase.shared.phone.refreshAfterChange()
+        await PictureEditionDownload.announce()
+    }
+
     @concurrent func prepare() async throws {
         let store = ModuleDatabase.shared
         precondition(!store.isAppDatabase && store.documentsURL.standardizedFileURL.path == root.standardizedFileURL.path)
@@ -1128,11 +1145,7 @@ struct StudyUITestLibrary {
         _ = BundledModuleDatabase.shared
 
         func install(_ source: String, id: String, kind: ModuleType) async throws {
-            let module = try LampModuleCompiler().compile(
-                data: Data(source.utf8), sourceFilename: "\(id).json",
-                destinationURL: root.appendingPathComponent("\(id).lamp")
-            )
-            _ = try await store.phone.conversionLibrary.install(from: module.outputURL)
+            try await put(source, id: id)
             // Several fixture modules can share one library claim.
             try store.write { db in
                 if !store.isClaimed(kind) { try store.recordClaim(kind, in: db) }
@@ -1229,10 +1242,8 @@ private struct StudyUITestReader: View {
                         if scenePhase == .active, ProcessInfo.processInfo.arguments.contains("-lamp-finished-turn") {
                             navigator.openWriting(id: "garden", opensAssistant: true)
                         }
-                        guard scenePhase == .active, case .dictionaryEntry = navigator.path.last,
-                              ProcessInfo.processInfo.arguments.contains("-lamp-refresh-dictionary") else { return }
-                        NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
-                                                        userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.dictionary])])
+                        guard scenePhase == .active, case .dictionaryEntry = navigator.path.last else { return }
+                        Task { try await StudyUITestLibrary.current?.replaceDictionary() }
                     }
             } else if ready {
                 @Bindable var navigator = navigator
