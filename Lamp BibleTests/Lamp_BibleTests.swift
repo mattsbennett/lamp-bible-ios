@@ -31828,6 +31828,27 @@ extension FinalConversionTests {
         XCTAssertTrue(try copies(f).isEmpty)
     }
 
+    /// The same with no stand-in, whose own hold would leave this one no copy to
+    /// make. Core leaves the file, so a copy would only be one more to explain.
+    func testADeletionOfWhatThisServerNeverHadMakesNoCopy() async throws {
+        for isBlank in [false, true] {
+            let (f, _) = try await quizFixture()
+            if isBlank { try await f.agree(quiz, revision: nil) }
+            await moveHere(f)
+            try await deletedQuiz(f, shared: false)
+            XCTAssertFalse(try exceptions(f).hasStandIns)
+            let records = try await f.records()
+            XCTAssertEqual(records.record(quiz, in: source) != nil, isBlank)
+            XCTAssertFalse(records.hasShared(quiz, in: source))
+            let held = try await installedQuiz(f)
+            let report = try await f.sync()
+            XCTAssertEqual(report.deletedHere, [])
+            let after = try await installedQuiz(f)
+            XCTAssertEqual(after, held)
+            XCTAssertTrue(try copies(f).isEmpty, "\(isBlank)")
+        }
+    }
+
     /// The holds there are, by the names of their folders.
     private func holds(_ f: Fixture) throws -> [String] {
         let folder = StandInHolds(database: f.store, defaults: f.suite.defaults).folder
@@ -31836,8 +31857,8 @@ extension FinalConversionTests {
     }
 
     /// Core lists a module by its database, and leaves out one it can't read.
-    private func hideDatabase(_ f: Fixture) throws -> () throws -> Void {
-        let database = try XCTUnwrap(f.library.installedDatabaseURL(moduleID: "review")), fm = FileManager.default
+    private func hideDatabase(_ f: Fixture, of id: String = "review") throws -> () throws -> Void {
+        let database = try XCTUnwrap(f.library.installedDatabaseURL(moduleID: id)), fm = FileManager.default
         let kept = database.appendingPathExtension("kept")
         try fm.moveItem(at: database, to: kept)
         return { try fm.moveItem(at: kept, to: database) }
@@ -32073,11 +32094,17 @@ extension FinalConversionTests {
         var state = try exceptions(f)
         var newer = try XCTUnwrap(state.standIns(of: .quiz).first)
         newer.digest = "newer"
-        state.setStandIns([newer], of: .quiz)
+        // Nor one that couldn't be read at the claim, with only its place to tell it by.
+        let otherID = LibraryExceptions.StandIn(kind: .quiz, id: "Review", path: quiz)
+        let otherPath = LibraryExceptions.StandIn(kind: .quiz, id: "review", path: "Quizzes/Review.lamp")
+        let otherKind = LibraryExceptions.StandIn(kind: .notes, id: "review", path: quiz)
+        state.setStandIns([newer, otherID, otherPath], of: .quiz)
+        state.setStandIns([otherKind], of: .notes)
         try state.save(f.suite.defaults)
         let isDone = try await StandInHolds(database: f.store, defaults: f.suite.defaults).settleUp()
         XCTAssertTrue(isDone)
-        XCTAssertEqual(try exceptions(f).standIns(of: .quiz), [newer])
+        XCTAssertEqual(try exceptions(f).standIns(of: .quiz), [newer, otherID, otherPath])
+        XCTAssertEqual(try exceptions(f).standIns(of: .notes), [otherKind])
         XCTAssertEqual(try listedCopies(f).count, 1)
     }
 
@@ -32341,6 +32368,139 @@ extension FinalConversionTests {
             XCTAssertEqual(now, theirs, "\(rows)")
             XCTAssertEqual(try copies(f), [bytes], "\(rows)")
         }
+    }
+
+    /// Puts files in the library that the old store has nothing of.
+    private func install(_ ids: [String] = ["first", "second"], of kind: ModuleType, in f: Fixture) async throws {
+        for id in ids {
+            let file = f.store.documentsURL.appendingPathComponent("\(id).lamp")
+            try await Task.detached {
+                if kind == .notes { return try UserModulesFixture.readOnlyNotes(id: id).write(to: file) }
+                let json = UserModulesFixture.quiz.replacingOccurrences(of: "review", with: id)
+                _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: file)
+            }.value
+            _ = try await f.library.installReporting(from: file)
+        }
+    }
+
+    private func saveMyNote(_ f: Fixture) async throws {
+        try await Task.detached { [store = f.store] in
+            try store.saveModule(Module(id: "notes", type: .notes, name: "My Notes", filePath: "notes.lamp", isEditable: true))
+            try store.write {
+                try NoteEntry(id: NoteEntry.panelID(moduleId: "notes", verseId: 1_001_001), moduleId: "notes",
+                              verseId: 1_001_001, content: "Mine.", lastModified: 1).insert($0)
+            }
+        }.value
+    }
+
+    private enum Claim: CaseIterable { case recovered, rebuilt, personal, setAside }
+
+    /// Core leaves out of its listing what it can't read, and says nothing. A
+    /// claim lists its stand-ins once, so one read that failed would count for good.
+    func testAFileOneListingMissedIsStillAStandIn() async throws {
+        for claim in Claim.allCases {
+            let kind: ModuleType = claim == .recovered || claim == .rebuilt ? .quiz : .notes
+            // The kind's own claim is then the first to list the library.
+            let others = ModuleType.allCases.filter { $0 != kind }
+            for isAnotherNext in [false, true] {
+                let f = claim == .rebuilt ? try await quizFixture(claims: others).0 : try await fixture(claims: others)
+                if kind == .notes { try await saveMyNote(f) }
+                try await install(of: kind, in: f)
+                let back = try hideDatabase(f, of: "first")
+                var job = f.job, again = 0, said: [String] = []
+                job.kinds = [kind]
+                job.logDeferred = { said.append($0.publicText) }
+                job.hook = { step in
+                    guard step == .listingAgain else { return }
+                    again += 1
+                    guard again == 1 else { return }
+                    try back()
+                    if isAnotherNext { _ = try self.hideDatabase(f, of: "second") }
+                }
+                if claim == .setAside { try await job.openWithout(source: source) } else { await moveHere(f, job) }
+                XCTAssertTrue(f.store.isClaimed(kind), "\(claim)")
+                let listed = try exceptions(f).standIns(of: kind)
+                XCTAssertEqual(Set(listed.map(\.id)), claim == .rebuilt ? ["first", "second", "review"] : ["first", "second"],
+                               "\(claim) \(isAnotherNext)")
+                XCTAssertFalse(listed.contains { $0.digest == nil }, "\(claim)")
+                if !isAnotherNext { XCTAssertEqual(again, 1, "\(claim)") }
+                XCTAssertFalse(said.contains { $0.contains("can't list every file") }, "\(claim)")
+            }
+        }
+    }
+
+    /// One that can't be read twice is damaged, and the rest can't wait for it.
+    func testAFileThatIsNeverListedHoldsUpNoClaim() async throws {
+        for claim in Claim.allCases {
+            let kind: ModuleType = claim == .recovered || claim == .rebuilt ? .quiz : .notes
+            let others = ModuleType.allCases.filter { $0 != kind }
+            for isThere in [false, true] {
+                let f = claim == .rebuilt ? try await quizFixture(claims: others).0 : try await fixture(claims: others)
+                if kind == .notes { try await saveMyNote(f) }
+                try await install(of: kind, in: f)
+                let archive = LibraryConversion.archive(of: "first", in: f.root), bytes = try Data(contentsOf: archive)
+                let database = try XCTUnwrap(f.library.installedDatabaseURL(moduleID: "first"))
+                _ = try hideDatabase(f, of: "first")
+                if isThere { try Data("damaged".utf8).write(to: database) }
+                var job = f.job, said: [LibraryConversionPreflight.LogLine] = []
+                job.kinds = [kind]
+                job.logDeferred = { said.append($0) }
+                if claim == .setAside { try await job.openWithout(source: source) } else { await moveHere(f, job) }
+                XCTAssertTrue(f.store.isClaimed(kind), "\(claim)")
+                XCTAssertNil(try exceptions(f).store, "\(claim)")
+                XCTAssertEqual(Set(try exceptions(f).standIns(of: kind).map(\.id)), claim == .rebuilt ? ["second", "review"] : ["second"])
+                XCTAssertEqual(try Data(contentsOf: archive), bytes, "\(claim)")
+                let lines = said.filter { $0.publicText.contains("can't list every file") }
+                XCTAssertEqual(Set(lines.map(\.publicText)), ["Library conversion can't list every file: "
+                    + (isThere ? "withoutDatabase=0 unreadable=1" : "withoutDatabase=1 unreadable=0")], "\(claim)")
+                XCTAssertTrue(lines.allSatisfy { $0.moduleID == nil && $0.path == nil }, "\(claim)")
+            }
+        }
+    }
+
+    /// Nor does one read that failed make a kind look empty.
+    func testAKindWithItsOnlyFileMissedOnceIsNotEmpty() async throws {
+        let others = ModuleType.allCases.filter { $0 != .quiz }
+        for rows in [false, true] {
+            let f = rows ? try await quizFixture(claims: others).0 : try await fixture(claims: others)
+            _ = try await f.library.editableModules()
+            try await install(["first"], of: .quiz, in: f)
+            let back = try hideDatabase(f, of: "first")
+            var job = f.job, again = 0
+            job.kinds = [.quiz]
+            job.hook = { step in
+                guard step == .listingAgain else { return }
+                again += 1
+                if again == 1 { try back() }
+            }
+            if rows {
+                // The kind is set aside, and not the whole store in its place.
+                try await job.openWithout(source: source)
+                XCTAssertNil(try exceptions(f).store)
+                XCTAssertEqual(try exceptions(f).items.filter { $0.whole == true }.map(\.libraryHeld), [true])
+                XCTAssertEqual(try exceptions(f).standIns(of: .quiz).map(\.id), ["first"])
+            } else {
+                let waits = await job.awaitsClaim(.quiz)
+                XCTAssertTrue(waits)
+            }
+            XCTAssertEqual(again, 1)
+        }
+    }
+
+    /// Only the function that looks twice may list the library, but for a file just installed.
+    func testTheConversionListsTheLibraryInOnePlace() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
+        let code = try String(contentsOf: file, encoding: .utf8)
+        func calls(in text: Substring) -> Int { text.components(separatedBy: ".installedModuleFiles()").count - 1 }
+        func body(of name: String) throws -> Substring {
+            let start = try XCTUnwrap(code.range(of: "    private func \(name)("))
+            let end = try XCTUnwrap(code.range(of: "\n    }\n", range: start.upperBound..<code.endIndex))
+            return code[start.lowerBound..<end.upperBound]
+        }
+        XCTAssertEqual(calls(in: try body(of: "installedFiles")), 2)
+        XCTAssertEqual(calls(in: try body(of: "justInstalled")), 1)
+        XCTAssertEqual(calls(in: code[...]), 3)
     }
 
     func testStudyNotesFoundInTheLibraryAreAStandInToo() async throws {
@@ -32667,6 +32827,27 @@ extension FinalConversionTests {
         }
     }
 
+    /// The old store's rows stay after the move, and can be lost with it.
+    func testHistoryInTheNewRecordsAloneWaitsForTheBundle() async throws {
+        let (f, _) = try await quizFixture()
+        try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
+        await moveHere(f)
+        try await Task.detached { [file = f.store.fileURL] in
+            let old = try DatabaseQueue(path: file.path)
+            try old.write { try $0.execute(sql: "DELETE FROM sync_file_records") }
+        }.value
+        let left = try await Task.detached { [store = f.store] in try store.frozenRead { try SyncFileRecord.fetchCount($0) } }.value
+        XCTAssertEqual(left, 0)
+        let records = try await f.records()
+        XCTAssertNotNil(records.record(quiz, in: source))
+        for _ in 0..<2 {
+            let outcome = try await f.run()
+            assertWaits(outcome, f)
+        }
+        let requests = await f.server.attempts + f.server.deleteAttempts
+        XCTAssertEqual(requests, [])
+    }
+
     /// Core's list of servers met names some that no pass here has finished at.
     func testAServerOnlyNamedAsMetWaitsForItsBundle() async throws {
         let donor = try await fixture(claims: ModuleType.allCases), key = "UserSettingsSync.readingsBase.v1"
@@ -32965,6 +33146,11 @@ extension FinalConversionTests {
             _ = try await f.run()
             XCTFail("Went on without the listing")
         } catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
+        // It had met the server, and offered it nothing before it knew what is there.
+        let reads = await f.server.fetches
+        XCTAssertTrue(reads.contains(bundle))
+        let writes = await f.server.attempts + f.server.deleteAttempts
+        XCTAssertEqual(writes, [])
         try await assertMovedQuiz(f)
         XCTAssertNotNil(f.checks.uncheckedLibraries[source])
         try await f.sync()
