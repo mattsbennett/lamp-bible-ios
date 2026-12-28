@@ -1238,36 +1238,73 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
-    func testWritingConflictPopulatedColumnsRefuse() async throws {
+    /// No column that core has no place for keeps a writing out, whether it is
+    /// the store's own or a conflict's copy that has something in it.
+    func testPopulatedColumnsCoreLacksMove() async throws {
         let values = ["related_ids": "'other'", "series_id": "'different'", "record_change_tag": "'tag'",
                       "subscription_id": "'subscription'", "is_read_only": "1"]
         XCTAssertEqual(Set(values.keys), Set(PersonalConversionDryRun.notKept.keys))
         for (column, value) in values {
             let store = try personal()
-            try writingConflict(store) {
+            try store.write { try $0.execute(sql: "UPDATE devotional_entries SET \(column) = \(value) WHERE id = 'evening'") }
+            let isSeen = ["related_ids", "series_id"].contains(column)
+            try await convertedWithForm(store, naming: isSeen ? ["Evening"] : [], column)
+            guard isSeen else { continue }
+            let other = try personal()
+            try writingConflict(other) {
                 if column == "related_ids" { $0.relatedDevotionals = ["other"] }
                 if column == "series_id" { $0.meta.series = .init(id: "different", name: "Series", order: 1) }
             }
-            if column == "record_change_tag" {
-                try store.replacePendingModuleConflicts(moduleId: "journal", type: .devotional, conflicts: [DevotionalConflict](), key: { $0.id })
-                try store.write { try $0.execute(sql: "UPDATE devotional_entries SET record_change_tag = 'tag' WHERE id = 'evening'") }
-                try await convertedWithForm(store, naming: [], column)
-                continue
+            try await conflictMoved(other, column)
+        }
+    }
+
+    private func doubleMark(in store: ModuleDatabase) throws {
+        try store.write {
+            try $0.execute(sql: """
+                INSERT INTO highlights (set_id, ref, sc, ec, style, color)
+                SELECT set_id, ref, sc, ec, style, color FROM highlights WHERE set_id = 'verbs'
+                """)
+            XCTAssertEqual($0.changesCount, 2)
+        }
+    }
+
+    func testADoubledMarkMovesAsOne() async throws {
+        let store = try personal()
+        try doubleMark(in: store)
+        // To core no colour and an empty one are the same.
+        try store.write {
+            try $0.execute(sql: """
+                INSERT INTO highlights (set_id, ref, sc, ec, style, color)
+                SELECT set_id, ref, sc, ec, style, '' FROM highlights WHERE set_id = 'verbs' AND color IS NULL LIMIT 1
+                """)
+        }
+        let conversion = job(store, .highlights)
+        await conversion.run(nil)
+        // As many in the library as without the doubles.
+        try await verify(store, kind: .highlights)
+        let saved = try LibraryExceptions.load(XCTUnwrap(conversion.exceptionDefaults))
+        XCTAssertEqual(saved.items.map(\.name), [])
+        XCTAssertEqual(saved.changed, [])
+    }
+
+    /// With a double of it or without, and with one like it still there.
+    func testAMarkTheLibraryLacksStillFails() async throws {
+        for (double, like) in [(false, nil), (true, nil), (true, "color = 'FF0000'"), (true, "style = 2"), (true, "ec = 11")] {
+            let store = try personal()
+            if double { try doubleMark(in: store) }
+            if let like {
+                try store.saveHighlight(HighlightEntry(setId: "verbs", ref: UserModulesFixture.verse, sc: 7, ec: 10, color: .yellow))
+                try store.write { try $0.execute(sql: "UPDATE highlights SET \(like) WHERE id = (SELECT MAX(id) FROM highlights)") }
             }
-            let isPlanted = column != "related_ids" && column != "series_id"
-            // What is planted is planted once, so the next run has none of it.
-            try await refusal(store, .devotional, fields: ["conflictCopy=1", "notKept=1", "columns=\(column)"], ends: !isPlanted) { job in
-                // DevotionalConflict can't express these three portable fields.
-                // Plant each in the unpacked input the compare reads.
-                guard isPlanted else { return }
-                job.copyBackup = { source, target in
-                    try self.fm.copyItem(at: source, to: target)
-                    let files = try self.fm.contentsOfDirectory(at: source.deletingLastPathComponent(),
-                                                               includingPropertiesForKeys: nil)
-                    let input = try XCTUnwrap(files.first { $0.pathExtension == "cloud" })
-                    let queue = try DatabaseQueue(path: input.path)
-                    try queue.write { try $0.execute(sql: "UPDATE devotional_entries SET \(column) = \(value)") }
-                    try queue.close()
+            try await refusal(store, .highlights, fields: ["item=1"]) {
+                $0.hook = { step in
+                    guard step == .personalStaged else { return }
+                    try self.writeLibrary(store.phone.library) {
+                        try $0.execute(sql: """
+                            DELETE FROM highlights WHERE set_id = 'verbs' AND sc = 7 AND ec = 10 AND style = 0 AND color = 'FFCC00'
+                            """)
+                    }
                 }
             }
         }

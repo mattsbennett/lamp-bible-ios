@@ -34,7 +34,7 @@ final class LibraryLaunchGate: ObservableObject {
 
     static let shared = LibraryLaunchGate()
 
-    @Published private(set) var state = State.opening
+    @Published private(set) var state = State.opening { didSet { keepAwake() } }
     /// The splash after a first stop has no slow start to wait for.
     private(set) var hasStopped = false
 
@@ -54,6 +54,8 @@ final class LibraryLaunchGate: ObservableObject {
     private var waiter: CheckedContinuation<Ask, Never>?
     /// It stopped with no one to see it, perhaps because no one was there.
     private var stoppedUnseen = false
+    private var scenesInFront = Set<UUID>()
+    private var isKeptAwake = false
 
     init(
         conversion: @escaping () -> LibraryConversion = { .live },
@@ -116,6 +118,25 @@ final class LibraryLaunchGate: ObservableObject {
             }
         }
         answer(.front)
+    }
+
+    /// A scene that shows this came to the front, or left it.
+    func scene(_ id: UUID, isInFront: Bool) {
+        if isInFront { scenesInFront.insert(id) } else { scenesInFront.remove(id) }
+        keepAwake()
+    }
+
+    /// A phone left alone locks itself, which suspends the app and what it is
+    /// moving. The question it can stop at needn't be waited for awake.
+    private func keepAwake() {
+        let isMoving = switch state {
+        case .moving, .settingAside: true
+        case .opening, .stopped, .open: false
+        }
+        let stays = isMoving && !scenesInFront.isEmpty
+        guard stays != isKeptAwake else { return }
+        isKeptAwake = stays
+        UIApplication.shared.isIdleTimerDisabled = stays
     }
 
     /// The system won't let the app go on in the background. What it was

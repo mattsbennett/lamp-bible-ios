@@ -2267,7 +2267,8 @@ private struct NotMovedSection: View {
 
     static func changedForm(_ form: LibraryExceptions.Form) -> String {
         let names = form.names.map { "“\($0)”" }.formatted(.list(type: .and))
-        return "Moved, but with plain text for any footnotes and summary: \(names). "
+        return "Moved, but with plain text for any footnotes and summary, and without any series ID "
+            + "or list of related writings: \(names). "
             + "The copy from before is in Files, under Lamp › Set Aside › \(form.folder)."
     }
 

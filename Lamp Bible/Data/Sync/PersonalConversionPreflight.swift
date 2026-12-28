@@ -33,7 +33,7 @@ enum PersonalConversionPreflight {
         case pathMismatch, deletedNotes, invalidMedia, readOnlyMissingPictures
         case sets, highlights, themes, orphanSets, noSet, multipleSets
         case duplicateVerses, differingPairs, invalidReferences, renamedNotes, renamedLedger, flattenedFootnotes
-        case oldCollection, relatedIDs, differentSeriesID, subscriptions, readOnlyRows
+        case oldCollection
         case changeTags, missingPictures, unreferencedFiles, conflicts, orphanConflicts
         case readOnlyNoServerCopy, readOnlyRowsDiffer
 
@@ -45,7 +45,7 @@ enum PersonalConversionPreflight {
             fields.append(.pathMismatch)
             fields += kind == .notes
                 ? [.duplicateVerses, .differingPairs, .invalidReferences, .renamedNotes, .renamedLedger, .deletedNotes, .flattenedFootnotes]
-                : [.oldCollection, .relatedIDs, .differentSeriesID, .subscriptions, .readOnlyRows]
+                : [.oldCollection]
             fields += [.changeTags, .invalidMedia, .missingPictures]
             if kind == .devotional { fields.append(.readOnlyMissingPictures) }
             fields += [.readOnlyNoServerCopy, .readOnlyRowsDiffer]
@@ -362,17 +362,12 @@ enum PersonalConversionPreflight {
 
     private static func writings(_ db: Database, _ module: inout Module, _ pictures: inout Pictures) throws {
         let entries = try Row.fetchCursor(db, sql: """
-            SELECT CAST(id AS BLOB) AS id, media_json, content_json, related_ids != '' AS related,
-                   series_id IS NOT NULL AND series_id IS NOT series_name AS different,
-                   subscription_id, is_read_only, record_change_tag FROM devotional_entries WHERE module_id = ?
+            SELECT CAST(id AS BLOB) AS id, media_json, content_json, record_change_tag
+            FROM devotional_entries WHERE module_id = ?
             """, arguments: [module.id])
         while let row = try entries.next() {
             module.items += 1
             let writing = row.exactID("id").string
-            if (row["related"] as Bool?) == true { module.add(.relatedIDs) }
-            if row["different"] == true { module.add(.differentSeriesID) }
-            if (row["subscription_id"] as String?) != nil { module.add(.subscriptions) }
-            if (row["is_read_only"] as Int?) == 1 { module.add(.readOnlyRows) }
             if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
             let missing: Check = module.role == .readOnly ? .readOnlyMissingPictures : .missingPictures
             let invalid = module.counts[.invalidMedia]

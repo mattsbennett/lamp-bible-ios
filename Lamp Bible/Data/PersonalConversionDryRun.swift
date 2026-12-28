@@ -41,22 +41,17 @@ struct PersonalConversionDryRun {
         var searchTextChanged = 0
         var firstPictureMismatch: String?
         var differingColumns = Set<String>()
-        /// Whether a writing's footnotes or summary were more than plain text.
+        /// Whether Settings names the writing: its footnotes or summary were
+        /// more than plain text, or a column of `PersonalConversionDryRun.named`
+        /// had something in it.
         var changesForm = false
         var differences: [Difference: Int] = [:]
 
-        /// The columns that can differ from the old store with every word core
-        /// reads from it in the library. The first is a CloudKit token no
-        /// current code reads. Core keeps the other two as plain text wherever
-        /// it reads a writing, so leaving one out would only hide it.
-        static let formOnly: Set = ["record_change_tag", "footnotes_json", "summary_json"]
-
-        /// Whether anything but form differs. Whatever isn't known to be form
-        /// is taken for words.
-        var losesWords: Bool {
-            differences.keys.contains { $0 != .notKept }
-                || (differences[.notKept] != nil && !differingColumns.isSubset(of: Self.formOnly))
-        }
+        /// Whether anything but form differs. What isn't kept is form: the
+        /// columns of `notKept`, and footnotes and a summary beyond their words.
+        /// Core has no more of those wherever it reads a writing, so leaving
+        /// one out would only hide it.
+        var losesWords: Bool { differences.keys.contains { $0 != .notKept } }
 
         mutating func add(_ difference: Difference, _ count: Int = 1) {
             if count > 0 { differences[difference, default: 0] += count }
@@ -120,7 +115,7 @@ struct PersonalConversionDryRun {
         /// What to leave out for the rest to compare equal. Empty when no
         /// difference could be put down to something in the old store.
         var differing = PersonalConversion.Differing()
-        /// Writings that move, but with their footnotes or summary as plain text.
+        /// Writings that move, but with less than they had (`Result.changesForm`).
         var changedForm = Set<LampExactID>()
         var placedPictures = Set<PathKind.Place>()
 
@@ -632,7 +627,7 @@ struct PersonalConversion {
             export.conflicts = Set(waiting.map(\.key))
             export.differingConflicts = unreadable
             export.result.add(.conflictCopy, unreadable.count)
-            export.mergingVerses = !dryRun && role != .readOnly && owner.counts[.differingPairs] != nil
+            export.mergingVerses = !dryRun && role != .readOnly && owner.counts[.duplicateVerses] != nil
             try inspect(&export, root: root, records: &records)
             // The other copy may be the only one that names a picture.
             // It contributes no held items or change dates.
@@ -1249,15 +1244,19 @@ private extension PersonalConversion {
 }
 
 extension PersonalConversionDryRun {
-    // These portable columns have no independent value in UserData. A
-    // populated field is evidence for the owner, never permission to drop it.
+    // These portable columns have no independent value in UserData. Setting a
+    // writing aside for one would hide its words and protect nothing, so it
+    // moves, and the backup keeps the value.
     static let notKept = [
-        "record_change_tag": "Legacy CloudKit token. No current writer sets it.",
-        "related_ids": "Core has no links between writings. Neither device reported any.",
-        "series_id": "Core reconstructs it from series_name. Neither device reported a distinct ID.",
-        "subscription_id": "No phone writer assigns a subscription.",
-        "is_read_only": "Subscription flag. Core writes zero for a personal writing."
+        "record_change_tag": "Legacy CloudKit token. No build acts on it.",
+        "related_ids": "Core has no links between writings, and no screen has shown or followed one.",
+        "series_id": "Core writes the series' name here. No screen has shown an ID that differs.",
+        "subscription_id": "No build could subscribe, so none assigns one.",
+        "is_read_only": "Goes with a subscription. No build kept a writing from being edited for it."
     ]
+    /// Those a person could have written, in a file they imported, and read in
+    /// one they shared. Settings names the writing that had one.
+    static let named: Set = ["related_ids", "series_id"]
 }
 
 extension PersonalConversion {
@@ -1447,8 +1446,7 @@ extension PersonalConversion {
             try readOnly(after) { after in
                 for table in tables {
                     // A compiler assigns highlights fresh row numbers. Match
-                    // their spans, including repeated spans, in SQLite order.
-                    // Core deduplicates identical highlights, so repeated spans can give a false no-go.
+                    // their spans in SQLite order.
                     let order: String
                     switch table {
                     case "highlights": order = "ref, sc, ec, style, color"
@@ -1489,6 +1487,14 @@ extension PersonalConversion {
                                 ) AS priority FROM note_entries
                             ) WHERE priority = 1 ORDER BY id
                             """, arguments: [export.owner])
+                    } else if table == "highlights" {
+                        // Core keeps the first of several marks with one
+                        // `LampVerseHighlightKey`, by these columns.
+                        old = try Row.fetchCursor(before, sql: """
+                            SELECT * FROM highlights WHERE id IN (
+                                SELECT MIN(id) FROM highlights GROUP BY ref, sc, ec, style, COALESCE(color, '')
+                            ) ORDER BY \(order)
+                            """)
                     } else {
                         old = try Row.fetchCursor(before, sql: sql)
                     }
@@ -1677,6 +1683,7 @@ extension PersonalConversion {
                 if populated(old) || populated(new) {
                     result.add(.notKept)
                     result.differingColumns.insert(name)
+                    if PersonalConversionDryRun.named.contains(name) { result.changesForm = true }
                 }
                 continue
             }

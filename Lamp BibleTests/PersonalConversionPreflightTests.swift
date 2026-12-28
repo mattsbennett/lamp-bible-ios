@@ -30,7 +30,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
             ], ledger: [.init(kind: .note, rows: 4, deletions: 2)]),
             .init(kind: .devotional, installedUnknown: true, modules: [
                 .init(id: "daily", role: .readOnly, items: 1, counts: [.noRecord: 1, .readOnlyNoServerCopy: 1], path: "Writing/daily.lamp"),
-                .init(id: "writing", role: .collection, items: 2, counts: [.noRecord: 1, .relatedIDs: 1, .differentSeriesID: 2], path: "Writing/writing.lamp")
+                .init(id: "writing", role: .collection, items: 2, counts: [.noRecord: 1], path: "Writing/writing.lamp")
             ], ledger: [.init(kind: .devotional, rows: 3, deletions: 1)])
         ])
     }
@@ -368,7 +368,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
             XCTAssertEqual(notes.count(field), 1, field.rawValue)
         }
         let writing = try XCTUnwrap(reports.first { $0.kind == .devotional })
-        for field in [Scan.Check.subscriptions, .readOnlyRows, .changeTags, .unreferencedFiles] {
+        for field in [Scan.Check.changeTags, .unreferencedFiles] {
             XCTAssertEqual(writing.count(field), 1, field.rawValue)
         }
     }

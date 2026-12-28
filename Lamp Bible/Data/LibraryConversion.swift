@@ -2419,8 +2419,8 @@ private extension LibraryConversion {
         return nil
     }
 
-    /// The names of the writings that moved as plain text, and where they are
-    /// as they were.
+    /// The names of the writings that moved with less than they had, and where
+    /// they are as they were.
     private func form(of writings: Set<LampExactID>, in backup: URL) throws -> LibraryExceptions.Form? {
         guard !writings.isEmpty else { return nil }
         let names = try database.read { db in

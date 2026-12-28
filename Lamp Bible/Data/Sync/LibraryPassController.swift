@@ -1819,8 +1819,8 @@ struct LibraryExceptions: Codable, Sendable {
 
         func isSettled(at source: String) -> Bool { settled.contains { LampExactID.same($0, source) } }
     }
-    /// Writings whose footnotes or summary moved as plain text, and the folder
-    /// in Set Aside that has them as they were.
+    /// Writings that moved with less than they had, such as footnotes as plain
+    /// text, and the folder in Set Aside that has them as they were.
     struct Form: Codable, Sendable {
         let names: [String]
         let folder: String

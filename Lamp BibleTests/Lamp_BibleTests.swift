@@ -36597,7 +36597,15 @@ extension CollectionMatrixTests {
             try db.execute(sql: "UPDATE devotional_entries SET record_change_tag = 'legacy', related_ids = 'other' WHERE id = 'dawn'")
         }
         let old = try store.read { try rows($0, old: true) }
-        let pause = await job(store, .devotional).run(nil)
+        var conversion = job(store, .devotional)
+        // The columns core has no place for move without it. Words don't.
+        conversion.hook = { step in
+            guard step == .personalStaged else { return }
+            let queue = try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+            try queue.write { try $0.execute(sql: "UPDATE personal_devotionals SET content = 'Re' WHERE id = 'dawn'") }
+            try queue.close()
+        }
+        let pause = await conversion.run(nil)
         XCTAssertNil(pause)
         XCTAssertTrue(store.isClaimed(.devotional))
         let live = try inspect(store, label: "otherComparison", old: old)

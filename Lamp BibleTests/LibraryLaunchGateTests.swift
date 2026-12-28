@@ -599,6 +599,131 @@ final class LibraryLaunchGateTests: XCTestCase {
         XCTAssertNil(try device.exceptions.store)
     }
 
+    func testThePhoneStaysAwakeOnlyWhileAMoveIsShown() async throws {
+        let device = await Device(try full()), here = UUID(), there = UUID(), app = UIApplication.shared
+        defer { app.isIdleTimerDisabled = false }
+        let moving = OSAllocatedUnfairLock(initialState: [Bool]()), aside = OSAllocatedUnfairLock(initialState: Set<Bool>())
+        device.job.hook = { step in
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    let gate = device.gate
+                    if gate.state == .settingAside { aside.withLock { _ = $0.insert(app.isIdleTimerDisabled) } }
+                    guard case .moving = gate.state, step == .personalStaged else { return }
+                    var seen = [app.isIdleTimerDisabled]
+                    for (scene, isInFront) in [(there, true), (here, false), (there, false), (here, true)] {
+                        gate.scene(scene, isInFront: isInFront)
+                        seen.append(app.isIdleTimerDisabled)
+                    }
+                    moving.withLock { $0 = seen }
+                }
+            }
+            if step == .personalStaged { throw Killed() }
+        }
+        device.gate.scene(here, isInFront: true)
+        XCTAssertFalse(app.isIdleTimerDisabled)
+        let state = await device.gate.start()
+        guard case .stopped = state else { return XCTFail("\(state)") }
+        XCTAssertEqual(moving.withLock { $0 }, [true, true, true, false, true])
+        XCTAssertFalse(app.isIdleTimerDisabled)
+        device.gate.openWithout()
+        let end = await next(device.gate)
+        XCTAssertEqual(end, .open)
+        XCTAssertEqual(aside.withLock { $0 }, [true])
+        XCTAssertFalse(app.isIdleTimerDisabled)
+    }
+
+    // MARK: Form
+
+    private enum Server: CaseIterable { case none, agreed, unrecorded }
+
+    /// What a person's store can have that the library has no place for, or
+    /// has once. All of it moves, and what a server has of it is the same.
+    func testWhatTheLibraryKeepsLessOfMovesOnce() async throws {
+        let paths = ["Writing/writing.lamp", "Notes/notes.lamp", "Highlights/marks.lamp"], verse = UserModulesFixture.verse
+        let values = ["advent": "series_id = 'advent-2026', series_name = 'Advent', series_order = 2", "unnamed": "series_id = 'lent'",
+                      "linked": "related_ids = 'advent'", "followed": "subscription_id = 'feed', is_read_only = 1",
+                      "tagged": "record_change_tag = 'tag'", "plain": "series_id = 'Easter', series_name = 'Easter'"]
+        for way in Server.allCases {
+            let label = "\(way)", server = LibraryServer()
+            let store = try UserModulesFixture.empty(in: self)
+            for (id, kind) in [("writing", ModuleType.devotional), ("notes", .notes), ("marks", .highlights)] {
+                try store.saveModule(Module(id: id, type: kind, name: id, filePath: "\(id).lamp", isEditable: true))
+            }
+            for (id, assignment) in values {
+                _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: id, moduleId: "writing", title: id, content: "Read.", lastModified: 1_730_000_000))
+                try store.write { try $0.execute(sql: "UPDATE devotional_entries SET \(assignment) WHERE id = ?", arguments: [id]) }
+            }
+            try store.write { db in
+                for id in ["notes:\(verse)", NoteEntry.panelID(moduleId: "notes", verseId: verse)] {
+                    try NoteEntry(id: id, moduleId: "notes", verseId: verse, content: "Once.", lastModified: 1_730_000_000).insert(db)
+                }
+            }
+            try store.saveHighlightSet(HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "HEB1"))
+            for color in [HighlightColor.yellow, .yellow, nil, nil] {
+                try store.saveHighlight(HighlightEntry(setId: "marks", ref: verse, sc: 0, ec: 6, color: color))
+            }
+            var device = await Device(store, syncOn: way == .none ? nil : source)
+            var settings = LampSyncSettingsBundle()
+            if way != .none {
+                let exporter = device.manager
+                let files = try await Task.detached {
+                    func module(_ id: String) throws -> Module { try XCTUnwrap(store.registry.oldModule(id: id, excluding: [])) }
+                    return try [exporter.exportDevotionalModuleToSQLite(module("writing")),
+                                exporter.exportNoteModuleToSQLite(module("notes")), exporter.exportHighlightModuleToSQLite(module("marks"))]
+                }.value
+                for (path, data) in zip(paths, files) {
+                    let revision = await server.seed(path, data)
+                    settings.manifest = try settings.manifest.recordingWrite(path, revision: revision, replacing: nil, at: 1)
+                    guard way == .agreed else { continue }
+                    let record = SyncFileRecord(source: source, path: path, lastRevision: revision,
+                                                uploadedDigest: LampSyncContentRevision.digest(for: data), updatedAt: 1, pendingRevision: nil)
+                    try store.write { try record.insert($0) }
+                }
+            }
+            await server.seed(LampSyncSettingsStore.path, try settings.encoded())
+
+            let library = store.phone.library
+            func check(_ label: String) async throws {
+                let writings = try await library.personalDevotionals()
+                XCTAssertEqual(writings.map(\.id).sorted(), values.keys.sorted(), label)
+                XCTAssertEqual(writings.first { $0.id == "advent" }?.seriesName, "Advent", label)
+                XCTAssertEqual(writings.first { $0.id == "advent" }?.seriesOrder, 2, label)
+                let notes = try await library.verseNotes(reference: verse)
+                XCTAssertEqual(notes.map(\.content), ["Once."], label)
+                let marks = try await library.verseHighlights(translationID: "HEB1", reference: verse)
+                XCTAssertEqual(marks.map(\.color).sorted { ($0 ?? "") < ($1 ?? "") }, [nil, "FFCC00"], label)
+                for kind in [LampSyncConflict.Kind.note, .devotional] {
+                    let conflicts = try await library.pendingSyncConflicts(kind: kind)
+                    XCTAssertEqual(conflicts.map(\.itemKey), [], label)
+                }
+            }
+            let state = await device.job.launch(manager: device.manager, checks: device.checks)
+            XCTAssertEqual(state, .open, label)
+            XCTAssertTrue(store.isSyncClaimed, label)
+            try await check(label)
+            let said = try device.exceptions
+            XCTAssertEqual(said.items.map(\.name), [], label)
+            XCTAssertEqual(said.form?.names.sorted(), ["advent", "linked", "unnamed"], label)
+
+            device = try await device.relaunched(syncOn: source)
+            var pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
+                                       database: device.store, defaults: device.suite.defaults)
+            pass.coordinator = device.checks
+            pass.noticeManager = device.manager
+            pass.patience = .immediate
+            for round in 1...3 {
+                await server.resetLog()
+                let outcome = try await LibrarySyncPass.withPassGate(device.manager, schedule: {}) { [job = device.job] in
+                    try await pass.runIfMigrated(conversion: job, knownArchiveRevision: nil)
+                }
+                guard case .synced(_, let report) = outcome else { return XCTFail("\(label) \(outcome)") }
+                try await check("\(label) pass \(round)")
+                if round > 1 { XCTAssertEqual(report.line, "nothing to do", "\(label) pass \(round)") }
+                XCTAssertEqual(try device.exceptions.items.map(\.name), [], label)
+            }
+        }
+    }
+
     // MARK: Open Lamp without it
 
     func testOpenWithoutKeepsEveryRow() async throws {

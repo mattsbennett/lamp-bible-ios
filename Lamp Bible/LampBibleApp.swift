@@ -475,6 +475,8 @@ private struct ContentBootstrapView: View {
     }
 
     @ObservedObject private var gate = LibraryLaunchGate.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var gateScene = UUID()
     @State private var isReady = false
     @State private var didBootstrap = false
     /// Links and files opened while the library is still opening. Handled
@@ -527,9 +529,11 @@ private struct ContentBootstrapView: View {
                 heldURLs.append((url, DeepLinkManager.shared.reserveLaunchFile(url)))
             }
         }
+        .onChange(of: scenePhase, initial: true) { gate.scene(gateScene, isInFront: scenePhase == .active) }
         // A scene closed during the splash hands its files on, so a place
         // it reserved never holds up the files behind it.
         .onDisappear {
+            gate.scene(gateScene, isInFront: false)
             let files = heldURLs.filter { $0.reservation != nil }
             heldURLs = []
             guard !files.isEmpty else { return }
