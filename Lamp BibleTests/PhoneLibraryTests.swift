@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
+import OSLog
 import SQLite3
 import SwiftUI
 import XCTest
@@ -110,6 +111,7 @@ final class PhoneLibraryTests: XCTestCase {
         let one = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "one"))
         let two = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "two"))
         let kept = two.appendingPathExtension("kept"), line = "Library can't list every file: withoutDatabase=0 unreadable=1"
+        let started = Date()
         let looks = watchListing(phone.library) { if $0 == 2 { try FileManager.default.moveItem(at: kept, to: two) } }
         try Data("damaged".utf8).write(to: one)
         for _ in 0..<3 {
@@ -127,15 +129,29 @@ final class PhoneLibraryTests: XCTestCase {
         try Data("damaged again".utf8).write(to: one)
         for _ in 0..<2 { try await phone.load() }
         XCTAssertEqual(looks.withLock { $0 }, .init(again: 3, said: [line, line]))
+        // The app's own log has it as often as the test was told.
+        let log = try OSLogStore(scope: .currentProcessIdentifier)
+        let logged = try log.getEntries(at: log.position(date: started), matching: NSPredicate(format: "composedMessage == %@", line))
+            .compactMap { $0 as? OSLogEntryLog }
+            // The position is only near, and other tests log this too.
+            .filter { $0.date >= started }
+        XCTAssertEqual(logged.map(\.level), [.error, .error])
+
+        // So is one whose archive alone has changed, as the database is no
+        // easier to read for it.
+        let archive = LibraryConversion.archive(of: "one", in: phone.library.rootURL)
+        try Data(contentsOf: archive).write(to: archive)
+        for _ in 0..<2 { try await phone.load() }
+        XCTAssertEqual(looks.withLock { $0 }, .init(again: 4, said: [line, line, line]))
 
         try await install("one", in: phone)
         try await phone.load()
         XCTAssertEqual(listed(phone), ["one", "two"])
-        XCTAssertEqual(looks.withLock { $0.again }, 3)
+        XCTAssertEqual(looks.withLock { $0.again }, 4)
 
         // Once it has been listed, the same miss is looked for afresh.
         let away = one.appendingPathExtension("kept")
-        for look in [4, 5] {
+        for look in [5, 6] {
             try FileManager.default.moveItem(at: one, to: away)
             try await phone.load()
             XCTAssertEqual(looks.withLock { $0.again }, look)

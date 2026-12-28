@@ -333,6 +333,10 @@ struct OldStoreRemoval {
     @TaskLocal static var copying: (@Sendable (URL) throws -> Void)?
     /// For a test to change a folder once its files have been judged.
     @TaskLocal static var taking: (@Sendable (URL) throws -> Void)?
+    /// For a test to count the old pictures read beside the library's.
+    @TaskLocal static var comparing: (@Sendable (URL) -> Void)?
+    /// For a test to fail the read of an old picture's date.
+    @TaskLocal static var dating: (@Sendable (URL) throws -> Void)?
     #endif
 
     enum Stop: String, Error {
@@ -423,31 +427,23 @@ struct OldStoreRemoval {
         report.folders = folders.documents.count
         report.foldersKept = folders.unplaced
         guard folders.unlisted == 0 else { throw Stop.folder }
-        let held = Held(database: database, agreed: agreed)
-        var judged: [(folder: URL, kind: OldFolder, entries: [Entry])] = []
-        var copied = Set<ModuleType>()
-        for url in folders.documents {
-            guard let folder = OldFolder.allCases.first(where: { url.lastPathComponent.hasSuffix($0.name(in: database)) })
+        let old = try folders.documents.map { url in
+            guard let kind = OldFolder.allCases.first(where: { url.lastPathComponent.hasSuffix($0.name(in: database)) })
             else { throw Stop.folder }
-            let entries = try reporting(.folder, in: &report) { try Entry.all(in: url) }
-            report.files += entries.count
-            for entry in entries {
-                try Task.checkCancellation()
-                if held.contains(entry, in: url, of: folder) {
-                    report.held += 1
-                    continue
-                }
-                try reporting(.copy, in: &report) { try setAside(entry, in: url, of: folder) }
-                report.setAside += 1
-                copied.insert(folder.kind)
-            }
-            judged.append((url, folder, entries))
+            return (url, kind)
         }
+        let held = Held(database: database, agreed: agreed)
+        let judged: [Judged]
+        do { judged = try judge(old, by: held, &report) } catch let unjudged as Unjudged {
+            report.error = PhoneLibrary.errorCase(unjudged.error)
+            throw unjudged.stop
+        }
+        let copied = Set(judged.filter { $0.setAside > 0 }.map(\.kind.kind))
         try reach(.copied)
         (report.owners, report.ownersUnknown) = try reporting(.list, in: &report) { try list(copied) }
         try reach(.listed)
         try requireNoSwitch()
-        for (folder, kind, entries) in judged { try take(folder, of: kind, entries, held: held, &report) }
+        for folder in judged { try take(folder.url, of: folder.kind, folder.entries, held: held, &report) }
         guard report.stuck == 0 else { throw Stop.stuck }
         try reach(.removedFolders)
         try removeStore(&report)
@@ -677,7 +673,9 @@ struct OldStoreRemoval {
             self.agreed = agreed
         }
 
-        func contains(_ entry: Entry, in folder: URL, of kind: OldFolder) -> Bool {
+        /// Throws only where the library's pictures can't be listed. Any other
+        /// read that fails is no proof, and the old file is kept.
+        func contains(_ entry: Entry, in folder: URL, of kind: OldFolder) throws -> Bool {
             guard let identity = entry.identity else { return false }
             let url = folder.appendingPathComponent(entry.path), files = FileManager.default
             let roots = PhoneRoots(documents: database.documentsURL, library: database.phone.library.rootURL)
@@ -693,25 +691,103 @@ struct OldStoreRemoval {
                       let digest = try? LampSyncContentRevision.digest(forFileAt: url) else { return false }
                 return digests.contains(digest)
             default:
-                return kind.media.contains { name in
-                    pictures(in: name)[identity.size, default: []].contains { files.contentsEqual(atPath: url.path, andPath: $0.path) }
+                return try kind.media.contains { name in
+                    try pictures(in: name)[identity.size, default: []].contains {
+                        #if DEBUG
+                        OldStoreRemoval.comparing?(url)
+                        #endif
+                        return files.contentsEqual(atPath: url.path, andPath: $0.path)
+                    }
                 }
             }
         }
 
-        /// By size, so only likely ones are compared. One that can't be
-        /// listed holds nothing, and the old copy is kept.
-        private func pictures(in name: String) -> [Int64: [URL]] {
+        /// By size, so only likely ones are compared. A folder that can't be
+        /// listed may hold any of them: taken as empty, it would have every
+        /// picture set aside.
+        private func pictures(in name: String) throws -> [Int64: [URL]] {
             if let known = media[name] { return known }
             let folder = database.phone.library.rootURL.appendingPathComponent("Media/\(name)", isDirectory: true)
             var found: [Int64: [URL]] = [:]
-            for entry in (try? Entry.all(in: folder)) ?? [] {
+            for entry in try [.folder, .link].contains(PathKind(at: folder)) ? Entry.all(in: folder) : [] {
                 guard let identity = entry.identity else { continue }
                 found[identity.size, default: []].append(folder.appendingPathComponent(entry.path))
             }
             media[name] = found
             return found
         }
+    }
+
+    // MARK: Judging
+
+    private struct Judged {
+        let url: URL
+        let kind: OldFolder
+        let entries: [Entry]
+        var setAside = 0
+    }
+
+    /// What stopped it, and at what.
+    private struct Unjudged: Error {
+        let stop: Stop
+        let error: Error
+    }
+
+    /// Goes through the folders' files, and saves in Set Aside what the
+    /// library doesn't hold. A read that fails is no answer, and stops it.
+    /// `passing` says what needs none.
+    private func judge(
+        _ folders: [(url: URL, kind: OldFolder)], by held: Held,
+        passing: (Entry, _ folder: URL, OldFolder) throws -> Bool = { _, _, _ in false }, _ report: inout Report
+    ) throws -> [Judged] {
+        func at<T>(_ stop: Stop, _ body: () throws -> T) throws -> T {
+            do { return try body() } catch { throw Unjudged(stop: stop, error: error) }
+        }
+        return try folders.map { url, kind in
+            var folder = Judged(url: url, kind: kind, entries: try at(.folder) { try Entry.all(in: url) })
+            report.files += folder.entries.count
+            for entry in folder.entries {
+                try Task.checkCancellation()
+                if try at(.folder, { try passing(entry, url, kind) }) { continue }
+                if try at(.library, { try held.contains(entry, in: url, of: kind) }) {
+                    report.held += 1
+                    continue
+                }
+                try at(.copy) { try setAside(entry, in: url, of: kind) }
+                report.setAside += 1
+                folder.setAside += 1
+            }
+            return folder
+        }
+    }
+
+    /// Before the sync claim, after which nothing reads the old picture
+    /// folders: saves each picture there that the library doesn't hold. The
+    /// move finds pictures by their owners, and says nothing of one with
+    /// none. `answered` are those it has placed or saved.
+    ///
+    /// A link is the person's, as elsewhere. Finder's own file is nobody's.
+    /// Nor does a picture come back that a wipe left there. One of a module's
+    /// is saved whatever its date, as a wipe leaves the modules.
+    func setAsidePictures(besides answered: [LampFileIdentity]) throws -> (kinds: Set<ModuleType>, files: Int) {
+        let answered = Dictionary(answered.map { ($0.inode, $0) }, uniquingKeysWith: { $1 })
+        let folders = try OldFolder.allCases.filter { !$0.media.isEmpty }
+            .map { (url: database.documentsURL.appendingPathComponent($0.name(in: database), isDirectory: true), kind: $0) }
+            .filter { try PathKind(at: $0.url) == .folder }
+        var report = Report()
+        do {
+            let judged = try judge(folders, by: Held(database: database, agreed: [:]), passing: { entry, folder, kind in
+                guard let identity = entry.identity else { return true }
+                if answered[identity.inode] == identity || (entry.path as NSString).lastPathComponent == ".DS_Store" { return true }
+                guard PersonalConversionPreflight.kinds.contains(kind.kind) else { return false }
+                let picture = folder.appendingPathComponent(entry.path)
+                #if DEBUG
+                try Self.dating?(picture)
+                #endif
+                return try database.isFromBeforeWipe(picture)
+            }, &report)
+            return (Set(judged.filter { $0.setAside > 0 }.map(\.kind.kind)), report.setAside)
+        } catch let unjudged as Unjudged { throw unjudged.error }
     }
 
     // MARK: Setting aside
@@ -832,7 +908,7 @@ struct OldStoreRemoval {
                     let differences = entry.differences(from: before)
                     report.judgedAgain += 1
                     report.changed.formUnion(differences.isEmpty ? ["date"] : differences)
-                    if held.contains(entry, in: taken, of: kind) { continue }
+                    if try held.contains(entry, in: taken, of: kind) { continue }
                     guard differences.isEmpty else { try giveBack() }
                     unheld.append(entry)
                 }

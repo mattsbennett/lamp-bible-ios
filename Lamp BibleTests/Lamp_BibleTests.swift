@@ -14957,6 +14957,25 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(try files(in: aside).keys.sorted(), ["one.md", "two.md"].map { "devotional/Older files/WritingWorkspaces/late/" + $0 })
     }
 
+    /// It may hold any of them, so none is saved again and nothing goes.
+    func testALibraryFolderThatCannotBeListedPutsOffTheRemoval() async throws {
+        let device = try await later { try self.fillOldFolders(in: $0) }
+        let folder = device.library.appendingPathComponent("Media/Devotionals").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o300], ofItemAtPath: folder)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+        var report = try await removeOld(device)
+        XCTAssertEqual(report.stop, .library, report.line)
+        XCTAssertNotNil(report.error)
+        XCTAssertTrue(device.hasStore)
+        for name in Self.oldFolders { XCTAssertTrue(device.exists(name), name) }
+        XCTAssertFalse(device.exists(Self.asideFolder))
+        XCTAssertEqual(try device.tally().flags, [])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder)
+        report = try await removeOld(device)
+        XCTAssertNil(report.stop, report.line)
+        XCTAssertEqual(report.files, report.held)
+    }
+
     /// Wherever a launch is cut short, the next one finishes, with one copy
     /// of what was set aside.
     func testARemovalCutShortFinishesAtTheNextLaunch() async throws {
@@ -15525,8 +15544,10 @@ final class PersonalLibraryTests: XCTestCase {
         let store = try await markedWriting(claimed: false)
         let file = store.documentsURL.appendingPathComponent("missing.png")
         XCTAssertTrue(store.mayCopyOldPicture(file))
+        XCTAssertFalse(try store.isFromBeforeWipe(file))
         try await wipe(store)
         XCTAssertFalse(store.mayCopyOldPicture(file))
+        XCTAssertThrowsError(try store.isFromBeforeWipe(file))
         try Data([7]).write(to: file)
         XCTAssertTrue(store.mayCopyOldPicture(URL(fileURLWithPath: file.path)))
     }
@@ -32506,6 +32527,310 @@ extension FinalConversionTests {
         XCTAssertEqual(try Data(contentsOf: f.root.appendingPathComponent("Media/Books/guide/map.png")), picture)
     }
 
+    /// A device with something in every picture folder, and sync off.
+    private func pictured() async throws -> Fixture {
+        let f = try await fixture(existing: try await Task.detached { [self] in
+            try UserModulesFixture.settled(in: self, editableBook: false)
+        }.value)
+        try putPicture("DictionaryMediaCache/terms/scroll.png", in: f)
+        f.checks.moveSource.withLock { $0 = nil }
+        return f
+    }
+
+    @discardableResult
+    private func putPicture(_ path: String, in f: Fixture) throws -> Data {
+        let url = f.store.documentsURL.appendingPathComponent(path), bytes = Data("A picture at \(path)".utf8)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: url)
+        return bytes
+    }
+
+    /// Claims every kind, and leaves the sync claim.
+    private func claimKinds(_ f: Fixture) async throws {
+        var job = f.job
+        job.isSyncOff = { true }
+        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) { [job] in _ = await job.run(nil) }
+        XCTAssertEqual(f.store.claimedKinds, Set(ModuleType.allCases))
+        XCTAssertFalse(f.store.isSyncClaimed)
+    }
+
+    private func moveRecords(
+        _ f: Fixture, after: @escaping @Sendable (LibraryRecordsMove.Step) throws -> Void = { _ in }
+    ) async throws -> LibraryConversion.Pause? {
+        let active = f.checks.moveSource.withLock { $0 }
+        return try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+            await LibraryRecordsMove.run(manager: f.manager, source: active, checks: f.checks, after: after)
+        }
+    }
+
+    private func files(in folder: URL) throws -> [String: Data] {
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [:] }
+        return try FileManager.default.subpathsOfDirectory(atPath: folder.path).reduce(into: [:]) { found, path in
+            let url = folder.appendingPathComponent(path)
+            if try PathKind(at: url) == .file { found[path] = try Data(contentsOf: url) }
+        }
+    }
+
+    /// What was set aside of the old folders, as `<kind>/<folder>/<path>`.
+    private func olderFiles(_ f: Fixture) throws -> [String: Data] {
+        let folder = "/\(OldStoreRemoval.setAsideFolder)/"
+        return try files(in: f.store.setAsidePlace.appendingPathComponent(LibraryConversion.notMovedFolder)).reduce(into: [:]) {
+            // The rest are items the conversion couldn't move.
+            if $1.key.contains(folder) { $0[$1.key.replacingOccurrences(of: folder, with: "/")] = $1.value }
+        }
+    }
+
+    private func olderFileLines(_ f: Fixture) throws -> [ModuleType] {
+        try exceptions(f).items.filter { $0.folder == OldStoreRemoval.setAsideFolder }.map(\.kind)
+    }
+
+    /// Core gathers a picture by its owner, and leaves out without a word one
+    /// whose owner it can't tell, or whose folder it can't list.
+    func testAPictureTheMoveDoesNotFindIsSetAside() async throws {
+        enum Cause: CaseIterable { case sameLetters, unplaceable, noModule, taken }
+        for cause in Cause.allCases {
+            let f = try await pictured()
+            var wanted: [String: Data]
+            switch cause {
+            case .sameLetters:
+                // The old importer took both, and core then gives the folder to neither.
+                try await Task.detached { [store = f.store] in
+                    let file = store.documentsURL.appendingPathComponent("GUIDE.lamp")
+                    let json = UserModulesFixture.quiz.replacingOccurrences(of: "review", with: "GUIDE")
+                    try UserModulesFixture.copy(LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "GUIDE.json",
+                                                                             destinationURL: file), into: store)
+                }.value
+                let picture = f.store.documentsURL.appendingPathComponent("ModuleMediaCache/guide/map.png")
+                wanted = ["book/ModuleMediaCache/guide/map.png": try Data(contentsOf: picture)]
+            case .unplaceable:
+                let path = "CommentaryMediaCache/beginnings/a map.png"
+                wanted = ["commentary/" + path: try putPicture(path, in: f)]
+            case .noModule:
+                wanted = [:]
+                for (kind, folder) in [("book", "ModuleMediaCache"), ("commentary", "CommentaryMediaCache"),
+                                       ("dictionary", "DictionaryMediaCache")] {
+                    let path = folder + "/gone/parts/map.png"
+                    wanted["\(kind)/\(path)"] = try putPicture(path, in: f)
+                }
+            case .taken:
+                let path = "DictionaryMediaCache/terms/scroll.png"
+                wanted = ["dictionary/" + path: try putPicture(path, in: f)]
+                let place = f.root.appendingPathComponent("Media/Dictionaries/terms/scroll.png")
+                try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("Another".utf8).write(to: place)
+            }
+            let before = try files(in: f.store.documentsURL).filter { $0.key.contains("Media") }
+            var job = f.job
+            job.isSyncOff = { true }
+            await moveHere(f, job)
+            XCTAssertEqual(try olderFiles(f), wanted, "\(cause)")
+            XCTAssertEqual(try olderFileLines(f).map(\.rawValue).sorted(),
+                           Set(wanted.keys.compactMap { $0.split(separator: "/").first.map(String.init) }).sorted(), "\(cause)")
+            // And nothing went from where it was.
+            for (path, bytes) in before {
+                XCTAssertEqual(try Data(contentsOf: f.store.documentsURL.appendingPathComponent(path)), bytes, "\(cause) \(path)")
+            }
+        }
+    }
+
+    /// The phone's last listing can lack one the library has, and a picture
+    /// found by its owner goes to its place, not to Set Aside.
+    func testAnOwnerTheLastListingLacksStillPlacesItsPictures() async throws {
+        let f = try await pictured()
+        try await claimKinds(f)
+        let back = try hideDatabase(f, of: "guide")
+        try await f.store.phone.load()
+        try back()
+        XCTAssertEqual(f.store.phone.installedModuleFiles?.contains { $0.module.id == "guide" }, false)
+        let pause = try await moveRecords(f)
+        XCTAssertNil(pause)
+        XCTAssertTrue(f.store.isSyncClaimed)
+        let old = f.store.documentsURL.appendingPathComponent("ModuleMediaCache/guide/map.png")
+        XCTAssertEqual(try Data(contentsOf: f.root.appendingPathComponent("Media/Books/guide/map.png")), try Data(contentsOf: old))
+        XCTAssertEqual(try olderFiles(f), [:])
+    }
+
+    /// It is neither an empty folder, on this side or the library's, nor a
+    /// reason to save what the library may have. The app opens, and goes on
+    /// from there at a launch that can read it.
+    func testAPictureFolderThatCannotBeListedPutsOffTheClaim() async throws {
+        let manager = FileManager.default
+        for (isLibrary, path) in [(false, "CommentaryMediaCache"), (false, "NoteMedia/notes"), (true, "Media/Devotionals")] {
+            let f = try await pictured()
+            try await claimKinds(f)
+            let folder = (isLibrary ? f.root : f.store.documentsURL).appendingPathComponent(path)
+            // Files in it can still be reached by name.
+            try manager.setAttributes([.posixPermissions: 0o300], ofItemAtPath: folder.path)
+            defer { try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+            var job = f.job
+            job.isSyncOff = { true }
+            let state = await job.launch(manager: f.manager, checks: f.checks)
+            XCTAssertEqual(state, .open, path)
+            XCTAssertFalse(f.store.isSyncClaimed, path)
+            if isLibrary { XCTAssertEqual(try olderFiles(f), [:], path) }
+            XCTAssertEqual(try olderFileLines(f), [], path)
+            XCTAssertEqual(f.checks.conversionPause?.hasPrefix("Lamp couldn’t finish moving your library"), true, path)
+
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            await moveHere(f, job)
+            XCTAssertEqual(try olderFiles(f), [:], path)
+            XCTAssertEqual(try olderFileLines(f), [], path)
+            XCTAssertNil(f.checks.conversionPause, path)
+        }
+    }
+
+    /// Nor is anything said of what no person put there, or read twice.
+    func testPicturesThatAllHaveTheirPlaceAreNotSetAside() async throws {
+        let f = try await pictured()
+        for folder in ["NoteMedia", "NoteMedia/notes", "WritingMedia/writing", "ModuleMediaCache/guide", "CommentaryMediaCache"] {
+            try Data("Finder".utf8).write(to: f.store.documentsURL.appendingPathComponent(folder + "/.DS_Store"))
+        }
+        // A link of the person's leads to what is theirs, and stays as it is.
+        let link = f.store.documentsURL.appendingPathComponent("NoteMedia/mine")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: f.store.documentsURL.appendingPathComponent("Exports"))
+        let compared = OSAllocatedUnfairLock(initialState: [String]()), copied = OSAllocatedUnfairLock(initialState: 0)
+        try await OldStoreRemoval.$comparing.withValue({ file in compared.withLock { $0.append(file.path) } }) {
+            try await OldStoreRemoval.$copying.withValue({ _ in copied.withLock { $0 += 1 } }) {
+                try await claimKinds(f)
+                let pause = try await moveRecords(f)
+                XCTAssertNil(pause)
+            }
+        }
+        XCTAssertTrue(f.store.isSyncClaimed)
+        XCTAssertEqual(try olderFiles(f), [:])
+        XCTAssertEqual(try olderFileLines(f), [])
+        XCTAssertEqual(copied.withLock { $0 }, 0)
+        // A note's and a writing's went with their rows. The move placed the
+        // rest itself, and has no need to read them again.
+        let names = compared.withLock { $0 }
+        XCTAssertGreaterThan(names.count, 1)
+        XCTAssertEqual(names.filter { !$0.contains("/NoteMedia/") && !$0.contains("/WritingMedia/") }, [])
+        for place in ["Books/guide/map.png", "Commentaries/beginnings/map.png", "Commentaries/origins/map.png", "Dictionaries/terms/scroll.png"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: f.root.appendingPathComponent("Media/" + place).path), place)
+        }
+    }
+
+    /// Without its file here, a record would be taken for a deletion.
+    func testOnlyAPicturePlacedKeepsItsRecord() async throws {
+        let f = try await pictured()
+        try await Task.detached { [store = f.store] in
+            let file = store.documentsURL.appendingPathComponent("GUIDE.lamp")
+            let json = UserModulesFixture.quiz.replacingOccurrences(of: "review", with: "GUIDE")
+            try UserModulesFixture.copy(LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "GUIDE.json",
+                                                                     destinationURL: file), into: store)
+        }.value
+        let taken = f.root.appendingPathComponent("Media/Dictionaries/terms/scroll.png")
+        try FileManager.default.createDirectory(at: taken.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("Another".utf8).write(to: taken)
+        let gone = ["BookMedia/guide/map.png", "BookMedia/guide/never here.png", "CommentaryMedia/origins/never.png",
+                    "DictionaryMedia/terms/scroll.png"]
+        let kept = ["CommentaryMedia/beginnings/map.png", "NoteMedia/notes/1001001/map.png", "NoteMedia/notes/1001001/never.png"]
+        f.checks.moveSource.withLock { [source] in $0 = source }
+        for path in gone + kept { try await f.agree(path, revision: "held") }
+        try await claimKinds(f)
+        let pause = try await moveRecords(f)
+        XCTAssertNil(pause)
+        XCTAssertTrue(f.store.isSyncClaimed)
+        let records = try await f.records()
+        for path in gone { XCTAssertNil(records.record(path, in: source), path) }
+        for path in kept { XCTAssertEqual(records.record(path, in: source)?.installedRevision, "held", path) }
+        XCTAssertEqual(try olderFiles(f).keys.sorted(), ["book/ModuleMediaCache/guide/map.png", "dictionary/DictionaryMediaCache/terms/scroll.png"])
+    }
+
+    /// A picture of a note or a writing that no row names, as one taken out
+    /// of its text. The conversion places those that rows name, and a kill
+    /// before the claim saves no second copy. Nor does the old store's removal.
+    func testAPictureNoRowNamesIsSetAsideOnce() async throws {
+        let f = try await pictured()
+        try await claimKinds(f)
+        let paths = ["notes/NoteMedia/notes/1001001/taken out.png", "devotional/WritingMedia/writing/gone/map.png",
+                     "devotional/DevotionalMedia/devotionals/late.png"]
+        let wanted = try paths.reduce(into: [String: Data]()) { found, path in
+            found[path] = try putPicture(String(path.drop { $0 != "/" }.dropFirst()), in: f)
+        }
+        for step in [LibraryRecordsMove.Step.verified, .recordsWritten] {
+            let pause = try await moveRecords(f) { if $0 == step { throw CancellationError() } }
+            XCTAssertNotNil(pause)
+            XCTAssertFalse(f.store.isSyncClaimed)
+            XCTAssertEqual(try olderFiles(f), wanted, "\(step)")
+        }
+        let pause = try await moveRecords(f)
+        XCTAssertNil(pause)
+        XCTAssertTrue(f.store.isSyncClaimed)
+        XCTAssertEqual(try olderFiles(f), wanted)
+        let items = try exceptions(f).items.filter { $0.folder == OldStoreRemoval.setAsideFolder }
+        XCTAssertEqual(items.map(\.kind.rawValue).sorted(), ["devotional", "notes"])
+        XCTAssertEqual(items.map(\.personal), [true, true], "A wipe takes them")
+
+        let store = try await Task.detached { [file = f.store.fileURL, defaults = f.suite.defaults] in
+            try ModuleDatabase(at: file, repairDefaults: defaults)
+        }.value
+        XCTAssertTrue(store.isRetired)
+        var tally = ClaimedPassTally(since: Date())
+        (tally.passes, tally.succeeded, tally.lastOutcome) = (50, 50, .ok)
+        tally.fingerprint = try await Task.detached { try store.frozenTablesFingerprint() }.value
+        f.suite.defaults.set(try JSONEncoder().encode(tally), forKey: ClaimedPassTally.key)
+        let report = await OldStoreRemoval(database: store, defaults: f.suite.defaults).atLaunch(manager: .forPass(in: store), schedule: {})
+        XCTAssertEqual(report?.store, .removed, report?.line ?? "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.documentsURL.appendingPathComponent("NoteMedia").path))
+        XCTAssertEqual(try olderFiles(f), wanted)
+        XCTAssertEqual(try olderFileLines(f).map(\.rawValue).sorted(), ["devotional", "notes"])
+    }
+
+    /// A wipe before the sync claim leaves the pictures where they are, as
+    /// the folders are in use. They don't come back in Set Aside, whether
+    /// their kinds had moved by then or not. Modules stay, and theirs do.
+    func testAPictureAWipeLeftIsNotSetAside() async throws {
+        let personal = ["notes/NoteMedia/notes/1001001/%.png", "devotional/WritingMedia/writing/gone/%.png",
+                        "devotional/DevotionalMedia/devotionals/%.png"]
+        let module = "book/ModuleMediaCache/gone/before.png"
+        func path(_ item: String) -> String { String(item.drop { $0 != "/" }.dropFirst()) }
+        for hadMoved in [false, true] {
+            let before = try await pictured()
+            for item in personal { try putPicture(path(item.replacingOccurrences(of: "%", with: "before")), in: before) }
+            var wanted = [module: try putPicture(path(module), in: before)]
+            if hadMoved { try await claimKinds(before) }
+            let f = try await wipedAndReopened(before)
+            f.checks.moveSource.withLock { $0 = nil }
+            if !hadMoved { try await claimKinds(f) }
+            let wiped = try await Task.detached { [store = f.store] in try store.userDatabase.lastWipe() }.value
+            while ModuleDatabase.nowMilliseconds() <= (try XCTUnwrap(wiped)) { try await Task.sleep(for: .milliseconds(1)) }
+            for item in personal.map({ $0.replacingOccurrences(of: "%", with: "since") }) {
+                wanted[item] = try putPicture(path(item), in: f)
+            }
+
+            // A date that can't be read says nothing of which it is.
+            for name in ["before.png", "since.png"] {
+                let pause = try await OldStoreRemoval.$dating.withValue({
+                    if $0.lastPathComponent == name { throw CocoaError(.fileReadNoPermission) }
+                }) { try await moveRecords(f) }
+                XCTAssertNotNil(pause, name)
+                XCTAssertFalse(f.store.isSyncClaimed, name)
+                XCTAssertEqual(try olderFileLines(f), [], name)
+            }
+            let pause = try await moveRecords(f)
+            XCTAssertNil(pause)
+            XCTAssertTrue(f.store.isSyncClaimed)
+            XCTAssertEqual(try olderFiles(f), wanted, "had moved: \(hadMoved)")
+            XCTAssertEqual(try olderFileLines(f).map(\.rawValue).sorted(), ["book", "devotional", "notes"])
+        }
+    }
+
+    /// Nor may a picture be judged with no telling whether there was a wipe.
+    func testNoPictureIsSetAsideUnlessTheLastWipeCanBeRead() async throws {
+        let first = try await pictured()
+        try putPicture("NoteMedia/notes/1001001/taken out.png", in: first)
+        try await Task.detached { [file = first.store.documentsURL.appendingPathComponent("UserData/user.db").path] in
+            try DatabaseQueue(path: file).write { try $0.execute(sql: "ALTER TABLE last_wipe RENAME TO away") }
+        }.value
+        let f = try await reopened(first)
+        let judged = await Task.detached { [store = f.store, defaults = f.suite.defaults] in
+            Result { try OldStoreRemoval(database: store, defaults: defaults).setAsidePictures(besides: []).files }
+        }.value
+        XCTAssertThrowsError(try judged.get())
+        XCTAssertFalse(try olderFiles(f).keys.contains { $0.hasPrefix("notes/") })
+    }
+
     /// Nor may a deletion be handed on of a file that is here.
     func testAFileMissedAsDeletionsAreHandedOnIsStillHeld() async throws {
         let f = try await fixture(claims: ModuleType.allCases), path = "Quizzes/first.lamp"
@@ -34022,7 +34347,10 @@ extension FinalConversionTests {
         guard case .synced = try await f.run() else { return XCTFail() }
         XCTAssertTrue(store.isSyncClaimed)
         let items = try LibraryExceptions.load(f.suite.defaults).items
-        XCTAssertEqual(items.filter { $0.kind == .notes }.map(\.libraryHeld), [true])
+        // The notes went to Set Aside whole. Their picture is in no place of
+        // the library's, so it is saved with the older files too.
+        XCTAssertEqual(items.filter { $0.kind == .notes }.map(\.libraryHeld), [true, nil])
+        XCTAssertEqual(items.last { $0.kind == .notes }?.folder, OldStoreRemoval.setAsideFolder)
         XCTAssertEqual(items.filter { $0.kind == .devotional && $0.replaced != true }.count, 1)
         // The library's own file was copied before the server's went over it.
         XCTAssertEqual(items.filter { $0.replaced == true }.map(\.kind), [.devotional])
@@ -36898,7 +37226,10 @@ extension FinalConversionTests {
         let notes = try await queue.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM note_entries") }
         try queue.close()
         XCTAssertGreaterThan(notes ?? 0, 0)
-        XCTAssertEqual(try LibraryExceptions.load(f.suite.defaults).items.map(\.name), [])
+        // Their modules went with the store, so none of the pictures has a place.
+        let items = try LibraryExceptions.load(f.suite.defaults).items
+        XCTAssertEqual(Set(items.map(\.folder)), [OldStoreRemoval.setAsideFolder])
+        XCTAssertEqual(items.map(\.kind.rawValue).sorted(), ["book", "commentary", "devotional", "notes"])
     }
 }
 
@@ -37545,7 +37876,7 @@ extension FinalConversionTests {
             XCTAssertNil(pause)
         }
         XCTAssertTrue(f.store.isSyncClaimed)
-        XCTAssertTrue(lines.contains { $0.contains("sync commit") && $0.contains("skippedLinks=3 skippedPictures=3") })
+        XCTAssertTrue(lines.contains { $0.contains("sync commit") && $0.hasSuffix("skippedLinks=3 skippedPictures=3 setAside=3") })
         XCTAssertFalse(lines.contains { $0.contains("letter") || $0.contains("map.png") })
         for file in originals { XCTAssertEqual(try Data(contentsOf: file), body) }
         XCTAssertFalse(fm.fileExists(atPath: try new.documentStore.url(writingID: "w", name: "letter.md").path))

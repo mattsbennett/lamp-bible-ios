@@ -82,7 +82,9 @@ enum LibraryRecordsMove {
                 line += "]"
             }
             line += try workspaces(scan, documents: store.documentsURL)
-            line += try pictures(store, phone: live.phone, paths: scan.mediaPaths)
+            line += try live.phone.installedModuleFiles.map {
+                try pictures(store, root: root, installed: $0, paths: scan.mediaPaths).line
+            } ?? " pictures=unknown"
             line += " removals=\(LampSyncRemovedModules.load(fromLibraryAt: root).removedAt.count)"
             line += " setsWithoutModuleID=\(scan.missingModuleID)"
             line += " rejectedHighlights=\(rejected.values.reduce(0) { $0 + $1.count })"
@@ -183,15 +185,14 @@ enum LibraryRecordsMove {
             + " orphanWorkspaces=\(unheld.subtracting(rescued).count) sweepable=\(sweepable.count)"
     }
 
-    private static func pictures(_ store: ModuleDatabase, phone: PhoneLibrary, paths: [String],
-                                 skip: (String) -> Void = { _ in }, stage: ((URL, URL, _ path: String) -> Void)? = nil) throws -> String {
+    /// The pictures core can tell the owner of, among the modules `installed`
+    /// and the old store's. Of any other it says nothing.
+    private static func pictures(
+        _ store: ModuleDatabase, root: URL, installed: [LampInstalledModuleFile], paths: [String],
+        stage: (URL, URL, _ path: String) -> Void = { _, _, _ in }
+    ) throws -> (line: String, refused: Int) {
         typealias Media = LampBookMediaFiles
-        guard let installed = phone.installedModuleFiles else {
-            if stage != nil { throw Stop.noListing }
-            return " pictures=unknown"
-        }
         let cache = ModuleMediaStorage(documentsURL: store.documentsURL)
-        let root = phone.library.rootURL
         let claims = store.claimedKinds
         var owners = try store.registry.oldModules(excluding: claims).map { ($0.id, $0.type) }
         for file in installed where claims.contains(file.module.kind) {
@@ -204,19 +205,16 @@ enum LibraryRecordsMove {
             remotePaths: paths, folders: cache.bookFolders(for:)
         )
         var refused = pictures.unplaceable.count
-        for item in pictures.unplaceable { skip(LampSyncFolderLayout.bookMediaDirectory + "/" + item.path) }
         let bookCount = pictures.files.filter { file in
             guard let target = Media.installURL(forRemotePath: file.remotePath, folders: {
                 Media.libraryFolders(libraryRootURL: root, moduleID: $0, kind: .book, otherModulesOfKind: books)
-            }) else { skip(file.remotePath); return false }
-            stage?(file.url, target, file.remotePath)
+            }) else { return false }
+            stage(file.url, target, file.remotePath)
             return true
         }.count
         refused += pictures.files.count - bookCount
         func count(_ kind: Media.Kind, _ ids: Media.PlainIDs, _ folders: Media.PlainFolders) -> Int {
             let pictures = Media.outgoing(ids: ids, folders: folders)
-            let folder = kind == .commentary ? LampSyncFolderLayout.commentaryMediaDirectory : LampSyncFolderLayout.dictionaryMediaDirectory
-            for item in pictures.unplaceable { skip(folder + "/" + item.path) }
             let destination: Media.PlainFolders = {
                 Media.libraryFolders(libraryRootURL: root, moduleID: $0, kind: kind, otherModulesOfKind: $1)
             }
@@ -224,8 +222,8 @@ enum LibraryRecordsMove {
                 let target = kind == .commentary
                     ? Media.installURL(forCommentaryRemotePath: file.remotePath, ids: ids, folders: destination)
                     : Media.installURL(forDictionaryRemotePath: file.remotePath, ids: ids, folders: destination)
-                guard let target else { skip(file.remotePath); return false }
-                stage?(file.url, target, file.remotePath)
+                guard let target else { return false }
+                stage(file.url, target, file.remotePath)
                 return true
             }.count
             refused += pictures.unplaceable.count + pictures.files.count - placed
@@ -235,8 +233,14 @@ enum LibraryRecordsMove {
                                cache.commentaryFolders(for:among:))
         let dictionary = count(.dictionary, .init(dictionaries: ids(.dictionary), remotePaths: paths),
                                cache.dictionaryFolders(for:among:))
-        return " bookPictures=\(bookCount) commentaryPictures=\(commentary) dictionaryPictures=\(dictionary)"
-            + " unplaceable=\(refused)"
+        return (" bookPictures=\(bookCount) commentaryPictures=\(commentary) dictionaryPictures=\(dictionary)"
+            + " unplaceable=\(refused)", refused)
+    }
+
+    /// Whether a path is of a picture that the move itself places.
+    private static func isModulePicture(_ path: String) -> Bool {
+        [LampSyncFolderLayout.bookMediaDirectory, LampSyncFolderLayout.commentaryMediaDirectory,
+         LampSyncFolderLayout.dictionaryMediaDirectory].contains { path.utf8.starts(with: ($0 + "/").utf8) }
     }
 
     // MARK: - Launch under the pass gate
@@ -297,7 +301,7 @@ enum LibraryRecordsMove {
     }
 
     enum Stop: String, Error, CaseIterable {
-        case disabled, rootsInUse, missingClaims, switchPending, changed, noListing, unplaceable
+        case disabled, rootsInUse, missingClaims, switchPending, changed, unplaceable
     }
 
     static func marker(in root: URL) -> URL { root.appendingPathComponent(".lamp-phone-library") }
@@ -376,25 +380,31 @@ enum LibraryRecordsMove {
             try collect(old.documentStore.rootURL, into: new.documentStore.rootURL, copies: &copies,
                         path: LampSyncFolderLayout.writingWorkspacesDirectory) { links.insert(LampExactID($0)) }
             let documents = copies.count - reviewFiles
-            var skippedPictures = Set<LampExactID>()
-            var skipped = 0
-            _ = try pictures(store, phone: store.phone, paths: snapshot.paths, skip: {
-                skipped += 1
-                skippedPictures.insert(LampExactID($0))
-            }) {
+            // Not the phone's last listing, which can have missed one.
+            let installed = try await store.phone.library.checkedModuleFiles()
+            let skipped = try pictures(store, root: root, installed: installed, paths: snapshot.paths) {
                 copies.append(Copy(from: $0, to: $1, path: $2))
-            }
+            }.refused
             try discardAbandonedCopies(in: staging, root: trackingRoot, keeping: copies)
             for copy in copies { _ = try copy.stage(in: trackingRoot, trackingIn: staging) }
             try after(.staged)
             // Something else is in its place, and stays there. Neither is a
             // later version of the other as far as anyone can tell, so the
             // old one is saved and no server is said to have either.
-            var unplaced = Set<LampExactID>(), kinds = Set<ModuleType>()
-            for copy in copies where try !copy.stage(in: trackingRoot, trackingIn: staging) {
-                kinds.insert(try aside.setAside(copy.from))
-                unplaced.insert(LampExactID(copy.path))
+            var placed = Set<LampExactID>(), unplaced = Set<LampExactID>(), kinds = Set<ModuleType>()
+            var answered = [LampFileIdentity]()
+            for copy in copies {
+                let before = try LampFileIdentity(regularFileAt: copy.from)
+                if try copy.stage(in: trackingRoot, trackingIn: staging) {
+                    placed.insert(LampExactID(copy.path))
+                } else {
+                    kinds.insert(try aside.setAside(copy.from))
+                    unplaced.insert(LampExactID(copy.path))
+                }
+                answered.append(before)
             }
+            let unowned = try aside.setAsidePictures(besides: answered)
+            kinds.formUnion(unowned.kinds)
             if !kinds.isEmpty { try aside.listOlderFiles(kinds) }
             try after(.verified)
 
@@ -417,23 +427,22 @@ enum LibraryRecordsMove {
             let deletions = waiting.filter(isActive) + waiting.filter { !isActive($0) }
             try await handOver(deletions, active: source, library: store.phone.library,
                                records: &records, afterHeldRead: afterHeldRead)
-            // A missing copy must be eligible for download at every source.
+            // A missing copy must be eligible for download at every source. So
+            // of a module's pictures, only the ones placed keep their records.
             let absent = links.union(unplaced)
-            if !absent.isEmpty || !skippedPictures.isEmpty {
-                for (source, history) in records.sources {
-                    records.sources[source]?.files = history.files.filter { path, _ in
-                        if skippedPictures.contains(LampExactID(path)) { return false }
-                        if absent.isEmpty { return true }
-                        if let doc = LampWritingWorkspaceLayout.document(ofPath: path) {
-                            let root = LampSyncFolderLayout.writingWorkspacesDirectory
-                            let folder = root + "/" + doc.folder
-                            return !absent.contains(LampExactID(root)) && !absent.contains(LampExactID(folder))
-                                && !absent.contains(LampExactID(folder + "/" + doc.name))
-                        }
-                        let root = LampSyncFolderLayout.writingReviewDirectory
-                        return !absent.contains(LampExactID(path))
-                            && !(absent.contains(LampExactID(root)) && path.utf8.starts(with: (root + "/").utf8))
+            for (source, history) in records.sources {
+                records.sources[source]?.files = history.files.filter { path, _ in
+                    if isModulePicture(path) { return placed.contains(LampExactID(path)) }
+                    if absent.isEmpty { return true }
+                    if let doc = LampWritingWorkspaceLayout.document(ofPath: path) {
+                        let root = LampSyncFolderLayout.writingWorkspacesDirectory
+                        let folder = root + "/" + doc.folder
+                        return !absent.contains(LampExactID(root)) && !absent.contains(LampExactID(folder))
+                            && !absent.contains(LampExactID(folder + "/" + doc.name))
                     }
+                    let root = LampSyncFolderLayout.writingReviewDirectory
+                    return !absent.contains(LampExactID(path))
+                        && !(absent.contains(LampExactID(root)) && path.utf8.starts(with: (root + "/").utf8))
                 }
             }
             try records.save(toLibraryAt: root)
@@ -462,7 +471,7 @@ enum LibraryRecordsMove {
                 }
             }
             let handedOver = deletions.map(\.source).filter { !LampExactID.same($0, source) } + (source.map { [$0] } ?? [])
-            let skips = "skippedLinks=\(links.count) skippedPictures=\(skipped)" + (unplaced.isEmpty ? "" : " setAside=\(unplaced.count)")
+            let skips = "skippedLinks=\(links.count) skippedPictures=\(skipped)" + (kinds.isEmpty ? "" : " setAside=\(unplaced.count + unowned.files)")
             await committed(milliseconds, handedOver, inventory, skips)
             try after(.claimed)
         }

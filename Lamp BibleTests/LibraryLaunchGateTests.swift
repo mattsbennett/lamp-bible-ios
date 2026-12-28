@@ -79,7 +79,9 @@ final class LibraryLaunchGateTests: XCTestCase {
         private(set) var states: [LibraryLaunchGate.State] = []
         lazy var gate: LibraryLaunchGate = {
             let gate = LibraryLaunchGate(
-                conversion: { [unowned self] in job }, manager: { [manager] in manager }, checks: { [checks] in checks },
+                // One that stops waits for its answer for good. It may keep no
+                // store open once the device has gone.
+                conversion: { [unowned self] in job }, manager: { [unowned self] in manager }, checks: { [unowned self] in checks },
                 settled: { [unowned self] in settled += 1 }, isInBackground: { [unowned self] in inBackground },
                 sleep: { [unowned self] _ in sleeps += 1; await Task.yield() }, schedule: {}
             )
@@ -407,8 +409,12 @@ final class LibraryLaunchGateTests: XCTestCase {
         await first.gate.pass()
         let all = steps.withLock { $0 }
         XCTAssertGreaterThan(all.count, 12, "\(all)")
+        struct Left { weak var store: ModuleDatabase? }
+        var left: [Left] = []
+        defer { XCTAssertEqual(left.filter { $0.store != nil }.count, 0, "A store kept open") }
         for (step, syncOn) in all.flatMap({ [($0, nil), ($0, source)] }) as [(String, String?)] {
             let store = try full()
+            left.append(.init(store: store))
             let notes = try stamp(.notes, in: store)
             let device = await Device(store, syncOn: syncOn)
             let stopped = OSAllocatedUnfairLock(initialState: false)
@@ -935,6 +941,26 @@ final class LibraryLaunchGateTests: XCTestCase {
                 XCTAssertTrue(next.store.isSyncClaimed, label)
                 let handedOn = next.store.phone.library.rootURL.appendingPathComponent("Media/Books/guide/map.png")
                 XCTAssertEqual(try Data(contentsOf: handedOn), before["ModuleMediaCache/guide/map.png"], label)
+                // The modules that had been put in the library get their
+                // pictures. The rest are saved again, as the move doesn't
+                // look in the store's own copy.
+                let media = next.store.phone.library.rootURL.appendingPathComponent("Media")
+                let held = try Set(fm.subpathsOfDirectory(atPath: media.path).compactMap { fm.contents(atPath: media.appendingPathComponent($0).path) })
+                var saved = Set<String>()
+                for (path, bytes) in before {
+                    let kind = switch path.prefix(while: { $0 != "/" }) {
+                    case "ModuleMediaCache": "book"
+                    case "CommentaryMediaCache": "commentary"
+                    case "DictionaryMediaCache": "dictionary"
+                    case "NoteMedia": "notes"
+                    default: "devotional"
+                    }
+                    let copy = store.setAsidePlace.appendingPathComponent("Not moved/\(kind)/Older files/\(path)")
+                    if fm.contents(atPath: copy.path) == bytes { saved.insert(kind) } else { XCTAssertTrue(held.contains(bytes), "\(label) \(path)") }
+                }
+                XCTAssertEqual(saved, folders.isEmpty ? [] : ["notes", "devotional"], label)
+                let lines = try next.exceptions.items.filter { $0.folder == OldStoreRemoval.setAsideFolder }.map(\.kind.rawValue)
+                XCTAssertEqual(lines.sorted(), saved.sorted(), label)
                 guard let kept = folders.first else { continue }
                 // A wipe tells of the copy, and leaves it whole.
                 let leftovers = WipeLeftovers(database: next.store, defaults: next.suite.defaults)

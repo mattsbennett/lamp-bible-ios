@@ -592,16 +592,19 @@ class ModuleDatabase {
         ownership.withLock { !$0.syncClaimed || $0.claimedSyncThisLaunch }
     }
 
-    /// Whether it may bring over this one. What a wipe leaves there must never
-    /// reach the next library, so only one made since the last, and none whose
-    /// date can't be read.
+    /// Whether it may bring over this one: none that a wipe left there, or
+    /// whose date can't be read.
     func mayCopyOldPicture(_ file: URL) -> Bool {
         guard mayCopyOldPictures else { return false }
-        do {
-            guard let wiped = try userDatabase.lastWipe() else { return true }
-            let made = try file.resourceValues(forKeys: [.creationDateKey]).creationDate
-            return made.map { Self.nowMilliseconds($0) > wiped } ?? false
-        } catch { return false }
+        do { return try !isFromBeforeWipe(file) } catch { return false }
+    }
+
+    /// Whether the last wipe left this picture in the old folders, which are
+    /// in use until the sync claim. What it leaves there must never come back.
+    func isFromBeforeWipe(_ file: URL) throws -> Bool {
+        guard let wiped = try userDatabase.lastWipe() else { return false }
+        guard let made = try file.resourceValues(forKeys: [.creationDateKey]).creationDate else { throw CocoaError(.fileReadUnknown) }
+        return Self.nowMilliseconds(made) <= wiped
     }
 
     // Fixtures must never record their repairs in the owner's tally.
