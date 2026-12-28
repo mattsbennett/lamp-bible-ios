@@ -351,22 +351,6 @@ struct NoteConflict: Codable, Identifiable {
     }
 }
 
-/// Result of a sync merge operation
-struct NoteSyncMergeResult {
-    /// Entries to save to local database (merged result)
-    var entriesToSave: [NoteEntry]
-    /// Entries that had conflicts requiring user resolution
-    var conflicts: [NoteConflict]
-    /// Count of entries auto-merged from cloud
-    var cloudMergeCount: Int
-    /// Count of entries kept from local (newer than cloud)
-    var localKeptCount: Int
-    /// Copies dropped because they predate a recorded deletion.
-    var deletedCount = 0
-    /// The server copy differs from what this device now holds.
-    var needsPublish: Bool { localKeptCount > 0 || deletedCount > 0 }
-}
-
 /// User's resolution choice for a conflict
 enum ConflictResolution {
     case keepLocal

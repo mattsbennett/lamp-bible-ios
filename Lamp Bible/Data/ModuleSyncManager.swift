@@ -21,9 +21,9 @@ final class ModuleDocument: @unchecked Sendable {
         /// file as picked, copied once.
         case bookJSON(snapshot: URL)
         /// A `.lamp`: `snapshot` is the file as picked, copied once, which
-        /// `databaseURL` was unpacked from and `digest` is of.
+        /// `databaseURL` was unpacked from.
         /// `inspected`: core's identity rules read it, `quick_check` with them.
-        case lamp(snapshot: URL, databaseURL: URL, digest: String, inspected: Bool)
+        case lamp(snapshot: URL, databaseURL: URL, inspected: Bool)
     }
 
     /// The file as picked, under the name it was given.
@@ -486,10 +486,7 @@ class ModuleSyncManager: ObservableObject {
             try Task.checkCancellation()
             return ModuleDocument(
                 source: url, id: id, type: type,
-                body: .lamp(
-                    snapshot: snapshot, databaseURL: databaseURL,
-                    digest: try LampSyncContentRevision.digest(forFileAt: snapshot), inspected: inspected
-                ),
+                body: .lamp(snapshot: snapshot, databaseURL: databaseURL, inspected: inspected),
                 folder: folder, since: since
             )
         } catch {
@@ -555,11 +552,9 @@ class ModuleSyncManager: ObservableObject {
         case .bookJSON(let snapshot):
             try await importBookJSONFromFile(snapshot: snapshot, pickedAs: document.source)
             return LampModuleMediaReport()
-        case .lamp(let snapshot, let databaseURL, let digest, let inspected):
+        case .lamp(let snapshot, let databaseURL, let inspected):
             func take() async throws -> LampModuleMediaReport {
-                try await importLamp(
-                    document, snapshot: snapshot, databaseURL: databaseURL, digest: digest, inspected: inspected
-                )
+                try await importLamp(document, snapshot: snapshot, databaseURL: databaseURL, inspected: inspected)
             }
             return document.type == .translation ? try await translationImports.run(take) : try await take()
         }
@@ -573,7 +568,7 @@ class ModuleSyncManager: ObservableObject {
     @MainActor func installOffered(from url: URL, since: Int, isHeld: () throws -> Bool) async throws -> Bool {
         let document = try await Self.readDocument(at: url, since: since)
         guard document.type == .translation,
-              case .lamp(let snapshot, let databaseURL, let digest, let inspected) = document.body else {
+              case .lamp(let snapshot, let databaseURL, let inspected) = document.body else {
             throw ModuleSyncError.importFailed("\(url.lastPathComponent) isn't a translation.")
         }
         return try await LibrarySyncPass.withPassGate(self, waiting: true, schedule: {
@@ -584,7 +579,7 @@ class ModuleSyncManager: ObservableObject {
                 // The pass this asks for sends it, and settles it with one
                 // the server may hold already.
                 _ = try await importLamp(
-                    document, snapshot: snapshot, databaseURL: databaseURL, digest: digest, inspected: inspected,
+                    document, snapshot: snapshot, databaseURL: databaseURL, inspected: inspected,
                     publishing: false
                 )
                 return true
@@ -719,7 +714,7 @@ class ModuleSyncManager: ObservableObject {
     }
 
     #if DEBUG
-    @TaskLocal static var beforeImportingRows: (@Sendable () async throws -> Void)?
+    @TaskLocal static var afterPlacingMedia: (@Sendable () async throws -> Void)?
     #endif
 
     /// The module picked by hand, its file at `snapshot` and unpacked at
@@ -730,14 +725,14 @@ class ModuleSyncManager: ObservableObject {
     ///
     /// A book's, commentary's or dictionary's carried pictures are placed where this
     /// device's sync pass would put the same files, never over anything,
-    /// before the rows go in, so the next pass sends them as the module's.
-    /// If the rows then fail, what was placed is removed, each file only
-    /// while it is still the one placed. Once the rows are in, the pictures
-    /// are theirs.
+    /// before the module goes in, so the next pass sends them as the module's.
+    /// If the module then fails, what was placed is removed, each file only
+    /// while it is still the one placed. Once the module is in, the pictures
+    /// are its own.
     @discardableResult
     @concurrent private func importModule(
         fromDatabaseAt tempURL: URL,
-        fileInfo: ModuleFileInfo,
+        id: String,
         type: ModuleType,
         snapshot: URL,
         workFolder: URL,
@@ -759,61 +754,52 @@ class ModuleSyncManager: ObservableObject {
         }
 
         let claims = database.claimedKinds
-        let claimed = claims.contains(type)
-        if claimed, type == .highlights {
+        if type == .highlights {
             // A hand pick already passed readDocument's identity and kind checks.
             // Older files name only a set. Give core the picked filename for
             // its fallback, never the temporary snapshot's name.
             try LampPortableModuleInspector.validateOwnership(
-                databaseURL: tempURL, expectedID: fileInfo.id, kind: type, verifyIntegrity: !integrityChecked
+                databaseURL: tempURL, expectedID: id, kind: type, verifyIntegrity: !integrityChecked
             )
             var source = snapshot
             if !integrityChecked {
                 let folder = workFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-                source = folder.appendingPathComponent(fileInfo.id + ".lamp")
+                source = folder.appendingPathComponent(id + ".lamp")
                 try FileManager.default.copyItem(at: snapshot, to: source)
             }
-            try await HighlightStore(database: database).importFile(source, unpacked: tempURL, moduleID: fileInfo.id)
+            try await HighlightStore(database: database).importFile(source, unpacked: tempURL, moduleID: id)
             return CarriedMediaImport()
         }
-        if claimed {
-            // Core names the installation by its content. A filename fallback
-            // could put it under another ID, or leave it out of the inventory.
-            let content = try LampPortableModuleInspector.inspect(databaseAt: tempURL)
-            let conflict: Bool
-            do {
-                if type == .translation {
-                    let catalog = database.phone.translationCatalog()
-                    guard catalog.unavailable != nil else { throw PhoneLibrary.ReadError.unresolved }
-                    // A listed but unreadable ID is a replacement. An unlisted
-                    // database must not be overwritten.
-                    if case .unknown = catalog.entry(LampExactID(fileInfo.id)) {
-                        throw PhoneLibrary.ReadError.unresolved
-                    }
+        // Core names the installation by its content. A filename fallback
+        // could put it under another ID, or leave it out of the inventory.
+        let content = try LampPortableModuleInspector.inspect(databaseAt: tempURL)
+        let conflict: Bool
+        do {
+            if type == .translation {
+                let catalog = database.phone.translationCatalog()
+                guard catalog.unavailable != nil else { throw PhoneLibrary.ReadError.unresolved }
+                // A listed but unreadable ID is a replacement. An unlisted
+                // database must not be overwritten.
+                if case .unknown = catalog.entry(LampExactID(id)) {
+                    throw PhoneLibrary.ReadError.unresolved
                 }
-                conflict = try database.checkForAnotherKind(id: fileInfo.id, than: type, claims: claims)
-            } catch {
-                throw ModuleSyncError.importFailed("The library could not be read. Please try again.")
             }
-            guard content.kind == type, LampExactID.same(content.id, fileInfo.id), !conflict else {
-                throw ModuleSyncError.importFailed("Conflicting module identity for \(fileInfo.id).")
-            }
-        } else {
-            if try database.claimedModules(in: claims).contains(where: {
-                LampExactID.same($0.module.id, fileInfo.id)
-            }) {
-                throw ModuleSyncError.importFailed("Another kind of module already uses \(fileInfo.id).")
-            }
+            conflict = try database.checkForAnotherKind(id: id, than: type, claims: claims)
+        } catch {
+            throw ModuleSyncError.importFailed("The library could not be read. Please try again.")
         }
+        guard content.kind == type, LampExactID.same(content.id, id), !conflict else {
+            throw ModuleSyncError.importFailed("Conflicting module identity for \(id).")
+        }
+        // `inspect` has just run `quick_check`.
         try LampPortableModuleInspector.validateOwnership(
-            databaseURL: tempURL, expectedID: fileInfo.id, kind: type,
-            verifyIntegrity: !integrityChecked && !claimed
+            databaseURL: tempURL, expectedID: id, kind: type, verifyIntegrity: false
         )
 
         let here = await LibrarySyncPass.here
         let prepared = try LampModuleMedia.prepare(
-            databaseAt: tempURL, moduleID: fileInfo.id, kind: type,
+            databaseAt: tempURL, moduleID: id, kind: type,
             stagingFolder: workFolder.appendingPathComponent("media", isDirectory: true),
             beforeStaging: { try Self.requireFreeSpace($0, at: workFolder, here: here) }
         )
@@ -821,127 +807,35 @@ class ModuleSyncManager: ObservableObject {
         var placed: [LampModuleMedia.Placed] = []
         do {
             carried.report = try placeCarriedMedia(
-                prepared, of: fileInfo.id, type: type, libraryPaths: [], claims: claims,
+                prepared, of: id, type: type, libraryPaths: [], claims: claims,
                 stagingFolder: workFolder.appendingPathComponent("placing", isDirectory: true), placed: &placed
             )
             #if DEBUG
-            try await Self.beforeImportingRows?()
+            try await Self.afterPlacingMedia?()
             #endif
-            if claimed {
-                // Keep the exact bytes the pass records, even across a kill
-                // before it saves the record. Only repack one whose carried
-                // pictures now live in the phone's cache.
-                let library = database.phone.library
-                let installing = try prepared.strippedDatabaseURL.map {
-                    try Self.repackForInstall($0, id: fileInfo.id, in: workFolder)
-                } ?? snapshot
-                // Core copies the source date. A hand pick dates the private
-                // copy, but the pass ignores that date for already agreed bytes.
-                try FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: installing.path)
-                try await library.installReporting(from: installing)
-            } else {
-                try await copyModuleRows(fromDatabaseAt: tempURL, fileInfo: fileInfo, type: type)
-            }
+            // Keep the exact bytes the pass records, even across a kill
+            // before it saves the record. Only repack one whose carried
+            // pictures now live in the phone's cache.
+            let library = database.phone.library
+            let installing = try prepared.strippedDatabaseURL.map {
+                try Self.repackForInstall($0, id: id, in: workFolder)
+            } ?? snapshot
+            // Core copies the source date. A hand pick dates the private
+            // copy, but the pass ignores that date for already agreed bytes.
+            try FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: installing.path)
+            try await library.installReporting(from: installing)
         } catch {
             placed.forEach { $0.removeIfStillHere() }
             throw error
         }
 
         // A failed refresh must not roll back pictures of an installed file.
-        if claimed {
-            await database.phone.refreshAfterChange()
-            if type == .translation {
-                database.phone.planMetadata.invalidate(translationID: fileInfo.id)
-            }
+        await database.phone.refreshAfterChange()
+        if type == .translation {
+            database.phone.planMetadata.invalidate(translationID: id)
         }
-        print("Imported \(type.rawValue) module \(fileInfo.id) from SQLite")
+        print("Imported \(type.rawValue) module \(id) from SQLite")
         return carried
-    }
-
-    /// The module's rows, from the database at `tempURL`, into this
-    /// device's: an editable module reconciled with the copy here, any other
-    /// replacing it in one transaction.
-    private func copyModuleRows(
-        fromDatabaseAt tempURL: URL,
-        fileInfo: ModuleFileInfo,
-        type: ModuleType
-    ) async throws {
-        // Editable modules need reconciliation before any local rows are removed.
-        if type == .notes {
-            try await importNoteModuleFromSQLite(
-                fileInfo: fileInfo,
-                tempURL: tempURL
-            )
-            return
-        }
-        if type == .devotional {
-            try await importDevotionalModuleFromSQLite(
-                fileInfo: fileInfo,
-                tempURL: tempURL
-            )
-            return
-        }
-        if type == .highlights,
-           let local = try database.getHighlightSets(forModule: fileInfo.id).first {
-            try mergeHighlightSet(local, from: tempURL)
-            return
-        }
-
-        // Use ATTACH DATABASE for fast bulk import
-        // Use a unique alias to avoid conflicts with concurrent imports
-        let dbAlias = "import_\(UUID().uuidString.prefix(8).replacingOccurrences(of: "-", with: ""))"
-
-        do {
-            // Attach before the transaction and detach after it. A source
-            // queried during the copy remains locked until the commit.
-            try database.writeWithoutTransaction { db in
-                // Attach the module database with unique alias
-                try db.execute(sql: "ATTACH DATABASE '\(tempURL.path)' AS \(dbAlias)")
-
-                do {
-                    // Wrap the actual inserts in a transaction for performance
-                    try db.execute(sql: "BEGIN IMMEDIATE TRANSACTION")
-
-                    try ModuleDatabase.requireUnclaimed(type, in: db)
-
-                    // Retire the previous module inside the same transaction
-                    // as the replacement. A failed source copy rolls back both.
-                    try prepareModuleReplacement(
-                        id: fileInfo.id, type: type,
-                        filePath: fileInfo.filePath, in: db
-                    )
-
-                    try ExternalContentSearchIndex.acrossABulkImport(
-                        in: db, touching: ExternalContentSearchIndex.indexes(touchedBy: type)
-                    ) {
-                        try copySQLiteModuleRows(
-                            fileInfo: fileInfo, type: type, dbAlias: dbAlias, in: db
-                        )
-                    }
-                    try saveImportedModuleMetadata(
-                        fileInfo: fileInfo, type: type, dbAlias: dbAlias, in: db
-                    )
-
-                    try db.execute(sql: "COMMIT")
-                } catch {
-                    try? db.execute(sql: "ROLLBACK")
-                    throw error
-                }
-
-                // Detach after transaction is complete
-                try db.execute(sql: "DETACH DATABASE \(dbAlias)")
-            }
-        } catch {
-            // Try to detach on error (may fail if attach failed)
-            try? database.writeWithoutTransaction { db in
-                try? db.execute(sql: "DETACH DATABASE \(dbAlias)")
-            }
-            throw error
-        }
-
-        if type == .translation, database.isAppDatabase {
-            PlanMetaDataCache.shared.invalidate(translationID: fileInfo.id)
-        }
     }
 
     /// Core uses the filename as its fallback ID. Pack in a separate
@@ -1181,862 +1075,6 @@ class ModuleSyncManager: ObservableObject {
         )
     }
 
-    /// Copy one validated source into the caller's active transaction.
-    private func copySQLiteModuleRows(
-        fileInfo: ModuleFileInfo,
-        type: ModuleType,
-        dbAlias: String,
-        in db: Database
-    ) throws {
-        // Import based on module type
-        switch type {
-        case .dictionary:
-            // Copy dictionary entries, with the search text a compiled module
-            // carries; one from before it gets its text written here.
-            try Self.copyCompiled("dictionary_entries", of: .dictionary, from: dbAlias, in: db)
-            try DictionarySearchText.fill(in: db, moduleId: fileInfo.id)
-            try Self.copyDictionaryArticles(from: dbAlias, in: db)
-
-        case .commentary:
-            // Check which schema the source database uses
-            let commTables = try Row.fetchAll(db, sql: "SELECT name FROM \(dbAlias).sqlite_master WHERE type IN ('table', 'view')")
-            let commTableNames = commTables.compactMap { $0["name"] as String? }
-
-            let now = Int(Date().timeIntervalSince1970)
-            let filePath = "\(fileInfo.id).lamp"
-
-            if commTableNames.contains("series_meta") {
-                // Standalone commentary module with series_meta table
-                // First, import or update the series metadata
-                if let seriesRow = try Row.fetchOne(db, sql: "SELECT * FROM \(dbAlias).series_meta LIMIT 1") {
-                    let seriesId: String = seriesRow["id"]
-                    let metadataName: String? = seriesRow["name"]
-                    let seriesName = metadataName ?? seriesId
-                    let seriesAbbrev: String? = seriesRow["abbreviation"]
-
-                    // Update shared series metadata without deleting
-                    // other modules' foreign-key references.
-                    try db.execute(sql: """
-                        INSERT INTO commentary_series
-                        (id, name, abbreviation, description, editor, publisher, testament, language, website,
-                         editor_preface_json, introduction_json, abbreviations_json, bibliography_json, volumes_json)
-                        SELECT id, name, abbreviation, description, editor, publisher, testament, language, website,
-                               editor_preface_json, introduction_json, abbreviations_json, bibliography_json, volumes_json
-                        FROM \(dbAlias).series_meta
-                        WHERE id = ?
-                        ON CONFLICT(id) DO UPDATE SET
-                            name = excluded.name,
-                            abbreviation = excluded.abbreviation,
-                            description = excluded.description,
-                            editor = excluded.editor,
-                            publisher = excluded.publisher,
-                            testament = excluded.testament,
-                            language = excluded.language,
-                            website = excluded.website,
-                            editor_preface_json = excluded.editor_preface_json,
-                            introduction_json = excluded.introduction_json,
-                            abbreviations_json = excluded.abbreviations_json,
-                            bibliography_json = excluded.bibliography_json,
-                            volumes_json = excluded.volumes_json
-                        """, arguments: [seriesId])
-
-                    // Create module record linked to series
-                    // Get book info for module name, use series name for description
-                    let bookRow = try Row.fetchOne(db, sql: "SELECT title, author FROM \(dbAlias).commentary_books LIMIT 1")
-                    let moduleName = try CommentaryRows.moduleName(
-                        bookTitle: bookRow?["title"], seriesName: metadataName, schema: dbAlias, in: db
-                    )
-                    let bookAuthor: String? = bookRow?["author"]
-
-                    try db.execute(sql: """
-                        INSERT OR REPLACE INTO modules
-                        (id, type, name, description, author, file_path, file_hash, last_synced, is_editable, series_id, created_at, updated_at)
-                        VALUES (?, 'commentary', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-                        """, arguments: [fileInfo.id, moduleName, seriesName, bookAuthor, filePath, fileInfo.fileHash, now, seriesId, now, now])
-
-                    // Copy commentary books (standalone format - no module_id, series_full, series_abbrev columns)
-                    // Use series info from series_meta instead
-                    try Self.copyCompiled(
-                        "commentary_books", of: .commentary, from: dbAlias,
-                        filling: [
-                            "id": ":module || ':' || book_number", "module_id": ":module",
-                            "series_full": ":seriesFull", "series_abbrev": ":seriesAbbrev",
-                        ],
-                        arguments: ["module": fileInfo.id, "seriesFull": seriesName, "seriesAbbrev": seriesAbbrev],
-                        in: db
-                    )
-
-                    // Copy commentary units (standalone format - no module_id column)
-                    try Self.copyCommentaryUnits(from: dbAlias, standaloneModuleId: fileInfo.id, in: db)
-                    try Self.copyCommentaryFrontMatter(from: dbAlias, standaloneModuleId: fileInfo.id, in: db)
-                }
-            } else {
-                // Traditional format with module_id in tables
-                // First create the module record
-                let bookRow = try Row.fetchOne(db, sql: "SELECT title, author, series_full, series_abbrev FROM \(dbAlias).commentary_books LIMIT 1")
-                let bookTitle: String = bookRow?["title"] ?? "Unknown"
-                let bookAuthor: String? = bookRow?["author"]
-                let seriesFull: String? = bookRow?["series_full"]
-                let seriesAbbrev: String? = bookRow?["series_abbrev"]
-
-                try db.execute(sql: """
-                    INSERT OR REPLACE INTO modules
-                    (id, type, name, description, author, file_path, file_hash, last_synced, is_editable, series_full, series_abbrev, created_at, updated_at)
-                    VALUES (?, 'commentary', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
-                    """, arguments: [fileInfo.id, bookTitle, seriesFull, bookAuthor, filePath, fileInfo.fileHash, now, seriesFull, seriesAbbrev, now, now])
-
-                // Copy commentary book metadata
-                try Self.copyCompiled("commentary_books", of: .commentary, from: dbAlias, in: db)
-
-                // Copy commentary units
-                try Self.copyCommentaryUnits(from: dbAlias, standaloneModuleId: nil, in: db)
-                try Self.copyCommentaryFrontMatter(from: dbAlias, standaloneModuleId: nil, in: db)
-            }
-
-        case .book:
-            try Self.copyCompiled(
-                "book_modules", of: .book, from: dbAlias,
-                filter: "id = :module", arguments: ["module": fileInfo.id], in: db
-            )
-            // Compiler/bundler output stores parents before children.
-            // Preserve that order so the self-referencing FK is valid.
-            try Self.copyCompiled(
-                "book_sections", of: .book, from: dbAlias,
-                filter: "module_id = :module", order: "rowid", arguments: ["module": fileInfo.id], in: db
-            )
-
-        case .notes, .devotional:
-            // Taken in as records and reconciled with what is here
-            // (`importNoteModuleFromSQLite`, `importDevotionalModuleFromSQLite`),
-            // never copied: a copy naming its own columns is how a column
-            // nobody listed goes missing.
-            throw ModuleSyncError.importFailed("Editable modules require reconciliation")
-
-        case .plan:
-            // Check if this is a plan database with plan_meta and days tables
-            let tables = try Row.fetchAll(db, sql: "SELECT name FROM \(dbAlias).sqlite_master WHERE type IN ('table', 'view')")
-            let tableNames = tables.compactMap { $0["name"] as String? }
-
-            if tableNames.contains("plan_meta") && tableNames.contains("days") {
-                // Compact plan schema with plan_meta, days tables
-                let now = Int(Date().timeIntervalSince1970)
-                let filePath = "\(fileInfo.id).lamp"
-
-                // Get plan ID from plan_meta
-                guard let metaRow = try Row.fetchOne(db, sql: "SELECT id FROM \(dbAlias).plan_meta LIMIT 1"),
-                      let planId: String = metaRow["id"] else {
-                    throw ModuleSyncError.importFailed("Could not read plan ID from plan_meta")
-                }
-
-                // Copy plan metadata
-                try db.execute(sql: """
-                    INSERT INTO plans (id, name, description, author, full_description, duration, readings_per_day,
-                        file_path, file_hash, last_synced, created_at, updated_at)
-                    SELECT id, name, description, author, full_description, duration, readings_per_day,
-                        ?, ?, ?, ?, ?
-                    FROM \(dbAlias).plan_meta
-                    """, arguments: [filePath, fileInfo.fileHash, now, now, now])
-
-                // Copy plan days
-                try db.execute(sql: """
-                    INSERT INTO plan_days (plan_id, day, readings_json)
-                    SELECT ?, day, readings_json
-                    FROM \(dbAlias).days
-                    """, arguments: [planId])
-            } else if tableNames.contains("plans") && tableNames.contains("plan_days") {
-                // Both compiled plans and full GRDB exports use these content
-                // columns. The local installation owns its path and revision.
-                try Self.copyCompiled(
-                    "plans", of: .plan, from: dbAlias,
-                    filling: [
-                        "file_path": ":filePath", "file_hash": ":hash", "last_synced": ":now",
-                        "created_at": ":now", "updated_at": ":now",
-                    ],
-                    arguments: [
-                        "filePath": "\(fileInfo.id).lamp", "hash": fileInfo.fileHash,
-                        "now": Int(Date().timeIntervalSince1970),
-                    ],
-                    in: db
-                )
-                try Self.copyCompiled("plan_days", of: .plan, from: dbAlias, in: db)
-            } else {
-                throw ModuleSyncError.importFailed("Unknown plan database schema")
-            }
-
-        case .highlights:
-            // Check if this is a highlight database with highlight_meta and highlights tables
-            let tables = try Row.fetchAll(db, sql: "SELECT name FROM \(dbAlias).sqlite_master WHERE type IN ('table', 'view')")
-            let tableNames = tables.compactMap { $0["name"] as String? }
-
-            if tableNames.contains("highlight_meta") && tableNames.contains("highlights") {
-                let now = Int(Date().timeIntervalSince1970)
-                let filePath = "\(fileInfo.id).lamp"
-
-                // Gethighlight set metadata
-                guard let metaRow = try Row.fetchOne(db, sql: "SELECT * FROM \(dbAlias).highlight_meta LIMIT 1"),
-                      let fileSetId: String = metaRow["id"],
-                      let setName: String = metaRow["name"],
-                      let translationId: String = metaRow["translation_id"] else {
-                    throw ModuleSyncError.importFailed("Could not read highlight metadata")
-                }
-                // The set the file says it is. One written before sets said
-                // so carries the module's id instead, and only then is the
-                // Mac's default set read back as the Mac reads it, colon and
-                // all: a set named otherwise than its module was named so.
-                let setId = fileSetId == fileInfo.id
-                    ? LampLibrary.canonicalHighlightSetID(fileSetId, translationID: translationId)
-                    : fileSetId
-
-                // Create module if not exists
-                try db.execute(sql: """
-                    INSERT OR REPLACE INTO modules (id, type, name, description, file_path, file_hash, last_synced, is_editable, created_at, updated_at)
-                    VALUES (?, 'highlights', ?, ?, ?, ?, ?, 1, ?, ?)
-                    """, arguments: [fileInfo.id, setName, metaRow["description"] as String?, filePath, fileInfo.fileHash, now, now, now])
-
-                // Copy highlight set metadata. A set that gives no times is
-                // stamped with its arrival here, which the deletion ledger
-                // reads as when it was saved here.
-                try Self.copyCompiled(
-                    "highlight_meta", of: .highlights, from: dbAlias,
-                    filling: [
-                        "id": ":set",
-                        "module_id": ":module",
-                        "created": "COALESCE(created, :now)",
-                        "last_modified": "COALESCE(last_modified, :now)",
-                    ],
-                    arguments: ["set": setId, "module": fileInfo.id, "now": now], in: db
-                )
-
-                // Copy highlights
-                try Self.copyCompiled(
-                    "highlights", of: .highlights, from: dbAlias,
-                    filling: ["set_id": ":set"], arguments: ["set": setId], in: db
-                )
-
-                // Copy themes if table exists, each keyed by its set, colour
-                // and style
-                if tableNames.contains("highlight_themes") {
-                    try Self.copyCompiled(
-                        "highlight_themes", of: .highlights, from: dbAlias,
-                        filling: [
-                            "id": ":set || '_' || upper(COALESCE(color, '')) || '_' || COALESCE(style, 0)",
-                            "set_id": ":set",
-                            "color": "upper(COALESCE(color, ''))",
-                            "style": "COALESCE(style, 0)",
-                            "name": "COALESCE(name, '')",
-                        ],
-                        arguments: ["set": setId], in: db
-                    )
-                }
-            } else if tableNames.contains("highlight_sets") && tableNames.contains("highlights") {
-                // Full GRDB schema - copy directly. Only an import by hand
-                // reaches here: core's compiler and this app's export both
-                // write highlight_meta. Unlike that branch, this makes no
-                // `modules` row, so a pass could not claim what it brought.
-                try db.execute(sql: """
-                    INSERT INTO highlight_sets (id, module_id, name, description, translation_id, created, last_modified)
-                    SELECT id, module_id, name, description, translation_id, created, last_modified
-                    FROM \(dbAlias).highlight_sets
-                    """)
-                try db.execute(sql: """
-                    INSERT INTO highlights (id, set_id, ref, sc, ec, style, color)
-                    SELECT id, set_id, ref, sc, ec, style, color
-                    FROM \(dbAlias).highlights
-                    """)
-            } else {
-                throw ModuleSyncError.importFailed("Unknown highlights database schema")
-            }
-
-        case .quiz:
-            // Copy quiz module metadata
-            try Self.copyCompiled("quiz_modules", of: .quiz, from: dbAlias, in: db)
-
-            // Copy quiz questions
-            try Self.copyCompiled("quiz_questions", of: .quiz, from: dbAlias, in: db)
-
-        case .translation:
-            // Check which schema the source database uses
-            let tables = try Row.fetchAll(db, sql: "SELECT name FROM \(dbAlias).sqlite_master WHERE type IN ('table', 'view')")
-            let tableNames = tables.compactMap { $0["name"] as String? }
-
-            // Check which schema the source database uses
-            let hasTranslationsTable = tableNames.contains("translations")
-            let hasVersesTable = tableNames.contains("verses")
-
-            if hasTranslationsTable {
-                // New GRDB schema - copy directly
-                // Always set is_bundled=0 since synced translations are user-imported, not bundled
-                try Self.copyRows(
-                    from: dbAlias, table: "translations", into: "translations",
-                    filling: [
-                        "last_synced": ":now", "is_bundled": "0", "created_at": ":now", "updated_at": ":now",
-                    ],
-                    arguments: ["now": Int(Date().timeIntervalSince1970)], in: db
-                )
-
-                // Copy translation books (if table exists)
-                if tableNames.contains("translation_books") {
-                    try Self.copyRows(from: dbAlias, table: "translation_books", into: "translation_books", in: db)
-                }
-
-                // Copy translation verses and headings, numbered here
-                for table in ["translation_verses", "translation_headings"] where tableNames.contains(table) {
-                    try Self.copyRows(from: dbAlias, table: table, into: table, excluding: ["id"], in: db)
-                }
-            } else if tableNames.contains("translation_meta") && hasVersesTable {
-                // Compact schema with translation_meta, books, verses, headings tables
-                // This matches the schema used by the translation export tool
-                // In compact schema, translation_id is not repeated in every table
-
-                let now = Int(Date().timeIntervalSince1970)
-                let filePath = "\(fileInfo.id).lamp"
-
-                // Get translation ID from translation_meta
-                guard let metaRow = try Row.fetchOne(db, sql: "SELECT id FROM \(dbAlias).translation_meta LIMIT 1"),
-                      let translationId: String = metaRow["id"] else {
-                    throw ModuleSyncError.importFailed("Could not read translation ID from translation_meta")
-                }
-
-                // Copy translation metadata from translation_meta
-                // Source table has content columns; we add app-specific columns ourselves
-                try Self.copyCompiled(
-                    "translation_meta", of: .translation, from: dbAlias,
-                    filling: [
-                        "file_path": ":filePath", "file_hash": ":hash", "last_synced": ":now",
-                        "is_bundled": "0", "created_at": ":now", "updated_at": ":now",
-                    ],
-                    arguments: ["filePath": filePath, "hash": fileInfo.fileHash, "now": now], in: db
-                )
-
-                // Copy books - compact schema: id=book_number, book_id=book_id string
-                if tableNames.contains("books") {
-                    try Self.copyCompiled(
-                        "books", of: .translation, from: dbAlias,
-                        filling: [
-                            "id": ":translation || ':' || id", "translation_id": ":translation", "book_number": "id",
-                        ],
-                        arguments: ["translation": translationId], in: db
-                    )
-                }
-
-                // Copy verses and headings - compact schema doesn't have a
-                // translation_id column
-                for table in ["verses", "headings"] where tableNames.contains(table) {
-                    try Self.copyCompiled(
-                        table, of: .translation, from: dbAlias,
-                        filling: ["translation_id": ":translation"],
-                        arguments: ["translation": translationId], in: db
-                    )
-                }
-
-                print("Imported translation from compact schema")
-            } else {
-                throw ModuleSyncError.importFailed("Unknown translation database schema. Tables found: \(tableNames)")
-            }
-        }
-    }
-
-    /// Save registry metadata before the row-copy transaction commits, so a
-    /// failed metadata write also restores the previous module and its rows.
-    private func saveImportedModuleMetadata(
-        fileInfo: ModuleFileInfo,
-        type: ModuleType,
-        dbAlias: String,
-        in db: Database
-    ) throws {
-        let id = fileInfo.id
-        let filePath = "\(id).lamp"
-        let now = Int(Date().timeIntervalSince1970)
-        switch type {
-        case .dictionary:
-            var name = id
-            var description: String?
-            var author: String?
-            var version: String?
-            var keyType: String?
-            var seriesFull: String?
-            var seriesAbbrev: String?
-            var bibliography: [(any DatabaseValueConvertible)?] = Self.dictionaryBibliography.map { _ in nil }
-            do {
-                let tables = Set(try String.fetchAll(
-                    db, sql: "SELECT name FROM \(dbAlias).sqlite_master WHERE type IN ('table', 'view')"
-                ))
-                let table = tables.contains("module_meta") ? "module_meta"
-                    : (tables.contains("module_metadata") ? "module_metadata" : nil)
-                if let table, let row = try Row.fetchOne(
-                    db, sql: "SELECT * FROM \(dbAlias).\(table) WHERE id = ?",
-                    arguments: [id]
-                ) {
-                    name = row["name"] ?? id
-                    description = row["description"]
-                    author = row["author"]
-                    version = row["version"]
-                    keyType = row["key_type"]
-                    seriesFull = row["series_full"]
-                    seriesAbbrev = row["series_abbrev"]
-                    bibliography = Self.dictionaryBibliography.map { row[$0] as DatabaseValue? }
-                }
-            } catch {
-                print("Could not read module metadata from source database for dictionary: \(error)")
-            }
-            try Module(
-                id: id, type: .dictionary, name: name,
-                description: description, author: author, version: version,
-                filePath: filePath, fileHash: fileInfo.fileHash,
-                lastSynced: now, isEditable: false, keyType: keyType,
-                seriesFull: seriesFull, seriesAbbrev: seriesAbbrev
-            ).save(db)
-            // What else the dictionary says of itself, where it says it.
-            try db.execute(
-                sql: "UPDATE modules SET "
-                    + Self.dictionaryBibliography.map { "\($0) = ?" }.joined(separator: ", ")
-                    + " WHERE id = ?",
-                arguments: StatementArguments(bibliography + [id])
-            )
-
-        case .book:
-            var name = id
-            var description: String?
-            var author: String?
-            var version: String?
-            var isEditable = false
-            do {
-                if let row = try Row.fetchOne(
-                    db,
-                    sql: "SELECT title, description, author, version, is_editable "
-                        + "FROM \(dbAlias).book_modules WHERE id = ?",
-                    arguments: [id]
-                ) {
-                    name = row["title"] ?? id
-                    description = row["description"]
-                    author = row["author"]
-                    version = row["version"]
-                    let editable: Int = row["is_editable"] ?? 0
-                    isEditable = editable != 0
-                }
-            } catch {
-                print("Could not read book metadata from source database: \(error)")
-            }
-            try Module(
-                id: id, type: .book, name: name,
-                description: description, author: author, version: version,
-                filePath: filePath, fileHash: fileInfo.fileHash,
-                lastSynced: now, isEditable: isEditable
-            ).save(db)
-
-        default:
-            break
-        }
-    }
-
-    private func prepareModuleReplacement(
-        id: String,
-        type: ModuleType,
-        filePath: String,
-        in db: Database
-    ) throws {
-        switch type {
-        case .translation:
-            try db.execute(sql: "DELETE FROM translation_headings WHERE translation_id = ?", arguments: [id])
-            try db.execute(sql: "DELETE FROM translation_verses WHERE translation_id = ?", arguments: [id])
-            try db.execute(sql: "DELETE FROM translation_books WHERE translation_id = ?", arguments: [id])
-            try db.execute(sql: "DELETE FROM translations WHERE id = ?", arguments: [id])
-
-        case .commentary:
-            let oldSeriesID = try ModuleRegistry.oldModule(id: id, excluding: [], in: db)?.seriesId
-            let seriesMemberCount = try oldSeriesID.flatMap { seriesID in
-                try Int.fetchOne(
-                    db,
-                    sql: "SELECT COUNT(*) FROM modules WHERE series_id = ?",
-                    arguments: [seriesID]
-                )
-            } ?? 0
-            try ModuleDatabase.deleteAllEntriesForModule(moduleId: id, in: db)
-            try db.execute(sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ?", arguments: [id])
-            try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE module_id = ?", arguments: [id])
-            _ = try Module.deleteOne(db, key: id)
-            if let oldSeriesID, seriesMemberCount <= 1 {
-                try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [oldSeriesID])
-            }
-
-        case .dictionary, .book:
-            if try ModuleRegistry.oldModule(id: id, excluding: [], in: db) == nil {
-                try Module(
-                    id: id, type: type, name: id, filePath: filePath,
-                    fileHash: nil, isEditable: false
-                ).insert(db)
-            }
-            try ModuleDatabase.deleteAllEntriesForModule(moduleId: id, in: db)
-
-        case .plan:
-            try db.execute(sql: "DELETE FROM plan_days WHERE plan_id = ?", arguments: [id])
-            try db.execute(sql: "DELETE FROM plans WHERE id = ?", arguments: [id])
-            try ModuleDatabase.deleteAllEntriesForModule(moduleId: id, in: db)
-
-        case .highlights, .quiz:
-            try ModuleDatabase.deleteAllEntriesForModule(moduleId: id, in: db)
-
-        case .notes, .devotional:
-            throw ModuleSyncError.importFailed("Editable modules require reconciliation")
-        }
-    }
-
-    private func importNoteModuleFromSQLite(
-        fileInfo: ModuleFileInfo,
-        tempURL: URL
-    ) async throws {
-        let remoteQueue = try DatabaseQueue(path: tempURL.path)
-        let (fetched, carriesMedia) = try await remoteQueue.read { db in
-            (try NoteEntry.fetchAll(db),
-             try db.columns(in: "note_entries").contains { $0.name == "media_json" })
-        }
-        // Searched as a note here is searched, footnotes and all: a file's
-        // search text is its writer's, and core's leaves footnotes out.
-        let isCollection = fileInfo.id == LampSyncLocalDeletion.notesCollectionID
-        let remoteEntries = fetched.map { entry in
-            var entry = entry
-            entry.searchText = NoteEntry.searchText(content: entry.content, footnotes: entry.footnotes)
-            // Named as a note here is named, as the Mac names it: a note that
-            // won the merge would otherwise keep the name an older device
-            // gave it, and match nothing in the ledger.
-            if isCollection { entry.id = NoteEntry.panelID(moduleId: fileInfo.id, verseId: entry.verseId) }
-            return entry
-        }
-        let metadata = try await editableModuleMetadata(
-            id: fileInfo.id, type: .notes,
-            hash: fileInfo.fileHash, tempURL: tempURL
-        )
-        let mergeResult = try database.writePersonal(.notes) { db in
-            // One note a verse: one twice under two names keeps its newest,
-            // where the merge, keying by verse, would keep whichever came
-            // first; within one second, by the exact time each was saved.
-            let saved = Dictionary(try Row.fetchAll(db, sql: """
-                SELECT item_key, present_since FROM personal_sync_ledger
-                WHERE kind = ? AND present_since IS NOT NULL
-                """, arguments: [LampPersonalItemKind.note.rawValue]).map {
-                    (LampExactID($0["item_key"]), $0["present_since"] as Int64)
-                }, uniquingKeysWith: max)
-            let localEntries = Dictionary(
-                grouping: try NoteEntry.filter(Column("module_id") == fileInfo.id).fetchAll(db), by: \.verseId
-            ).values.compactMap { copies in
-                copies.max {
-                    ($0.lastModified ?? 0, saved[LampExactID($0.id)] ?? 0)
-                        < ($1.lastModified ?? 0, saved[LampExactID($1.id)] ?? 0)
-                }
-            }
-            let result = mergeNoteEntries(
-                local: localEntries,
-                cloud: carriesMedia ? remoteEntries : Self.keepingLocalMedia(remoteEntries, from: localEntries),
-                moduleId: fileInfo.id,
-                deletions: try ModuleDatabase.personalDeletionLedger(in: db)
-            )
-            try saveEditableReconciliation(
-                in: db, module: metadata, type: .notes,
-                entries: result.entriesToSave, conflicts: result.conflicts,
-                key: { $0.id }, keptLocal: result.needsPublish
-            )
-            return result
-        }
-        try await reloadPendingModuleConflicts()
-
-        print(
-            "[NoteSync] SQLite merge: \(mergeResult.cloudMergeCount) remote, "
-            + "\(mergeResult.localKeptCount) local, \(mergeResult.conflicts.count) conflicts"
-        )
-    }
-
-    private func importDevotionalModuleFromSQLite(
-        fileInfo: ModuleFileInfo,
-        tempURL: URL
-    ) async throws {
-        let remoteQueue = try DatabaseQueue(path: tempURL.path)
-        let fetched = try await remoteQueue.read { db in
-            try DevotionalEntry.fetchAll(db)
-        }
-        // Searched as a writing here is searched: a file's search text is
-        // its writer's, and core's is built differently.
-        let remoteEntries = fetched.map { entry in
-            var entry = entry
-            if let devotional = entry.toDevotional() { entry.searchText = devotional.searchText }
-            return entry
-        }
-        let metadata = try await editableModuleMetadata(
-            id: fileInfo.id, type: .devotional,
-            hash: fileInfo.fileHash, tempURL: tempURL
-        )
-        let mergeResult = try database.writePersonal(.devotional) { db in
-            let localEntries = try DevotionalEntry
-                .filter(Column("module_id") == fileInfo.id)
-                .fetchAll(db)
-            let result = try mergeDevotionalEntries(
-                local: localEntries, cloud: remoteEntries, moduleId: fileInfo.id,
-                deletions: try ModuleDatabase.personalDeletionLedger(in: db)
-            )
-            try saveEditableReconciliation(
-                in: db, module: metadata, type: .devotional,
-                entries: result.entriesToSave, conflicts: result.conflicts,
-                key: { $0.id }, keptLocal: result.needsPublish
-            )
-            return result
-        }
-        try await reloadPendingModuleConflicts()
-
-        print(
-            "[DevotionalSync] SQLite merge: \(mergeResult.cloudMergeCount) remote, "
-            + "\(mergeResult.localKeptCount) local, \(mergeResult.conflicts.count) conflicts"
-        )
-    }
-
-    private func saveEditableReconciliation<Entry: PersistableRecord, Conflict: Encodable>(
-        in db: Database,
-        module: Module,
-        type: ModuleType,
-        entries: [Entry],
-        conflicts: [Conflict],
-        key: (Conflict) -> String,
-        keptLocal: Bool
-    ) throws {
-        let encoded = try conflicts.map { (key($0), try JSONEncoder().encode($0)) }
-        try ModuleDatabase.requireUnclaimedModule(module.id, in: db)
-        try module.save(db)
-        try ModuleDatabase.deleteAllEntriesForModule(moduleId: module.id, in: db)
-        for entry in entries { try entry.insert(db) }
-        if keptLocal {
-            try db.execute(sql: """
-                INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type)
-                VALUES (?, ?)
-                """, arguments: [module.id, type.rawValue])
-        }
-        try db.execute(sql: """
-            DELETE FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ?
-            """, arguments: [module.id, type.rawValue])
-        for (entryKey, payload) in encoded {
-            try db.execute(sql: """
-                INSERT INTO sync_pending_module_conflicts (module_id, type, entry_key, payload)
-                VALUES (?, ?, ?, ?)
-                """, arguments: [module.id, type.rawValue, entryKey, payload])
-        }
-    }
-
-    /// Another copy of a highlight set taken into the one here, highlight by
-    /// highlight, as the Mac takes it: each highlight not here is added, and
-    /// none here is taken away for being missing there. A highlight is a
-    /// small thing on its own, and a set kept or replaced whole lost
-    /// whichever side's new highlights the other copy lacked. The person
-    /// picked the file, so it can bring back what was deleted here, and what
-    /// it brings counts as saved here.
-    ///
-    /// The set's name and description, and each theme's, go to whichever
-    /// copy was changed last.
-    private func mergeHighlightSet(_ local: HighlightSet, from tempURL: URL) throws {
-        let (meta, highlights, themes) = try DatabaseQueue(path: tempURL.path).read { db in
-            let tables = try String.fetchSet(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
-            return (
-                try Row.fetchOne(db, sql: "SELECT * FROM highlight_meta LIMIT 1"),
-                try Row.fetchAll(db, sql: "SELECT ref, sc, ec, style, color FROM highlights"),
-                tables.contains("highlight_themes")
-                    ? try Row.fetchAll(db, sql: "SELECT color, style, name, description FROM highlight_themes")
-                    : []
-            )
-        }
-        try database.writePersonal(.highlights) { db in
-            let incomingModified: Int? = meta?["last_modified"]
-            let incomingIsNewer = (incomingModified ?? 0) > local.lastModified
-
-            if incomingIsNewer, let meta, let name: String = meta["name"] {
-                try ModuleDatabase.requireUnclaimedModule(local.moduleId, in: db)
-                try db.execute(sql: """
-                    UPDATE highlight_sets SET name = ?, description = ?, last_modified = ? WHERE id = ?
-                    """, arguments: [name, meta["description"] as String?, incomingModified, local.id])
-                try db.execute(sql: "UPDATE modules SET name = ?, description = ? WHERE id = ?",
-                               arguments: [name, meta["description"] as String?, local.moduleId])
-            }
-
-            for row in highlights {
-                var entry = HighlightEntry(setId: local.id, ref: row["ref"], sc: row["sc"], ec: row["ec"])
-                entry.style = row["style"] ?? 0
-                entry.color = Self.normalizedHighlightColor(row["color"])
-                guard entry.sc >= 0, entry.ec > entry.sc else { continue }
-                let key = ModuleDatabase.ledgerKey(entry)
-                let here = try Bool.fetchOne(db, sql: """
-                    SELECT EXISTS(
-                        SELECT 1 FROM highlights
-                        WHERE set_id = ? AND ref = ? AND sc = ? AND ec = ? AND style = ?
-                          AND COALESCE(color, '') = COALESCE(?, '')
-                    )
-                    """, arguments: [entry.setId, entry.ref, entry.sc, entry.ec, entry.style, entry.color]) ?? false
-                if here { continue }
-                try entry.insert(db)
-                try ModuleDatabase.recordPersonalPresence(db, .highlight, key)
-            }
-
-            for row in themes {
-                let theme = HighlightTheme(
-                    setId: local.id, color: row["color"] ?? "", style: row["style"] ?? 0,
-                    name: row["name"] ?? "", description: row["description"]
-                )
-                let key = ModuleDatabase.ledgerKey(theme)
-                if try HighlightTheme.exists(db, key: theme.id) {
-                    if incomingIsNewer { try theme.update(db) }
-                } else {
-                    try theme.insert(db)
-                }
-                try ModuleDatabase.recordPersonalPresence(db, .highlightTheme, key)
-            }
-        }
-    }
-
-    /// A highlight's colour as the Mac keys it: hex without its `#`, in
-    /// capitals, and anything else as it came.
-    static func normalizedHighlightColor(_ color: String?) -> String? {
-        guard var color else { return nil }
-        if color.hasPrefix("#") { color.removeFirst() }
-        let isHex = [6, 8].contains(color.count) && color.allSatisfy(\.isHexDigit)
-        return isHex ? color.uppercased() : color
-    }
-
-    private func editableModuleMetadata(
-        id: String, type: ModuleType, hash: String?, tempURL: URL
-    ) async throws -> Module {
-        guard type == .notes || type == .devotional else {
-            throw ModuleSyncError.importFailed("Expected editable SQLite module")
-        }
-        var name = id
-        var description: String?
-        var author: String?
-        var version: String?
-        var isEditable = true
-
-        do {
-            var config = Configuration()
-            config.readonly = true
-            let source = try DatabaseQueue(path: tempURL.path, configuration: config)
-            try await source.read { db in
-                let tables = Set(try String.fetchAll(
-                    db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'"
-                ))
-                let metaTable = tables.contains("module_meta") ? "module_meta" : "module_metadata"
-                if tables.contains(metaTable), let row = try Row.fetchOne(
-                    db, sql: "SELECT * FROM \(metaTable) WHERE id = ?", arguments: [id]
-                ) {
-                    if let value: String = row["name"] { name = value }
-                    description = row["description"]
-                    author = row["author"]
-                    version = row["version"]
-                    if let value: Int = row["is_editable"] { isEditable = value == 1 }
-                }
-            }
-        } catch {
-            print("Could not read \(type.rawValue) metadata from temp database: \(error)")
-        }
-
-        return Module(
-            id: id, type: type, name: name, description: description,
-            author: author, version: version, filePath: "\(id).lamp",
-            fileHash: hash, lastSynced: Int(Date().timeIntervalSince1970),
-            isEditable: isEditable
-        )
-    }
-
-    // MARK: - Commentary Import Helpers
-
-    /// Merge local and cloud devotional entries with conflict detection
-    private func mergeDevotionalEntries(
-        local allLocal: [DevotionalEntry], cloud allCloud: [DevotionalEntry], moduleId: String,
-        deletions: LampPersonalDeletionLedger
-    ) throws -> DevotionalMergeResult {
-        // A copy older than a recorded deletion, on either side, is gone.
-        let isLive = { (entry: DevotionalEntry) in
-            !deletions.isDeleted(.devotional, entry.id, itemModified: entry.lastModified)
-        }
-        let local = allLocal.filter(isLive)
-        let cloud = allCloud.filter(isLive)
-        // Match the merge's first copy of each byte-exact ID when migrating media.
-        let incomingByID = Dictionary(
-            cloud.lazy.map { (LampExactID($0.id), $0) }, uniquingKeysWith: { first, _ in first }
-        )
-        let migratedLocal = local.map { current -> DevotionalEntry in
-            guard let incoming = incomingByID[LampExactID(current.id)],
-                  current.mediaJson == nil,
-                  incoming.mediaJson != nil,
-                  let markdown = LampPortableDevotionalMedia.plainMarkdown(
-                    from: current.contentJson
-                  ),
-                  markdown == incoming.contentJson else { return current }
-            var migrated = current
-            migrated.contentJson = markdown
-            migrated.mediaJson = incoming.mediaJson
-            return migrated
-        }
-        let merged = LampSyncMerge.records(
-            local: migratedLocal,
-            incoming: cloud,
-            key: { LampExactID($0.id) },
-            modified: { $0.lastModified },
-            sameContent: Self.sameDevotionalContent
-        )
-        let conflicts = try merged.conflicts.map { conflict -> DevotionalConflict in
-            guard let local = conflict.local.toDevotional(),
-                  let cloud = conflict.incoming.toDevotional() else {
-                throw ModuleSyncError.importFailed("Cannot decode conflicting devotional \(conflict.key)")
-            }
-            return DevotionalConflict(id: conflict.key.string, localEntry: local, cloudEntry: cloud)
-        }
-        return DevotionalMergeResult(
-            entriesToSave: merged.recordsToSave,
-            conflicts: conflicts,
-            cloudMergeCount: merged.incomingCount,
-            localKeptCount: merged.localCount,
-            deletedCount: (allLocal.count - local.count) + (allCloud.count - cloud.count)
-        )
-    }
-
-    /// Result of a devotional sync merge operation
-    struct DevotionalMergeResult {
-        var entriesToSave: [DevotionalEntry]
-        var conflicts: [DevotionalConflict]
-        var cloudMergeCount: Int
-        var localKeptCount: Int
-        /// Copies dropped because they predate a recorded deletion.
-        var deletedCount = 0
-        /// The server copy differs from what this device now holds.
-        var needsPublish: Bool { localKeptCount > 0 || deletedCount > 0 }
-    }
-
-    /// Merge local and cloud note entries with conflict detection
-    private func mergeNoteEntries(
-        local: [NoteEntry], cloud: [NoteEntry], moduleId: String,
-        deletions: LampPersonalDeletionLedger
-    ) -> NoteSyncMergeResult {
-        // A copy older than a recorded deletion, on either side, is gone.
-        let isLive = { (entry: NoteEntry) in
-            !deletions.isDeleted(.note, entry.id, itemModified: entry.lastModified)
-        }
-        let liveLocal = local.filter(isLive)
-        let liveCloud = cloud.filter(isLive)
-        let merged = LampSyncMerge.records(
-            local: liveLocal,
-            incoming: liveCloud,
-            key: { $0.verseId },
-            modified: { $0.lastModified },
-            sameContent: Self.sameNoteContent
-        )
-        return NoteSyncMergeResult(
-            entriesToSave: merged.recordsToSave,
-            conflicts: merged.conflicts.map {
-                NoteConflict(
-                    id: String($0.key),
-                    verseId: $0.key,
-                    localEntry: $0.local,
-                    cloudEntry: $0.incoming
-                )
-            },
-            cloudMergeCount: merged.incomingCount,
-            localKeptCount: merged.localCount,
-            deletedCount: (local.count - liveLocal.count) + (cloud.count - liveCloud.count)
-        )
-    }
-
     // MARK: - Comparing editable entries
 
     // JSON columns compare by value through core's LampSyncJSONComparison, the
@@ -2052,22 +1090,6 @@ class ModuleSyncManager: ObservableObject {
             && LampSyncJSONComparison.sameValue(local.verseRefsJson, cloud.verseRefsJson)
             && LampSyncJSONComparison.sameValue(local.footnotesJson, cloud.footnotesJson)
             && LampSyncJSONComparison.sameValue(local.mediaJson, cloud.mediaJson)
-    }
-
-    /// Notes from a file written before notes carried pictures. Its missing
-    /// column says nothing about a note's pictures, so each note keeps the
-    /// ones it has here; taken as an empty list, a note edited on a device
-    /// that can't hold pictures would arrive without them.
-    static func keepingLocalMedia(_ incoming: [NoteEntry], from local: [NoteEntry]) -> [NoteEntry] {
-        let media = Dictionary(
-            local.compactMap { entry in entry.mediaJson.map { (entry.verseId, $0) } },
-            uniquingKeysWith: { first, _ in first }
-        )
-        return incoming.map { entry in
-            var entry = entry
-            entry.mediaJson = media[entry.verseId]
-            return entry
-        }
     }
 
     /// Both copies' pictures, for a note that keeps both texts: the local
@@ -2488,8 +1510,7 @@ class ModuleSyncManager: ObservableObject {
 
     // MARK: - Export to Cloud (for editable modules)
 
-    /// The name of the module installed under `moduleId`, if any: books,
-    /// plans and quizzes are kept in tables of their own.
+    /// The name of the module the library holds under `moduleId`, if any.
     func existingModuleName(id moduleId: String) -> String? {
         let claims = database.claimedKinds
         if claims.contains(.devotional) {
@@ -2506,21 +1527,6 @@ class ModuleSyncManager: ObservableObject {
                 return (try? reads.getModule(id: moduleId)?.name) ?? file.module.name
             }
             return file.module.name
-        }
-        if let existing = try? database.registry.oldModule(id: moduleId, excluding: claims) {
-            return existing.name
-        }
-        if !claims.contains(.translation), let existing = try? database.getTranslation(id: moduleId) {
-            return existing.name
-        }
-        if !claims.contains(.book), let existing = try? BookReads(store: database, claimed: false).getBookModule(id: moduleId) {
-            return existing.title
-        }
-        if !claims.contains(.plan), let existing = try? database.plans.getPlan(id: moduleId) {
-            return existing.name
-        }
-        if !claims.contains(.quiz), let existing = try? database.quizzes.getQuizModule(id: moduleId) {
-            return existing.name
         }
         return nil
     }
@@ -2543,7 +1549,7 @@ class ModuleSyncManager: ObservableObject {
     /// then published under that ID's file name, without any media it
     /// carried: the pictures go up from where they were placed, in the pass.
     private func importLamp(
-        _ document: ModuleDocument, snapshot: URL, databaseURL: URL, digest: String, inspected: Bool,
+        _ document: ModuleDocument, snapshot: URL, databaseURL: URL, inspected: Bool,
         publishing: Bool = true
     ) async throws -> LampModuleMediaReport {
         // Keep the edit open through publication too.
@@ -2556,21 +1562,14 @@ class ModuleSyncManager: ObservableObject {
         let folder = snapshot.deletingLastPathComponent()
         let since = document.since
         let fileName = "\(document.id).lamp"
-        let fileInfo = ModuleFileInfo(
-            id: document.id,
-            type: document.type,
-            filePath: fileName,
-            fileHash: digest,
-            modificationDate: Date()
-        )
         func install() async throws -> CarriedMediaImport {
             try await importModule(
-                fromDatabaseAt: databaseURL, fileInfo: fileInfo, type: document.type,
+                fromDatabaseAt: databaseURL, id: document.id, type: document.type,
                 snapshot: snapshot, workFolder: folder, integrityChecked: inspected
             )
         }
         let carried: CarriedMediaImport
-        if [.notes, .devotional].contains(document.type), database.isClaimed(document.type) {
+        if [.notes, .devotional].contains(document.type) {
             carried = try await installAndAdopt(id: document.id, kind: document.type, since: since, install)
         } else if PersonalConversionPreflight.kinds.contains(document.type) {
             carried = try await database.personalWrites.write(since: since) { try await install() }
@@ -2845,10 +1844,11 @@ class ModuleSyncManager: ObservableObject {
 
 /// What this database keeps of each table a compiled module holds: core's
 /// `LampModuleCompiledSchema` declares what arrives, and this where it goes.
-/// The import copies through it (`ModuleSyncManager.copyCompiled`), and
-/// `CompiledModuleLandingTests` holds it to core's declaration and to this
-/// database's tables, so a column a compiler adds fails a test here until it
-/// has somewhere to go or is left behind on purpose.
+/// Old rows are read back by it, and tests fill old stores through it
+/// (`ModuleSyncManager.copyCompiled`). `CompiledModuleLandingTests` holds it
+/// to core's declaration and to this database's tables, so a column a
+/// compiler adds fails a test here until it has somewhere to go or is left
+/// behind on purpose.
 enum CompiledModuleLanding {
     struct Table {
         /// The table that keeps the rows here.
@@ -2874,7 +1874,7 @@ enum CompiledModuleLanding {
         case (.quiz, "quiz_questions"):
             return Table(destination: compiled, notKept: ["id": numberedHere])
         case (.dictionary, "module_metadata"):
-            // Written by `saveImportedModuleMetadata`, not copied.
+            // The old import wrote these to the module's row.
             return Table(destination: "modules", notKept: [
                 "schema_version": "The format's version, which inspecting the module has already read.",
             ])

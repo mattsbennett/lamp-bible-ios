@@ -41,7 +41,7 @@ struct DictionaryReads {
         if !claimed {
             return try Module.filter(Column("id") == id && Column("type") == "dictionary").fetchOne(db)
         }
-        // Match saveImportedModuleMetadata, including legacy headers.
+        // Match what the old import kept, including legacy headers.
         struct Header: Decodable, FetchableRecord {
             let name: String
             let description, author, version, keyType, seriesFull, seriesAbbrev: String?

@@ -138,8 +138,8 @@ enum UserModulesFixture {
 
     // A hand import can publish files.
     // Compile real sources and call its static copiers on this store instead.
-    // Mirror the private saveImportedModuleMetadata and commentary registry
-    // writes here, including which dates and bibliography fields they leave NULL.
+    // Write the registry rows the old import wrote, including which dates and
+    // bibliography fields it left NULL.
     private static func installedModules(
         in store: ModuleDatabase, editableBook: Bool, compiled: (ModuleCompilationResult) throws -> Void
     ) throws {
@@ -554,9 +554,9 @@ enum UserModulesFixture {
     }
 
     // Only a hand-built file can make these modules read-only. Every notes
-    // and writing compiler sets is_editable to 1, but editableModuleMetadata
-    // accepts 0 from module_meta. saveEditableReconciliation
-    // inserts the merged rows directly, without stamping them as local edits.
+    // and writing compiler sets is_editable to 1, but the old import accepted
+    // 0 from module_meta. It inserted the merged rows directly, without
+    // stamping them as local edits.
     private static func readOnlyCollections(in store: ModuleDatabase) throws {
         try store.write { db in
             try Module(
@@ -853,7 +853,7 @@ final class UserModulesFixtureTests: XCTestCase {
                 exceptions["\(scope).\(column)"] = "Only dictionary and commentary registrations carry series metadata."
             }
             exceptions["\(scope).created_at"] = """
-                Local default creation sets this. These modules have been imported, so editableModuleMetadata
+                Local default creation sets this. These modules have been imported, and the old import
                 replaced the registration without a creation date. A later ModuleEditSheet save sets only updated_at.
                 """
         }

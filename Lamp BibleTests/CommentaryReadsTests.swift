@@ -51,20 +51,21 @@ final class CommentaryReadsTests: XCTestCase {
         let document = try await ModuleSyncManager.readDocument(at: series.outputURL)
         try UserModulesFixture.copy(series, into: store)
 
-        func checkName() async throws {
+        func checkName() throws {
             let books = try store.commentaries.getCommentaryBooks(moduleId: document.id)
             XCTAssertEqual(books.map(\.title), titles)
             let module = try XCTUnwrap(store.commentaries.getModule(id: document.id))
             XCTAssertEqual(module.name, expectedName)
             XCTAssertEqual(module.description, "Origins")
-            let importedName = await manager.existingModuleName(of: document)
-            XCTAssertEqual(importedName, expectedName)
         }
 
         XCTAssertFalse(store.isClaimed(.commentary))
-        try await checkName()
+        try checkName()
         try await convert(store)
-        try await checkName()
+        try checkName()
+        // An unclaimed kind takes no import, so only the library is asked.
+        let importedName = await manager.existingModuleName(of: document)
+        XCTAssertEqual(importedName, expectedName)
     }
 
     // Normalize only registry dates/digests and core's file-local row IDs.

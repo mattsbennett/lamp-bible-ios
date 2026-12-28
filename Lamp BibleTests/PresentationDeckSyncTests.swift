@@ -1618,8 +1618,6 @@ private final class FolderBackedStorage: ModuleStorage {
 
     func isAvailable() async -> Bool { true }
 
-    func listModuleFiles(type: ModuleType) async throws -> [ModuleFileInfo] { [] }
-
     func readModuleFile(type: ModuleType, fileName: String) async throws -> Data {
         throw ModuleStorageError.notAvailable
     }

@@ -1549,7 +1549,6 @@ private actor SettingsArchiveState {
 
 private struct SettingsArchiveStorage: ModuleStorage, LampSyncRemoteStore {
     let state: SettingsArchiveState
-    var failListingType: ModuleType? = nil
 
     func isAvailable() async -> Bool { true }
     func getChangeToken(path: String) async -> String? {
@@ -1575,10 +1574,6 @@ private struct SettingsArchiveStorage: ModuleStorage, LampSyncRemoteStore {
         condition: LampSyncWriteCondition
     ) async throws -> String? {
         try await state.write(data, to: path, condition: condition)
-    }
-    func listModuleFiles(type: ModuleType) async throws -> [ModuleFileInfo] {
-        if type == failListingType { throw ModuleStorageError.notAvailable }
-        return []
     }
     func readModuleFile(type: ModuleType, fileName: String) async throws -> Data {
         fatalError("Unexpected module read")
@@ -1614,20 +1609,6 @@ private actor MergePublicationState {
     private var writes = 0
 
     init(jsonData: Data) { self.jsonData = jsonData }
-
-    func listedFiles(moduleID: String) -> [ModuleFileInfo] {
-        var files = [ModuleFileInfo(
-            id: moduleID, type: .notes, filePath: "\(moduleID).json",
-            fileHash: "remote-json", modificationDate: nil
-        )]
-        if lampData != nil {
-            files.append(ModuleFileInfo(
-                id: moduleID, type: .notes, filePath: "\(moduleID).lamp",
-                fileHash: "published-lamp", modificationDate: nil
-            ))
-        }
-        return files
-    }
 
     func hash(fileName: String) -> String? {
         if fileName.hasSuffix(".json") { return "remote-json" }
@@ -3115,10 +3096,9 @@ final class CompiledModuleLandingTests: XCTestCase {
         let picked = try Data(contentsOf: compiled)
         let document = try await ModuleSyncManager.readDocument(at: compiled)
         try Data("changed".utf8).write(to: compiled)
-        guard case .lamp(let snapshot, _, let digest, _) = document.body else { return XCTFail("not a .lamp") }
+        guard case .lamp(let snapshot, _, _) = document.body else { return XCTFail("not a .lamp") }
         XCTAssertNotEqual(snapshot, compiled)
         XCTAssertEqual(try Data(contentsOf: snapshot), picked)
-        XCTAssertEqual(digest, LampSyncContentRevision.digest(for: picked))
     }
 
     /// A book's JSON replaced in Files after it was read, while the
@@ -3269,7 +3249,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         let folders = media.bookFolders(for: id), names = ["figures/one.png", "two.png"]
         let placed = OSAllocatedUnfairLock(initialState: [String]())
 
-        await ModuleSyncManager.$beforeImportingRows.withValue({
+        await ModuleSyncManager.$afterPlacingMedia.withValue({
             let here = names.filter { LampBookMediaFiles.url(for: $0, in: folders) != nil }
             placed.withLock { $0 = here }
             throw Stopped()
@@ -4856,7 +4836,6 @@ struct LibraryServerStorage: LibraryEndpoint {
     func listFiles(path: String) async throws -> [StoredFileListing] {
         await server.list(path).map { StoredFileListing(name: $0.name, modificationDate: listingDate) }
     }
-    func listModuleFiles(type: ModuleType) async throws -> [ModuleFileInfo] { [] }
     func writeModuleFile(type: ModuleType, fileName: String, data: Data) async throws {
         fatalError("Design B writes go through the conditional store")
     }

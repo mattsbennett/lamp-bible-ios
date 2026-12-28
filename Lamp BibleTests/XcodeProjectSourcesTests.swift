@@ -323,7 +323,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 )
             case "Lamp Bible/Data/ModuleSyncManager.swift":
                 let names = [
-                    "importDevotionalModuleFromSQLite", "exportDevotionalModuleToSQLite",
+                    "exportDevotionalModuleToSQLite",
                     "dropSettledPendingConflicts", "saveDevotionalChoice", "exportModule",
                     "ensureDefaultDevotionalsModule", "oldWritingConflicts", "resolveOldWritingConflict",
                 ].joined(separator: "|")
@@ -369,7 +369,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 continue
             case "Lamp Bible/Data/ModuleSyncManager.swift":
                 let names = [
-                    "importNoteModuleFromSQLite", "saveNoteChoice", "dropSettledPendingConflicts",
+                    "saveNoteChoice", "dropSettledPendingConflicts",
                     "exportNoteModuleToSQLite", "exportModule",
                     "ensureDefaultNotesModule", "oldNoteConflicts", "resolveOldNoteConflict",
                 ].joined(separator: "|")
@@ -461,8 +461,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("detected")
                 remaining -= try capture(#"static let databaseTableName = "note_entries""#, in: code).count
             case "Lamp Bible/Data/ModuleSyncManager.swift":
-                // Archive input, reconciliation and export for old modules.
-                try allow("importNoteModuleFromSQLite", 3)
+                // Conflict choices and export for old modules.
                 try allow("saveNoteChoice")
                 try allow("exportNoteModuleToSQLite")
             // Conversion compares the old rows and archives before the flip.
@@ -567,7 +566,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                                "saveDevotionalEntry": 1, "writingSecondStatement": 1, "getDevotionalEntry": 1,
                                "deleteDevotionalsForSubscription": 1, "deleteAllEntriesForModule": 1, "wipeAllSyncableData": 1,
                                "wipeKeepsInstalledEntries": 1],
-            "ModuleSyncManager": ["importDevotionalModuleFromSQLite": 2, "saveDevotionalChoice": 2,
+            "ModuleSyncManager": ["saveDevotionalChoice": 2,
                                   "exportDevotionalModuleToSQLite": 1],
             "WritingImporter": ["saveImportedWriting": 2, "importableWritings": 1,
                                 "writingRefusal": 1, "deleteImportedWriting": 1, "moduleID": 1],
@@ -693,7 +692,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             }
         }
         XCTAssertEqual(sites, [
-            "Lamp Bible/Data/ModuleSyncManager.swift:copyModuleRows.getHighlightSets": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightSets": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getAllHighlights": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightThemes": 1,
@@ -1160,8 +1158,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "LibraryConversionPreflight.swift": ["database.getAllTranslations"],
             "LibrarySyncPass.swift": ["database.getTranslation"],
             "ModuleSharing.swift": ["reads.getTranslation", "reads.getAllTranslations"],
-            "ModuleSyncManager.swift": ["reads.getAllTranslations", "BundledModuleDatabase.shared.getAllTranslations",
-                                        "database.getTranslation"]
+            "ModuleSyncManager.swift": ["reads.getAllTranslations", "BundledModuleDatabase.shared.getAllTranslations"]
         ])
     }
 
@@ -1729,7 +1726,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 "INSERT OR REPLACE INTO sync_pending_module_publications"
             ], after: "try requireUnclaimedModule(moduleId, in: db)")
             // The dynamic targets here are search indexes.
-            try allow("static func acrossABulkImport", ["INSERT INTO \\(index.name)"])
             try allow("func installTriggers", [
                 "INSERT INTO \\(target)", "INSERT INTO \\(target)", "INSERT INTO \\(target)",
                 "INSERT INTO \\(target)"
@@ -1748,33 +1744,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             ])
         }
         if file == "ModuleSyncManager.swift" {
-            try allow("private func saveEditableReconciliation", [
-                "module.save(db", "entry.insert(db", "INSERT OR REPLACE INTO sync_pending_module_publications",
-                "DELETE FROM sync_pending_module_conflicts", "INSERT INTO sync_pending_module_conflicts"
-            ], after: "try ModuleDatabase.requireUnclaimedModule(module.id, in: db)")
-            // ATTACH precedes BEGIN. All three helpers and their dynamic
-            // copier run between the claim check and COMMIT.
-            let transaction = try XCTUnwrap(capture(
-                #"BEGIN IMMEDIATE TRANSACTION"\)\s+try ModuleDatabase.requireUnclaimed\(type, in: db\).*?try db.execute\(sql: "COMMIT"\)"#,
-                in: source, acrossLines: true
-            ).first?[0])
-            let calls = try capture(#"try (prepareModuleReplacement|copySQLiteModuleRows|saveImportedModuleMetadata)\("#,
-                                    in: transaction).map { $0[1] }
-            XCTAssertEqual(calls, ["prepareModuleReplacement", "copySQLiteModuleRows", "saveImportedModuleMetadata"])
-            // In prepareModuleReplacement, deleteAllEntriesForModule checks
-            // the previous owner before commentary deletes pending rows or
-            // the module. The incoming type check alone cannot protect them.
-            try allow("private func prepareModuleReplacement", [
-                "DELETE FROM sync_pending_module_conflicts", "DELETE FROM sync_pending_module_publications",
-                "Module.deleteOne(db", ").insert(db"
-            ], after: "try ModuleDatabase.deleteAllEntriesForModule(moduleId: id, in: db)")
-            try allow("private func copySQLiteModuleRows", [
-                "INSERT OR REPLACE INTO modules", "INSERT OR REPLACE INTO modules",
-                "INSERT OR REPLACE INTO modules", "INSERT INTO highlight_sets", "INSERT INTO highlights"
-            ])
-            try allow("private func saveImportedModuleMetadata", [
-                ").save(db", "UPDATE modules", ").save(db"
-            ])
             XCTAssertTrue(source.contains("try ModuleDatabase.requireUnclaimed(kind, in: db)\n        try copyRows("))
             try allow("private static func copyRows", ["INSERT INTO \\(destination)"])
         }
@@ -1891,7 +1860,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 #"databaseTableName = "quiz_modules""#, #"databaseTableName = "quiz_questions""#
             ],
             "ModuleSyncManager.swift": [
-                #"copyCompiled("quiz_modules""#, #"copyCompiled("quiz_questions""#,
                 #"(.quiz, "quiz_modules")"#, #"(.quiz, "quiz_questions")"#
             ]
         ]
@@ -1924,9 +1892,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 #"databaseTableName = "plans""#, #"databaseTableName = "plan_days""#
             ],
             "ModuleSyncManager.swift": [
-                "INSERT INTO plans", "INSERT INTO plan_days", "DELETE FROM plans", "DELETE FROM plan_days",
-                #"tableNames.contains("plans")"#, #"tableNames.contains("plan_days")"#,
-                #""plans", of: .plan"#, #""plan_days", of: .plan"#, #"(.plan, "plans")"#, #"(.plan, "plan_days")"#
+                #"(.plan, "plans")"#, #"(.plan, "plan_days")"#
             ]
         ]
         let reads = [
@@ -1967,10 +1933,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 "CommentarySeries.deleteOne"
             ],
             "ModuleSyncManager.swift": [
-                "SELECT max(rowid) FROM commentary_units", "DELETE FROM commentary_series",
-                #"FROM \(dbAlias).series_meta"#, #"FROM \(dbAlias).commentary_books"#,
-                // Names the module from the attached import file, by the same rule as a claimed read.
-                "CommentaryRows.moduleName("
+                "SELECT max(rowid) FROM commentary_units"
             ],
             "ModuleSearch.swift": [
                 "SELECT id, name FROM modules WHERE type = 'commentary' ORDER BY name",
@@ -2048,9 +2011,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 #"databaseTableName = "book_modules""#, #"databaseTableName = "book_sections""#
             ],
             "ModuleSyncManager.swift": [
-                #""book_modules", of: .book"#, #""book_sections", of: .book"#,
-                #"(.book, "book_modules")"#, #"(.book, "book_sections")"#,
-                #"FROM \(dbAlias).book_modules WHERE id = ?"#
+                #"(.book, "book_modules")"#, #"(.book, "book_sections")"#
             ],
             "LibraryConversionPreflight.swift": [
                 "FROM modules m LEFT JOIN book_modules b ON b.id = m.id",
@@ -2110,7 +2071,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             ],
             "ModuleSyncManager.swift": [
                 "name = 'dictionary_articles'", #"copyCompiled("dictionary_articles""#,
-                #"copyCompiled("dictionary_entries""#, #"keyType = row["key_type"]"#,
                 #"(.dictionary, "dictionary_entries")"#, #"(.dictionary, "dictionary_articles")"#
             ],
             "LibraryConversionPreflight.swift": [

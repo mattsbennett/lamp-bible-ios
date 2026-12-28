@@ -5721,51 +5721,6 @@ struct ExternalContentSearchIndex: Equatable {
         return columns.allSatisfy { present.contains($0) && indexed.contains($0) }
     }
 
-    /// The indexes a module of this kind can leave stale. An index whose
-    /// triggers were never dropped is exact, so a kind that touches no
-    /// indexed rows rebuilds nothing. Exhaustive on purpose: a new kind
-    /// should be a compile error here.
-    static func indexes(touchedBy kind: LampModuleKind) -> [ExternalContentSearchIndex] {
-        switch kind {
-        case .translation: all.filter { $0.content == "translation_verses" }
-        // Articles keep their triggers, as front matter does: one row per
-        // article, few beside a lexicon's entries.
-        case .dictionary: all.filter { $0.content == "dictionary_entries" }
-        // Commentary stays out until measured: its index can run to hundreds
-        // of megabytes, and a rebuild inside the import's transaction is the
-        // long main-thread write `SearchIndexRepair` exists to avoid.
-        case .commentary: []
-        case .book, .plan, .highlights, .quiz: []
-        // Reconciled as records, never copied: they do not reach this path.
-        case .notes, .devotional: []
-        }
-    }
-
-    /// Takes a bulk import out of the per-row triggers and rebuilds once.
-    ///
-    /// All three triggers, not only the insert one: dropping that alone
-    /// leaves rows the index never received, and the update trigger then
-    /// tells FTS5 to delete an entry it does not have, which corrupts an
-    /// external-content index.
-    static func acrossABulkImport<T>(
-        in db: Database,
-        touching indexes: [ExternalContentSearchIndex],
-        _ body: () throws -> T
-    ) throws -> T {
-        let present = try indexes.filter { try $0.exists(in: db) }
-        for index in present {
-            for suffix in ["insert", "update", "delete"] {
-                try db.execute(sql: "DROP TRIGGER IF EXISTS \(index.name)_\(suffix)")
-            }
-        }
-        let result = try body()
-        for index in present {
-            try db.execute(sql: "INSERT INTO \(index.name)(\(index.name)) VALUES ('rebuild')")
-            try index.installTriggers(in: db)
-        }
-        return result
-    }
-
     func installTriggers(in db: Database) throws {
         let target = name
         let columnList = columns.joined(separator: ", ")
@@ -6094,30 +6049,9 @@ enum DictionarySearchText {
             .joined(separator: LampModuleCompiler.searchTextBoundary)
     }
 
-    /// Writes the text of each entry without it, a module's or every one's.
-    /// An entry with no text gets an empty one, so it isn't read again.
-    @discardableResult
-    static func fill(in db: Database, moduleId: String? = nil) throws -> Int {
-        guard try db.columns(in: "dictionary_entries").contains(where: { $0.name == "search_text" }) else {
-            return 0
-        }
-        var sql = "SELECT rowid, senses_json FROM dictionary_entries WHERE search_text IS NULL"
-        var arguments: StatementArguments = []
-        if let moduleId {
-            sql += " AND module_id = ?"
-            arguments = [moduleId]
-        }
-        let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
-        for row in rows {
-            try db.execute(
-                sql: "UPDATE dictionary_entries SET search_text = ? WHERE rowid = ?",
-                arguments: [text(fromSensesJSON: row["senses_json"]), row["rowid"] as Int64]
-            )
-        }
-        return rows.count
-    }
-
-    /// In batches, so the app's own writes get between them.
+    /// Writes the text of each entry without it, in batches, so the app's own
+    /// writes get between them. An entry with no text gets an empty one, so it
+    /// isn't read again.
     static func fillMissing(in queue: DatabaseQueue, batch: Int = 500) throws -> Int {
         guard try queue.read({ try $0.tableExists("dictionary_entries") }) else { return 0 }
         var total = 0

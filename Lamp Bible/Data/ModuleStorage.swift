@@ -45,16 +45,6 @@ enum ModuleStorageError: Error, LocalizedError {
     }
 }
 
-// MARK: - Module File Info
-
-struct ModuleFileInfo {
-    let id: String
-    let type: ModuleType
-    let filePath: String
-    let fileHash: String?
-    let modificationDate: Date?
-}
-
 // MARK: - Stored File Listing
 
 /// One regular file inside a listed directory. Used for content the app reads
