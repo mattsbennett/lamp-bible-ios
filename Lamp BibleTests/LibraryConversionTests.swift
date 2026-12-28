@@ -620,7 +620,7 @@ final class LibraryConversionTests: XCTestCase {
 
     /// An earlier build could fetch one of these before it was cut short.
     func testAFetchedFileItsRowsCannotMakeIsKept() async throws {
-        for agrees in [true, false] {
+        for (agrees, endpoint) in [(true, source), (false, source), (false, other)] {
             let (store, _, evidence) = try await agreed(only: .translation)
             // As many rows as in the file, but one has no book.
             try store.write { try $0.execute(sql: "UPDATE translation_headings SET book = 2 WHERE translation_id = 'HEB1'") }
@@ -634,16 +634,22 @@ final class LibraryConversionTests: XCTestCase {
             XCTAssertNotNil(fetched)
             XCTAssertFalse(store.isClaimed(.translation))
             // Fetched for a record that has changed since, it is no one's now.
-            if !agrees { try store.write { try $0.execute(sql: "UPDATE sync_file_records SET last_revision = 'newer'") } }
+            // Nor is it another server's, whose record names the same revision by chance.
+            if !agrees {
+                try store.write {
+                    try $0.execute(sql: endpoint == source ? "UPDATE sync_file_records SET last_revision = 'newer'"
+                        : "UPDATE sync_file_records SET source = '\(endpoint)'")
+                }
+            }
             store.conversionGate.clearRests()
             job.hook = { _ in }
-            let pause = try await job.runWithoutServer(source: source)
+            let pause = try await job.runWithoutServer(source: endpoint)
             XCTAssertNil(pause)
             XCTAssertTrue(store.isClaimed(.translation))
             let kept = try await installed()
             XCTAssertEqual(kept, agrees ? fetched : nil)
             let state = try LibraryExceptions.load(XCTUnwrap(job.exceptionDefaults))
-            XCTAssertEqual(state.items.map(\.returns), agrees ? [] : [true])
+            XCTAssertEqual(Set(state.items.map(\.returns)), agrees ? [] : [true])
         }
     }
 

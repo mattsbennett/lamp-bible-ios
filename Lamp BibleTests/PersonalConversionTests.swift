@@ -113,10 +113,15 @@ final class PersonalConversionTests: XCTestCase {
 
     @MainActor func testLaunchRecoveryRespectsEnabledKindsAndStaging() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        // With nothing at all it would be claimed, and nothing staged.
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.highlightTheme, "gone", at: 1)
+        try store.mergePersonalDeletionLedger(ledger)
         var interrupted = job(store, .highlights)
         interrupted.hook = { if $0 == .personalStaged { throw Killed() } }
         await interrupted.run(nil)
         XCTAssertTrue(fm.fileExists(atPath: interrupted.noteURL.path))
+        try store.write { try $0.execute(sql: "DELETE FROM personal_sync_ledger") }
         try await store.phone.library.saveHighlightSet(.init(id: "only", name: "Only copy", translationID: "HEB1"))
         var launch = job(store, .highlights)
         launch.isSyncOff = { false }

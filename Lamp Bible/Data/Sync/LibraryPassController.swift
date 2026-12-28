@@ -818,22 +818,28 @@ extension LibrarySyncPass {
         return database.isSyncClaimed ? nil : .moving(pause)
     }
 
+    /// Set once a pass over the new library has written or confirmed the bundle
+    /// at this server. Core's list of servers met can't say it: a claim names
+    /// the one last synced with there, and records do too.
+    static func passFinishedKey(_ source: String) -> String {
+        "LibrarySync.passFinished.v1." + Data(source.utf8).base64EncodedString()
+    }
+
     /// The bundle at an endpoint this phone hasn't met since it moved. With none
     /// to read where it has records, nothing may be written, claimed or offered,
     /// not even the folder: a provider still filling its local folder can look
     /// just like a new library.
     func awaitingBundle(
         knownArchiveRevision: String?
-    ) async throws -> (pause: LibraryConversion.Pause?, snapshot: LampSyncSettingsStore.Snapshot?) {
-        let met = try await database.phone.library.syncServersMet().servers
-        guard !met.contains(where: { LampExactID.same($0.source, source) }) else { return (nil, nil) }
+    ) async throws -> (pause: LibraryConversion.Pause?, isRead: Bool) {
+        guard !defaults.bool(forKey: Self.passFinishedKey(source)) else { return (nil, false) }
         do {
-            if let snapshot = try await LampSyncSettingsStore.read(
+            if try await LampSyncSettingsStore.read(
                 from: storage, knownArchiveRevision: knownArchiveRevision, patience: patience
-            ) { return (nil, snapshot) }
+            ) != nil { return (nil, true) }
         } catch LampSyncSettingsStore.StoreError.notMigrated {}
         try Task.checkCancellation()
-        return (try await Self.missingBundlePause(database, source: source), nil)
+        return (try await Self.missingBundlePause(database, source: source), false)
     }
 
     // History at this endpoint means a bundle once existed. The new records
@@ -1451,76 +1457,8 @@ extension LibrarySyncPass {
     #if DEBUG
     enum SafetyRead: Sendable { case records, archive }
     @TaskLocal nonisolated static var readingForSafetyCopy: (@Sendable (SafetyRead) -> Void)?
-    /// For a test to refuse a stand-in's copy, or stop before it.
-    @TaskLocal nonisolated static var copyingStandIn: (@Sendable (URL) throws -> Void)?
     @TaskLocal static var afterSafetyCheck: (@MainActor @Sendable () async throws -> Void)?
     #endif
-
-    /// What became of the stand-ins a pass would replace or remove.
-    private struct StandInCopies: Sendable {
-        /// Copied, with the copy's name in Set Aside.
-        var copied: [(file: LibraryExceptions.StandIn, name: String, copy: String)] = []
-        /// No longer the file the claim left.
-        var gone: [LibraryExceptions.StandIn] = []
-        /// Not copied, so the pass must leave them.
-        var waiting: [(file: LibraryExceptions.StandIn, name: String)] = []
-
-        var handled: Set<LampExactID> { Set((copied.map(\.file) + gone + waiting.map(\.file)).map { LampExactID($0.path) }) }
-    }
-
-    /// Copies each of these files that a pass over this manifest and listing
-    /// would put the server's file over, or take on a deletion there.
-    @concurrent private static func copyStandIns(
-        _ files: [LibraryExceptions.StandIn], manifest: LampSyncLibraryManifest, listing: [String: String],
-        database: ModuleDatabase, source: String
-    ) async throws -> StandInCopies {
-        let library = database.phone.library
-        // Core plans with what a wipe asked to forget already forgotten.
-        let erased = try await library.pendingErasure().paths
-        let records = try database.fileRecords()
-        let installed = try await library.installedModuleFiles()
-        var result = StandInCopies()
-        for file in files {
-            try Task.checkCancellation()
-            let module = installed.first { $0.module.kind == file.kind && LampExactID.same($0.module.id, file.id) }?.module
-            let isForgotten = erased.contains { file.path == $0 || $0.hasSuffix("/") && file.path.hasPrefix($0) }
-            guard isAtRisk(file, isListedHere: module != nil && !isForgotten, manifest: manifest, listing: listing,
-                           records: records, source: source) else { continue }
-            let trimmed = module?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let name = trimmed.isEmpty ? file.id : trimmed
-            let archive = LibraryConversion.archive(of: file.id, in: library.rootURL)
-            do {
-                #if DEBUG
-                try copyingStandIn?(archive)
-                #endif
-                guard try PathKind(at: archive) == .file else { result.gone.append(file); continue }
-                let digest = try LampSyncContentRevision.digest(forFileAt: archive)
-                guard file.digest == nil || digest == file.digest else { result.gone.append(file); continue }
-                let copy = try LibraryConversion.setAside(archive, path: file.path, digest: digest, database: database,
-                                                          fileDigest: { try LampSyncContentRevision.digest(forFileAt: $0) })
-                result.copied.append((file, name, copy.lastPathComponent))
-            } catch {
-                try Task.checkCancellation()
-                if error is CancellationError { throw error }
-                libraryPassLogger.error("Copy before replacing failed: \(error, privacy: .private)")
-                result.waiting.append((file, name))
-            }
-        }
-        return result
-    }
-
-    /// Whether core's plan would fetch over it or delete it. In doubt, it would.
-    /// `isListedHere` is whether core knows of the file and may use its record.
-    nonisolated private static func isAtRisk(
-        _ file: LibraryExceptions.StandIn, isListedHere: Bool, manifest: LampSyncLibraryManifest, listing: [String: String],
-        records: LampSyncFileRecords, source: String
-    ) -> Bool {
-        if let entry = manifest.entry(at: file.path), !entry.isMember, entry.deletedAt != nil,
-           records.hasShared(file.path, in: source) { return true }
-        guard let listed = listing[file.path] else { return false }
-        return !isListedHere
-            || !LampSyncConditionalWrite.namesSameRevision(listed, record(of: file, in: records, source: source)?.effectiveRevision)
-    }
 
     /// By the exact path. A canonical twin's says nothing of this file.
     nonisolated private static func record(
@@ -1530,17 +1468,6 @@ extension LibrarySyncPass {
         let files = records.sources[server].value.files
         guard let index = files.index(forKey: file.path), LampExactID.same(files[index].key, file.path) else { return nil }
         return files[index].value
-    }
-
-    /// Lists the copies before anything can go over their files. A pass killed
-    /// here finds them again by their digest.
-    private func note(_ copies: StandInCopies) throws {
-        guard !copies.copied.isEmpty || !copies.gone.isEmpty else { return }
-        var state = try LibraryExceptions.load(defaults)
-        for (file, name, copy) in copies.copied { state.listReplaced(name, kind: file.kind, copy: copy) }
-        state.dropStandIns(where: copies.gone.contains)
-        try state.save(defaults)
-        defaults.synchronize()
     }
 
     /// Those the server and this phone agree on now. What replaces one after
@@ -1556,9 +1483,8 @@ extension LibrarySyncPass {
         }
     }
 
-    private func settleStandIns(
-        _ files: [LibraryExceptions.StandIn], result: LampSyncLibraryPass.Result
-    ) async throws {
+    private func settleStandIns(_ result: LampSyncLibraryPass.Result) async throws {
+        let files = try LibraryExceptions.load(defaults).standIns(unsettledAt: source)
         let changed = Set(result.outcome.changedDuringPass.map(LampExactID.init))
         let settled = try await Self.settledStandIns(files.filter { !changed.contains(LampExactID($0.path)) },
                                                      manifest: result.manifest, database: database, source: source)
@@ -1638,8 +1564,7 @@ extension LibrarySyncPass {
         })
     }
 
-    /// `known` is the manifest the caller has just read, if it did.
-    func runCore(started: ContinuousClock.Instant = .now, known: LampSyncLibraryManifest? = nil) async throws -> Outcome {
+    func runCore(started: ContinuousClock.Instant = .now) async throws -> Outcome {
         forgetOtherSources()
         // Before the deletions this pass takes in are weighed against them.
         await database.unrecordedDocumentSaves.retry(through: database.personalWrites)
@@ -1653,35 +1578,25 @@ extension LibrarySyncPass {
         let preferenceSource = UserSettingsSyncManager.shared.bundleSource(for: storage)
         let part = PhoneSettingsPart(source: preferenceSource, defaults: defaults,
                                      database: await Self.settingsDatabase(database), reading: reading)
-        // Core keeps a path away only if it is told so before it starts.
-        let standIns = try LibraryExceptions.load(defaults).standIns(unsettledAt: source)
-        var copies = StandInCopies(), planned = known
-        if !standIns.isEmpty {
-            if planned == nil { planned = try await LampSyncSettingsStore.read(from: storage, patience: patience)?.bundle.manifest }
-            let manifest = planned ?? .init()
-            let listing = try await LampSyncFilePlan.listing(in: storage, manifest: manifest)
-            copies = try await Self.copyStandIns(standIns, manifest: manifest, listing: listing, database: database, source: source)
-            try note(copies)
+        var hold: BackgroundHold?
+        var exceptions = try LibraryExceptions.load(defaults)
+        // A hand import is a new local choice. Release it before core
+        // filters the plan, or the upload itself would be withheld.
+        if exceptions.hasExceptions(for: source) {
+            let held = try await LibraryRecordsMove.heldModules(library, merging: true)
+            try Task.checkCancellation()
+            if exceptions.release(held, source: source) { try exceptions.save(defaults) }
         }
-        let waiting = copies.waiting.map(\.file.path)
-        part.beforeGather = { [self, copies, planned] manifest in
+        let holds = StandInHolds(database: database, defaults: defaults)
+        // What an earlier pass left first, or a file it replaced would be
+        // taken for one the person changed.
+        _ = try await holds.settleUp()
+        // Core keeps a path away only if it is told so before it starts.
+        let holding = try await holds.hold(unsettledAt: source)
+        part.beforeGather = { [database, source, checks] manifest in
             do {
-                // Another device can have written since that manifest was read.
-                let handled = copies.handled
-                let moved = standIns.filter {
-                    !handled.contains(LampExactID($0.path)) && manifest.entry(at: $0.path) != planned?.entry(at: $0.path)
-                }
-                var late = StandInCopies()
-                if !moved.isEmpty {
-                    let listing = Dictionary(moved.compactMap { file in
-                        manifest.entry(at: file.path).flatMap { entry in entry.revision.map { (file.path, $0) } }
-                    }, uniquingKeysWith: { first, _ in first })
-                    late = try await Self.copyStandIns(moved, manifest: manifest, listing: listing, database: database, source: source)
-                    try note(late)
-                    guard late.waiting.isEmpty else { throw LibrarySyncError.safetyCopy }
-                }
-                try await Self.protectArchives(manifest, except: handled.union(late.handled), database: database, source: source)
-                checks?.copyingFinished(source: source, message: Self.waitingNotice(copies.waiting.map(\.name)),
+                try await Self.protectArchives(manifest, except: holding.paths, database: database, source: source)
+                checks?.copyingFinished(source: source, message: Self.waitingNotice(holding.waiting.map(\.name)),
                                         stopsSync: false, started: started)
             } catch {
                 try Task.checkCancellation()
@@ -1700,15 +1615,6 @@ extension LibrarySyncPass {
             try await Self.afterSafetyCheck?()
             #endif
         }
-        var hold: BackgroundHold?
-        var exceptions = try LibraryExceptions.load(defaults)
-        // A hand import is a new local choice. Release it before core
-        // filters the plan, or the upload itself would be withheld.
-        if exceptions.hasExceptions(for: source) {
-            let held = try await LibraryRecordsMove.heldModules(library, merging: true)
-            try Task.checkCancellation()
-            if exceptions.release(held, source: source) { try exceptions.save(defaults) }
-        }
         let pass = LampSyncLibraryPass(
             library: library, store: storage, source: source, preferenceSource: preferenceSource,
             workspace: FileManager.default.temporaryDirectory, defaults: defaults, defaultsDomain: nil,
@@ -1717,7 +1623,7 @@ extension LibrarySyncPass {
             openWritings: { OpenFiles.writings }, openNotes: { OpenFiles.notes }, here: Self.here,
             settings: .client(part), confirmByReading: Self.confirmsByReading, patience: patience,
             digests: Self.digestCache(forLibraryAt: library.rootURL),
-            setAside: exceptions.withheld.union(waiting.map { .init(source: source, path: $0) }),
+            setAside: exceptions.withheld.union(holding.waiting.map { .init(source: source, path: $0.path) }),
             log: { _, message, path in
                 libraryPassLogger.info("\(message, privacy: .private) \(path ?? "", privacy: .private)")
             },
@@ -1733,14 +1639,22 @@ extension LibrarySyncPass {
         )
         let before = try await library.personalDeletionLedger()
         let result: LampSyncLibraryPass.Result
+        let hasSettledUp: Bool
         do {
-            result = try await pass.run()
+            do { result = try await pass.run() } catch {
+                // It can have replaced one before it failed. Ended, it leaves
+                // them to the next pass or launch, as a kill does.
+                if !Self.isEnded(error) { _ = try? await holds.settleUp() }
+                throw error
+            }
             // Core tells what went only once, so keep it whatever fails next.
             claimedAttempt?.report = Report(result)
+            hasSettledUp = try await holds.settleUp()
             do {
-                try await settleStandIns(standIns.filter { !waiting.contains($0.path) }, result: result)
+                // One still held stays as it is too, until its copy is safe.
+                if hasSettledUp { try await settleStandIns(result) }
             } catch {
-                // Left as they are, the next pass copies them again if it must.
+                // Left as they are, the next pass holds them again.
                 try Task.checkCancellation()
                 libraryPassLogger.error("Stand-ins not settled: \(PhoneLibrary.errorCase(error), privacy: .public)")
             }
@@ -1756,6 +1670,7 @@ extension LibrarySyncPass {
         let outcome = result.outcome
         let report = Report(result)
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
+        defaults.set(true, forKey: Self.passFinishedKey(source))
         if let checks {
             checks.recordMissingModules(report.missing, source: source, checked: result.refusals.isEmpty)
             if await olderDeviceIsWriting() { checks.olderDeviceSyncing = true }
@@ -1768,7 +1683,8 @@ extension LibrarySyncPass {
             // on is the one that can mend it.
             checks.passFinished(at: source, held: result.heldWritings, lost: Self.lostPictures(in: result),
                                 unsupplied: unsupplied,
-                                needsAnotherPass: result.needsAnotherPass || !outcome.deferred.isEmpty || !waiting.isEmpty)
+                                needsAnotherPass: result.needsAnotherPass || !outcome.deferred.isEmpty
+                                    || !holding.waiting.isEmpty || !hasSettledUp)
         }
         try await part.finish()
         var failures = outcome.failures
@@ -1888,7 +1804,8 @@ struct LibraryExceptions: Codable, Sendable {
     }
     /// A file a claim left in the library with nothing to say that a server has
     /// one like it: made from the old store's rows, or there already. Its record
-    /// lets a pass put the server's in its place, so the pass keeps a copy first.
+    /// lets a pass put the server's in its place, so `StandInHolds` holds a copy
+    /// while one runs.
     ///
     /// It is one only while the file has this digest, if the claim could read
     /// it. What a person imports over it is their choice.
@@ -1896,7 +1813,7 @@ struct LibraryExceptions: Codable, Sendable {
         let kind: ModuleType
         let id: String
         let path: String
-        let digest: String?
+        var digest: String?
         /// The servers a pass has compared it with since, or that it is from.
         var settled: [String] = []
 
@@ -1941,6 +1858,15 @@ struct LibraryExceptions: Codable, Sendable {
         standIns = left.isEmpty ? nil : left
     }
 
+    /// What a pass read of those the claim couldn't, by their paths.
+    mutating func nameDigests(_ read: [LampExactID: String]) {
+        standIns = standIns?.map {
+            var file = $0
+            file.digest = file.digest ?? read[LampExactID(file.path)]
+            return file
+        }
+    }
+
     mutating func settleStandIns(at source: String, where isSettled: (StandIn) -> Bool) {
         standIns = standIns?.map {
             var file = $0
@@ -1949,7 +1875,7 @@ struct LibraryExceptions: Codable, Sendable {
         }
     }
 
-    /// Lists the copy a pass made of a file, once, before the file goes.
+    /// Lists the copy of a file that a pass replaced or took, once.
     mutating func listReplaced(_ name: String, kind: ModuleType, copy: String) {
         guard !items.contains(where: { $0.replaced == true && $0.folder == copy }) else { return }
         items.append(.init(name: name, kind: kind, folder: copy, replaced: true))

@@ -251,11 +251,10 @@ struct LibrarySyncPass {
         var pass = self
         let bundle = try await awaitingBundle(knownArchiveRevision: knownArchiveRevision)
         if let pause = bundle.pause { return .moving(pause) }
-        let found: LampSyncSettingsStore.Snapshot
         do {
             pass.storage = try await LampSyncLibraryPass.requiringItsFolder(storage, at: source, of: database.phone.library)
-            if let snapshot = bundle.snapshot { found = snapshot } else {
-                found = try await LampSyncSettingsStore.readOrClaim(
+            if !bundle.isRead {
+                _ = try await LampSyncSettingsStore.readOrClaim(
                     from: pass.storage, knownArchiveRevision: knownArchiveRevision, patience: patience
                 )
             }
@@ -269,7 +268,7 @@ struct LibrarySyncPass {
         // The bundle exists even if the handover or first transfer fails.
         checks?.earlierLibrary(at: source, phone: nil)
         try await handOverQueuedDeletions()
-        return try await pass.runCore(started: started, known: found.bundle.manifest)
+        return try await pass.runCore(started: started)
     }
 
     nonisolated static let rejectedHighlightsKey = "LibrarySync.rejectedHighlights.v1"

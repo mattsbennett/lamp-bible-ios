@@ -84,6 +84,10 @@ struct LibraryConversion {
                     if database.isSyncClaimed { removeStagingNote() }
                     return isSyncOff()
                 }.value
+                // Those of a pass cut short, with sync off since or not.
+                if let exceptionDefaults {
+                    _ = try await StandInHolds(database: database, defaults: exceptionDefaults).settleUp()
+                }
                 if off { await adoptInstalled() }
             }
         } catch {
@@ -492,6 +496,8 @@ struct LibraryConversion {
     /// `orEmpty` also claims those that neither has anything of, which have
     /// nothing to move or to compare.
     @concurrent func recoverClaims(source: String?, orEmpty: Bool = false) async throws {
+        // A claim here writes its list over the last one's.
+        try await restorePublication()
         var installed: [LampInstalledModuleFile]?
         for kind in kinds where !database.isClaimed(kind) {
             // One being imported or removed by hand is left for later.
@@ -547,7 +553,8 @@ struct LibraryConversion {
                 guard !files.isEmpty, try !files.contains(where: { try isStaged($0, by: store, in: note) }) else { return false }
             }
         }
-        if !files.isEmpty { try await phone.load() }
+        // The move of the sync records needs a listing, even of nothing.
+        if !files.isEmpty || phone.installedModuleFiles == nil { try await phone.load() }
         let kept = try standIns(for: files.map(\.module.id), of: kind)
         try hook(.beforeFlip)
         // `claim` lists what an earlier run set aside before the store was replaced.
@@ -1000,7 +1007,7 @@ struct LibraryConversion {
             progress.retryAfter = remaining.seconds
             throw remaining.pause
         }
-        if try await recoverClaim(kind, source: source) { return }
+        if try await recoverClaim(kind, source: source, orEmpty: true) { return }
         if PersonalConversionPreflight.kinds.contains(kind) {
             var note: Note
             do {
@@ -1018,6 +1025,8 @@ struct LibraryConversion {
             }
             try hook(.committed)
             await notify(kind)
+            // `claim` wrote its list there.
+            note = try load()
             note.personal?[kind.rawValue] = nil
             note.finish(kind)
             try save(note)
@@ -1123,8 +1132,8 @@ struct LibraryConversion {
         /// One whose rows can't make a file here. Nothing says that a server's
         /// file wouldn't do, so its path isn't withheld and a pass can bring it.
         func rawWithoutRebuild(_ id: String, path: String?) throws {
-            guard server == nil, source != nil, let path else { return try raw(id, path: path) }
-            let isKnown = try database.read {
+            guard server == nil, let path else { return try raw(id, path: path) }
+            let isKnown = try source != nil && database.read {
                 try SyncFileRecord.filter(Column("path") == path).filter(sql: SyncFileRecord.vouches).fetchCount($0) > 0
             }
             exports.append(try export(Selection(kind: kind, id: id), path: nil, server: nil,
@@ -1423,6 +1432,8 @@ struct LibraryConversion {
         try hook(.committed)
         await notify(kind)
         for index in staged.indices { staged[index].stagedIn = nil }
+        // `claim` wrote its list there.
+        note = try load()
         note.entries[kind.rawValue] = staged
         note.finish(kind)
         try save(note)
@@ -2951,6 +2962,9 @@ private extension LibraryConversion {
             }
         }
         let data = try JSONEncoder().encode(state)
+        // The last claim's list, if any, is in `state`. It has to be on disk
+        // before its own journal goes, as this claim may yet fail.
+        if journal.publication != nil { defaults.synchronize() }
         journal.publication = try Publication(kind: kind, owner: LampFileIdentity(regularFileAt: storeURL), data: data)
         try save(journal)
         db.afterNextTransaction(onCommit: { _ in defaults.set(data, forKey: LibraryExceptions.key) })

@@ -31247,7 +31247,7 @@ final class FinalConversionTests: XCTestCase {
         let writes = await f.server.writes.filter { $0 == path }
         XCTAssertEqual(writes.count, sent ? 1 : 0)
         // Whatever the pass puts another file over, or takes, is copied first.
-        let goes = changed || [.listedOnly, .listedMember, .deleted, .deletedRecorded, .listedDeletion].contains(state)
+        let goes = changed || [.listedOnly, .listedMember, .deletedRecorded, .listedDeletion].contains(state)
         XCTAssertEqual(try copies(f), goes ? [archive] : [])
         for (path, data) in before where path != bundle {
             let now = await f.server.file(path)
@@ -31779,11 +31779,10 @@ extension FinalConversionTests {
             XCTAssertEqual(now, theirs, "\(known)")
             XCTAssertEqual(try copies(f), [rebuilt], "\(known)")
             XCTAssertEqual(try listedCopies(f), [rebuilt], "\(known)")
-            // One no manifest names is known to be settled by the next pass.
-            if known != .unnamed { XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source), [], "\(known)") }
+            XCTAssertFalse(try exceptions(f).hasStandIns, "\(known)")
+            XCTAssertEqual(try holds(f), [], "\(known)")
             try await f.quiet()
-            XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source), [], "\(known)")
-            // Settled, the next version there is an ordinary change.
+            // Off the list, the next version there is an ordinary change.
             let next = try Data(contentsOf: await replacementQuiz())
             let newer = await f.server.seed(quiz, next)
             try await f.seed(member(quiz, newer))
@@ -31829,15 +31828,183 @@ extension FinalConversionTests {
         XCTAssertTrue(try copies(f).isEmpty)
     }
 
-    func testACopyThatCannotBeMadeHoldsOnlyItsFile() async throws {
-        for deleted in [false, true] {
+    /// The holds there are, by the names of their folders.
+    private func holds(_ f: Fixture) throws -> [String] {
+        let folder = StandInHolds(database: f.store, defaults: f.suite.defaults).folder
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(atPath: folder.path)
+    }
+
+    /// Core lists a module by its database, and leaves out one it can't read.
+    private func hideDatabase(_ f: Fixture) throws -> () throws -> Void {
+        let database = try XCTUnwrap(f.library.installedDatabaseURL(moduleID: "review")), fm = FileManager.default
+        let kept = database.appendingPathExtension("kept")
+        try fm.moveItem(at: database, to: kept)
+        return { try fm.moveItem(at: kept, to: database) }
+    }
+
+    /// Whatever made core do it, and whenever that showed.
+    func testAStandInCoreReplacesOrTakesLeavesItsCopy() async throws {
+        enum Cause: CaseIterable { case shownLate, unnamed, unread, forgotten, deleted }
+        for cause in Cause.allCases {
+            let (f, theirs) = try await quizFixture()
+            let revision = "\"theirs\"", server = f.server, quiz = quiz
+            try await f.agree(quiz, revision: cause == .shownLate || cause == .unnamed ? "\"previous\"" : revision, digest: "previous")
+            switch cause {
+            case .shownLate: try await f.seed(member(quiz, revision))
+            case .unnamed: try await f.seed(.init())
+            case .unread, .forgotten:
+                await server.restore(quiz, .init(data: theirs, revision: revision))
+                try await f.seed(member(quiz, revision))
+            case .deleted: try await f.seed(.init().removing(quiz, at: when, revision: revision))
+            }
+            await moveHere(f)
+            let held = try await installedQuiz(f)
+            let rebuilt = try XCTUnwrap(held)
+            XCTAssertNotEqual(rebuilt, theirs)
+            if cause == .forgotten {
+                let db = try DatabaseQueue(path: f.root.appendingPathComponent("UserData.sqlite").path)
+                try await db.write { try $0.execute(sql: "INSERT INTO pending_erasure (path) VALUES (?)", arguments: [quiz]) }
+            }
+            let report = try await LibrarySyncPass.$afterSafetyCheck.withValue({
+                XCTAssertEqual(try self.holds(f).count, 1, "\(cause)")
+                switch cause {
+                case .shownLate, .unnamed: await server.restore(quiz, .init(data: theirs, revision: revision))
+                case .unread: _ = try self.hideDatabase(f)
+                case .forgotten, .deleted: break
+                }
+            }) { try await f.sync() }
+            XCTAssertEqual(report.broughtDown, cause == .deleted ? [] : [quiz], "\(cause)")
+            XCTAssertEqual(report.deletedHere, cause == .deleted ? [quiz] : [], "\(cause)")
+            let now = try await installedQuiz(f)
+            XCTAssertEqual(now, cause == .deleted ? nil : theirs, "\(cause)")
+            XCTAssertEqual(try copies(f), [rebuilt], "\(cause)")
+            XCTAssertEqual(try listedCopies(f), [rebuilt], "\(cause)")
+            XCTAssertFalse(try exceptions(f).hasStandIns, "\(cause)")
+            XCTAssertEqual(try holds(f), [], "\(cause)")
+        }
+    }
+
+    func testAPassKilledAnywhereLosesNoStandIn() async throws {
+        for step in StandInHolds.Step.allCases {
+            for (deleted, byLaunch, isLost) in [(false, false, false), (true, true, false), (false, true, true), (true, false, true)] {
+                // Only what was listed last can be missing from the disk.
+                if isLost, step != .listed { continue }
+                let label = "\(step) \(deleted) \(byLaunch) \(isLost)"
+                let (f, theirs) = try await quizFixture()
+                try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
+                if deleted {
+                    try await f.seed(.init().removing(quiz, at: when, revision: "\"previous\""))
+                } else {
+                    let revision = await f.server.seed(quiz, theirs)
+                    try await f.seed(member(quiz, revision))
+                }
+                await moveHere(f)
+                let held = try await installedQuiz(f)
+                let rebuilt = try XCTUnwrap(held), before = f.suite.defaults.data(forKey: LibraryExceptions.key)
+                do {
+                    // Nothing more is done, as after a kill.
+                    try await StandInHolds.$reached.withValue({ if $0 == step { throw CancellationError() } }) {
+                        _ = try await f.sync()
+                    }
+                    XCTFail("Expected to stop: \(label)")
+                } catch {}
+                let isBefore = step == .copied || step == .held
+                let left = try await installedQuiz(f)
+                XCTAssertEqual(left, isBefore ? rebuilt : deleted ? nil : theirs, label)
+                if step == .copied {
+                    // What a kill leaves of one being made.
+                    let part = StandInHolds(database: f.store, defaults: f.suite.defaults).folder.appendingPathComponent(".part")
+                    try FileManager.default.createDirectory(at: part, withIntermediateDirectories: true)
+                    try Data("part".utf8).write(to: part.appendingPathComponent("file.lamp"))
+                } else { XCTAssertEqual(try holds(f).count, step == .removed ? 0 : 1, label) }
+                if isLost { f.suite.defaults.set(before, forKey: LibraryExceptions.key) }
+                if byLaunch {
+                    var job = f.job
+                    job.isSyncOff = { true }
+                    await job.runAtLaunch(manager: f.manager, schedule: {})
+                    XCTAssertEqual(try holds(f), [], label)
+                    XCTAssertEqual(try listedCopies(f), isBefore ? [] : [rebuilt], label)
+                    XCTAssertEqual(try exceptions(f).hasStandIns, isBefore, label)
+                }
+                // The one after goes on at once, with nothing to wait for.
+                try await f.sync()
+                XCTAssertNil(f.checks.copyPause, label)
+                let now = try await installedQuiz(f)
+                XCTAssertEqual(now, deleted ? nil : theirs, label)
+                try await f.sync()
+                XCTAssertEqual(try copies(f), [rebuilt], label)
+                XCTAssertEqual(try listedCopies(f), [rebuilt], label)
+                XCTAssertFalse(try exceptions(f).hasStandIns, label)
+                XCTAssertEqual(try holds(f), [], label)
+            }
+        }
+    }
+
+    func testAnUntouchedStandInLeavesNoCopyAndIsHeldOnce() async throws {
+        let (f, theirs) = try await quizFixture()
+        let revision = await f.server.seed(quiz, theirs)
+        try await f.agree(quiz, revision: revision, digest: "previous")
+        try await f.seed(member(quiz, revision))
+        await moveHere(f)
+        let made = OSAllocatedUnfairLock(initialState: 0)
+        try await StandInHolds.$copying.withValue({ _ in made.withLock { $0 += 1 } }) {
+            // One that says nothing of the server settles nothing.
+            await f.server.failNextListing("Quizzes/")
+            _ = try? await f.sync()
+            XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source).map(\.path), [quiz])
+            XCTAssertEqual(try holds(f), [])
+            for _ in 0..<2 {
+                try await f.sync()
+                XCTAssertEqual(made.withLock { $0 }, 2)
+                XCTAssertEqual(try holds(f), [])
+                XCTAssertTrue(try copies(f).isEmpty)
+                XCTAssertEqual(try exceptions(f).items.count, 0)
+                XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source), [])
+                XCTAssertTrue(try exceptions(f).hasStandIns)
+            }
+        }
+    }
+
+    func testAnImportOverAStandInIsThePersonsChoice() async throws {
+        for afterAPass in [false, true] {
             let (f, theirs) = try await quizFixture()
             try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
+            let revision = await f.server.seed(quiz, theirs)
+            try await f.seed(.init().recordingWrite(quiz, revision: revision, replacing: nil, at: 1))
+            await moveHere(f)
+            if afterAPass {
+                await f.server.failNextListing("Quizzes/")
+                _ = try? await f.sync()
+                XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source).count, 1)
+            }
+            let replacement = try await replacementQuiz()
+            let picked = try Data(contentsOf: replacement)
+            try await f.manager.importModuleFromFile(url: replacement, moduleType: .quiz)
+            try await f.sync()
+            XCTAssertTrue(try copies(f).isEmpty, "\(afterAPass)")
+            XCTAssertEqual(try exceptions(f).items.count, 0)
+            XCTAssertFalse(try exceptions(f).hasStandIns)
+            XCTAssertEqual(try holds(f), [])
+            // The later of the two, as at any pass.
+            let now = try await installedQuiz(f)
+            XCTAssertEqual(now, picked)
+            let there = await f.server.file(quiz)
+            XCTAssertEqual(there?.data, picked)
+        }
+    }
+
+    func testAStandInThatCannotBeHeldHoldsUpOnlyItself() async throws {
+        enum Change: CaseIterable { case replaced, deleted, unread }
+        for change in Change.allCases {
+            let (f, theirs) = try await quizFixture()
+            // Without a revision, an earlier build's rule would copy it too.
+            try await f.agree(quiz, revision: change == .deleted ? nil : "\"previous\"", digest: "previous")
             let another = "Quizzes/practice.lamp"
             let (_, more) = try await quizFixture(id: "practice")
             let extra = await f.server.seed(another, more)
             var manifest = try member(another, extra)
-            if deleted {
+            if change == .deleted {
                 manifest = try manifest.removing(quiz, at: when, revision: "\"previous\"")
             } else {
                 let revision = await f.server.seed(quiz, theirs)
@@ -31845,95 +32012,183 @@ extension FinalConversionTests {
             }
             try await f.seed(manifest)
             await moveHere(f)
-            let rebuilt = try await installedQuiz(f)
+            let archive = LibraryConversion.archive(of: "review", in: f.root)
+            let rebuilt = try Data(contentsOf: archive)
             let record = try await f.records().record(quiz, in: source)
-            let report = try await LibrarySyncPass.$copyingStandIn.withValue({ _ in throw CocoaError(.fileWriteOutOfSpace) }) {
-                try await f.sync()
+            let shown = OSAllocatedUnfairLock<(() throws -> Void)?>(uncheckedState: nil)
+            let report = try await StandInHolds.$copying.withValue({ _ in throw CocoaError(.fileWriteOutOfSpace) }) {
+                try await LibrarySyncPass.$afterSafetyCheck.withValue({
+                    guard change == .unread else { return }
+                    let back = try self.hideDatabase(f)
+                    shown.withLockUnchecked { $0 = back }
+                }) { try await f.sync() }
             }
-            XCTAssertEqual(report.broughtDown, [another])
-            XCTAssertEqual(report.deletedHere, [])
-            let left = try await installedQuiz(f)
-            XCTAssertEqual(left, rebuilt)
+            XCTAssertEqual(report.broughtDown, [another], "\(change)")
+            XCTAssertEqual(report.deletedHere, [], "\(change)")
+            XCTAssertEqual(try Data(contentsOf: archive), rebuilt, "\(change)")
             let same = try await f.records().record(quiz, in: source)
-            XCTAssertEqual(same, record)
+            XCTAssertEqual(same, record, "\(change)")
             let traffic = await (f.server.fetches + f.server.attempts + f.server.deleteAttempts).filter { $0 == quiz }
-            XCTAssertEqual(traffic, [])
+            XCTAssertEqual(traffic, [], "\(change)")
             XCTAssertEqual(try exceptions(f).withheld, [])
             XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source).map(\.path), [quiz])
+            XCTAssertEqual(try holds(f), [])
+            XCTAssertTrue(try copies(f).isEmpty, "\(change)")
             let notice = try XCTUnwrap(f.checks.copyPause)
             XCTAssertTrue(notice.contains("“Day one”"), notice)
             // The rest of sync doesn't wait for it, and it is tried again.
             XCTAssertTrue(f.checks.moveDue())
             XCTAssertTrue(f.checks.claimAnotherPass(at: .now + .seconds(121)))
+            try shown.withLockUnchecked { $0 }?()
             try await f.sync()
             XCTAssertNil(f.checks.copyPause)
-            XCTAssertEqual(try listedCopies(f), [rebuilt])
+            XCTAssertEqual(try listedCopies(f), [rebuilt], "\(change)")
             let now = try await installedQuiz(f)
-            XCTAssertEqual(now, deleted ? nil : theirs)
+            XCTAssertEqual(now, change == .deleted ? nil : theirs, "\(change)")
         }
     }
 
-    func testAPassStoppedAroundTheCopyLosesNothing() async throws {
-        struct Killed: Error {}
-        enum Stop: CaseIterable { case copied, listed, replaced }
-        for stop in Stop.allCases {
-            let (f, theirs) = try await quizFixture()
-            try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
-            let revision = await f.server.seed(quiz, theirs)
-            try await f.seed(member(quiz, revision))
-            await moveHere(f)
-            let held = try await installedQuiz(f)
-            let rebuilt = try XCTUnwrap(held)
-            let before = f.suite.defaults.data(forKey: LibraryExceptions.key)
-            switch stop {
-            case .copied:
-                let archive = LibraryConversion.archive(of: "review", in: f.root)
-                try LibraryConversion.setAside(archive, path: quiz, digest: LampSyncContentRevision.digest(for: rebuilt),
-                                               database: f.store) { try LampSyncContentRevision.digest(forFileAt: $0) }
-            case .listed:
-                do {
-                    try await LibrarySyncPass.$afterSafetyCheck.withValue({ throw Killed() }) { try await f.sync() }
-                    XCTFail("Expected to stop")
-                } catch is Killed {}
-                XCTAssertEqual(try listedCopies(f), [rebuilt])
-                let still = try await installedQuiz(f)
-                XCTAssertEqual(still, rebuilt)
-            case .replaced:
-                // Killed before what the pass settled was written down.
-                try await f.sync()
-                let listed = try exceptions(f).items
-                var old = try JSONDecoder().decode(LibraryExceptions.self, from: XCTUnwrap(before))
-                old.items = listed
-                try old.save(f.suite.defaults)
-                XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source).count, 1)
-            }
-            try await f.sync()
-            let now = try await installedQuiz(f)
-            XCTAssertEqual(now, theirs, "\(stop)")
-            XCTAssertEqual(try copies(f), [rebuilt], "\(stop)")
-            XCTAssertEqual(try listedCopies(f), [rebuilt], "\(stop)")
-            XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source), [], "\(stop)")
-        }
+    func testAStandInThePersonRemovedIsNotWaitedFor() async throws {
+        let (f, _) = try await quizFixture()
+        try await f.seed(.init())
+        await moveHere(f)
+        try FileManager.default.removeItem(at: LibraryConversion.archive(of: "review", in: f.root))
+        try await f.sync()
+        XCTAssertFalse(try exceptions(f).hasStandIns)
+        XCTAssertNil(f.checks.copyPause)
+        XCTAssertTrue(try copies(f).isEmpty)
+        XCTAssertEqual(try holds(f), [])
     }
 
-    func testAnImportOverAStandInIsThePersonsChoice() async throws {
+    /// A claim made with another store since can have listed another file there.
+    func testAnOldHoldDropsOnlyItsOwnStandIn() async throws {
+        let (f, _) = try await quizFixture()
+        try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
+        try await f.seed(.init().removing(quiz, at: when, revision: "\"previous\""))
+        await moveHere(f)
+        do {
+            try await StandInHolds.$reached.withValue({ if $0 == .compared { throw CancellationError() } }) { _ = try await f.sync() }
+            XCTFail("Expected to stop")
+        } catch {}
+        var state = try exceptions(f)
+        var newer = try XCTUnwrap(state.standIns(of: .quiz).first)
+        newer.digest = "newer"
+        state.setStandIns([newer], of: .quiz)
+        try state.save(f.suite.defaults)
+        let isDone = try await StandInHolds(database: f.store, defaults: f.suite.defaults).settleUp()
+        XCTAssertTrue(isDone)
+        XCTAssertEqual(try exceptions(f).standIns(of: .quiz), [newer])
+        XCTAssertEqual(try listedCopies(f).count, 1)
+    }
+
+    /// With no room in Set Aside the hold is the only copy there is.
+    func testAHoldThatCannotBeEndedKeepsItsFileAsItIs() async throws {
         let (f, theirs) = try await quizFixture()
         try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
         let revision = await f.server.seed(quiz, theirs)
-        try await f.seed(.init().recordingWrite(quiz, revision: revision, replacing: nil, at: 1))
+        try await f.seed(member(quiz, revision))
         await moveHere(f)
-        let replacement = try await replacementQuiz()
-        let picked = try Data(contentsOf: replacement)
-        try await f.manager.importModuleFromFile(url: replacement, moduleType: .quiz)
+        let held = try await installedQuiz(f)
+        let rebuilt = try XCTUnwrap(held)
+        let fm = FileManager.default, folder = try f.store.setAsideParent()
+        let permissions = try XCTUnwrap(fm.attributesOfItem(atPath: folder.path)[.posixPermissions])
+        defer { try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: folder.path) }
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
         try await f.sync()
-        XCTAssertTrue(try copies(f).isEmpty)
-        XCTAssertEqual(try exceptions(f).items.count, 0)
-        XCTAssertFalse(try exceptions(f).hasStandIns)
-        // The later of the two, as at any pass.
+        let first = try holds(f)
+        XCTAssertEqual(first.count, 1)
+        XCTAssertTrue(f.checks.claimAnotherPass(at: .now + .seconds(121)))
+        let next = try Data(contentsOf: await replacementQuiz())
+        let newer = await f.server.seed(quiz, next)
+        try await f.seed(member(quiz, newer))
+        try await f.sync()
+        let still = try await installedQuiz(f)
+        XCTAssertEqual(still, theirs)
+        XCTAssertEqual(try holds(f), first)
+        XCTAssertTrue(try exceptions(f).hasStandIns)
+        XCTAssertTrue(f.checks.copyPause?.contains("“Day one”") == true)
+        XCTAssertTrue(f.checks.claimAnotherPass(at: .now + .seconds(3600)))
+        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: folder.path)
+        try await f.sync()
         let now = try await installedQuiz(f)
-        XCTAssertEqual(now, picked)
-        let there = await f.server.file(quiz)
-        XCTAssertEqual(there?.data, picked)
+        XCTAssertEqual(now, next)
+        XCTAssertEqual(try copies(f), [rebuilt])
+        XCTAssertEqual(try listedCopies(f), [rebuilt])
+        XCTAssertFalse(try exceptions(f).hasStandIns)
+        XCTAssertEqual(try holds(f), [])
+        XCTAssertNil(f.checks.copyPause)
+    }
+
+    /// Core can replace one and fail later in the same pass.
+    func testAPassThatFailsAfterReplacingStillListsTheCopy() async throws {
+        let (f, theirs) = try await quizFixture()
+        try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
+        let revision = await f.server.seed(quiz, theirs)
+        try await f.seed(member(quiz, revision))
+        await moveHere(f)
+        let held = try await installedQuiz(f)
+        let rebuilt = try XCTUnwrap(held), archive = LibraryConversion.archive(of: "review", in: f.root)
+        do {
+            try await LibrarySyncPass.$afterSafetyCheck.withValue({
+                try theirs.write(to: archive)
+                throw CocoaError(.fileReadUnknown)
+            }) { _ = try await f.sync() }
+            XCTFail("Expected a failure")
+        } catch {}
+        XCTAssertEqual(try listedCopies(f), [rebuilt])
+        XCTAssertFalse(try exceptions(f).hasStandIns)
+        XCTAssertEqual(try holds(f), [])
+    }
+
+    /// A wipe takes what is gone off the list, and a hold may say that it was replaced.
+    func testAWipeListsWhatAKilledPassTook() async throws {
+        let (f, _) = try await quizFixture()
+        try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
+        try await f.seed(.init().removing(quiz, at: when, revision: "\"previous\""))
+        await moveHere(f)
+        let held = try await installedQuiz(f)
+        let rebuilt = try XCTUnwrap(held)
+        do {
+            try await StandInHolds.$reached.withValue({ if $0 == .compared { throw CancellationError() } }) { _ = try await f.sync() }
+            XCTFail("Expected to stop")
+        } catch {}
+        XCTAssertEqual(try holds(f).count, 1)
+        XCTAssertTrue(try exceptions(f).hasStandIns)
+        _ = await WipeLeftovers(database: f.store, defaults: f.suite.defaults).remove()
+        XCTAssertEqual(try listedCopies(f), [rebuilt])
+        XCTAssertFalse(try exceptions(f).hasStandIns)
+        XCTAssertEqual(try holds(f), [])
+    }
+
+    /// What the holds rest on: no other way to run core, and no other end to one.
+    func testOnlyAPassThatHoldsRunsCoreAndOnlyOnePlaceEndsAHold() throws {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Lamp Bible")
+        let files = try XCTUnwrap(FileManager.default.enumerator(at: app, includingPropertiesForKeys: nil))
+        var runs: [String] = [], named: [String] = []
+        for case let url as URL in files where url.pathExtension == "swift" {
+            let code = try String(contentsOf: url, encoding: .utf8), name = url.lastPathComponent
+            runs += Array(repeating: name, count: code.components(separatedBy: "LampSyncLibraryPass(").count - 1)
+            if code.contains("Stand-in holds") { named.append(name) }
+        }
+        XCTAssertEqual(runs, ["LibraryPassController.swift"])
+        XCTAssertEqual(named, ["StandInHolds.swift"])
+        let controller = try String(contentsOf: app.appendingPathComponent("Data/Sync/LibraryPassController.swift"), encoding: .utf8)
+        let core = try XCTUnwrap(controller.range(of: "func runCore("))
+        let run = controller[core.lowerBound...]
+        let order = try ["holds.settleUp()", "holds.hold(unsettledAt: source)", "LampSyncLibraryPass(", "pass.run()", "hasSettledUp = try await holds.settleUp()"]
+            .map { try XCTUnwrap(run.range(of: $0), $0).lowerBound }
+        XCTAssertEqual(order, order.sorted())
+        XCTAssertFalse(controller.contains("LampSyncFilePlan.listing"))
+
+        // `end` compares and then moves the hold away. The sweep is of dot names.
+        let holds = try String(contentsOf: app.appendingPathComponent("Data/StandInHolds.swift"), encoding: .utf8)
+        XCTAssertEqual(holds.components(separatedBy: "fm.moveItem(at: place").count - 1, 1)
+        let end = try XCTUnwrap(holds.range(of: "private func end(")), compared = try XCTUnwrap(holds.range(of: "let isThere ="))
+        let moved = try XCTUnwrap(holds.range(of: "fm.moveItem(at: place"))
+        XCTAssertTrue(end.lowerBound < compared.lowerBound && compared.lowerBound < moved.lowerBound)
+        XCTAssertEqual(holds.components(separatedBy: "removeItem(at: place)").count - 1, 1)
+        XCTAssertTrue(holds.contains("if name.hasPrefix(\".\") { try fm.removeItem(at: place) }"))
     }
 
     func testAStandInIsComparedAtEachServer() async throws {
@@ -31964,40 +32219,8 @@ extension FinalConversionTests {
         }
     }
 
-    /// Another device writes between this pass's look at the server and core's.
-    func testAChangeAfterTheFirstLookIsStillCopiedFor() async throws {
-        for fails in [false, true] {
-            let (f, theirs) = try await quizFixture()
-            let revision = await f.server.seed(quiz, theirs)
-            try await f.agree(quiz, revision: revision, digest: "previous")
-            try await f.seed(member(quiz, revision))
-            await moveHere(f)
-            let held = try await installedQuiz(f)
-            let rebuilt = try XCTUnwrap(held)
-            var gone = LampSyncSettingsBundle()
-            gone.manifest = try member(quiz, revision).removing(quiz, at: when + 1, revision: revision)
-            let bytes = try gone.encoded(), server = f.server, bundle = bundle
-            await server.whileFetching(bundle) {
-                await server.whileFetching(bundle) { await server.seed(bundle, bytes) }
-            }
-            if fails {
-                do {
-                    try await LibrarySyncPass.$copyingStandIn.withValue({ _ in throw CocoaError(.fileWriteOutOfSpace) }) {
-                        try await f.sync()
-                    }
-                    XCTFail("Deleted without a copy")
-                } catch LibrarySyncError.safetyCopy {}
-                let still = try await installedQuiz(f)
-                XCTAssertEqual(still, rebuilt)
-            }
-            let report = try await f.sync()
-            XCTAssertEqual(report.deletedHere, [quiz])
-            XCTAssertEqual(try listedCopies(f), [rebuilt])
-        }
-    }
-
     func testAModuleItsRowsCannotMakeComesWithTheFirstPass() async throws {
-        for recorded in [true, false] {
+        for (recorded, syncOff) in [(true, false), (false, false), (true, true)] {
             let (f, theirs) = try await quizFixture()
             let revision = await f.server.seed(quiz, theirs)
             if recorded { try await f.agree(quiz, revision: revision, digest: "previous") }
@@ -32005,11 +32228,12 @@ extension FinalConversionTests {
             try await Task.detached { [store = f.store] in
                 try store.write { try $0.execute(sql: "UPDATE quiz_modules SET age_groups_json = NULL") }
             }.value
-            await moveHere(f)
+            // Sync can be turned on later, at a server the old store knew.
+            if syncOff { await f.claimOffline() } else { await moveHere(f) }
             let none = try await installedQuiz(f)
             XCTAssertNil(none)
             let item = try XCTUnwrap(exceptions(f).items.first)
-            XCTAssertEqual(item.returns, recorded ? true : nil)
+            XCTAssertEqual(item.returns, recorded && !syncOff ? true : nil)
             XCTAssertEqual(try exceptions(f).withheld, [])
             let rows = try f.store.setAsideParent().appendingPathComponent("Not moved/quiz/\(item.folder)/Rows.sqlite")
             XCTAssertTrue(FileManager.default.fileExists(atPath: rows.path))
@@ -32026,7 +32250,9 @@ extension FinalConversionTests {
     /// An earlier build fetched whole files, and could be cut short after one.
     func testAFileFetchedEarlierIsKept() async throws {
         struct Killed: Error {}
-        for agrees in [true, false] {
+        enum Since: CaseIterable { case agrees, newer, anotherServer }
+        for since in Since.allCases {
+            let agrees = since == .agrees
             let (f, theirs) = try await quizFixture()
             let revision = await f.server.seed(quiz, theirs)
             try await f.agree(quiz, revision: revision, digest: "previous")
@@ -32039,7 +32265,11 @@ extension FinalConversionTests {
             XCTAssertFalse(f.store.isClaimed(.quiz))
             let staged = try await installedQuiz(f)
             XCTAssertEqual(staged, theirs)
-            if !agrees {
+            if since == .anotherServer {
+                // With the same revision there, by chance.
+                try await f.agree(quiz, revision: revision, digest: "previous", endpoint: UserModulesFixture.otherSource)
+                f.checks.moveSource.withLock { $0 = UserModulesFixture.otherSource }
+            } else if !agrees {
                 try await Task.detached { [store = f.store] in
                     try store.write { try $0.execute(sql: "UPDATE sync_file_records SET last_revision = '\"newer\"'") }
                 }.value
@@ -32047,7 +32277,7 @@ extension FinalConversionTests {
             f.store.conversionGate.clearRests()
             await moveHere(f)
             let kept = try await installedQuiz(f)
-            XCTAssertEqual(kept == theirs, agrees)
+            XCTAssertEqual(kept == theirs, agrees, "\(since)")
             XCTAssertEqual(try exceptions(f).items.count, 0)
             guard agrees else { continue }
             // That server's own file is no stand-in there.
@@ -32056,23 +32286,6 @@ extension FinalConversionTests {
             XCTAssertEqual(report.broughtDown, [])
             XCTAssertTrue(try copies(f).isEmpty)
         }
-    }
-
-    /// Core plans without the records a wipe asked to forget.
-    func testAForgottenRecordSparesNoCopy() async throws {
-        let (f, theirs) = try await quizFixture()
-        let revision = await f.server.seed(quiz, theirs)
-        try await f.agree(quiz, revision: revision, digest: "previous")
-        try await f.seed(member(quiz, revision))
-        await moveHere(f)
-        let held = try await installedQuiz(f)
-        let rebuilt = try XCTUnwrap(held)
-        let db = try DatabaseQueue(path: f.root.appendingPathComponent("UserData.sqlite").path)
-        try await db.write { [quiz] in try $0.execute(sql: "INSERT INTO pending_erasure (path) VALUES (?)", arguments: [quiz]) }
-        try await f.sync()
-        let now = try await installedQuiz(f)
-        XCTAssertEqual(now, theirs)
-        XCTAssertEqual(try copies(f), [rebuilt])
     }
 
     /// A file that can't be read holds up no claim, and no pass goes over it.
@@ -32094,6 +32307,10 @@ extension FinalConversionTests {
         let listed = try exceptions(f).standIns(of: .quiz)
         XCTAssertEqual(listed.map(\.path), [quiz])
         XCTAssertNil(try XCTUnwrap(listed.first).digest)
+        // The first pass to hold it can say which file it is.
+        await f.server.failNextListing("Quizzes/")
+        _ = try? await f.sync()
+        XCTAssertEqual(try exceptions(f).standIns(of: .quiz).map(\.digest), [LampSyncContentRevision.digest(for: bytes)])
         try await f.sync()
         let now = try await installedQuiz(f)
         XCTAssertEqual(now, theirs)
@@ -32162,6 +32379,75 @@ extension FinalConversionTests {
             XCTAssertEqual(try Data(contentsOf: archive), theirs)
             XCTAssertEqual(try copies(f), [bytes])
         }
+    }
+
+    /// A claim and its list are written to two places, and the list may not
+    /// be on disk yet when the app is killed.
+    func testAListLostAfterItsClaimIsPutBack() async throws {
+        struct Killed: Error {}
+        for (first, second) in [(ModuleType.quiz, ModuleType.notes), (.notes, .quiz)] {
+            for step in [LibraryConversion.Step.committed, .notified] {
+                let (f, _) = try await quizFixture()
+                try await Task.detached { [store = f.store] in
+                    let file = store.documentsURL.appendingPathComponent("study.lamp")
+                    try UserModulesFixture.readOnlyNotes(id: "study").write(to: file)
+                    // With no rows, the library's own are claimed as they are.
+                    guard first == .notes else { return }
+                    try store.saveModule(Module(id: "notes", type: .notes, name: "My Notes", filePath: "notes.lamp", isEditable: true))
+                    try store.write {
+                        try NoteEntry(id: NoteEntry.panelID(moduleId: "notes", verseId: 1_001_001), moduleId: "notes",
+                                      verseId: 1_001_001, content: "Mine.", lastModified: 1).insert($0)
+                    }
+                }.value
+                _ = try await f.library.installReporting(from: f.store.documentsURL.appendingPathComponent("study.lamp"))
+                let before = f.suite.defaults.data(forKey: LibraryExceptions.key)
+                var job = f.job
+                job.kinds = [first]
+                job.hook = { if $0 == step { throw Killed() } }
+                _ = try? await job.runWithoutServer(source: source)
+                XCTAssertTrue(f.store.isClaimed(first))
+                XCTAssertEqual(try exceptions(f).standIns(of: first).count, 1, "\(first) \(step)")
+                f.suite.defaults.set(before, forKey: LibraryExceptions.key)
+                // Nor does the next claim write over what it was to be put back from.
+                job.kinds = [second]
+                job.hook = { _ in }
+                f.store.conversionGate.clearRests()
+                _ = try await job.runWithoutServer(source: source)
+                XCTAssertTrue(f.store.isClaimed(second))
+                for kind in [first, second] {
+                    XCTAssertEqual(try exceptions(f).standIns(of: kind).count, 1, "\(first) \(step) \(kind)")
+                }
+                await moveHere(f)
+                XCTAssertEqual(try exceptions(f).standIns(of: first).count, 1, "\(first) \(step)")
+            }
+        }
+    }
+
+    func testALateReplayPutsBackNothingOlder() async throws {
+        let (f, _) = try await quizFixture()
+        var job = LibraryConversion(
+            database: f.store, phone: f.store.phone, support: LibraryConversion.support(for: f.store),
+            exceptionDefaults: f.suite.defaults, isSyncOff: { false }, availableBytes: { _ in .max }
+        )
+        job.kinds = [.quiz]
+        _ = try await job.runWithoutServer(source: source)
+        let note = try Data(contentsOf: job.noteURL)
+        XCTAssertTrue(String(decoding: note, as: UTF8.self).contains("\"publication\":"))
+        XCTAssertEqual(try exceptions(f).standIns(of: .quiz).count, 1)
+        // A wipe finds the file gone.
+        try FileManager.default.removeItem(at: LibraryConversion.archive(of: "review", in: f.root))
+        _ = await WipeLeftovers(database: f.store, defaults: f.suite.defaults).remove()
+        XCTAssertFalse(try exceptions(f).hasStandIns)
+        await job.replayPublication()
+        XCTAssertFalse(try exceptions(f).hasStandIns)
+        job.kinds = f.job.kinds
+        await moveHere(f, job)
+        XCTAssertFalse(try exceptions(f).hasStandIns)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.noteURL.path))
+        // Nor does one that wouldn't go, once a pass can change the list.
+        try note.write(to: job.noteURL)
+        await job.replayPublication()
+        XCTAssertFalse(try exceptions(f).hasStandIns)
     }
 
     /// A wipe leaves the modules, and the next server can replace one.
@@ -32376,7 +32662,88 @@ extension FinalConversionTests {
                 // Met, it is a server like any other.
                 let waits = try await f.pass.awaitingBundle(knownArchiveRevision: nil)
                 XCTAssertNil(waits.pause)
-                XCTAssertNil(waits.snapshot)
+                XCTAssertFalse(waits.isRead)
+            }
+        }
+    }
+
+    /// Core's list of servers met names some that no pass here has finished at.
+    func testAServerOnlyNamedAsMetWaitsForItsBundle() async throws {
+        let donor = try await fixture(claims: ModuleType.allCases), key = "UserSettingsSync.readingsBase.v1"
+        try await donor.sync()
+        for shape in [nil, false, true] as [Bool?] {
+            let (f, _) = try await quizFixture()
+            f.suite.defaults.set(donor.suite.defaults.data(forKey: key), forKey: key)
+            XCTAssertEqual(UserSettingsSyncManager.lastSyncedSource(in: f.suite.defaults), source)
+            try await Task.detached { [store = f.store] in
+                var ledger = LampPersonalDeletionLedger()
+                ledger.recordDeletion(.note, LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: UserModulesFixture.verse),
+                                      at: ModuleDatabase.nowMilliseconds())
+                try store.mergePersonalDeletionLedger(ledger)
+            }.value
+            if let shape { _ = try await earlier(f, mac: shape) }
+            try await f.agree(quiz, revision: "\"previous\"", digest: "previous")
+            let outcome = try await f.run()
+            let named = try await f.library.syncServersMet().servers
+            XCTAssertEqual(named.map(\.source), [source])
+            assertWaits(outcome, f)
+            let requests = await f.server.attempts + f.server.deleteAttempts
+            XCTAssertEqual(requests, [])
+        }
+    }
+
+    private func assertWaits(_ outcome: LibrarySyncPass.Outcome, _ f: Fixture, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(outcome, .moving(.init(reason: "missingBundle", moduleID: "review")), file: file, line: line)
+        XCTAssertNotNil(f.checks.uncheckedLibraries[f.source], file: file, line: line)
+        XCTAssertFalse(f.checks.libraryMovable || f.checks.libraryMoveOffered || f.checks.libraryAwaitingMove, file: file, line: line)
+        XCTAssertFalse(f.suite.defaults.bool(forKey: LibrarySyncPass.passFinishedKey(f.source)), file: file, line: line)
+    }
+
+    /// The first pass at one server has core count every server with records as met.
+    func testAPassAtOneServerDoesNotMeetAnother() async throws {
+        let (f, theirs) = try await quizFixture()
+        let other = f.atOtherSource(LibraryServer())
+        let revision = await f.server.seed(quiz, theirs)
+        for endpoint in [source, other.source] { try await f.agree(quiz, revision: revision, digest: "previous", endpoint: endpoint) }
+        try await f.seed(member(quiz, revision))
+        try await f.sync()
+        XCTAssertTrue(f.suite.defaults.bool(forKey: LibrarySyncPass.passFinishedKey(source)))
+        let met = try await f.library.syncServersMet().servers
+        XCTAssertTrue(met.contains { $0.source == other.source })
+        f.checks.moveSource.withLock { [source = other.source] in $0 = source }
+        let outcome = try await other.run()
+        assertWaits(outcome, other)
+        let requests = await other.server.attempts + other.server.deleteAttempts
+        XCTAssertEqual(requests, [])
+    }
+
+    func testOnlyAPassThatWroteTheBundleHasMetItsServer() async throws {
+        for fails in [false, true] {
+            let (f, theirs) = try await quizFixture()
+            let revision = await f.server.seed(quiz, theirs)
+            try await f.agree(quiz, revision: revision, digest: "previous")
+            try await f.seed(member(quiz, revision))
+            await moveHere(f)
+            if fails {
+                await f.server.failNextListing("Quizzes/")
+                _ = try? await f.sync()
+            } else {
+                // One that moved with an earlier build has no mark. Its first
+                // pass asks for the bundle no more often than the next.
+                XCTAssertFalse(f.suite.defaults.bool(forKey: LibrarySyncPass.passFinishedKey(source)))
+                var reads: [Int] = []
+                for _ in 0..<2 {
+                    await f.server.resetLog()
+                    try await f.sync()
+                    reads.append(await f.server.fetches.filter { $0 == bundle }.count)
+                }
+                XCTAssertEqual(reads.first, reads.last)
+            }
+            XCTAssertEqual(f.suite.defaults.bool(forKey: LibrarySyncPass.passFinishedKey(source)), !fails)
+            try await f.server.delete(bundle, condition: .unconditional)
+            let outcome = try await f.run()
+            if fails { assertWaits(outcome, f) } else {
+                guard case .synced = outcome else { return XCTFail("\(outcome)") }
             }
         }
     }
@@ -32600,8 +32967,6 @@ extension FinalConversionTests {
         } catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
         try await assertMovedQuiz(f)
         XCTAssertNotNil(f.checks.uncheckedLibraries[source])
-        let writes = await f.server.attempts
-        XCTAssertTrue(writes.isEmpty)
         try await f.sync()
     }
 
@@ -34301,8 +34666,20 @@ extension FinalConversionTests {
             let pause = await f.job.run(.init(source: source, storage: f.pass.storage, manifest: manifest))
             XCTAssertEqual(pause, .init(reason: "waitingForRevision", moduleID: "review"))
             XCTAssertFalse(f.store.isClaimed(.quiz))
+            XCTAssertFalse(f.store.isSyncClaimed)
             let files = try await f.library.installedModuleFiles()
             XCTAssertTrue(files.isEmpty)
+            func questions() async throws -> Int {
+                try await Task.detached { [store = f.store] in try store.quizzes.getQuizQuestionCount(moduleId: "review") }.value
+            }
+            let old = try await questions()
+            XCTAssertEqual(old, 2)
+            // Moved without that server's word, they are in a file still to be compared.
+            f.store.conversionGate.clearRests()
+            await moveHere(f)
+            let moved = try await questions()
+            XCTAssertEqual(moved, 2)
+            XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source).map(\.path), [quiz])
         }
     }
 

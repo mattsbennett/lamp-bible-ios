@@ -266,6 +266,8 @@ struct WipeLeftovers {
             notMoved=\(found.notMoved.count) pictures=\(found.pictures.count) stuck=\(stuck.count) databases=\(found.databases) \
             modules=\(found.modules) unplaced=\(found.unplaced) unlisted=\(found.unlisted)
             """)
+        // One replaced by a pass cut short is listed before its entry goes.
+        _ = try? await StandInHolds(database: database, defaults: defaults).settleUp()
         await unlist(found, keeping: stuck)
         return stuck.isEmpty && found.unlisted == 0
     }

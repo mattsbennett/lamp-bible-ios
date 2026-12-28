@@ -169,6 +169,7 @@
 		BE2A8745C8D64ADA84224FB8 /* QuizReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAAEE40B261742D88084808C /* QuizReads.swift */; };
 		5B67CCB7B1BF4732B1289E3A /* ConversionInventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C58E8DB913540BB9F7C9A57 /* ConversionInventory.swift */; };
 		D68FC0FB4CF6877D0804E4ED /* LibraryLaunchGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E7C04B8048A7629A7B11C3D /* LibraryLaunchGate.swift */; };
+		5A1D401D50000000000000A1 /* StandInHolds.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1D401D50000000000000A2 /* StandInHolds.swift */; };
 		92C4DAA1E53242A4A51B6EB0 /* PlanReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = 702DF597EEF9442F95B248D1 /* PlanReads.swift */; };
 		ACDD11BA0000000000000000 /* DictionaryReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACDD11BA0000000000000001 /* DictionaryReads.swift */; };
 		ACBB12BA0000000000000000 /* BookReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACBB12BA0000000000000001 /* BookReads.swift */; };
@@ -466,6 +467,7 @@
 		BAAEE40B261742D88084808C /* QuizReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuizReads.swift; sourceTree = "<group>"; };
 		0C58E8DB913540BB9F7C9A57 /* ConversionInventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversionInventory.swift; sourceTree = "<group>"; };
 		7E7C04B8048A7629A7B11C3D /* LibraryLaunchGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryLaunchGate.swift; sourceTree = "<group>"; };
+		5A1D401D50000000000000A2 /* StandInHolds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandInHolds.swift; sourceTree = "<group>"; };
 		702DF597EEF9442F95B248D1 /* PlanReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanReads.swift; sourceTree = "<group>"; };
 		ACDD11BA0000000000000001 /* DictionaryReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryReads.swift; sourceTree = "<group>"; };
 		ACBB12BA0000000000000001 /* BookReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookReads.swift; sourceTree = "<group>"; };
@@ -638,6 +640,7 @@
 				BAAEE40B261742D88084808C /* QuizReads.swift */,
 				0C58E8DB913540BB9F7C9A57 /* ConversionInventory.swift */,
 				7E7C04B8048A7629A7B11C3D /* LibraryLaunchGate.swift */,
+				5A1D401D50000000000000A2 /* StandInHolds.swift */,
 				702DF597EEF9442F95B248D1 /* PlanReads.swift */,
 				ACDD11BA0000000000000001 /* DictionaryReads.swift */,
 				ACBB12BA0000000000000001 /* BookReads.swift */,
@@ -1188,6 +1191,7 @@
 				BE2A8745C8D64ADA84224FB8 /* QuizReads.swift in Sources */,
 				5B67CCB7B1BF4732B1289E3A /* ConversionInventory.swift in Sources */,
 				D68FC0FB4CF6877D0804E4ED /* LibraryLaunchGate.swift in Sources */,
+				5A1D401D50000000000000A1 /* StandInHolds.swift in Sources */,
 				92C4DAA1E53242A4A51B6EB0 /* PlanReads.swift in Sources */,
 				ACDD11BA0000000000000000 /* DictionaryReads.swift in Sources */,
 				ACBB12BA0000000000000000 /* BookReads.swift in Sources */,

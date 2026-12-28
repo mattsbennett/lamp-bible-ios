@@ -217,6 +217,21 @@ final class LibraryLaunchGateTests: XCTestCase {
             XCTAssertEqual(device.store.claimedKinds, every)
             XCTAssertNil(LibraryExceptions.untold(device.suite.defaults))
 
+            // Nor does one look that fails bring back the work of a full one.
+            let blinking = await Device(try UserModulesFixture.empty(in: self), syncOn: syncOn)
+            let blinked = OSAllocatedUnfairLock(initialState: false)
+            blinking.job.hook = { step in
+                XCTAssertTrue([.listed, .beforeFlip, .beforeCommit].contains(step), "\(step)")
+                guard step == .listed, !blinked.withLock({ $0 }) else { return }
+                blinked.withLock { $0 = true }
+                throw POSIXError(.EIO)
+            }
+            await blinking.gate.pass()
+            XCTAssertTrue(blinked.withLock { $0 })
+            XCTAssertEqual(blinking.gate.state, .open)
+            XCTAssertEqual(blinking.store.claimedKinds, every)
+            XCTAssertFalse(fm.fileExists(atPath: blinking.job.noteURL.path))
+
             // A claim that can't be made stops no one with nothing to lose.
             let failing = await Device(try UserModulesFixture.empty(in: self), syncOn: syncOn)
             failing.job.hook = { if $0 == .beforeCommit { throw POSIXError(.ENOSPC) } }
@@ -813,7 +828,7 @@ final class LibraryLaunchGateTests: XCTestCase {
     /// The claim and its line in Settings are written to two places. A kill
     /// between them, with nothing left here to move, still gets it listed.
     func testALineCutOffIsListedAtTheNextLaunch() async throws {
-        for whole in [false, true] {
+        for (whole, last) in [(false, Step.committed), (false, .notified), (true, .committed)] {
             let store = try full()
             let device = await Device(store, syncOn: source)
             let defaults = device.suite.defaults
@@ -822,7 +837,7 @@ final class LibraryLaunchGateTests: XCTestCase {
             device.job.hook = { [every] step in
                 if fails.withLock({ $0 }), step == .preflight { throw Killed() }
                 if step == .beforeCommit { listed.withLock { $0 = defaults.data(forKey: LibraryExceptions.key) } }
-                guard step == .committed, store.claimedKinds == every else { return }
+                guard step == last, store.claimedKinds == every else { return }
                 wanted.withLock { $0 = defaults.data(forKey: LibraryExceptions.key) }
                 let back = try Self.kill(store)
                 restore.withLockUnchecked { $0 = back }
