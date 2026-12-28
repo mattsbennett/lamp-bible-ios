@@ -411,6 +411,52 @@ private struct DictionaryEntryChips: View {
     }
 }
 
+/// Keeps the paragraph being read where it is when the open article is read
+/// again, as when its pictures come in above. Only then: it moves the page
+/// once, as the new copy is drawn, and never otherwise.
+@MainActor private final class ArticleHold {
+    struct Target {
+        let index: Int
+        let anchor: UnitPoint
+    }
+
+    /// The blocks in view, as the scroll view says. A block scrolled away
+    /// keeps the last place it had in `frames`.
+    var visible: [Int] = []
+    /// Where each block is, down from the top of the view.
+    var frames: [Int: CGRect] = [:]
+    /// The view's, without what the bars cover.
+    var size = CGSize.zero
+
+    /// Where to scroll to, for the first block in view that `new` still has.
+    /// Nil with the article's head in view, which stays there instead.
+    func target(from old: [BookContentBlock], to new: [BookContentBlock]) -> Target? {
+        let seen = visible.sorted().compactMap { index in frames[index].map { (index: index, frame: $0) } }
+            .filter { $0.frame.maxY > 0 }
+        guard let top = seen.first, top.index > 0 || top.frame.minY < 0 else { return nil }
+        var gone = IndexSet(), added = IndexSet()
+        for change in new.difference(from: old) {
+            switch change {
+            case .remove(let index, _, _): gone.insert(index)
+            case .insert(let index, _, _): added.insert(index)
+            }
+        }
+        let kept = Dictionary(uniqueKeysWithValues: zip(
+            old.indices.filter { !gone.contains($0) }, new.indices.filter { !added.contains($0) }
+        ))
+        for (block, frame) in seen {
+            guard let index = kept[block] else { continue }
+            // The point that is as far along the block as along the view,
+            // outside both for a block that starts above the view.
+            let room = CGSize(width: size.width - frame.width, height: size.height - frame.height)
+            guard room.height != 0 else { continue }
+            return Target(index: index, anchor: UnitPoint(
+                x: room.width == 0 ? 0.5 : frame.minX / room.width, y: frame.minY / room.height))
+        }
+        return nil
+    }
+}
+
 struct DictionaryArticlePageView: View {
     let opening: DictionaryArticlePlace
     let text: LampToolText
@@ -437,9 +483,10 @@ struct DictionaryArticlePageView: View {
     private struct Loaded {
         let reading: Reading
         let page: DictionaryArticlePage?
-        /// The same for an entry read again, so the page isn't sent to its
-        /// top. Pictures that come in above still push the text down.
+        /// The same for an entry read again, so the page isn't sent to its top.
         let serial: UUID
+        /// Where an entry read again is scrolled to.
+        var held: ArticleHold.Target?
         var place: DictionaryArticlePlace { reading.place }
     }
 
@@ -447,6 +494,7 @@ struct DictionaryArticlePageView: View {
     // Only the drag recognizer needs the row's position during scrolling.
     private final class ChipFrame { var rect = CGRect.zero }
     @State private var chipFrame = ChipFrame()
+    @State private var hold = ArticleHold()
     @State private var loaded: Loaded?
     @State private var landed: UUID?
     @State private var revision = 0
@@ -491,8 +539,12 @@ struct DictionaryArticlePageView: View {
             let page = try? await DictionaryArticlePages.read(place, fontSize: style.fontSize, user: user)
             guard !Task.isCancelled, place == self.place else { return }
             if let edition = page?.pictureEdition { pictures(edition).isOfferedAgain() }
-            let serial = loaded?.place == place ? loaded?.serial : nil
-            loaded = Loaded(reading: reading, page: page, serial: serial ?? UUID())
+            var next = Loaded(reading: reading, page: page, serial: UUID())
+            if let loaded, loaded.place == place {
+                next = Loaded(reading: reading, page: page, serial: loaded.serial, held: hold.target(
+                    from: loaded.page?.document?.blocks ?? [], to: page?.document?.blocks ?? []))
+            }
+            loaded = next
             onTitle?(page?.title ?? place.key.string)
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
@@ -575,10 +627,14 @@ struct DictionaryArticlePageView: View {
                                 // A picture looked for before is looked for again.
                                 .id(revision)
                             }
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView(axis: .vertical)) } action: {
+                                hold.frames[index] = $0
+                            }
                             .id(index)
                         }
                     }
                 }
+                .scrollTargetLayout()
                 .padding(.horizontal, 20)
                 .padding(.top, expectedID == nil ? 0 : 4)
                 .padding(.bottom, 16)
@@ -593,6 +649,11 @@ struct DictionaryArticlePageView: View {
             )
             // Inset the content while keeping the scroll edge against the header.
             .contentMargins(.top, expectedID == nil ? 16 : 0, for: .scrollContent)
+            .onScrollGeometryChange(for: CGSize.self) { $0.containerSize } action: { hold.size = $1 }
+            .onScrollTargetVisibilityChange(idType: Int.self, threshold: 0.001) { hold.visible = $0 }
+            .onChange(of: revision) {
+                if let held = loaded?.held { proxy.scrollTo(held.index, anchor: held.anchor) }
+            }
             .id(serial)
             .task(id: serial) {
                 guard let anchor = page.anchor, landed != serial else { return }
