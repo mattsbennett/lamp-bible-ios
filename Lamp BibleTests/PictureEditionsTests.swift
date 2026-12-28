@@ -61,13 +61,16 @@ final class PictureEditionsTests: XCTestCase {
         _ id: String = "ubs_fauna", text: String = "A made-up baboon with a plate.", isBare: Bool = false, blocks: [String]? = nil
     ) throws -> URL {
         let picture = #"{"type":"image","mediaId":"plate"}"#
+        let hasSecond = blocks != nil
         let blocks = (blocks ?? [text, ""]).map {
             $0.isEmpty ? picture : $0.hasPrefix("{") ? $0 : #"{"type":"paragraph","content":{"text":"\#($0)"}}"#
         }.joined(separator: ",")
+        // An article of the test's own blocks has another entry like it.
+        let second = hasSecond ? #",{"key":"2.3.2","lemma":"Baboon","division":"Mammals","blocks":[\#(blocks)]}"# : ""
         let json = """
             {"meta":{"schemaVersion":"3.1","id":"\(id)","type":"dictionary","name":"Animals in the Bible",
               "keyType":"headword","language":"english"},
-             "entries":[{"key":"2.3.1","lemma":"Baboon","division":"Mammals","blocks":[\(blocks)]}],
+             "entries":[{"key":"2.3.1","lemma":"Baboon","division":"Mammals","blocks":[\(blocks)]}\(second)],
              "media":[{"id":"plate","type":"image","filename":"plate.png","mimeType":"image/png","alt":"A baboon",
                 "width":40,"height":30}]}
             """
@@ -623,11 +626,14 @@ final class PictureEditionsTests: XCTestCase {
     }
 
     private func page(
-        _ store: ModuleDatabase, _ download: PictureEditionDownload, anchor: String? = nil, inSheet: Bool = false
+        _ store: ModuleDatabase, _ download: PictureEditionDownload, anchor: String? = nil, inSheet: Bool = false,
+        selection: DictionaryEntrySelection? = nil
     ) -> some View {
         DictionaryArticlePageView(
-            opening: DictionaryArticlePlace(.dictionaryEntry(moduleID: "ubs_fauna", key: "2.3.1", anchor: anchor)) ?? baboon, text: .current, translationID: "BSB", navigate: nil, onOpen: { _, _ in .handled },
-            selection: nil, cancelLinks: {}, onTitle: { _ in self.reads += 1 }, actions: nil, expectedID: nil, closeSheet: inSheet ? {} : nil, back: nil,
+            opening: DictionaryArticlePlace(.dictionaryEntry(moduleID: "ubs_fauna", key: "2.3.1", anchor: anchor)) ?? baboon,
+            text: .current, translationID: "BSB", navigate: nil, onOpen: { _, _ in .handled },
+            selection: selection, cancelLinks: {}, onTitle: { _ in self.reads += 1 }, actions: nil, expectedID: nil,
+            closeSheet: inSheet ? {} : nil, back: nil,
             user: store, pictures: { _ in download }, onSenses: { _ in }
         )
     }
@@ -685,70 +691,131 @@ final class PictureEditionsTests: XCTestCase {
 
     /// The numbered paragraphs on screen, and how far down each starts.
     private func tops(_ host: Hosted) -> [(number: Int, y: CGFloat)] {
+        let bar = host.find(UIScrollView.self)?.adjustedContentInset.top ?? 0
         // Each can be spoken for by more than one element.
         var found: [Int: CGFloat] = [:]
         for element in host.spoken {
             let frame = element.accessibilityFrame
             guard let words = element.accessibilityLabel, words.hasPrefix("Paragraph "),
                   let number = Int(words.dropFirst(10).prefix { $0.isNumber }),
-                  frame.maxY > 100, frame.minY < host.window.bounds.height else { continue }
+                  frame.maxY > bar + 1, frame.minY < host.window.bounds.height else { continue }
             found[number] = frame.minY
         }
         return found.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
     }
 
-    /// An open article of numbered paragraphs, scrolled to `y`.
+    /// An open article of numbered paragraphs, scrolled until the start of
+    /// one is `past` points above the page's top.
     private func reading(
-        _ store: ModuleDatabase, _ blocks: [String], at y: CGFloat? = nil, anchor: String? = nil, inSheet: Bool = false,
-        path: Path? = nil
+        _ store: ModuleDatabase, _ blocks: [String], at paragraph: Int? = nil, past: CGFloat = 1, anchor: String? = nil,
+        inSheet: Bool = false, path: Path? = nil, selection: DictionaryEntrySelection? = nil
     ) async throws -> (host: Hosted, scroll: UIScrollView) {
         try await bringBySync(store, edition(isBare: true, blocks: blocks))
         let folder = store.phone.library.rootURL.appendingPathComponent("Media/Dictionaries/ubs_fauna")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Self.plate.write(to: folder.appendingPathComponent("plate.png"))
-        let page = page(store, try download(Calls(), store, bundle: .shared) { .tryLater }, anchor: anchor, inSheet: inSheet)
+        let page = page(store, try download(Calls(), store, bundle: .shared) { .tryLater }, anchor: anchor, inSheet: inSheet,
+                        selection: selection)
         let host = show(path.map { AnyView(Stack(path: $0, page: page)) } ?? AnyView(page))
         try await host.eventually("the article") { host.find(UIScrollView.self) != nil && !tops(host).isEmpty }
         let scroll = try XCTUnwrap(host.find(UIScrollView.self))
-        if let y {
-            // In steps, as a reader goes, since only what is near is measured.
-            while scroll.contentOffset.y < y {
-                scroll.setContentOffset(CGPoint(x: 0, y: min(y, scroll.contentOffset.y + 400)), animated: false)
-                let at = scroll.contentOffset.y
-                try await settled(scroll)
-                XCTAssertEqual(scroll.contentOffset.y, at, accuracy: 1)
-            }
-        }
+        if let paragraph { try await scrollDown(host, scroll, to: paragraph, past: past) }
         return (host, scroll)
     }
 
-    /// Two layouts that leave the page as it was.
+    private func scrollDown(_ host: Hosted, _ scroll: UIScrollView, to paragraph: Int, past: CGFloat = 1) async throws {
+        // In steps, as a reader goes, since only what is near is measured.
+        for step in 0... {
+            let first = try XCTUnwrap(tops(host).first), top = scroll.adjustedContentInset.top
+            if first.number > paragraph || first.number == paragraph && first.y <= top - past { break }
+            guard step < 400 else {
+                XCTFail("Paragraph \(paragraph) never reached the page's top; \(first.number) is there")
+                throw CancellationError()
+            }
+            let step: CGFloat = first.number < paragraph - 12 ? 400 : 20
+            scroll.setContentOffset(CGPoint(x: 0, y: scroll.contentOffset.y + step), animated: false)
+            try await settled(scroll)
+        }
+        XCTAssertEqual(tops(host).first?.number, paragraph)
+    }
+
+    /// Three looks that find the page as it was.
     private func settled(_ scroll: UIScrollView) async throws {
         var last = CGRect.null, same = 0
-        while same < 3 {
+        for _ in 0..<1_000 where same < 3 {
             try await Task.sleep(for: .milliseconds(20))
             let now = CGRect(origin: scroll.contentOffset, size: scroll.contentSize)
             (same, last) = (now == last ? same + 1 : 0, now)
         }
+        guard same == 3 else {
+            XCTFail("The page never came to rest; it was last at \(last)")
+            throw CancellationError()
+        }
     }
 
-    /// The new copy in the old one's place.
-    private func replace(_ store: ModuleDatabase, _ host: Hosted, _ scroll: UIScrollView, with blocks: [String]) async throws {
-        let before = reads
+    /// The new copy in the old one's place, once it is drawn: a line of its
+    /// own is then on screen, below what must not move. `pushed` is for a
+    /// page that isn't held, where that line is pushed off.
+    private func replace(
+        _ store: ModuleDatabase, _ host: Hosted, _ scroll: UIScrollView, with blocks: [String], pushed: Bool = false
+    ) async throws {
+        let seen = tops(host), before = reads, line = "Copy \(reads)."
+        var blocks = blocks
+        if seen[0].number == 1, seen[0].y >= scroll.adjustedContentInset.top {
+            blocks.insert(line, at: 0)
+        } else if let next = blocks.firstIndex(where: { $0.contains("Paragraph \(seen[seen.count > 1 ? 1 : 0].number).") }) {
+            blocks.insert(line, at: next + 1)
+        }
         try await bringBySync(store, edition(isBare: true, blocks: blocks))
         PictureEditionDownload.announce()
-        try await host.eventually("the new copy") { reads > before }
+        try await host.eventually("the new copy") {
+            guard reads > before else { return false }
+            // One paragraph can fill the page, and hide the line below it.
+            return pushed ? tops(host).first?.number != seen[0].number : seen.count == 1 || host.says(line)
+        }
         try await settled(scroll)
+    }
+
+    /// The page is the finger's while it is dragged or glides, and is held
+    /// again once it rests. The scroll view tells its delegate of each, and
+    /// from there SwiftUI has its phase.
+    func testAMovingPageIsLeftToTheFinger() async throws {
+        let blocks = paragraphs(1...120)
+        for glides in [false, true] {
+            let store = try await library()
+            let (host, scroll) = try await reading(store, blocks, at: 16)
+            let delegate = try XCTUnwrap(scroll.delegate)
+            delegate.scrollViewWillBeginDragging?(scroll)
+            if glides { delegate.scrollViewDidEndDragging?(scroll, willDecelerate: true) }
+            try await settled(scroll)
+            let new = ["", ""] + blocks
+            // The words are pushed down, and earlier ones are at the top.
+            try await replace(store, host, scroll, with: new, pushed: true)
+            XCTAssertLessThan(try XCTUnwrap(tops(host).first).number, 16, "\(glides)")
+
+            if glides { delegate.scrollViewDidEndDecelerating?(scroll) } else {
+                delegate.scrollViewDidEndDragging?(scroll, willDecelerate: false)
+            }
+            try await settled(scroll)
+            let before = try XCTUnwrap(tops(host).first)
+            try await replace(store, host, scroll, with: ["", ""] + new)
+            let after = try XCTUnwrap(tops(host).first)
+            XCTAssertEqual(after.number, before.number, "\(glides)")
+            XCTAssertEqual(after.y, before.y, accuracy: 0.5, "\(glides)")
+            host.close()
+        }
     }
 
     /// Pictures that come in above it move nothing the reader sees.
     func testTheParagraphBeingReadStaysWhereItIs() async throws {
-        let plain = paragraphs(1...60)
+        let plain = paragraphs(1...120)
         var tall = plain
         tall[9] = "Paragraph 10. " + String(repeating: "The baboon sat on the wall and looked at the king. ", count: 60)
-        for (blocks, y, inSheet) in [(plain, 0.0, false), (plain, 900, true), (plain, 3100, false), (tall, 1700, false)] {
+        for (blocks, paragraph, past, inSheet) in [
+            (plain, 1, 1.0, false), (plain, 10, 1, true), (plain, 40, 1, false), (tall, 10, 300, false),
+        ] {
             let store = try await library()
-            let (host, scroll) = try await reading(store, blocks, at: y, inSheet: inSheet)
+            let (host, scroll) = try await reading(store, blocks, at: paragraph, past: past, inSheet: inSheet)
             let before = try XCTUnwrap(tops(host).first), offset = scroll.contentOffset.y
             var sideways: CGFloat = 0
             let watch = scroll.observe(\.contentOffset) { scroll, _ in
@@ -757,14 +824,14 @@ final class PictureEditionsTests: XCTestCase {
             let new = [""] + blocks.prefix(1) + ["", ""] + blocks.dropFirst()
             try await replace(store, host, scroll, with: new)
             let after = try XCTUnwrap(tops(host).first)
-            XCTAssertEqual(after.number, before.number, "At \(y)")
-            XCTAssertEqual(after.y, before.y, accuracy: 0.5, "At \(y)")
+            XCTAssertEqual(after.number, before.number, "At \(paragraph)")
+            XCTAssertEqual(after.y, before.y, accuracy: 0.5, "At \(paragraph)")
             XCTAssertGreaterThan(scroll.contentOffset.y, offset + 200, "The pictures came in above")
             XCTAssertEqual(sideways, 0)
 
             // Read again and again with nothing new, it doesn't creep.
             for _ in 0..<5 { try await replace(store, host, scroll, with: new) }
-            XCTAssertEqual(try XCTUnwrap(tops(host).first).y, before.y, accuracy: 0.5, "At \(y)")
+            XCTAssertEqual(try XCTUnwrap(tops(host).first).y, before.y, accuracy: 0.5, "At \(paragraph)")
             watch.invalidate()
             host.close()
         }
@@ -772,25 +839,49 @@ final class PictureEditionsTests: XCTestCase {
 
     func testAReaderAtTheHeadStaysThere() async throws {
         let store = try await library()
-        let (host, scroll) = try await reading(store, paragraphs(1...60))
+        let (host, scroll) = try await reading(store, paragraphs(1...120))
         let head = scroll.contentOffset.y
-        try await replace(store, host, scroll, with: ["", ""] + paragraphs(1...60))
+        try await replace(store, host, scroll, with: ["", ""] + paragraphs(1...120))
         XCTAssertEqual(scroll.contentOffset.y, head)
         // Down a little, with the first block's top still in view.
         scroll.setContentOffset(CGPoint(x: 0, y: head + 30), animated: false)
         try await settled(scroll)
-        try await replace(store, host, scroll, with: ["", "", ""] + paragraphs(1...60))
+        try await replace(store, host, scroll, with: ["", "", ""] + paragraphs(1...120))
         XCTAssertEqual(scroll.contentOffset.y, head + 30)
     }
 
     /// The next paragraph the new copy still has stays instead.
     func testAParagraphThatIsGoneLeavesTheNextWhereItWas() async throws {
-        let store = try await library(), old = paragraphs(1...60)
-        let (host, scroll) = try await reading(store, old, at: 1500)
+        let store = try await library(), old = paragraphs(1...120)
+        let (host, scroll) = try await reading(store, old, at: 16)
         let before = tops(host)
         try await replace(store, host, scroll, with: ["", ""] + old.filter { !$0.hasPrefix("Paragraph \(before[0].number).") })
         let after = try XCTUnwrap(tops(host).first { $0.number == before[1].number })
         XCTAssertEqual(after.y, before[1].y, accuracy: 0.5)
+    }
+
+    /// Going to another entry ends the glide with the page that had it.
+    func testAnEntryChosenInAGlideIsHeldToo() async throws {
+        let store = try await library(), blocks = paragraphs(1...120)
+        let words = ["2.3.1", "2.3.2"].map { LampDictionaryIndex.Headword(moduleID: "ubs_fauna", key: $0, title: "Baboon") }
+        let selection = try XCTUnwrap(DictionaryEntrySelection(words, opening: baboon, sources: []))
+        let (host, first) = try await reading(store, blocks, at: 16, selection: selection)
+        first.delegate?.scrollViewWillBeginDragging?(first)
+        first.delegate?.scrollViewDidEndDragging?(first, willDecelerate: true)
+        try await settled(first)
+        selection.select(1)
+        var second: UIScrollView?
+        try await host.eventually("the other entry") {
+            second = host.find(UIScrollView.self)
+            return second != nil && second !== first && tops(host).first?.number == 1
+        }
+        let scroll = try XCTUnwrap(second)
+        try await scrollDown(host, scroll, to: 16)
+        let before = try XCTUnwrap(tops(host).first)
+        try await replace(store, host, scroll, with: ["", ""] + blocks)
+        let after = try XCTUnwrap(tops(host).first)
+        XCTAssertEqual(after.number, before.number)
+        XCTAssertEqual(after.y, before.y, accuracy: 0.5)
     }
 
     @Observable final class Path { var ids: [Int] = [] }
@@ -809,9 +900,9 @@ final class PictureEditionsTests: XCTestCase {
     /// copy is in.
     func testTheParagraphStaysWhereAnotherArticleWasOpenedOverIt() async throws {
         for isReplacedWhileCovered in [true, false] {
-            let store = try await library(), path = Path(), old = paragraphs(1...60)
-            let (host, scroll) = try await reading(store, old, at: 1500, path: path)
-            let before = try XCTUnwrap(tops(host).first)
+            let store = try await library(), path = Path(), old = paragraphs(1...120)
+            let (host, scroll) = try await reading(store, old, at: 16, path: path)
+            let before = try XCTUnwrap(tops(host).first), offset = scroll.contentOffset.y
             path.ids = [1]
             try await host.eventually("the other article") { host.says("Another article") && tops(host).isEmpty }
             if isReplacedWhileCovered {
@@ -827,7 +918,7 @@ final class PictureEditionsTests: XCTestCase {
             let after = try XCTUnwrap(tops(host).first)
             XCTAssertEqual(after.number, before.number, "\(isReplacedWhileCovered)")
             XCTAssertEqual(after.y, before.y, accuracy: 0.5, "\(isReplacedWhileCovered)")
-            XCTAssertGreaterThan(scroll.contentOffset.y, 1600)
+            XCTAssertGreaterThan(scroll.contentOffset.y, offset + 100)
             host.close()
         }
     }
@@ -835,7 +926,7 @@ final class PictureEditionsTests: XCTestCase {
     /// A link's place, which has a landing of its own.
     func testAPlaceLandedOnStaysWhenTheArticleIsReadAgain() async throws {
         let store = try await library()
-        var blocks = paragraphs(1...60)
+        var blocks = paragraphs(1...120)
         blocks[29] = #"{"type":"paragraph","id":"here","content":{"text":"\#(blocks[29])"}}"#
         let (host, scroll) = try await reading(store, blocks, anchor: "here")
         try await host.eventually("the landing") { self.tops(host).first?.number == 30 }

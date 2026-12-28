@@ -413,7 +413,9 @@ private struct DictionaryEntryChips: View {
 
 /// Keeps the paragraph being read where it is when the open article is read
 /// again, as when its pictures come in above. Only then: it moves the page
-/// once, as the new copy is drawn, and never otherwise.
+/// once, as the new copy is drawn, and never otherwise. A page that a finger
+/// or a glide is moving is left to it, and what comes in above then pushes
+/// the words down.
 @MainActor private final class ArticleHold {
     struct Target {
         let index: Int
@@ -427,13 +429,14 @@ private struct DictionaryEntryChips: View {
     var frames: [Int: CGRect] = [:]
     /// The view's, without what the bars cover.
     var size = CGSize.zero
+    var isIdle = true
 
     /// Where to scroll to, for the first block in view that `new` still has.
     /// Nil with the article's head in view, which stays there instead.
     func target(from old: [BookContentBlock], to new: [BookContentBlock]) -> Target? {
         let seen = visible.sorted().compactMap { index in frames[index].map { (index: index, frame: $0) } }
             .filter { $0.frame.maxY > 0 }
-        guard let top = seen.first, top.index > 0 || top.frame.minY < 0 else { return nil }
+        guard isIdle, let top = seen.first, top.index > 0 || top.frame.minY < 0 else { return nil }
         var gone = IndexSet(), added = IndexSet()
         for change in new.difference(from: old) {
             switch change {
@@ -651,8 +654,9 @@ struct DictionaryArticlePageView: View {
             .contentMargins(.top, expectedID == nil ? 16 : 0, for: .scrollContent)
             .onScrollGeometryChange(for: CGSize.self) { $0.containerSize } action: { hold.size = $1 }
             .onScrollTargetVisibilityChange(idType: Int.self, threshold: 0.001) { hold.visible = $0 }
+            .onScrollPhaseChange { hold.isIdle = $1 == .idle }
             .onChange(of: revision) {
-                if let held = loaded?.held { proxy.scrollTo(held.index, anchor: held.anchor) }
+                if hold.isIdle, let held = loaded?.held { proxy.scrollTo(held.index, anchor: held.anchor) }
             }
             .id(serial)
             .task(id: serial) {
