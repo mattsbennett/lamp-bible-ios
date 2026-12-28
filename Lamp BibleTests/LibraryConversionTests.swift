@@ -2587,6 +2587,20 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
+    /// A copy whose name starts with a dot can't be seen in Files, whatever
+    /// mark the dot carries.
+    func testACopyOfAnItemNamedWithADotCanBeSeen() async throws {
+        let store = try UserModulesFixture.settled(in: self), id = ".\u{301}quiz"
+        try store.write { db in
+            try db.execute(sql: "INSERT INTO quiz_modules (id, plan_id, name, age_groups_json) VALUES (?, 'start', 'Quiz', 'damaged')", arguments: [id])
+        }
+        await conversion(store).run(nil)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let items = try LibraryExceptions.load(exceptionSuite.defaults).items
+        XCTAssertEqual(items.map(\.name), ["Quiz"])
+        XCTAssertTrue(items[0].folder.hasPrefix("Item-" + LibrarySyncPass.digest(Data(id.utf8))), items[0].folder)
+    }
+
     func testLibraryCollision() async throws {
         let plan = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".lamp")
         defer { try? FileManager.default.removeItem(at: plan) }

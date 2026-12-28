@@ -1453,7 +1453,6 @@ struct LibraryConversion {
     ) throws -> URL {
         let fm = FileManager.default
         let folder = try database.setAsideParent()
-        guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw Failure.changed }
         let name = (path as NSString).lastPathComponent
         let suffix = name.utf8.count <= 180 ? "-" + name : ".lamp"
         var destination = folder.appendingPathComponent(digest + suffix)
@@ -2628,13 +2627,7 @@ private extension LibraryConversion {
     }
 
     func exportParent(_ kind: ModuleType) throws -> URL {
-        var url = try database.setAsideParent()
-        try directory(url)
-        for part in [Self.notMovedFolder, kind.rawValue] {
-            url.appendPathComponent(part, isDirectory: true)
-            try directory(url, create: !FileManager.default.fileExists(atPath: url.path))
-        }
-        return url
+        try database.folder(inSetAside: [Self.notMovedFolder, kind.rawValue])
     }
 
     // Check every file, including pictures, without following links supplied
@@ -2790,7 +2783,7 @@ private extension LibraryConversion {
     }
 
     private static func fileStem(_ id: String) -> String {
-        Selection.component(id) && id.utf8.count <= 175 && !id.hasPrefix(".")
+        Selection.component(id) && id.utf8.count <= 175 && id.utf8.first != UInt8(ascii: ".")
             ? id : "Item-" + LibrarySyncPass.digest(Data(id.utf8))
     }
 

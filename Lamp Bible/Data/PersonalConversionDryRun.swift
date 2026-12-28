@@ -275,6 +275,13 @@ enum PathKind {
         return nil
     }
 
+    /// Whether the system takes a path this long: as it spells it, and with
+    /// the `/private` that a device's leads through.
+    static func fits(_ url: URL) -> Bool {
+        let path = url.path.decomposedStringWithCanonicalMapping.utf8, linked = "/private"
+        return path.count + (path.starts(with: linked.utf8) ? 0 : linked.utf8.count) < Int(PATH_MAX)
+    }
+
     /// A file by where it is on the volume, whatever its name's spelling.
     struct Place: Hashable {
         let device: dev_t
@@ -284,6 +291,34 @@ enum PathKind {
             guard let info = try PathKind.info(at: url) else { throw CocoaError(.fileReadNoSuchFile) }
             (device, number) = (info.st_dev, info.st_ino)
         }
+    }
+}
+
+extension FileManager {
+    /// Lets this app read a file of its own that says it may not be read.
+    func makeReadable(_ file: URL) throws {
+        guard access(file.path, R_OK) != 0, errno == EACCES,
+              let mode = try PathKind.info(at: file)?.st_mode, mode & S_IFMT == S_IFREG else { return }
+        guard chmod(file.path, mode & 0o7777 | S_IRUSR) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES) }
+    }
+
+    /// A copy of a locked file is locked too, and can then be neither renamed,
+    /// linked nor removed.
+    func copyUnlocked(at source: URL, to copy: URL) throws {
+        try copyItem(at: source, to: copy)
+        try unlock(copy)
+    }
+
+    /// A kill can leave a copy that is still locked.
+    func removeLocked(_ copy: URL) throws {
+        try unlock(copy)
+        try removeItem(at: copy)
+    }
+
+    private func unlock(_ file: URL) throws {
+        let locks = UInt32(UF_IMMUTABLE | UF_APPEND)
+        guard let flags = try PathKind.info(at: file)?.st_flags, flags & locks != 0 else { return }
+        guard lchflags(file.path, flags & ~locks) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM) }
     }
 }
 
@@ -392,6 +427,7 @@ struct PersonalConversion {
         var waiting = [Picture]()
         for picture in pictures {
             try Task.checkCancellation()
+            try FileManager.default.makeReadable(picture.source)
             if try picture.isInPlace() { placed.insert(try .init(picture.destination)) } else { waiting.append(picture) }
         }
         let coming = try waiting.compactMap { picture -> Placed? in
@@ -1132,7 +1168,7 @@ private extension PersonalConversion {
             // Stage in the app's temporary directory on the same volume.
             let temporary = manager.temporaryDirectory.appendingPathComponent(".\(UUID().uuidString).tmp")
             defer { try? manager.removeItem(at: temporary) }
-            try manager.copyItem(at: source, to: temporary)
+            try manager.copyUnlocked(at: source, to: temporary)
             if let uploadedDigest, try LampSyncContentRevision.digest(forFileAt: temporary) != uploadedDigest { return false }
             try manager.moveItem(at: temporary, to: destination)
             return true

@@ -494,7 +494,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// that failed must never pass for "it isn't there" or "it is different".
     func testNoReadTheMoveDecidesOnFailsQuietly() throws {
         let expected: [String: [String: Int]] = [
-            "Data/LibraryConversion": ["try?": 15, "fileExists": 4, "contentsEqual": 2],
+            "Data/LibraryConversion": ["try?": 15, "fileExists": 3, "contentsEqual": 2],
             "Data/ConversionInventory": ["try?": 1],
             "Data/PersonalConversionDryRun": ["try?": 7, "fileExists": 3],
             "Data/ModuleRebuild": ["try?": 1, "fileExists": 1],

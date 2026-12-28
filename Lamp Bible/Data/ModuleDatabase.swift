@@ -1123,10 +1123,28 @@ class ModuleDatabase {
         if migrate == nil { try loadLibraryClaims() }
     }
 
-    func setAsideParent() throws -> URL {
-        let parent = setAsidePlace
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        return parent
+    func setAsideParent() throws -> URL { try folder(inSetAside: []) }
+
+    /// A folder in Set Aside, by the names of those it is in. They are Lamp's
+    /// names there. A file or a link that has one is the person's: nothing is
+    /// put through it, and it gets the next free name, as it would otherwise
+    /// be in the way at every try.
+    func folder(inSetAside names: [String]) throws -> URL {
+        let manager = FileManager.default
+        var place = setAsidePlace
+        for name in [nil] + names {
+            if let name { place.appendPathComponent(name, isDirectory: true) }
+            var kind = try PathKind(at: place)
+            if kind != .folder, kind != .nothing {
+                let parent = place.deletingLastPathComponent(), name = place.lastPathComponent
+                var number = 2
+                while try PathKind(at: parent.appendingPathComponent("\(name) \(number)")) != .nothing { number += 1 }
+                try manager.moveItem(at: place, to: parent.appendingPathComponent("\(name) \(number)"))
+                kind = .nothing
+            }
+            if kind == .nothing { try manager.createDirectory(at: place, withIntermediateDirectories: true) }
+        }
+        return place
     }
 
     /// Where `setAsideParent` puts things: the first of these names that is

@@ -618,7 +618,7 @@ struct OldStoreRemoval {
 
         /// The path sync knows a document or its marks by, if it can know it.
         func syncPath(_ path: String) -> String? {
-            let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            let parts = LampPath.components(path)
             switch self {
             case .documents where parts.count == 2:
                 return try? LampWritingWorkspaceLayout.documentPath(folder: parts[0], name: parts[1])
@@ -794,42 +794,60 @@ struct OldStoreRemoval {
 
     static let setAsideFolder = "Older files"
 
+    /// Under its old path. Where that is too long, or leads through what isn't
+    /// a folder, it goes in `Older files` itself under its digest, since it
+    /// would be in the same trouble at every try.
     private func setAside(_ entry: Entry, in folder: URL, of kind: OldFolder) throws {
-        let files = FileManager.default
-        /// Real folders only, so nothing is written through a link in Files.
-        func enter(_ url: URL) throws -> URL {
-            if !files.fileExists(atPath: url.path) { try files.createDirectory(at: url, withIntermediateDirectories: false) }
-            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard values.isDirectory == true, values.isSymbolicLink != true else { throw CocoaError(.fileWriteFileExists) }
-            return url
-        }
-        let source = folder.appendingPathComponent(entry.path)
+        let files = FileManager.default, source = folder.appendingPathComponent(entry.path)
+        if entry.identity != nil { try files.makeReadable(source) }
         let link = entry.identity == nil ? try files.destinationOfSymbolicLink(atPath: source.path) : nil
-        let digest = link == nil ? try LampSyncContentRevision.digest(forFileAt: source) : nil
+        let digest = try link.map { LibrarySyncPass.digest(Data($0.utf8)) } ?? LampSyncContentRevision.digest(forFileAt: source)
         func matches(_ url: URL) -> Bool {
             if let link { return (try? files.destinationOfSymbolicLink(atPath: url.path)) == link }
             return (try? LampFileIdentity(regularFileAt: url)) != nil
                 && (try? LampSyncContentRevision.digest(forFileAt: url)) == digest
         }
-        var place = try enter(database.setAsideParent())
-        for name in [LibraryConversion.notMovedFolder, kind.kind.rawValue, Self.setAsideFolder] {
-            place = try enter(place.appendingPathComponent(name, isDirectory: true))
+        /// The same names again after a kill, to find what it had copied. Nil
+        /// if none of them can be had.
+        func target(in place: URL, named name: String) -> (url: URL, isThere: Bool)? {
+            let stem = (name as NSString).deletingPathExtension, type = (name as NSString).pathExtension
+            var target = place.appendingPathComponent(name), number = 2
+            while PathKind.fits(target) {
+                if (try? files.attributesOfItem(atPath: target.path)) == nil { return (target, false) }
+                if matches(target) { return (target, true) }
+                let numbered = type.isEmpty ? "\(stem) \(number)" : "\(stem) \(number).\(type)"
+                guard numbered.decomposedStringWithCanonicalMapping.utf8.count <= Int(NAME_MAX) else { return nil }
+                target = place.appendingPathComponent(numbered)
+                number += 1
+            }
+            return nil
         }
+        let place = try database.folder(inSetAside: [LibraryConversion.notMovedFolder, kind.kind.rawValue, Self.setAsideFolder])
+        // As the file system splits it: a name can start with a combining
+        // mark, which is one `Character` with the `/` before it.
+        let parts = [kind.name(in: database)] + LampPath.components(entry.path)
+        func oldPlace() throws -> URL? {
+            guard PathKind.fits(parts.reduce(place) { $0.appendingPathComponent($1) }) else { return nil }
+            var place = place
+            for name in parts.dropLast() {
+                place.appendPathComponent(name, isDirectory: true)
+                switch try PathKind(at: place) {
+                case .folder: continue
+                case .nothing: try files.createDirectory(at: place, withIntermediateDirectories: false)
+                default: return nil
+                }
+            }
+            return place
+        }
+        let type = (parts.last! as NSString).pathExtension
+        guard let (target, isThere) = try oldPlace().flatMap({ target(in: $0, named: parts.last!) })
+            ?? target(in: place, named: type.isEmpty || type.utf8.count > 16 ? digest : "\(digest).\(type)")
+        else { throw CocoaError(.fileWriteInvalidFileName) }
+        if isThere { return }
         let scratch = place.appendingPathComponent(".lamp-copying")
-        let parts = [kind.name(in: database)] + entry.path.split(separator: "/").map(String.init)
-        for name in parts.dropLast() { place = try enter(place.appendingPathComponent(name, isDirectory: true)) }
-        // The same names again after a kill, to find what it had copied.
-        let name = parts.last! as NSString
-        var target = place.appendingPathComponent(name as String), number = 2
-        while (try? files.attributesOfItem(atPath: target.path)) != nil {
-            if matches(target) { return }
-            let numbered = "\(name.deletingPathExtension) \(number)"
-            target = place.appendingPathComponent(name.pathExtension.isEmpty ? numbered : "\(numbered).\(name.pathExtension)")
-            number += 1
-        }
-        if (try? files.attributesOfItem(atPath: scratch.path)) != nil { try files.removeItem(at: scratch) }
+        if (try? files.attributesOfItem(atPath: scratch.path)) != nil { try files.removeLocked(scratch) }
         defer { try? files.removeItem(at: scratch) }
-        try files.copyItem(at: source, to: scratch)
+        try files.copyUnlocked(at: source, to: scratch)
         #if DEBUG
         try Self.copying?(scratch)
         #endif
@@ -885,9 +903,12 @@ struct OldStoreRemoval {
             #if DEBUG
             try Self.taking?(folder)
             #endif
-            if !folder.lastPathComponent.hasPrefix(WipeLeftovers.takenPrefix) {
-                taken = folder.deletingLastPathComponent().appendingPathComponent(WipeLeftovers.takenPrefix + folder.lastPathComponent)
-                try files.moveItem(at: folder, to: taken)
+            let hidden = folder.deletingLastPathComponent().appendingPathComponent(WipeLeftovers.takenPrefix + folder.lastPathComponent)
+            // Under a longer name, a path could be too long to read or remove.
+            if !folder.lastPathComponent.hasPrefix(WipeLeftovers.takenPrefix),
+               entries.allSatisfy({ PathKind.fits(hidden.appendingPathComponent($0.path)) }) {
+                try files.moveItem(at: folder, to: hidden)
+                taken = hidden
             }
             /// Someone's change. The folder's date is new now, so it stays from here on.
             func giveBack() throws -> Never {

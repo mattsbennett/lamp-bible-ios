@@ -14852,6 +14852,7 @@ final class PersonalLibraryTests: XCTestCase {
             try writing("late/edited.md", older, newer)
             try writing("late/agreed.md", older, newer)
             try writing("late/agreed, then edited.md", Data("Between".utf8), newer)
+            try writing("late/\u{301}agreed.md", older, newer)
             try writing("late/same.md", older, older)
             try self.put(older, "WritingReview/late.json", in: documents)
             try self.put(newer, "WritingReview/agreed.json", in: documents)
@@ -14874,6 +14875,7 @@ final class PersonalLibraryTests: XCTestCase {
             for (path, data) in [
                 (try LampWritingWorkspaceLayout.documentPath(folder: "late", name: "agreed.md"), older),
                 (try LampWritingWorkspaceLayout.documentPath(folder: "late", name: "agreed, then edited.md"), older),
+                (try LampWritingWorkspaceLayout.documentPath(folder: "late", name: "\u{301}agreed.md"), older),
                 ("WritingReview/agreed.json", newer)
             ] { try await self.addRecord(path, LibrarySyncPass.digest(data), to: store) }
         }
@@ -14942,9 +14944,6 @@ final class PersonalLibraryTests: XCTestCase {
         try FileManager.default.removeItem(at: aside)
         try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: false)
         try FileManager.default.createSymbolicLink(at: aside, withDestinationURL: elsewhere)
-        try await expect("a link") { _ in }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
-        try FileManager.default.removeItem(at: aside)
         // A list that can't be read may have items this one would lose.
         device.defaults.set(Data("{".utf8), forKey: LibraryExceptions.key)
         var report = try await removeOld(device)
@@ -14955,6 +14954,8 @@ final class PersonalLibraryTests: XCTestCase {
         report = try await removeOld(device)
         XCTAssertNil(report.stop, report.line)
         XCTAssertEqual(try files(in: aside).keys.sorted(), ["one.md", "two.md"].map { "devotional/Older files/WritingWorkspaces/late/" + $0 })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: aside.path + " 2"), elsewhere.path)
     }
 
     /// It may hold any of them, so none is saved again and nothing goes.
@@ -32723,7 +32724,7 @@ extension FinalConversionTests {
         try FileManager.default.createDirectory(at: taken.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("Another".utf8).write(to: taken)
         let gone = ["BookMedia/guide/map.png", "BookMedia/guide/never here.png", "CommentaryMedia/origins/never.png",
-                    "DictionaryMedia/terms/scroll.png"]
+                    "DictionaryMedia/terms/scroll.png", "DictionaryMedia/terms/never.png"]
         let kept = ["CommentaryMedia/beginnings/map.png", "NoteMedia/notes/1001001/map.png", "NoteMedia/notes/1001001/never.png"]
         f.checks.moveSource.withLock { [source] in $0 = source }
         for path in gone + kept { try await f.agree(path, revision: "held") }
@@ -32735,6 +32736,238 @@ extension FinalConversionTests {
         for path in gone { XCTAssertNil(records.record(path, in: source), path) }
         for path in kept { XCTAssertEqual(records.record(path, in: source)?.installedRevision, "held", path) }
         XCTAssertEqual(try olderFiles(f).keys.sorted(), ["book/ModuleMediaCache/guide/map.png", "dictionary/DictionaryMediaCache/terms/scroll.png"])
+    }
+
+    /// A launch after fifty passes.
+    private func removeOldStore(_ f: Fixture) async throws -> OldStoreRemoval.Report {
+        let store = try await Task.detached { [file = f.store.fileURL, defaults = f.suite.defaults] in
+            try ModuleDatabase(at: file, repairDefaults: defaults)
+        }.value
+        XCTAssertTrue(store.isRetired)
+        var tally = ClaimedPassTally(since: Date())
+        (tally.passes, tally.succeeded, tally.lastOutcome) = (50, 50, .ok)
+        tally.fingerprint = try await Task.detached { try store.frozenTablesFingerprint() }.value
+        f.suite.defaults.set(try JSONEncoder().encode(tally), forKey: ClaimedPassTally.key)
+        let report = await OldStoreRemoval(database: store, defaults: f.suite.defaults).atLaunch(manager: .forPass(in: store), schedule: {})
+        return try XCTUnwrap(report)
+    }
+
+    private func lock(_ url: URL, _ locked: Bool = true) throws {
+        guard lchflags(url.path, locked ? UInt32(UF_IMMUTABLE) : 0) == 0 else { throw POSIXError(.EPERM) }
+    }
+
+    /// A path that is `bytes` long in all with `root`, and its last name `name`.
+    private func longPath(_ folder: String, in root: URL, bytes: Int, name: Int) -> String {
+        var path = folder, left = bytes - root.appendingPathComponent(folder).path.utf8.count - name - 1
+        while left > 0 {
+            let count = left > 155 ? 150 : left - 1
+            path += "/" + String(repeating: "d", count: count)
+            left -= count + 1
+        }
+        return path + "/" + String(repeating: "f", count: name - 4) + ".png"
+    }
+
+    /// What reads but can't be saved the plain way would put off the claim,
+    /// or the old store's removal, at every launch.
+    func testAPictureWithAHardNameOrLockIsStillSetAside() async throws {
+        let manager = FileManager.default
+        for isRemoval in [false, true] {
+            let f = try await pictured()
+            try await claimKinds(f)
+            if isRemoval {
+                let pause = try await moveRecords(f)
+                XCTAssertNil(pause)
+            }
+            let old = "ModuleMediaCache/gone/", aside = "Set Aside/Not moved/book/Older files/"
+            let digest = { (bytes: Data) in "book/" + LampSyncContentRevision.digest(for: bytes) + ".png" }
+            var wanted: [String: Data] = [:]
+            // As one character, the mark would join the slash before it.
+            for path in ["figures/\u{301}one.png", "\u{301}parts/two.png", "locked.png", "closed.png"] {
+                wanted["book/" + old + path] = try putPicture(old + path, in: f)
+            }
+            // They fit where they are, and wouldn't in Set Aside or as the
+            // folder is renamed. The folders alone are too long for the second.
+            let documents = f.store.documentsURL
+            for name in [200, 12] {
+                let long = longPath("ModuleMediaCache/gone", in: documents, bytes: 1_010, name: name)
+                XCTAssertEqual(documents.appendingPathComponent(long).path.utf8.count, 1_010)
+                let far = try putPicture(long, in: f)
+                wanted[digest(far)] = far
+            }
+            // This one would, but not with a number.
+            let near = longPath(aside + "ModuleMediaCache/gone", in: documents, bytes: 1_015, name: 90)
+            let nearby = try putPicture(String(near.dropFirst(aside.count)), in: f)
+            wanted[digest(nearby)] = nearby
+            wanted["book/" + near.dropFirst(aside.count)] = try putPicture(near, in: f)
+            // The name is another's, and has no room for a number.
+            let full = old + String(repeating: "n", count: 251) + ".png"
+            let numbered = try putPicture(full, in: f)
+            wanted[digest(numbered)] = numbered
+            wanted["book/" + full] = try putPicture(aside + full, in: f)
+            // Nor has the end of this one beside a digest.
+            let ending = old + "n." + String(repeating: "e", count: 253)
+            let ended = try putPicture(ending, in: f)
+            wanted["book/" + LampSyncContentRevision.digest(for: ended)] = ended
+            wanted["book/" + ending] = try putPicture(aside + ending, in: f)
+            // A file has the name of its folder.
+            let blocked = try putPicture(old + "blocked/map.png", in: f)
+            wanted[digest(blocked)] = blocked
+            wanted["book/" + old + "blocked"] = try putPicture(aside + old + "blocked", in: f)
+            try manager.createSymbolicLink(atPath: f.store.documentsURL.path + "/" + old + "blocked/link", withDestinationPath: "nowhere")
+            // Left by a kill.
+            try putPicture(aside + ".lamp-copying", in: f)
+
+            let locked = f.store.documentsURL.appendingPathComponent(old + "locked.png")
+            let left = f.store.documentsURL.appendingPathComponent(aside + ".lamp-copying")
+            try lock(locked)
+            try lock(left)
+            defer { for file in [locked, left] { try? lock(file, false) } }
+            try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: f.store.documentsURL.appendingPathComponent(old + "closed.png").path)
+            if isRemoval {
+                // Only what was there by the claim goes.
+                let claimed = ModuleDatabase.nowMilliseconds() + 50
+                try await Task.detached { [store = f.store] in
+                    try store.write { try $0.execute(sql: "UPDATE library_claims SET claimed_at = ?", arguments: [claimed]) }
+                }.value
+                try await Task.sleep(for: .milliseconds(100))
+                var report = try await OldStoreRemoval.$reached.withValue({ if $0 == .copied { throw CancellationError() } }) {
+                    try await removeOldStore(f)
+                }
+                XCTAssertNotNil(report.stop, report.line)
+                XCTAssertEqual(try olderFiles(f), wanted)
+                // A locked one can't go, and is no part of this.
+                try lock(locked, false)
+                report = try await removeOldStore(f)
+                XCTAssertEqual(report.store, .removed, report.line)
+                XCTAssertFalse(manager.fileExists(atPath: f.store.documentsURL.appendingPathComponent("ModuleMediaCache").path))
+                let link = f.store.documentsURL.path + "/" + aside + LampSyncContentRevision.digest(for: Data("nowhere".utf8))
+                XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: link), "nowhere")
+            } else {
+                let pause = try await moveRecords(f) { if $0 == .verified { throw CancellationError() } }
+                XCTAssertNotNil(pause)
+                XCTAssertEqual(try olderFiles(f), wanted)
+                await moveHere(f)
+            }
+            // Found again, and not saved twice.
+            XCTAssertEqual(try olderFiles(f), wanted, "\(isRemoval)")
+            XCTAssertEqual(try olderFileLines(f), [.book])
+            XCTAssertFalse(manager.fileExists(atPath: left.path))
+        }
+    }
+
+    /// On a device `/var` leads to `/private/var`, and the system counts both.
+    func testAPathIsMeasuredAsTheSystemDoes() {
+        func path(_ root: String, _ bytes: Int) -> URL {
+            URL(fileURLWithPath: root + String(repeating: "/d", count: (bytes - root.utf8.count) / 2))
+        }
+        XCTAssertTrue(PathKind.fits(path("/var/x", 1_014)))
+        XCTAssertFalse(PathKind.fits(path("/var/x", 1_016)))
+        XCTAssertTrue(PathKind.fits(path("/private/var/x", 1_022)))
+        XCTAssertFalse(PathKind.fits(path("/private/var/x", 1_024)))
+    }
+
+    /// Nothing is put through a link, and what has the name is the person's.
+    func testWhatIsInTheWayInSetAsideIsKeptBesideIt() async throws {
+        let manager = FileManager.default, f = try await pictured()
+        try await claimKinds(f)
+        let path = "ModuleMediaCache/gone/map.png", wanted = ["book/" + path: try putPicture(path, in: f)]
+        let elsewhere = f.store.documentsURL.appendingPathComponent("Mine"), parent = f.store.documentsURL
+        try manager.createDirectory(at: elsewhere, withIntermediateDirectories: false)
+        for name in ["Set Aside", "Set Aside/Not moved", "Set Aside/Not moved/book", "Set Aside/Not moved/book/Older files"] {
+            for isLink in [false, true] {
+                try? manager.removeItem(at: parent.appendingPathComponent("Set Aside"))
+                let place = parent.appendingPathComponent(name)
+                try manager.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if isLink { try manager.createSymbolicLink(at: place, withDestinationURL: elsewhere) }
+                else { try Data("Mine".utf8).write(to: place) }
+                let pause = try await moveRecords(f) { if $0 == .verified { throw CancellationError() } }
+                XCTAssertNotNil(pause)
+                XCTAssertEqual(try olderFiles(f), wanted, "\(name) \(isLink)")
+                XCTAssertEqual(try manager.contentsOfDirectory(atPath: elsewhere.path), [], name)
+                // A file named Set Aside keeps its name, and the folder takes the next.
+                let kept = place.path + (name == "Set Aside" && !isLink ? "" : " 2")
+                if isLink { XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: kept), elsewhere.path, name) }
+                else { XCTAssertEqual(manager.contents(atPath: kept), Data("Mine".utf8), name) }
+                try manager.removeItem(atPath: parent.path + "/Set Aside")
+                try? manager.removeItem(atPath: parent.path + "/Set Aside 2")
+            }
+        }
+    }
+
+    /// The same for a picture that does have an owner.
+    func testAPictureWithALockOrTooLongAPathIsMoved() async throws {
+        let f = try await pictured(), documents = f.store.documentsURL
+        var locked: [URL] = []
+        defer { for file in locked { try? lock(file, false) } }
+        let old = ["NoteMedia/notes/1001001/map.png", "ModuleMediaCache/guide/map.png"].map(documents.appendingPathComponent)
+        let bytes = try old.map { try Data(contentsOf: $0) }
+        for file in old {
+            try lock(file)
+            locked.append(file)
+        }
+        let closed = try putPicture("ModuleMediaCache/guide/closed.png", in: f)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: documents.appendingPathComponent("ModuleMediaCache/guide/closed.png").path)
+        let marked = try putPicture("ModuleMediaCache/guide/figures/\u{301}one.png", in: f)
+        let far = try putPicture(longPath("ModuleMediaCache/guide", in: documents, bytes: 1_010, name: 100), in: f)
+        // This one would fit in the library, but not where the move tracks it.
+        let tracked = longPath("Media/Books/guide", in: f.root.appendingPathComponent(".lamp-sync-staged"), bytes: 1_018, name: 90)
+        let near = try putPicture("ModuleMediaCache/" + tracked.dropFirst("Media/Books/".count), in: f)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: documents.appendingPathComponent("WritingMedia/writing/Caf\u{e9}/map.png").path)
+        // Left by a kill.
+        let scratch = f.root.appendingPathComponent(".lamp-sync-move-scratch")
+        try closed.write(to: scratch)
+        try lock(scratch)
+        locked.append(scratch)
+        try await claimKinds(f)
+        await moveHere(f)
+        let media = f.root.appendingPathComponent("Media")
+        for (path, bytes) in [("Notes/1001001/map.png", bytes[0]), ("Books/guide/map.png", bytes[1]),
+                              ("Books/guide/closed.png", closed), ("Books/guide/figures/\u{301}one.png", marked)] {
+            let place = media.appendingPathComponent(path)
+            XCTAssertEqual(try Data(contentsOf: place), bytes, path)
+            XCTAssertEqual(try PathKind.info(at: place)?.st_flags, 0, path)
+        }
+        XCTAssertEqual(try olderFiles(f), [far, near].reduce(into: [:]) { $0["book/" + LampSyncContentRevision.digest(for: $1) + ".png"] = $1 })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scratch.path))
+    }
+
+    /// One spelling of a name has no picture here though another has.
+    func testARecordOfAnotherSpellingOfAPictureGoes() async throws {
+        let f = try await pictured()
+        try putPicture("ModuleMediaCache/guide/Cafe\u{301}.png", in: f)
+        f.checks.moveSource.withLock { [source] in $0 = source }
+        for name in ["Caf\u{e9}.png", "map.png"] { try await f.agree("BookMedia/guide/" + name, revision: "held") }
+        try await claimKinds(f)
+        let pause = try await moveRecords(f)
+        XCTAssertNil(pause)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.root.appendingPathComponent("Media/Books/guide/Cafe\u{301}.png").path))
+        let records = try await f.records()
+        XCTAssertNil(records.record("BookMedia/guide/Caf\u{e9}.png", in: source))
+        XCTAssertEqual(records.record("BookMedia/guide/map.png", in: source)?.installedRevision, "held")
+    }
+
+    /// The move's answer is for the bytes it read.
+    func testAPictureRewrittenSinceTheMoveReadItIsSetAside() async throws {
+        let f = try await pictured()
+        try await claimKinds(f)
+        for folder in ["ModuleMediaCache", "CommentaryMediaCache", "DictionaryMediaCache"] {
+            try FileManager.default.removeItem(at: f.store.documentsURL.appendingPathComponent(folder))
+        }
+        let path = "ModuleMediaCache/gone/map.png", url = f.store.documentsURL.appendingPathComponent(path)
+        let before = try putPicture(path, in: f), after = Data(before.reversed())
+        let answered = try LampFileIdentity(regularFileAt: url)
+        let sweep = { @Sendable [aside = OldStoreRemoval(database: f.store, defaults: f.suite.defaults)] in
+            try aside.setAsidePictures(besides: [answered]).files
+        }
+        var files = try await Task.detached(operation: sweep).value
+        XCTAssertEqual(files, 0)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: after)
+        try handle.close()
+        XCTAssertEqual(try LampFileIdentity(regularFileAt: url).inode, answered.inode)
+        files = try await Task.detached(operation: sweep).value
+        XCTAssertEqual(files, 1)
+        XCTAssertEqual(try olderFiles(f), ["book/" + path: after])
     }
 
     /// A picture of a note or a writing that no row names, as one taken out
@@ -32762,17 +32995,9 @@ extension FinalConversionTests {
         XCTAssertEqual(items.map(\.kind.rawValue).sorted(), ["devotional", "notes"])
         XCTAssertEqual(items.map(\.personal), [true, true], "A wipe takes them")
 
-        let store = try await Task.detached { [file = f.store.fileURL, defaults = f.suite.defaults] in
-            try ModuleDatabase(at: file, repairDefaults: defaults)
-        }.value
-        XCTAssertTrue(store.isRetired)
-        var tally = ClaimedPassTally(since: Date())
-        (tally.passes, tally.succeeded, tally.lastOutcome) = (50, 50, .ok)
-        tally.fingerprint = try await Task.detached { try store.frozenTablesFingerprint() }.value
-        f.suite.defaults.set(try JSONEncoder().encode(tally), forKey: ClaimedPassTally.key)
-        let report = await OldStoreRemoval(database: store, defaults: f.suite.defaults).atLaunch(manager: .forPass(in: store), schedule: {})
-        XCTAssertEqual(report?.store, .removed, report?.line ?? "")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: store.documentsURL.appendingPathComponent("NoteMedia").path))
+        let report = try await removeOldStore(f)
+        XCTAssertEqual(report.store, .removed, report.line)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.store.documentsURL.appendingPathComponent("NoteMedia").path))
         XCTAssertEqual(try olderFiles(f), wanted)
         XCTAssertEqual(try olderFileLines(f).map(\.rawValue).sorted(), ["devotional", "notes"])
     }

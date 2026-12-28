@@ -872,15 +872,19 @@ enum LibraryRecordsMove {
             return path
         }
 
-        /// False if something this move didn't put there is in the way. One
-        /// that can't be read throws, as it may be the same file.
+        /// False if something this move didn't put there is in the way, or
+        /// the path is too long for the library. One that can't be read
+        /// throws, as it may be the same file.
         func stage(in root: URL, trackingIn staging: URL) throws -> Bool {
             try Task.checkCancellation()
             let fm = FileManager.default
+            try fm.makeReadable(from)
             let source = try LampFileIdentity(regularFileAt: from)
             if try PathKind(at: to) == .file, try LampFileIdentity(regularFileAt: to).size == source.size,
                try LampSyncContentRevision.digest(forFileAt: from) == LampSyncContentRevision.digest(forFileAt: to) { return true }
             let link = staging.appendingPathComponent(try relativePath(in: root))
+            // The longer of the two.
+            guard PathKind.fits(link) else { return false }
             if try PathKind(at: link) != .nothing {
                 try Copy(from: link, to: to, path: path).discardTrackedCopy()
             }
@@ -891,9 +895,9 @@ enum LibraryRecordsMove {
             let scratch = scratchFile(in: root)
             do { try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true) }
             catch CocoaError.fileWriteFileExists { return false }
-            if fm.fileExists(atPath: scratch.path) { try fm.removeItem(at: scratch) }
+            if fm.fileExists(atPath: scratch.path) { try fm.removeLocked(scratch) }
             defer { try? fm.removeItem(at: scratch) }
-            try fm.copyItem(at: from, to: scratch)
+            try fm.copyUnlocked(at: from, to: scratch)
             // Link the clone, never the original. Record ownership before
             // publishing so an interrupted rename leaves a retryable pair.
             try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
