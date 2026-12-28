@@ -261,7 +261,7 @@ struct LibraryConversion {
         case preflight, installed(String), staged(String), pruned, checked, beforeFlip, beforeCommit, committed, notified
         case exported, backedUp, joined, personalStaged
         case placingMedia([String]), beforeInstall(String), beforeRecordingIdentity(String)
-        case replacing(String), keptFile(String), discardedFile(String), erasedRows, differed, keptKind, storeAside, listed, listingAgain
+        case replacing(String), keptFile(String), discardedFile(String), erasedRows, differed, keptKind, storeAside, listed
     }
 
     enum Failure: Error {
@@ -506,50 +506,15 @@ struct LibraryConversion {
             guard try database.read({ try ConversionInventory.isEmpty(kind, in: $0) }) else { continue }
             if installed == nil {
                 try hook(.listed)
-                installed = try await installedFiles(phone.library)
+                installed = try await phone.library.checkedModuleFiles()
             }
             _ = try await recoverClaim(kind, source: source, installed: installed, orEmpty: orEmpty)
         }
     }
 
-    /// What the library has, as every decision here takes it to be. Core
-    /// leaves out a module it can't read, without a word, and a claim made
-    /// then would never list it: so if there is an archive of none of them,
-    /// this looks once more. One that can't be read twice is taken as damaged,
-    /// and stops nothing.
-    private func installedFiles(_ library: LampLibrary) async throws -> [LampInstalledModuleFile] {
-        let first = try await library.installedModuleFiles()
-        guard try !Self.unlisted(in: library.rootURL, by: first).isEmpty else { return first }
-        try hook(.listingAgain)
-        var files = try await library.installedModuleFiles()
-        // The second time it can be another that can't be read.
-        let missed = try Self.unlisted(in: library.rootURL, by: files)
-        files += first.filter { missed.contains($0.fileURL.lastPathComponent) }
-        let left = try Self.unlisted(in: library.rootURL, by: files)
-        if !left.isEmpty {
-            // Only for the log. An install or a discard cut short leaves one with no database.
-            var alone = 0
-            for name in left {
-                let database = "Databases/" + (name as NSString).deletingPathExtension + ".sqlite"
-                do { if try PathKind(at: library.rootURL.appendingPathComponent(database)) == .nothing { alone += 1 } } catch {}
-            }
-            logDeferred(.init(publicText: "Library conversion can't list every file: withoutDatabase=\(alone) unreadable=\(left.count - alone)"))
-        }
-        return files
-    }
-
-    /// The archives, by name, that are of no module in `files`. Core lists one
-    /// only where its storage key puts it, so its name is that key.
-    private static func unlisted(in root: URL, by files: [LampInstalledModuleFile]) throws -> Set<String> {
-        let archives = try FileManager.default.contentsOfDirectory(
-            at: root.appendingPathComponent("Modules"), includingPropertiesForKeys: nil, options: .skipsHiddenFiles
-        ).filter { $0.pathExtension == "lamp" }
-        return Set(archives.map(\.lastPathComponent)).subtracting(files.map(\.fileURL.lastPathComponent))
-    }
-
     /// One just installed. Without it the attempt ends, and is made again.
     private func justInstalled(_ id: String, _ kind: ModuleType) async throws -> LampInstalledModuleFile {
-        guard let file = file(id, kind, in: try await library.installedModuleFiles()) else { throw Failure.incomplete }
+        guard let file = file(id, kind, in: try await library.checkedModuleFiles()) else { throw Failure.incomplete }
         return file
     }
 
@@ -566,7 +531,7 @@ struct LibraryConversion {
         let library = phone.library
         let store = try LampFileIdentity(regularFileAt: storeURL)
         if installed == nil { try hook(.listed) }
-        let listing = if let installed { installed } else { try await installedFiles(library) }
+        let listing = if let installed { installed } else { try await library.checkedModuleFiles() }
         let files = listing.filter { $0.module.kind == kind }
         let held = try files.map { ($0.fileURL, try LampFileIdentity(regularFileAt: $0.fileURL)) }
         let personal = PersonalConversionPreflight.kinds.contains(kind)
@@ -817,7 +782,7 @@ struct LibraryConversion {
             let library = phone.library
             // Without this file the library has never held anything.
             guard try PathKind(at: library.rootURL.appendingPathComponent("UserData.sqlite")) != .nothing else { return false }
-            if try await installedFiles(library).contains(where: { $0.module.kind == kind }) { return true }
+            if try await library.checkedModuleFiles().contains(where: { $0.module.kind == kind }) { return true }
             return try PersonalConversionPreflight.kinds.contains(kind)
                 && PersonalConversion(database: database, library: library).hasPersonalRows(kind)
         } catch { return true }
@@ -1103,7 +1068,7 @@ struct LibraryConversion {
 
         var exports = [Export]()
         report.modules.removeAll(where: \.leaveOut)
-        let installed = try await installedFiles(library)
+        let installed = try await library.checkedModuleFiles()
         // The library has one file to an ID, whatever its kind. The one there
         // stays, and this module is saved in Set Aside.
         let taken = Set(installed.filter { $0.module.kind != kind }.map { LampExactID($0.module.id) })
@@ -1949,7 +1914,7 @@ private extension LibraryConversion {
     /// Other pictures in the folders of its rows can be the only copies.
     private func discardStage(_ stage: PersonalStage, of kind: ModuleType, move: PersonalConversion) async throws {
         if let installs = stage.installs, !installs.isEmpty {
-            let files = try await installedFiles(library)
+            let files = try await library.checkedModuleFiles()
             for install in installs {
                 try Task.checkCancellation()
                 guard let archive = file(install.id, kind, in: files)?.fileURL else { continue }
@@ -2058,7 +2023,7 @@ private extension LibraryConversion {
             try await discard()
             // A kill can leave part of an install, which core doesn't list or
             // discard. The place is still this conversion's to install to.
-            let listed = try await installedFiles(library)
+            let listed = try await library.checkedModuleFiles()
             stage.installs = prior.installs?.filter { file($0.id, kind, in: listed) == nil }
         }
 
@@ -2145,7 +2110,7 @@ private extension LibraryConversion {
         scan.modules.removeAll { omitted.contains(LampExactID($0.id)) }
         // What this conversion put in the library is gone by now. A file still
         // there stays, and the library has one module to a folded ID.
-        let installed = try await installedFiles(library)
+        let installed = try await library.checkedModuleFiles()
         func holds(_ id: String, by files: [LampInstalledModuleFile]) -> Bool {
             let key = LampBookMediaFiles.fileSystemKey(id)
             return files.contains { LampBookMediaFiles.fileSystemKey($0.module.id) == key }
@@ -2464,7 +2429,7 @@ private extension LibraryConversion {
             libraryHeld = try PersonalConversion(database: database, library: library).hasPersonalRows(kind)
         } else {
             // Content is whole files, each checked as it went in. They stay.
-            libraryHeld = try await installedFiles(library).contains { $0.module.kind == kind }
+            libraryHeld = try await library.checkedModuleFiles().contains { $0.module.kind == kind }
         }
         var note = try load()
         try await setKindAside(kind, exports: [], since: nil, libraryHeld: libraryHeld, server: nil, note: &note, progress: progress)
@@ -2488,7 +2453,7 @@ private extension LibraryConversion {
         let move = PersonalConversion(database: database, library: library)
         let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
         var held: (destination: LampFileIdentity, fingerprint: PersonalConversion.LibraryFingerprint)?
-        let files = try await installedFiles(library).filter { $0.module.kind == kind }
+        let files = try await library.checkedModuleFiles().filter { $0.module.kind == kind }
         // They stay, whoever put them there.
         let kept = try standIns(for: files.map(\.module.id), of: kind)
         if PersonalConversionPreflight.kinds.contains(kind) {

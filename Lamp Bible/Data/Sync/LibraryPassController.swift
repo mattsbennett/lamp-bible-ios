@@ -1251,7 +1251,7 @@ extension LibrarySyncPass {
                 let before = try await library.personalChangeStamp()
                 if !LampExactID.same(moduleID, WritingCollection.id),
                    try await library.editableModule(id: moduleID)?.kind != .devotional {
-                    guard try await library.installedModules().contains(where: {
+                    guard try await library.checkedModules().contains(where: {
                         $0.kind == .devotional && LampExactID.same($0.id, moduleID)
                     }) else { return false }
                     return unsentDocuments()
@@ -1506,7 +1506,7 @@ extension LibrarySyncPass {
         }) else { return }
 
         let library = database.phone.library
-        let installed = try await library.installedModuleFiles()
+        let installed = try await library.checkedModuleFiles()
         let candidates = LampSyncLocalFiles.installedModules(installed).candidates.filter { file in
             guard !handled.contains(LampExactID(file.path)), let entry = manifest.entry(at: file.path) else { return false }
             return !entry.isMember && entry.deletedAt != nil

@@ -522,10 +522,8 @@ final class DictionaryReadsTests: XCTestCase {
             loader.load(strongs: [key], restrictToLexicon: "user-roots",
                         hebrewLexiconOrder: "", greekLexiconOrder: "", database: store)
         }
-        for await loading in loader.$isLoading.values where !loading {
-            XCTAssertEqual(loader.cachedParsedData[LampExactID("user-roots")]?.first?.entry.lemma, "ברא")
-            break
-        }
+        await until("the entries have loaded") { !loader.isLoading }
+        XCTAssertEqual(loader.cachedParsedData[LampExactID("user-roots")]?.first?.entry.lemma, "ברא")
     }
 
     #if DEBUG

@@ -488,12 +488,10 @@ final class DictionaryArticlePagesTests: XCTestCase {
         let both = LexiconLoader()
         both.load(strongs: ["cogwheel"], restrictToLexicon: nil,
                   hebrewLexiconOrder: "", greekLexiconOrder: "", database: user)
-        for await loading in both.$isLoading.values where !loading {
-            for (index, id) in ids.enumerated() {
-                let key = LampExactID("user-\(id)")
-                XCTAssertEqual(both.cachedParsedData[key]?.first?.entry.lemma, "Cogwheel \(index)")
-            }
-            break
+        await until("the entries have loaded") { !both.isLoading }
+        for (index, id) in ids.enumerated() {
+            let key = LampExactID("user-\(id)")
+            XCTAssertEqual(both.cachedParsedData[key]?.first?.entry.lemma, "Cogwheel \(index)")
         }
         for (index, id) in ids.enumerated() {
             filter.moduleIds = [id]
@@ -503,11 +501,9 @@ final class DictionaryArticlePagesTests: XCTestCase {
             let lexicon = "user-\(id)"
             loader.load(strongs: ["cogwheel"], restrictToLexicon: lexicon,
                         hebrewLexiconOrder: "", greekLexiconOrder: "", database: user)
-            for await loading in loader.$isLoading.values where !loading {
-                let entries = try XCTUnwrap(loader.cachedParsedData[LampExactID(lexicon)])
-                XCTAssertEqual(entries.map { $0.entry.lemma }, ["Cogwheel \(index)"])
-                break
-            }
+            await until("the entries have loaded") { !loader.isLoading }
+            let entries = try XCTUnwrap(loader.cachedParsedData[LampExactID(lexicon)])
+            XCTAssertEqual(entries.map { $0.entry.lemma }, ["Cogwheel \(index)"])
         }
     }
 }

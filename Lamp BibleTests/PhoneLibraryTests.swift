@@ -24,6 +24,31 @@ func assertSharedLibraryIsEmpty(file: StaticString = #filePath, line: UInt = #li
     }
 }
 
+/// How the app's listing met an archive that core didn't list.
+struct ListingLooks: Equatable {
+    var again = 0
+    var said: [String] = []
+}
+
+extension XCTestCase {
+    /// `each` runs before each second look, with how many there have been.
+    nonisolated func watchListing(
+        _ library: LampLibrary, _ each: @escaping @Sendable (Int) throws -> Void = { _ in }
+    ) -> OSAllocatedUnfairLock<ListingLooks> {
+        let looks = OSAllocatedUnfairLock(initialState: ListingLooks()), place = library.rootURL.path
+        LampLibrary.Unlisted.watch.withLock {
+            $0[place] = { step in
+                switch step {
+                case .again: try each(looks.withLock { $0.again += 1; return $0.again })
+                case .left(let line): looks.withLock { $0.said.append(line) }
+                }
+            }
+        }
+        addTeardownBlock { LampLibrary.Unlisted.watch.withLock { $0[place] = nil } }
+        return looks
+    }
+}
+
 final class PhoneLibraryTests: XCTestCase {
     private func makeLibrary(loadNotes: PhoneLibrary.NotesLoad? = nil,
                              onNotesWait: @escaping @Sendable () -> Void = {},
@@ -55,6 +80,69 @@ final class PhoneLibraryTests: XCTestCase {
             destinationURL: folder.appendingPathComponent("\(id).lamp")
         )
         _ = try await phone.conversionLibrary.install(from: result.outputURL)
+    }
+
+    private func listed(_ phone: PhoneLibrary) -> [String]? { phone.installedModuleFiles?.map(\.module.id).sorted() }
+
+    /// Core leaves out what it can't read, and says nothing.
+    func testAFileOneLookMissedIsStillLoaded() async throws {
+        let phone = try makeLibrary()
+        for id in ["one", "two"] { try await install(id, in: phone) }
+        let database = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "one"))
+        let kept = database.appendingPathExtension("kept")
+        let looks = watchListing(phone.library) { _ in try FileManager.default.moveItem(at: kept, to: database) }
+        try FileManager.default.moveItem(at: database, to: kept)
+        try await phone.load()
+        XCTAssertEqual(listed(phone), ["one", "two"])
+        XCTAssertEqual(looks.withLock { $0 }, .init(again: 1))
+        // As for a load, so for what asks for the modules by themselves.
+        try FileManager.default.moveItem(at: database, to: kept)
+        let modules = try await phone.library.checkedModules().map(\.id).sorted()
+        XCTAssertEqual(modules, ["one", "two"])
+        XCTAssertEqual(looks.withLock { $0 }, .init(again: 2))
+    }
+
+    /// Loads are frequent, and one damaged for good makes none of the rest
+    /// look twice or say so. Nor does it hide another that is missed.
+    func testAFileDamagedForGoodIsLookedForTwiceOnce() async throws {
+        let phone = try makeLibrary()
+        for id in ["one", "two"] { try await install(id, in: phone) }
+        let one = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "one"))
+        let two = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "two"))
+        let kept = two.appendingPathExtension("kept"), line = "Library can't list every file: withoutDatabase=0 unreadable=1"
+        let looks = watchListing(phone.library) { if $0 == 2 { try FileManager.default.moveItem(at: kept, to: two) } }
+        try Data("damaged".utf8).write(to: one)
+        for _ in 0..<3 {
+            try await phone.load()
+            XCTAssertEqual(listed(phone), ["two"])
+        }
+        XCTAssertEqual(looks.withLock { $0 }, .init(again: 1, said: [line]))
+
+        try FileManager.default.moveItem(at: two, to: kept)
+        try await phone.load()
+        XCTAssertEqual(listed(phone), ["two"])
+        XCTAssertEqual(looks.withLock { $0 }, .init(again: 2, said: [line]))
+
+        // It is another file once it is written again.
+        try Data("damaged again".utf8).write(to: one)
+        for _ in 0..<2 { try await phone.load() }
+        XCTAssertEqual(looks.withLock { $0 }, .init(again: 3, said: [line, line]))
+
+        try await install("one", in: phone)
+        try await phone.load()
+        XCTAssertEqual(listed(phone), ["one", "two"])
+        XCTAssertEqual(looks.withLock { $0.again }, 3)
+
+        // Once it has been listed, the same miss is looked for afresh.
+        let away = one.appendingPathExtension("kept")
+        for look in [4, 5] {
+            try FileManager.default.moveItem(at: one, to: away)
+            try await phone.load()
+            XCTAssertEqual(looks.withLock { $0.again }, look)
+            try FileManager.default.moveItem(at: away, to: one)
+            try await phone.load()
+            XCTAssertEqual(listed(phone), ["one", "two"])
+        }
     }
 
     private func name(_ id: String, in phone: PhoneLibrary) throws -> String? {

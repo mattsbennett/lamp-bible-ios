@@ -389,7 +389,7 @@ final class PhoneLibrary: Sendable {
         let deadline = current.retryEnumerationAfter ?? current.listing?.nextRetry
         guard let deadline, deadline > now() else {
             if deadline != nil { current.awaitingTranslations = false }
-            _ = startLoad(&current) { [library] in try await library.installedModuleFiles() }
+            _ = startLoad(&current) { [library] in try await library.checkedModuleFiles() }
             return
         }
         guard current.retryTask == nil else { return }
@@ -599,7 +599,7 @@ final class PhoneLibrary: Sendable {
     /// Returns whether this load changed the list of translations.
     @discardableResult
     func load(announcing: Bool = true) async throws -> Bool {
-        try await load(announcing: announcing) { [library] in try await library.installedModuleFiles() }
+        try await load(announcing: announcing) { [library] in try await library.checkedModuleFiles() }
     }
 
     @discardableResult
@@ -703,7 +703,7 @@ final class PhoneLibrary: Sendable {
             } else if let pending = current.firstLoad {
                 return pending
             }
-            _ = startLoad(&current) { [library] in try await library.installedModuleFiles() }
+            _ = startLoad(&current) { [library] in try await library.checkedModuleFiles() }
             return current.firstLoad
         }
         wait?.wait()
@@ -856,5 +856,93 @@ final class PhoneLibrary: Sendable {
         }
         guard matches else { throw LampLibraryError.moduleNotFound(id.string) }
         return queue
+    }
+}
+
+// MARK: - Listing the library
+
+extension LampLibrary {
+    /// The library's files, for everything in the app that lists them. Core
+    /// leaves out a module it can't read, without a word, and a claim, a move
+    /// or a deletion would take it as gone: so if there is an archive of none
+    /// of them, this looks once more. One that can't be read twice is taken as
+    /// damaged. It stops nothing, and isn't looked for twice again until it,
+    /// its database, or what else is missing changes.
+    func checkedModuleFiles() throws -> [LampInstalledModuleFile] {
+        try checked({ $0.fileURL.lastPathComponent }) { try installedModuleFiles() }
+    }
+
+    /// The modules likewise, with any whose archive has gone.
+    func checkedModules() throws -> [LampInstalledModule] {
+        try checked({ LibraryConversion.archive(of: $0.id, in: rootURL).lastPathComponent }) { try installedModules() }
+    }
+
+    private func checked<Module>(_ archive: (Module) -> String, list: () throws -> [Module]) throws -> [Module] {
+        let first = try list(), known = Unlisted.known.withLock { $0[rootURL.path] ?? [:] }
+        var left = try unlisted(by: first.map(archive))
+        guard !left.allSatisfy({ known[$0.key] == $0.value }) else {
+            if left != known { remember(left) }
+            return first
+        }
+        #if DEBUG
+        try Unlisted.tell(.again, rootURL)
+        #endif
+        var modules = try list()
+        // The second time it can be another that can't be read.
+        let missed = try unlisted(by: modules.map(archive))
+        modules += first.filter { missed[archive($0)] != nil }
+        left = try unlisted(by: modules.map(archive))
+        remember(left)
+        if !left.allSatisfy({ known[$0.key] == $0.value }) {
+            // An install or a removal cut short leaves one with no database.
+            let alone = left.values.filter { $0.database == .nothing }.count
+            let line = "Library can't list every file: withoutDatabase=\(alone) unreadable=\(left.count - alone)"
+            LibraryConversionPreflight.LogLine(publicText: line).write(level: .error)
+            #if DEBUG
+            try Unlisted.tell(.left(line), rootURL)
+            #endif
+        }
+        return modules
+    }
+
+    /// The archives, by name, that aren't in `archives`. Core lists one only
+    /// where its storage key puts it, so its name is that key.
+    private func unlisted(by archives: [String]) throws -> [String: Unlisted] {
+        let folder = rootURL.appendingPathComponent("Modules")
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { !$0.hasPrefix(".") && ($0 as NSString).pathExtension == "lamp" }
+        return Dictionary(uniqueKeysWithValues: Set(names).subtracting(archives).map { name in
+            let database = "Databases/" + (name as NSString).deletingPathExtension + ".sqlite"
+            return (name, Unlisted(archive: .init(at: folder.appendingPathComponent(name)),
+                                   database: .init(at: rootURL.appendingPathComponent(database))))
+        })
+    }
+
+    private func remember(_ left: [String: Unlisted]) {
+        Unlisted.known.withLock { $0[rootURL.path] = left.isEmpty ? nil : left }
+    }
+
+    /// An archive of no module listed, as it was when it was last looked for.
+    struct Unlisted: Equatable, Sendable {
+        enum File: Equatable, Sendable {
+            case nothing, unreadable, there(LampFileIdentity)
+
+            init(at url: URL) {
+                do { self = try PathKind(at: url) == .nothing ? .nothing : .there(LampFileIdentity(regularFileAt: url)) }
+                catch { self = .unreadable }
+            }
+        }
+        let archive, database: File
+
+        /// By the library's place, as two of these can read one.
+        fileprivate static let known = OSAllocatedUnfairLock(initialState: [String: [String: Unlisted]]())
+
+        #if DEBUG
+        enum Step: Equatable { case again, left(String) }
+        /// By place too, since a load runs in a task of its own.
+        static let watch = OSAllocatedUnfairLock(initialState: [String: @Sendable (Step) throws -> Void]())
+
+        fileprivate static func tell(_ step: Step, _ root: URL) throws { try watch.withLock { $0[root.path] }?(step) }
+        #endif
     }
 }

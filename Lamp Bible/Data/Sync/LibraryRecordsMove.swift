@@ -513,7 +513,7 @@ enum LibraryRecordsMove {
                 LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped holding: unmappable module ID").write()
             }
         }
-        for file in try await library.installedModuleFiles() {
+        for file in try await library.checkedModuleFiles() {
             try include(try file.syncPath())
         }
         for module in try await library.editableModules() {

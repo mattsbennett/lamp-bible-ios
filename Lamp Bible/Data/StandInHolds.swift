@@ -62,7 +62,7 @@ struct StandInHolds {
         let library = database.phone.library
         var names: [LampExactID: String] = [:]
         do {
-            for file in try await library.installedModuleFiles() {
+            for file in try await library.checkedModuleFiles() {
                 names[LampExactID(file.module.id)] = file.module.name.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         } catch {

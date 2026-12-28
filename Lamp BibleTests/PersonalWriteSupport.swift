@@ -12,10 +12,10 @@ import os
 /// Waits for what another task is about to do. A wait with no end would hang
 /// the whole run instead of failing its test.
 func until(
-    _ what: String, isolation: isolated (any Actor)? = #isolation, file: StaticString = #filePath, line: UInt = #line,
+    _ what: String, within patience: Duration = .seconds(20), isolation: isolated (any Actor)? = #isolation, file: StaticString = #filePath, line: UInt = #line,
     _ condition: () throws -> Bool
 ) async rethrows {
-    let limit = ContinuousClock.now + .seconds(20)
+    let limit = ContinuousClock.now + patience
     while try !condition() {
         guard ContinuousClock.now < limit else {
             return XCTFail("Timed out waiting until \(what)", file: file, line: line)

@@ -79,7 +79,7 @@ extension ModuleDatabase {
         #if DEBUG
         try Self.beforeNotesListing?()
         #endif
-        let files = try await phone.library.installedModuleFiles().filter { kinds.contains($0.module.kind) }
+        let files = try await phone.library.checkedModuleFiles().filter { kinds.contains($0.module.kind) }
         var installed = Set(files.compactMap { try? LampExactID($0.syncPath()) })
         if let path { installed.insert(path) }
         var (notes, pass) = try read { db in

@@ -320,7 +320,7 @@ struct WritingStore {
             ids = editable
             ids.insert(LampExactID(LampPersonalModule.writing.id))
             if includingInstalled {
-                for module in try await library.installedModules() where module.kind == .devotional {
+                for module in try await library.checkedModules() where module.kind == .devotional {
                     ids.insert(LampExactID(module.id))
                 }
             }
@@ -657,7 +657,7 @@ struct WritingStore {
         defer { write.end() }
         let result: LampWritingRecovery? = try await database.writingChanges.run {
             guard try await library.editableModule(id: missing) == nil else { throw error }
-            if try await library.installedModules().contains(where: { LampExactID.same($0.id, missing) }) {
+            if try await library.checkedModules().contains(where: { LampExactID.same($0.id, missing) }) {
                 await stopped(.readOnly)
                 throw error
             }
@@ -827,7 +827,7 @@ struct WritingStore {
             guard let refusal = try await claimed.writingRefusal(id: id) else { return nil }
             // A folder collision need not be an exact installed ID. Only
             // name a writing when we can identify that writing itself.
-            for module in try await store.library.installedModules() where module.kind == .devotional {
+            for module in try await store.library.checkedModules() where module.kind == .devotional {
                 if let row = try await store.library.devotional(moduleID: module.id, id: id),
                    LampExactID.same(row.moduleID, module.id), LampExactID.same(row.id, id) {
                     return PhoneWritingImportStore.refusal(title: row.title)

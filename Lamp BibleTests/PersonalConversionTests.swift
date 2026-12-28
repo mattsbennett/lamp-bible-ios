@@ -1290,20 +1290,26 @@ final class PersonalConversionTests: XCTestCase {
 
     /// With a double of it or without, and with one like it still there.
     func testAMarkTheLibraryLacksStillFails() async throws {
-        for (double, like) in [(false, nil), (true, nil), (true, "color = 'FF0000'"), (true, "style = 2"), (true, "ec = 11")] {
+        for (double, like) in [(false, nil), (true, nil), (true, "color = 'FF0000'"), (true, "style = 2"),
+                               (true, "ec = 11"), (true, "sc = 6"), (true, "ref = \(UserModulesFixture.verse + 1)")] {
             let store = try personal()
             if double { try doubleMark(in: store) }
             if let like {
                 try store.saveHighlight(HighlightEntry(setId: "verbs", ref: UserModulesFixture.verse, sc: 7, ec: 10, color: .yellow))
-                try store.write { try $0.execute(sql: "UPDATE highlights SET \(like) WHERE id = (SELECT MAX(id) FROM highlights)") }
+                // The first of them, as that is the one kept of several alike.
+                try store.write {
+                    try $0.execute(sql: """
+                        UPDATE highlights SET \(like) WHERE id = (SELECT MIN(id) FROM highlights WHERE set_id = 'verbs' AND sc = 7 AND ec = 10)
+                        """)
+                }
             }
             try await refusal(store, .highlights, fields: ["item=1"]) {
                 $0.hook = { step in
                     guard step == .personalStaged else { return }
                     try self.writeLibrary(store.phone.library) {
                         try $0.execute(sql: """
-                            DELETE FROM highlights WHERE set_id = 'verbs' AND sc = 7 AND ec = 10 AND style = 0 AND color = 'FFCC00'
-                            """)
+                            DELETE FROM highlights WHERE set_id = 'verbs' AND ref = ? AND sc = 7 AND ec = 10 AND style = 0 AND color = 'FFCC00'
+                            """, arguments: [UserModulesFixture.verse])
                     }
                 }
             }

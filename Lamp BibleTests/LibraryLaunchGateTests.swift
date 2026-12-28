@@ -41,14 +41,17 @@ extension LibraryLaunchGate {
         return await settledState()
     }
 
-    func settledState() async -> State {
-        for await state in $state.values {
-            switch state {
-            case .open, .stopped: return state
-            default: continue
-            }
-        }
-        return state
+    /// The state it opens or stops in, after leaving the one it is in if
+    /// `leaving`. A loop over `$state.values` could wait for good: it is told
+    /// nothing that is published between one value and its asking for the next.
+    func settledState(leaving: Bool = false) async -> State {
+        var settled: State?
+        let watching = $state.dropFirst(leaving ? 1 : 0).first {
+            if case .stopped = $0 { true } else { $0 == .open }
+        }.sink { settled = $0 }
+        defer { watching.cancel() }
+        await until("the gate opens or stops", within: .seconds(120)) { settled != nil }
+        return settled ?? state
     }
 }
 
@@ -484,13 +487,7 @@ final class LibraryLaunchGateTests: XCTestCase {
     /// The state it ends in after leaving the one it is in.
     private func next(_ gate: LibraryLaunchGate) async -> LibraryLaunchGate.State {
         guard gate.state != .open else { return .open }
-        for await state in gate.$state.values.dropFirst() {
-            switch state {
-            case .open, .stopped: return state
-            default: continue
-            }
-        }
-        return gate.state
+        return await gate.settledState(leaving: true)
     }
 
     func testSomethingPassingIsWaitedFor() async throws {

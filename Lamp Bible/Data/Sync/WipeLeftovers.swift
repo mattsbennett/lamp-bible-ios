@@ -492,7 +492,7 @@ struct OldStoreRemoval {
         guard FileManager.default.fileExists(atPath: library.rootURL.appendingPathComponent("UserData.sqlite").path)
         else { throw Stop.library }
         do {
-            _ = try await library.installedModuleFiles()
+            _ = try await library.checkedModuleFiles()
             _ = try await library.editableModules()
             _ = try await library.highlightSets()
             _ = try database.fileRecords()

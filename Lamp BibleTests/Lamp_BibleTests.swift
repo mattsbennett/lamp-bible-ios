@@ -20952,13 +20952,10 @@ final class BundledLexiconTests: XCTestCase {
         let loader = LexiconLoader()
         loader.load(strongs: ["G0026"], restrictToLexicon: "strongs",
                     hebrewLexiconOrder: "", greekLexiconOrder: "", translationId: bundledID("BSB"))
-        for await counts in loader.$strongsHitCounts.values where !counts.isEmpty {
-            let entry = try XCTUnwrap(loader.cachedParsedData[LampExactID("strongs")]?.first?.entry)
-            XCTAssertEqual(entry.strongsId, "G26")
-            XCTAssertGreaterThan(try XCTUnwrap(counts[entry.strongsId]), 0)
-            return
-        }
-        XCTFail("The loader finished without a count")
+        await until("the hits are counted") { !loader.strongsHitCounts.isEmpty }
+        let entry = try XCTUnwrap(loader.cachedParsedData[LampExactID("strongs")]?.first?.entry)
+        XCTAssertEqual(entry.strongsId, "G26")
+        XCTAssertGreaterThan(try XCTUnwrap(loader.strongsHitCounts[entry.strongsId]), 0)
     }
 
     func testAnExtendedNumberOnlyTBESGHasIsLookedUpAndAnalysed() {
@@ -25829,13 +25826,10 @@ final class LexiconOutlineTests: XCTestCase {
         let loader = LexiconLoader()
         loader.load(strongs: [" H2148z ", "H2148Z"], restrictToLexicon: "user-people",
                     hebrewLexiconOrder: "", greekLexiconOrder: "", database: database)
-        for await loading in loader.$isLoading.values where !loading {
-            let entries = try XCTUnwrap(loader.cachedParsedData[LampExactID("user-people")]).map(\.entry)
-            XCTAssertEqual(entries.map(\.strongsId), ["H2148z", "H2148Z"])
-            XCTAssertEqual(entries.map(\.lemma), ["lower", "upper"])
-            return
-        }
-        XCTFail("The loader finished without opening the links")
+        await until("the entries have loaded") { !loader.isLoading }
+        let entries = try XCTUnwrap(loader.cachedParsedData[LampExactID("user-people")]).map(\.entry)
+        XCTAssertEqual(entries.map(\.strongsId), ["H2148z", "H2148Z"])
+        XCTAssertEqual(entries.map(\.lemma), ["lower", "upper"])
     }
 
     func testHeadwordsAndOtherNonStrongsKeysKeepTheirSpelling() throws {
@@ -31857,11 +31851,14 @@ extension FinalConversionTests {
     }
 
     /// Core lists a module by its database, and leaves out one it can't read.
-    private func hideDatabase(_ f: Fixture, of id: String = "review") throws -> () throws -> Void {
-        let database = try XCTUnwrap(f.library.installedDatabaseURL(moduleID: id)), fm = FileManager.default
+    private func hideDatabase(_ f: Fixture, of id: String = "review") throws -> @Sendable () throws -> Void {
+        try Self.hide(XCTUnwrap(f.library.installedDatabaseURL(moduleID: id)))
+    }
+
+    private nonisolated static func hide(_ database: URL) throws -> @Sendable () throws -> Void {
         let kept = database.appendingPathExtension("kept")
-        try fm.moveItem(at: database, to: kept)
-        return { try fm.moveItem(at: kept, to: database) }
+        try FileManager.default.moveItem(at: database, to: kept)
+        return { try FileManager.default.moveItem(at: kept, to: database) }
     }
 
     /// Whatever made core do it, and whenever that showed.
@@ -32407,24 +32404,21 @@ extension FinalConversionTests {
                 if kind == .notes { try await saveMyNote(f) }
                 try await install(of: kind, in: f)
                 let back = try hideDatabase(f, of: "first")
-                var job = f.job, again = 0, said: [String] = []
-                job.kinds = [kind]
-                job.logDeferred = { said.append($0.publicText) }
-                job.hook = { step in
-                    guard step == .listingAgain else { return }
-                    again += 1
-                    guard again == 1 else { return }
+                let second = try XCTUnwrap(f.library.installedDatabaseURL(moduleID: "second"))
+                let looks = watchListing(f.library) { look in
+                    guard look == 1 else { return }
                     try back()
-                    if isAnotherNext { _ = try self.hideDatabase(f, of: "second") }
+                    if isAnotherNext { _ = try Self.hide(second) }
                 }
+                var job = f.job
+                job.kinds = [kind]
                 if claim == .setAside { try await job.openWithout(source: source) } else { await moveHere(f, job) }
                 XCTAssertTrue(f.store.isClaimed(kind), "\(claim)")
                 let listed = try exceptions(f).standIns(of: kind)
                 XCTAssertEqual(Set(listed.map(\.id)), claim == .rebuilt ? ["first", "second", "review"] : ["first", "second"],
                                "\(claim) \(isAnotherNext)")
                 XCTAssertFalse(listed.contains { $0.digest == nil }, "\(claim)")
-                if !isAnotherNext { XCTAssertEqual(again, 1, "\(claim)") }
-                XCTAssertFalse(said.contains { $0.contains("can't list every file") }, "\(claim)")
+                if !isAnotherNext { XCTAssertEqual(looks.withLock { $0 }, .init(again: 1), "\(claim)") }
             }
         }
     }
@@ -32442,18 +32436,17 @@ extension FinalConversionTests {
                 let database = try XCTUnwrap(f.library.installedDatabaseURL(moduleID: "first"))
                 _ = try hideDatabase(f, of: "first")
                 if isThere { try Data("damaged".utf8).write(to: database) }
-                var job = f.job, said: [LibraryConversionPreflight.LogLine] = []
+                let looks = watchListing(f.library)
+                var job = f.job
                 job.kinds = [kind]
-                job.logDeferred = { said.append($0) }
                 if claim == .setAside { try await job.openWithout(source: source) } else { await moveHere(f, job) }
                 XCTAssertTrue(f.store.isClaimed(kind), "\(claim)")
                 XCTAssertNil(try exceptions(f).store, "\(claim)")
                 XCTAssertEqual(Set(try exceptions(f).standIns(of: kind).map(\.id)), claim == .rebuilt ? ["second", "review"] : ["second"])
                 XCTAssertEqual(try Data(contentsOf: archive), bytes, "\(claim)")
-                let lines = said.filter { $0.publicText.contains("can't list every file") }
-                XCTAssertEqual(Set(lines.map(\.publicText)), ["Library conversion can't list every file: "
-                    + (isThere ? "withoutDatabase=0 unreadable=1" : "withoutDatabase=1 unreadable=0")], "\(claim)")
-                XCTAssertTrue(lines.allSatisfy { $0.moduleID == nil && $0.path == nil }, "\(claim)")
+                // However many times it is listed.
+                XCTAssertEqual(looks.withLock { $0 }, .init(again: 1, said: ["Library can't list every file: "
+                    + (isThere ? "withoutDatabase=0 unreadable=1" : "withoutDatabase=1 unreadable=0")]), "\(claim)")
             }
         }
     }
@@ -32466,13 +32459,9 @@ extension FinalConversionTests {
             _ = try await f.library.editableModules()
             try await install(["first"], of: .quiz, in: f)
             let back = try hideDatabase(f, of: "first")
-            var job = f.job, again = 0
+            let looks = watchListing(f.library) { if $0 == 1 { try back() } }
+            var job = f.job
             job.kinds = [.quiz]
-            job.hook = { step in
-                guard step == .listingAgain else { return }
-                again += 1
-                if again == 1 { try back() }
-            }
             if rows {
                 // The kind is set aside, and not the whole store in its place.
                 try await job.openWithout(source: source)
@@ -32483,24 +32472,85 @@ extension FinalConversionTests {
                 let waits = await job.awaitsClaim(.quiz)
                 XCTAssertTrue(waits)
             }
-            XCTAssertEqual(again, 1)
+            XCTAssertEqual(looks.withLock { $0 }, .init(again: 1))
         }
     }
 
-    /// Only the function that looks twice may list the library, but for a file just installed.
-    func testTheConversionListsTheLibraryInOnePlace() throws {
-        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
-        let code = try String(contentsOf: file, encoding: .utf8)
-        func calls(in text: Substring) -> Int { text.components(separatedBy: ".installedModuleFiles()").count - 1 }
-        func body(of name: String) throws -> Substring {
-            let start = try XCTUnwrap(code.range(of: "    private func \(name)("))
-            let end = try XCTUnwrap(code.range(of: "\n    }\n", range: start.upperBound..<code.endIndex))
-            return code[start.lowerBound..<end.upperBound]
+    /// The move takes a book's pictures from the old cache by what the last
+    /// load listed, so one read that failed then would leave them there.
+    func testABookMissedByALaterKindsLoadKeepsItsPictures() async throws {
+        let f = try await fixture(existing: try await Task.detached { [self] in
+            try UserModulesFixture.settled(in: self, editableBook: false)
+        }.value)
+        let old = f.store.documentsURL.appendingPathComponent("ModuleMediaCache/guide/map.png"), picture = try Data(contentsOf: old)
+        let guide = OSAllocatedUnfairLock<(@Sendable () throws -> Void)?>(initialState: nil)
+        let show: @Sendable () throws -> Void = {
+            try guide.withLock { back in try back?(); back = nil }
         }
-        XCTAssertEqual(calls(in: try body(of: "installedFiles")), 2)
-        XCTAssertEqual(calls(in: try body(of: "justInstalled")), 1)
-        XCTAssertEqual(calls(in: code[...]), 3)
+        let looks = watchListing(f.library) { _ in try show() }
+        var job = f.job, missed = 0
+        job.isSyncOff = { true }
+        job.hook = { step in
+            // Hidden for one look of the load after this step, and no more.
+            if step == .pruned, f.store.isClaimed(.book) {
+                let back = try self.hideDatabase(f, of: "guide")
+                guide.withLock { $0 = back }
+                missed += 1
+            }
+            if step == .checked { try show() }
+        }
+        f.checks.moveSource.withLock { $0 = nil }
+        await moveHere(f, job)
+        XCTAssertGreaterThan(missed, 0)
+        XCTAssertEqual(looks.withLock { $0 }, .init(again: missed))
+        XCTAssertEqual(try Data(contentsOf: f.root.appendingPathComponent("Media/Books/guide/map.png")), picture)
+    }
+
+    /// Nor may a deletion be handed on of a file that is here.
+    func testAFileMissedAsDeletionsAreHandedOnIsStillHeld() async throws {
+        let f = try await fixture(claims: ModuleType.allCases), path = "Quizzes/first.lamp"
+        try await install(["first"], of: .quiz, in: f)
+        try await f.store.phone.load()
+        try await f.seed(.init())
+        try await f.queue(path, revision: "old", at: when)
+        let database = try XCTUnwrap(f.library.installedDatabaseURL(moduleID: "first"))
+        let back = OSAllocatedUnfairLock<(@Sendable () throws -> Void)?>(initialState: nil)
+        let looks = watchListing(f.library) { _ in try back.withLock { try $0?(); $0 = nil } }
+        try await f.move(after: { step in
+            guard step == .verified else { return }
+            let show = try Self.hide(database)
+            back.withLock { $0 = show }
+        })
+        XCTAssertEqual(looks.withLock { $0 }, .init(again: 1))
+        XCTAssertTrue(f.store.isSyncClaimed)
+        XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt, [:])
+        let report = try await f.sync()
+        XCTAssertEqual(report.deletionsSent, [])
+        let installed = try await f.library.installedModuleFiles()
+        XCTAssertEqual(installed.map(\.module.id), ["first"])
+    }
+
+    /// Core's own listings leave out what they can't read. Only the functions
+    /// that look twice may call them, for whatever the app means to do with it.
+    func testTheAppListsTheLibraryInOnePlace() throws {
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        // The phone's own listing has the second name too, and is made from the first.
+        let calls = try NSRegularExpression(pattern: #"\binstalledModuleFiles\(\)|(?<!phone)\.installedModules\(\)"#)
+        var found = [String: Int](), read = 0
+        for folder in ["Lamp Bible", "Shared", "LampBibleWidget"] {
+            let files = try XCTUnwrap(FileManager.default.enumerator(at: project.appendingPathComponent(folder), includingPropertiesForKeys: nil))
+            for case let file as URL in files where file.pathExtension == "swift" {
+                let code = try String(contentsOf: file, encoding: .utf8)
+                let count = calls.numberOfMatches(in: code, range: NSRange(code.startIndex..., in: code))
+                if count > 0 { found[file.lastPathComponent] = count }
+                read += 1
+            }
+        }
+        XCTAssertGreaterThan(read, 100)
+        XCTAssertEqual(found, ["PhoneLibrary.swift": 1])
+        let library = try String(contentsOf: project.appendingPathComponent("Lamp Bible/Data/PhoneLibrary.swift"), encoding: .utf8)
+        XCTAssertEqual(library.components(separatedBy: "{ try installedModuleFiles() }").count, 2)
+        XCTAssertEqual(library.components(separatedBy: "{ try installedModules() }").count, 2)
     }
 
     func testStudyNotesFoundInTheLibraryAreAStandInToo() async throws {
