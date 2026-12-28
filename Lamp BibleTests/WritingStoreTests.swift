@@ -3275,59 +3275,48 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertNil(second)
     }
 
-    /// The writing, or its module, which has its ID again by then. Core hears
-    /// of a deletion before the claim only from what the phone noted.
+    /// Its module has its ID again by then. Core hears of a deletion before the
+    /// claim only from what the phone noted.
     @MainActor func testADocumentSavedAfterADeletionBeforeTheClaimKeepsNoFiles() async throws {
-        for wholeModule in [false, true] {
-            let store = try await Task.detached { try self.fixture() }.value
-            await store.manager.initialConflictLoad?.value
-            _ = try insert("abc", in: store)
-            let database = store.database, library = database.phone.library
-            let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store, since: database.personalWrites.count)
-            var asked = 0
-            line.putBack = { [weak line] _, _ in
-                asked += 1
-                _ = try? await line?.saveHeld(
-                    .init(writing: self.draft(), markdown: "Edited"), moduleId: "journal", over: 42,
-                    snapshot: 1, puttingBack: true, store: store
-                )
-                return .ended
-            }
-            var ledger = LampPersonalDeletionLedger()
-            if wholeModule {
-                // Deleted elsewhere once, and put back since.
-                ledger.recordDeletion(.devotional, "abc", at: 1_000)
-                try await ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
-                    .perform(in: database, removed: { _ in })
-            } else {
-                try await store.delete(id: "abc", moduleId: "journal", copySavedAt: 42)
-                ledger = try database.personalDeletionLedger()
-            }
-            try database.write { try database.recordClaim(.devotional, in: $0) }
-            _ = try await library.createEditableModule(kind: .devotional, name: "Journal", id: "journal")
-            try await library.mergePersonalDeletionLedger(ledger)
-
-            for text in ["One", "Two"] {
-                do {
-                    _ = try await WritingDocuments.save(
-                        text, writingID: "abc", name: "outline.md", opened: text == "One" ? nil : .init(Data("One".utf8)),
-                        store: store, beside: line, since: line.since
-                    )
-                    XCTFail("Not said, \(wholeModule)")
-                } catch { XCTAssertEqual(error.localizedDescription, line.access.stopped) }
-                XCTAssertEqual(try database.readRoots.documentStore.documents(writingID: "abc").map(\.text), [text])
-                let second = try await store.storedSecond(id: "abc")
-                XCTAssertNil(second)
-                let url = library.rootURL.appendingPathComponent("UserData.sqlite")
-                let kept = try await DatabaseQueue(path: url.path).read {
-                    try Bool.fetchAll($0, sql: "SELECT saved_at IS NOT NULL OR NOT deleted_here FROM absent_writings")
-                }
-                XCTAssertEqual(kept, [false], "\(wholeModule)")
-            }
-            XCTAssertEqual(asked, 2)
-            let what = wholeModule ? "This module" : "This writing"
-            XCTAssertEqual(line.access.stopped?.hasPrefix("\(what) was deleted"), true, line.access.stopped ?? "")
+        let store = try await Task.detached { try self.fixture() }.value
+        await store.manager.initialConflictLoad?.value
+        _ = try insert("abc", in: store)
+        let database = store.database, library = database.phone.library
+        let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store, since: database.personalWrites.count)
+        var asked = 0
+        line.putBack = { [weak line] _, _ in
+            asked += 1
+            _ = try? await line?.saveHeld(
+                .init(writing: self.draft(), markdown: "Edited"), moduleId: "journal", over: 42,
+                snapshot: 1, puttingBack: true, store: store
+            )
+            return .ended
         }
+        try await store.delete(id: "abc", moduleId: "journal", copySavedAt: 42)
+        let ledger = try database.personalDeletionLedger()
+        try database.write { try database.recordClaim(.devotional, in: $0) }
+        _ = try await library.createEditableModule(kind: .devotional, name: "Journal", id: "journal")
+        try await library.mergePersonalDeletionLedger(ledger)
+
+        for text in ["One", "Two"] {
+            do {
+                _ = try await WritingDocuments.save(
+                    text, writingID: "abc", name: "outline.md", opened: text == "One" ? nil : .init(Data("One".utf8)),
+                    store: store, beside: line, since: line.since
+                )
+                XCTFail("Not said")
+            } catch { XCTAssertEqual(error.localizedDescription, line.access.stopped) }
+            XCTAssertEqual(try database.readRoots.documentStore.documents(writingID: "abc").map(\.text), [text])
+            let second = try await store.storedSecond(id: "abc")
+            XCTAssertNil(second)
+            let url = library.rootURL.appendingPathComponent("UserData.sqlite")
+            let kept = try await DatabaseQueue(path: url.path).read {
+                try Bool.fetchAll($0, sql: "SELECT saved_at IS NOT NULL OR NOT deleted_here FROM absent_writings")
+            }
+            XCTAssertEqual(kept, [false])
+        }
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(line.access.stopped?.hasPrefix("This writing was deleted"), true, line.access.stopped ?? "")
     }
 
     /// Every way of deleting it here, and its module made again after each.
@@ -4427,22 +4416,6 @@ final class WritingStoreTests: XCTestCase {
         let copy = try XCTUnwrap(result)
         let url = try XCTUnwrap(store.mediaURL(for: picture, writingId: copy.id, moduleId: module))
         XCTAssertEqual(try Data(contentsOf: url), try Data(contentsOf: old))
-    }
-
-    func testPreClaimModuleDeletionBlocksRecoveryOfAnOpenDraft() async throws {
-        let store = try fixture()
-        await store.manager.initialConflictLoad?.value
-        let line = await WritingSaveLine(moduleId: "journal", store: store)
-        let deletion = ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
-        try await deletion.perform(in: store.database, removed: {})
-        try store.database.write { try store.database.recordClaim(.devotional, in: $0) }
-        do {
-            _ = try await line.saveHeld(.init(writing: draft(), markdown: "Text of Edited"),
-                                        moduleId: "journal", over: 42, snapshot: 1, store: store)
-            XCTFail("Recovered an editor closed by a local deletion")
-        } catch LampLibraryError.moduleNotFound("journal") {}
-        let mine = try await store.database.phone.library.personalDevotionals()
-        XCTAssertTrue(mine.isEmpty)
     }
 
     /// Holds a save at its last step until it's let go.

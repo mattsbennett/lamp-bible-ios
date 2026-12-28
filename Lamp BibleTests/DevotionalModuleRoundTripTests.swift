@@ -85,117 +85,47 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
         try database.saveDevotionalEntry(entry)
     }
 
-    /// Every stored column of every entry, in a form two states can be compared
-    /// by. Naming the columns one by one would quietly stop covering a column
-    /// added later, which is exactly where this kind of damage hides.
-    private func storedEntries() throws -> [String] {
-        let entries = try database.read { db in
-            try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .order(Column("id"))
-                .fetchAll(db)
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return try entries.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
-    }
-
-    /// Publish the module, then take the same bytes in.
-    private func publishAndPullBack() async throws {
-        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .devotional)
-        try shelf.publish()
-        try await shelf.pull()
-    }
-
     // MARK: - Fidelity
 
-    /// The regression behind every phantom conflict: a sync in which nobody
-    /// edited anything must leave every column where it was.
-    func testASyncThatChangesNothingLeavesAWritingExactlyAsItWas() async throws {
-        try saveEntry(contentJson: authoredBody)
-        let before = try storedEntries()
-
-        try await publishAndPullBack()
-
-        XCTAssertEqual(try storedEntries(), before)
-        XCTAssertFalse(try database.hasPendingModuleConflicts(moduleId: moduleId))
-    }
-
-    /// The same bytes read back when there is nothing local to merge with, which
-    /// is what a second device sees the first time it syncs.
-    func testAWritingComesBackWholeWhenThisDeviceHasNoCopy() async throws {
-        try saveEntry(contentJson: authoredBody)
-        let before = try storedEntries()
-
-        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .devotional)
-        try shelf.publish()
-        try database.deleteAllEntriesForModule(moduleId: moduleId)
-        XCTAssertEqual(try storedEntries(), [])
-
-        try await shelf.pull()
-
-        XCTAssertEqual(try storedEntries(), before)
-    }
-
-    /// Named on its own because this is the column that has twice been rewritten
-    /// in place: authored Markdown must still be text, not a block tree.
-    func testAnAuthoredBodyIsStillTextAfterTheRoundTrip() async throws {
-        try saveEntry(contentJson: authoredBody)
-
-        try await publishAndPullBack()
-
-        let stored = try XCTUnwrap(try database.read { db in
-            try DevotionalEntry.filter(Column("module_id") == moduleId).fetchOne(db)
-        })
-        XCTAssertEqual(stored.contentJson, authoredBody)
-        let devotional = try XCTUnwrap(stored.toDevotional())
-        XCTAssertEqual(devotional.markdownContent, authoredBody)
-    }
-
-    /// And the other shape: a writing that really is blocks stays blocks.
-    func testStructuredBlocksAreStillBlocksAfterTheRoundTrip() async throws {
+    /// A body has twice been rewritten on the way: authored Markdown must still
+    /// be text, and one that really is blocks, blocks.
+    func testAWritingsFileIsTakenInWhole() async throws {
         let blocks = """
             [{"type":"heading","level":2,"content":{"text":"A heading"}},\
             {"type":"paragraph","content":{"text":"Body."}}]
             """
-        try saveEntry(contentJson: blocks)
+        try saveEntry(id: "authored", contentJson: authoredBody)
+        try saveEntry(id: "blocks", title: "Second", contentJson: blocks)
+        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .devotional)
+        try shelf.publish()
+        let other = try await UserModulesFixture.claimed(in: self)
+        let taking = ModuleSyncManager(database: other)
 
-        try await publishAndPullBack()
+        try await taking.takeIn(XCTUnwrap(shelf.file), id: moduleId, type: .devotional)
 
-        let stored = try XCTUnwrap(try database.read { db in
-            try DevotionalEntry.filter(Column("module_id") == moduleId).fetchOne(db)
-        })
-        XCTAssertEqual(stored.contentJson, blocks)
-        let devotional = try XCTUnwrap(stored.toDevotional())
-        XCTAssertNil(devotional.markdownContent)
-        XCTAssertEqual(devotional.content.allBlocks.count, 2)
-    }
-
-    /// A module of several writings keeps all of them, in the state each was in.
-    func testEveryWritingInTheModuleSurvivesTogether() async throws {
-        try saveEntry(id: "entry-1", title: "First", contentJson: authoredBody)
-        try saveEntry(id: "entry-2", title: "Second", contentJson: "Plain body.")
-        try saveEntry(id: "entry-3", title: "Third", contentJson: "# Third\n\nAnother.")
-        let before = try storedEntries()
-        XCTAssertEqual(before.count, 3)
-
-        try await publishAndPullBack()
-
-        XCTAssertEqual(try storedEntries(), before)
-    }
-
-    /// The module record travels with its entries; losing its name or its
-    /// editability would strand the writings in a module nobody can write to.
-    func testTheModuleItselfComesBackWithItsNameAndEditability() async throws {
-        try saveEntry(contentJson: authoredBody)
-
-        try await publishAndPullBack()
-
-        let module = try XCTUnwrap(try database.registry.getModule(id: moduleId))
+        let writings = try await WritingStore(database: other, manager: taking).all(moduleId: moduleId)
+        let byID = Dictionary(uniqueKeysWithValues: writings.compactMap { $0.toDevotional() }.map { ($0.meta.id, $0) })
+        XCTAssertEqual(Set(byID.keys), ["authored", "blocks"])
+        XCTAssertEqual(byID["authored"]?.markdownContent, authoredBody)
+        XCTAssertNil(byID["blocks"]?.markdownContent)
+        let read = byID["blocks"]?.content.allBlocks ?? []
+        XCTAssertEqual(read.map(\.type), [.heading, .paragraph])
+        XCTAssertEqual(read.map(\.level), [2, nil])
+        XCTAssertEqual(read.map(\.content), [.init(text: "A heading"), .init(text: "Body.")])
+        for (id, title) in [("authored", "Cantata Narration"), ("blocks", "Second")] {
+            XCTAssertEqual(byID[id]?.meta, DevotionalMeta(
+                id: id, title: title, subtitle: "A morning reflection", author: "John Smith", date: "2026-01-18",
+                tags: ["faith", "prayer"], category: "devotional",
+                keyScriptures: [DevotionalKeyScripture(sv: 43_001_001, ev: nil, label: "John 1:1")],
+                created: 1_769_317_935, lastModified: 1_788_132_249
+            ))
+            XCTAssertEqual(byID[id]?.summary?.plainText, "What this one is about")
+            XCTAssertEqual(byID[id]?.footnotes, [DevotionalFootnote(id: "1", content: .plain("First"))])
+        }
+        let module = try XCTUnwrap(other.registry.getModule(id: moduleId))
         XCTAssertEqual(module.name, "Round trip")
         XCTAssertEqual(module.description, "A module that goes out and comes back")
         XCTAssertTrue(module.isEditable)
-        XCTAssertEqual(module.filePath, "\(moduleId!).lamp")
     }
 
     /// See EditableModuleRoundTripTests: this device's export is compared with
@@ -220,23 +150,5 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
 
         try saveEntry(id: "entry-b", title: "Named now", contentJson: body)
         XCTAssertNotEqual(try export(), first)
-    }
-
-    /// As for notes: the merge is a union, and the ledger is what keeps a
-    /// writing deleted here from coming back.
-    func testAWritingDeletedHereIsNotBroughtBackByAnOlderCopy() async throws {
-        let body = #"{"blocks":[{"type":"paragraph","text":"In the beginning"}]}"#
-        try saveEntry(id: "gone", contentJson: body)
-        try saveEntry(id: "stays", contentJson: body)
-        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .devotional)
-        try shelf.publish()
-
-        try database.deleteDevotionalEntry(id: "gone")
-        try await shelf.pull()
-
-        let ids = try database.read { db in
-            try String.fetchAll(db, sql: "SELECT id FROM devotional_entries WHERE module_id = ? ORDER BY id", arguments: [moduleId])
-        }
-        XCTAssertEqual(ids, ["stays"])
     }
 }

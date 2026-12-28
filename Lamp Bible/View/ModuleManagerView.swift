@@ -626,8 +626,8 @@ struct ModuleDeletion: Sendable {
         let write = [.notes, .devotional].contains(type)
             ? try await database.personalWrites.entry(since: since) : nil
         defer { write?.end() }
-        try database.conversionGate.beginEdit(type)
-        defer { database.conversionGate.endEdit(type) }
+        try database.beginEdit(type)
+        defer { database.endEdit(type) }
         // Core queues a removal itself if it's asked to, and only then. The
         // sync claim can land at any point after, so what was asked is kept,
         // not read again.

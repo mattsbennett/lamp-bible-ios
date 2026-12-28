@@ -419,6 +419,192 @@ final class LibraryLaunchGateTests: XCTestCase {
         XCTAssertEqual(ModuleDatabase.opens(of: device.store.fileURL).count, opens)
     }
 
+    // MARK: A kind left unclaimed
+
+    func testAFullStoreWhoseClaimsAllFailStopsAtTheScreen() async throws {
+        for syncOn in [nil, source] {
+            let device = await Device(try full(), syncOn: syncOn)
+            device.job.hook = { if $0 == .beforeCommit { throw POSIXError(.ENOSPC) } }
+            let state = await device.gate.start()
+            guard case .stopped(let stop) = state else { return XCTFail("\(state)") }
+            XCTAssertEqual(Set(stop.kinds), every)
+            XCTAssertFalse(device.states.contains(.open))
+            XCTAssertEqual(device.store.claimedKinds, [])
+        }
+    }
+
+    /// Which is why nothing need read the old store for one. A test's host
+    /// opens with its kinds unclaimed too, whatever its own store has.
+    func testAKindLeftUnclaimedHasNothingInTheOldStore() async throws {
+        // Every claim refused, then only the last.
+        for (isFull, made) in [(false, 0), (false, 8), (true, 0), (true, 8)] {
+            let label = "full=\(isFull) made=\(made)"
+            let device = await Device(isFull ? try full() : try UserModulesFixture.empty(in: self)), store = device.store
+            device.job.hook = { if $0 == .beforeCommit, store.claimedKinds.count == made { throw POSIXError(.ENOSPC) } }
+            var state = await device.gate.start()
+            if case .stopped = state {
+                XCTAssertTrue(isFull, label)
+                device.gate.openWithout()
+                state = await next(device.gate)
+            }
+            XCTAssertEqual(state, .open, label)
+            let left = every.subtracting(store.claimedKinds)
+            XCTAssertEqual(left.count, every.count - made, label)
+            for kind in left {
+                XCTAssertTrue(try store.read { try ConversionInventory.isEmpty(kind, in: $0) }, "\(label) \(kind)")
+            }
+        }
+    }
+
+    func testAKindLeftUnclaimedTakesNothingUntilItsClaim() async throws {
+        let modules = try moduleFiles()
+        XCTAssertEqual(Set(modules.keys), every)
+        for kind in LibraryConversion.order {
+            let (id, file) = try XCTUnwrap(modules[kind])
+            let device = try await opened(leaving: kind), store = device.store
+            let user = await Task.detached { store.userDatabase }.value
+            func remove(_ removed: (String) async -> Void) async throws {
+                try await ModuleDeletion(type: kind, moduleID: id, name: id, since: store.personalWrites.count)
+                    .perform(in: store, settings: user, defaults: device.suite.defaults, removed: removed)
+            }
+            func assertRefused(_ what: String, _ work: () async throws -> Void) async throws {
+                let before = try contents(of: store)
+                let said = await hearing {
+                    do {
+                        try await work()
+                        XCTFail("\(what) went on: \(kind)")
+                    } catch { XCTAssertEqual(error as? ModuleDatabase.KindNotReady, .init(kind: kind), "\(what): \(error)") }
+                }
+                XCTAssertEqual(said, [], "\(what) \(kind)")
+                XCTAssertEqual(try contents(of: store), before, "\(what) \(kind)")
+                XCTAssertEqual(store.personalWrites.insideCount, 0, "\(what) \(kind)")
+            }
+            device.manager.beforeInstall = { XCTFail("Began to take in \(kind)") }
+            try await assertRefused("Import") { try await device.manager.takeIn(file, id: id, type: kind) }
+            try await assertRefused("Removal") { try await remove { XCTFail("Recorded a removal of \($0)") } }
+            // As after a tap, where the library can have some already.
+            if !personal.contains(kind) {
+                try await install(file, id: id, in: store)
+                try await assertRefused("Import over") { try await device.manager.takeIn(file, id: id, type: kind) }
+                try await assertRefused("Removal from the library") { try await remove { XCTFail("Recorded a removal of \($0)") } }
+                try await store.phone.conversionLibrary.remove(moduleID: id)
+            }
+
+            // Neither was left open: its claim can be made.
+            device.job.hook = { _ in }
+            try await device.job.recoverClaims(source: nil, orEmpty: true)
+            XCTAssertTrue(store.isClaimed(kind), "\(kind)")
+            device.manager.beforeInstall = nil
+            let rows = try contents(of: store).rows
+            try await device.manager.takeIn(file, id: id, type: kind)
+            let landed = try await isInLibrary(id, kind, store)
+            XCTAssertTrue(landed, "\(kind)")
+            XCTAssertEqual(try contents(of: store).rows, rows, "\(kind)")
+        }
+    }
+
+    func testAPlanInTheAppsOwnUnclaimedStoreIsNotRemoved() async throws {
+        let store = ModuleDatabase.shared
+        XCTAssertFalse(store.claimedKinds.contains(.plan))
+        let user = UserDatabase.shared, id = "unready-\(UUID().uuidString)"
+        try user.updateSettings { $0.addPlan(id) }
+        defer { try? user.updateSettings { $0.removePlan(id) } }
+        do {
+            try await ReadingPlanLibrary.delete(planId: id)
+            XCTFail("Went on")
+        } catch { XCTAssertEqual(error as? ModuleDatabase.KindNotReady, .init(kind: .plan), "\(error)") }
+        XCTAssertTrue(user.getSettings().isPlanSelected(id))
+    }
+
+    func testWhatARefusalSays() {
+        let names = [
+            "quizzes", "reading plans", "dictionaries", "books", "commentaries", "translations", "highlights", "notes", "writing"
+        ]
+        XCTAssertEqual(LibraryConversion.order.map { ModuleDatabase.KindNotReady(kind: $0).localizedDescription }, names.map {
+            "Lamp hasn’t finished setting up your \($0). Close Lamp and open it again."
+        })
+    }
+
+    /// `beginEdit` in the store asks for the claim, where the conversion's
+    /// gate doesn't. Each way a module is put in or taken out asks it.
+    func testEveryImportAndDeletionAsksTheStoreFirst() throws {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Lamp Bible")
+        let files = try XCTUnwrap(fm.enumerator(at: app, includingPropertiesForKeys: nil)).compactMap { $0 as? URL }
+        let asking = try files.filter { $0.pathExtension == "swift" }.filter {
+            try String(contentsOf: $0, encoding: .utf8).contains(/conversionGate\s*\??\s*\.\s*(begin|end)Edit\b/)
+        }
+        XCTAssertEqual(asking.map(\.lastPathComponent), ["ModuleDatabase.swift"])
+
+        for (file, name) in [
+            ("Data/ModuleSyncManager.swift", "importModule(\n        fromDatabaseAt"), ("Data/ModuleSyncManager.swift", "importLamp("),
+            ("Data/ReadingPlanLibrary.swift", "delete("), ("View/ModuleManagerView.swift", "perform(\n"),
+        ] {
+            let parts = try String(contentsOf: app.appendingPathComponent(file), encoding: .utf8).components(separatedBy: "func " + name)
+            XCTAssertEqual(parts.count, 2, "\(file) has one \(name)")
+            let body = try XCTUnwrap(parts.last?.components(separatedBy: "\n    }\n").first)
+            XCTAssertTrue(body.contains(/\n        try database\.beginEdit\((.+)\)\n        defer \{ database\.endEdit\(\1\) \}\n/), "\(file) \(name)")
+        }
+    }
+
+    /// An empty store opened with only `kind` unclaimed.
+    private func opened(leaving kind: ModuleType) async throws -> Device {
+        let device = await Device(try UserModulesFixture.empty(in: self)), store = device.store
+        device.job.kinds = LibraryConversion.order.filter { $0 != kind } + [kind]
+        device.job.hook = { if $0 == .beforeCommit, store.claimedKinds.count == 8 { throw POSIXError(.ENOSPC) } }
+        await device.gate.pass()
+        XCTAssertEqual(device.gate.state, .open)
+        XCTAssertEqual(every.subtracting(store.claimedKinds), [kind])
+        return device
+    }
+
+    /// One module of each kind, as the file it is shared as.
+    private func moduleFiles() throws -> [ModuleType: (id: String, file: Data)] {
+        var files: [ModuleType: (id: String, file: Data)] = [:]
+        _ = try UserModulesFixture.settled(in: self, editableBook: false) {
+            files[$0.kind] = ($0.moduleID, try Data(contentsOf: $0.outputURL))
+        }
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        for (kind, id) in [(ModuleType.notes, "group"), (.devotional, "journal"), (.highlights, "verbs")] {
+            var shelf = ModuleShelf(manager: .forPass(in: store), moduleID: id, moduleType: kind)
+            try shelf.publish()
+            files[kind] = (id, try XCTUnwrap(shelf.file))
+        }
+        return files
+    }
+
+    private struct Contents: Equatable {
+        let files: [String]
+        let rows: [String: Int]
+    }
+
+    /// The name of every file a device keeps, and how much each table of its old store has.
+    private func contents(of store: ModuleDatabase) throws -> Contents {
+        let files = try fm.subpathsOfDirectory(atPath: store.documentsURL.path).filter { !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }
+        let rows = try store.read { db in
+            let tables = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+            return try Dictionary(uniqueKeysWithValues: tables.map {
+                ($0, try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \($0.quotedDatabaseIdentifier)") ?? 0)
+            })
+        }
+        return Contents(files: files.sorted(), rows: rows)
+    }
+
+    private func install(_ file: Data, id: String, in store: ModuleDatabase) async throws {
+        let url = fm.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)/\(id).lamp")
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: url.deletingLastPathComponent()) }
+        try file.write(to: url)
+        try await store.phone.conversionLibrary.installReporting(from: url)
+    }
+
+    private func isInLibrary(_ id: String, _ kind: ModuleType, _ store: ModuleDatabase) async throws -> Bool {
+        let library = store.phone.library
+        if kind == .highlights { return try await library.highlightSets().contains { $0.moduleID == id } }
+        if personal.contains(kind) { return try await library.editableModules().contains { $0.id == id && $0.kind == kind } }
+        return try await library.checkedModuleFiles().contains { $0.module.id == id && $0.module.kind == kind }
+    }
+
     // MARK: Pictures left in the older folder
 
     /// A store whose writing has its pictures in an older version's folder.

@@ -459,7 +459,7 @@ final class CommentaryPanelReadTests: XCTestCase {
             )
         }
         installed.append(id)
-        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: store)
         return seriesFull
     }
 
@@ -798,7 +798,7 @@ final class CommentaryPanelTimingTests: XCTestCase {
         try Self.rename(sqlite, to: id)
         let compiled = folder.appendingPathComponent("\(id).lamp")
         try LampZlib.compress(fileAt: sqlite, to: compiled)
-        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: manager.database)
     }
 
     private static func rename(_ sqlite: URL, to id: String) throws {
@@ -1097,7 +1097,7 @@ final class CommentaryPanelCoveringTests: XCTestCase {
         _ = try LampModuleCompiler().compileSeries(
             seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
         )
-        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: store)
         return seriesFull
     }
 

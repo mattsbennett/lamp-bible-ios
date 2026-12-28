@@ -152,6 +152,8 @@ final class OfferedModuleDownload {
             return .offered
         } catch is CannotTell {
             return .failed(Self.message(for: .tryLater, module: module))
+        } catch let error as ModuleDatabase.KindNotReady {
+            return .failed(error.localizedDescription)
         } catch {
             print("OfferedModuleDownload: \(module.id) not installed: \(type(of: error))")
             return .failed(Self.notSaved(on: UIDevice.current.kindName))

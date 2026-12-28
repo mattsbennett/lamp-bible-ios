@@ -719,7 +719,7 @@ class ModuleSyncManager: ObservableObject {
     }
 
     #if DEBUG
-    @TaskLocal static var beforeImportingRows: (@Sendable () async -> Void)?
+    @TaskLocal static var beforeImportingRows: (@Sendable () async throws -> Void)?
     #endif
 
     /// The module picked by hand, its file at `snapshot` and unpacked at
@@ -743,8 +743,8 @@ class ModuleSyncManager: ObservableObject {
         workFolder: URL,
         integrityChecked: Bool
     ) async throws -> CarriedMediaImport {
-        try database.conversionGate.beginEdit(type)
-        defer { database.conversionGate.endEdit(type) }
+        try database.beginEdit(type)
+        defer { database.endEdit(type) }
         defer {
             // Each reader's highlights are cached by chapter: what this
             // wrote isn't in them.
@@ -811,9 +811,6 @@ class ModuleSyncManager: ObservableObject {
             verifyIntegrity: !integrityChecked && !claimed
         )
 
-        #if DEBUG
-        await Self.beforeImportingRows?()
-        #endif
         let here = await LibrarySyncPass.here
         let prepared = try LampModuleMedia.prepare(
             databaseAt: tempURL, moduleID: fileInfo.id, kind: type,
@@ -827,6 +824,9 @@ class ModuleSyncManager: ObservableObject {
                 prepared, of: fileInfo.id, type: type, libraryPaths: [], claims: claims,
                 stagingFolder: workFolder.appendingPathComponent("placing", isDirectory: true), placed: &placed
             )
+            #if DEBUG
+            try await Self.beforeImportingRows?()
+            #endif
             if claimed {
                 // Keep the exact bytes the pass records, even across a kill
                 // before it saves the record. Only repack one whose carried
@@ -2547,8 +2547,8 @@ class ModuleSyncManager: ObservableObject {
         publishing: Bool = true
     ) async throws -> LampModuleMediaReport {
         // Keep the edit open through publication too.
-        try database.conversionGate.beginEdit(document.type)
-        defer { database.conversionGate.endEdit(document.type) }
+        try database.beginEdit(document.type)
+        defer { database.endEdit(document.type) }
         #if DEBUG
         try await beforeInstall?()
         #endif

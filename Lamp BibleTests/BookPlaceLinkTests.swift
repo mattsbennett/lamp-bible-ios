@@ -356,7 +356,7 @@ final class BookPlaceLinkTests: XCTestCase {
         let book = "place-keys-\(UUID().uuidString.prefix(8).lowercased())"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(book, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let store = try UserModulesFixture.empty(in: self)
+        let store = try await UserModulesFixture.claimed(in: self)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let json = folder.appendingPathComponent("book.json")
         try Data("""

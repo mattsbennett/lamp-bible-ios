@@ -41,35 +41,39 @@ enum ReadingPlanLibrary {
     /// Deletes one of the user's plans, here and from the synced library, and
     /// stops following it and drops its ticked readings, as the Mac does,
     /// unless a bundled plan of the same ID stands in.
-    @concurrent static func delete(planId: String) async throws {
-        try ModuleDatabase.shared.conversionGate.beginEdit(.plan)
-        defer { ModuleDatabase.shared.conversionGate.endEdit(.plan) }
+    @concurrent static func delete(planId: String, database: ModuleDatabase = .shared) async throws {
+        try database.beginEdit(.plan)
+        defer { database.endEdit(.plan) }
+        let manager = ModuleSyncManager.forPass(in: database)
         var queuedByCore = false
-        if ModuleDatabase.shared.isClaimed(.plan) {
-            queuedByCore = ModuleDatabase.shared.isSyncClaimed
+        if database.isClaimed(.plan) {
+            queuedByCore = database.isSyncClaimed
             // Only the person's explicit removal can also deselect a plan.
             do {
-                try await ModuleDatabase.shared.phone.remove(moduleID: planId, kind: .plan, queuingForSync: queuedByCore)
+                try await database.phone.remove(moduleID: planId, kind: .plan, queuingForSync: queuedByCore)
             } catch let error as RemovalUnfinished {
-                await ModuleSyncManager.shared.scheduleRemoval(at: ModuleSyncManager.shared.getStorage())
+                await manager.scheduleRemoval(at: manager.getStorage())
                 throw error
             }
         } else {
-            try ModuleDatabase.shared.deletePlan(id: planId)
+            try database.deletePlan(id: planId)
         }
-        let manager = ModuleSyncManager.shared, storage = await manager.getStorage()
+        let storage = await manager.getStorage()
         if queuedByCore {
             await manager.scheduleRemoval(at: storage)
         } else {
             await manager.removeFromLibrary(type: .plan, moduleId: planId, storage: storage)
         }
-        if ((try? PlanReads.bundled.getPlan(id: planId)) ?? nil) == nil {
-            try UserDatabase.shared.updateSettings { $0.removePlan(planId) }
-            // Unticked one by one, so the progress ledger carries it.
-            for reading in UserDatabase.shared.getCompletedReadings(forPlan: planId) {
-                try UserDatabase.shared.removeCompletedReading(reading.id)
-            }
-        }
+        try stopFollowing(planId: planId, in: database.userDatabase)
         WidgetDataService.shared.refreshWidget()
+    }
+
+    private static func stopFollowing(planId: String, in user: UserDatabase) throws {
+        guard ((try? PlanReads.bundled.getPlan(id: planId)) ?? nil) == nil else { return }
+        try user.updateSettings { $0.removePlan(planId) }
+        // Unticked one by one, so the progress ledger carries it.
+        for reading in user.getCompletedReadings(forPlan: planId) {
+            try user.removeCompletedReading(reading.id)
+        }
     }
 }

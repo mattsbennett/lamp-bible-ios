@@ -49,7 +49,7 @@ final class CommentaryReadsTests: XCTestCase {
             in: store.fileURL.deletingLastPathComponent(), includeExodus: includeExodus
         )
         let document = try await ModuleSyncManager.readDocument(at: series.outputURL)
-        try await manager.importDocument(document)
+        try UserModulesFixture.copy(series, into: store)
 
         func checkName() async throws {
             let books = try store.commentaries.getCommentaryBooks(moduleId: document.id)

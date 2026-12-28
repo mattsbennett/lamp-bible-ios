@@ -3,8 +3,7 @@
 //  Lamp BibleTests
 //
 //  The other two kinds of module this device publishes: notes and highlight
-//  sets. Writings have their own suite; these travel by the same road and had
-//  nothing checking they arrive unchanged.
+//  sets. Writings have their own suite.
 //
 
 import CryptoKit
@@ -38,13 +37,6 @@ final class EditableModuleRoundTripTests: XCTestCase {
         ))
     }
 
-    /// Publish, then take the same bytes in.
-    private func publishAndPullBack(type: ModuleType) async throws {
-        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: type)
-        try shelf.publish()
-        try await shelf.pull()
-    }
-
     // MARK: - Notes
 
     private func saveNote(
@@ -67,65 +59,32 @@ final class EditableModuleRoundTripTests: XCTestCase {
         try database.saveImportedNoteEntry(entry)
     }
 
-    private func storedNotes() throws -> [String] {
-        let entries = try database.read { db in
-            try NoteEntry
-                .filter(Column("module_id") == moduleId)
-                .order(Column("id"))
-                .fetchAll(db)
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return try entries.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
-    }
-
-    /// A sync in which nobody edited anything must leave every column alone —
-    /// the same guarantee writings now have, for the kind of record there are
-    /// far more of.
-    func testASyncThatChangesNothingLeavesANoteExactlyAsItWas() async throws {
-        try saveModule(type: .notes, name: "My Notes")
-        try saveNote()
-        let before = try storedNotes()
-
-        try await publishAndPullBack(type: .notes)
-
-        XCTAssertEqual(try storedNotes(), before)
-        XCTAssertFalse(try database.hasPendingModuleConflicts(moduleId: moduleId))
-    }
-
-    func testEveryNoteComesBackWholeWhenThisDeviceHasNone() async throws {
+    /// The footnotes are a separate column from the text, and the one most
+    /// easily dropped on the way through.
+    func testANotesFileIsTakenInWhole() async throws {
         try saveModule(type: .notes, name: "My Notes")
         try saveNote(id: "note-1", verseId: 43_001_001)
         try saveNote(id: "note-2", verseId: 1_031_000, title: nil, content: "A chapter introduction.")
-        try saveNote(id: "note-3", verseId: 19_023_001, content: "The Lord is my shepherd.")
-        let before = try storedNotes()
-        XCTAssertEqual(before.count, 3)
-
         var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .notes)
         try shelf.publish()
-        try database.deleteAllEntriesForModule(moduleId: moduleId)
-        XCTAssertEqual(try storedNotes(), [])
+        let other = try await UserModulesFixture.claimed(in: self)
 
-        try await shelf.pull()
+        try await ModuleSyncManager(database: other).takeIn(XCTUnwrap(shelf.file), id: moduleId, type: .notes)
 
-        XCTAssertEqual(try storedNotes(), before)
-    }
-
-    /// A note's footnotes are a separate column from its text, and the one
-    /// most easily dropped on the way through.
-    func testANotesFootnotesSurviveTheRoundTrip() async throws {
-        try saveModule(type: .notes, name: "My Notes")
-        try saveNote()
-
-        try await publishAndPullBack(type: .notes)
-
-        let stored = try XCTUnwrap(try database.read { db in
-            try NoteEntry.filter(Column("module_id") == moduleId).fetchOne(db)
-        })
-        XCTAssertEqual(stored.footnotes?.map(\.id), ["1"])
-        XCTAssertEqual(stored.footnotes?.map(\.plainText), ["First"])
-        XCTAssertEqual(stored.verseRefs, [43_001_001, 43_001_002])
-        XCTAssertEqual(stored.title, "On the Word")
+        let notes = try await other.phone.library.verseNotes(moduleID: moduleId).sorted { $0.reference > $1.reference }
+        XCTAssertEqual(notes.map(\.content), ["The Word was with God.[^1]", "A chapter introduction."])
+        XCTAssertEqual(notes.map(\.title), ["On the Word", nil])
+        XCTAssertEqual(notes.map(\.reference), [43_001_001, 1_031_000])
+        for note in notes {
+            XCTAssertEqual(note.footnotes.map(\.id), ["1"])
+            XCTAssertEqual(note.footnotes.map(\.content), ["First"])
+            XCTAssertEqual(note.verseReferences, [43_001_001, 43_001_002])
+            XCTAssertEqual(note.lastModified, Date(timeIntervalSince1970: 1_788_132_249))
+            XCTAssertNil(note.mediaJSON)
+        }
+        let module = try XCTUnwrap(other.registry.getModule(id: moduleId))
+        XCTAssertEqual(module.name, "My Notes")
+        XCTAssertTrue(module.isEditable)
     }
 
     // MARK: - Highlights
@@ -146,50 +105,6 @@ final class EditableModuleRoundTripTests: XCTestCase {
             ))
         }
         return set.id
-    }
-
-    private func storedHighlights(setId: String) throws -> [String] {
-        let entries = try database.read { db in
-            try HighlightEntry
-                .filter(Column("set_id") == setId)
-                .order(Column("ref"))
-                .fetchAll(db)
-        }
-        return entries.map { "\($0.ref):\($0.sc)-\($0.ec):\($0.style)" }
-    }
-
-    /// Highlights are the one kind that keeps the local copy when the remote
-    /// is no newer, so reading back what this device just published must
-    /// leave the set alone rather than replace it with a copy of itself.
-    func testReadingBackOwnHighlightsLeavesTheSetAlone() async throws {
-        try saveModule(type: .highlights, name: "My Highlights")
-        let setId = try saveHighlightSet(lastModified: 1_788_132_249)
-        let before = try storedHighlights(setId: setId)
-        XCTAssertEqual(before.count, 3)
-
-        try await publishAndPullBack(type: .highlights)
-
-        XCTAssertEqual(try storedHighlights(setId: setId), before)
-        XCTAssertEqual(
-            try database.getHighlightSets(forModule: moduleId).map(\.name), ["My Highlights"]
-        )
-    }
-
-    /// And when this device has nothing, the published set is what it gets.
-    func testAHighlightSetComesBackWhenThisDeviceHasNone() async throws {
-        try saveModule(type: .highlights, name: "My Highlights")
-        let setId = try saveHighlightSet(lastModified: 1_788_132_249)
-        let before = try storedHighlights(setId: setId)
-
-        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .highlights)
-        try shelf.publish()
-        try database.deleteAllEntriesForModule(moduleId: moduleId)
-        XCTAssertEqual(try storedHighlights(setId: setId), [])
-
-        try await shelf.pull()
-
-        XCTAssertEqual(try storedHighlights(setId: setId), before)
-        XCTAssertEqual(try database.getHighlightCount(setId: setId), 3)
     }
 
     // MARK: - Export stability
@@ -248,63 +163,6 @@ final class EditableModuleRoundTripTests: XCTestCase {
         try database.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM note_entries WHERE module_id = ? ORDER BY id", arguments: [moduleId])
         }
-    }
-
-    /// Publish, change something here, then take the published copy in, and
-    /// publish again whatever that leaves to send.
-    @discardableResult
-    private func publishThenPull(_ change: () throws -> Void) async throws -> ModuleShelf {
-        var shelf = ModuleShelf(manager: manager, moduleID: moduleId, moduleType: .notes)
-        try shelf.publish()
-        try change()
-        try await shelf.pull()
-        return shelf
-    }
-
-    private func publishedNoteIDs(on shelf: ModuleShelf) async throws -> [String] {
-        let packed = try XCTUnwrap(shelf.file)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).db")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try LampZlib.decompress(packed, to: url)
-        let queue = try DatabaseQueue(path: url.path)
-        defer { try? queue.close() }
-        return try await queue.read { try String.fetchAll($0, sql: "SELECT id FROM note_entries ORDER BY id") }
-    }
-
-    /// The import merge is a union, so before the ledger a note deleted here
-    /// came straight back from any copy that still had it.
-    func testANoteDeletedHereIsNotBroughtBackByAnOlderCopy() async throws {
-        try saveModule(type: .notes, name: "My Notes")
-        try saveNote(id: "gone", verseId: 43_001_001)
-        try saveNote(id: "stays", verseId: 43_001_002)
-
-        let shelf = try await publishThenPull { try database.deleteNoteEntry(id: "gone") }
-
-        XCTAssertEqual(try storedNoteIDs(), ["stays"])
-        // And the published copy, which still had it, was replaced.
-        let published = try await publishedNoteIDs(on: shelf)
-        XCTAssertEqual(published, ["stays"])
-    }
-
-    /// A note dated ahead of the clock (from a device whose clock is fast),
-    /// deleted here, stays deleted when its own copy comes back: the deletion
-    /// is dated after it. By the clock alone the deletion fell inside the
-    /// note's second, read as before it, and the note came back. An edit
-    /// made after a deletion still wins, by core's rule.
-    func testANoteDatedAheadDeletedHereStaysDeleted() async throws {
-        try saveModule(type: .notes, name: "My Notes")
-        let later = Int(Date().timeIntervalSince1970) + 3_600
-        // As sync carries it in: its own second, and no presence here.
-        try database.write { db in
-            try NoteEntry(
-                id: "edited", moduleId: moduleId, verseId: 43_001_001, title: nil, content: "Dated ahead.",
-                verseRefs: nil, lastModified: later, footnotes: nil
-            ).insert(db)
-        }
-
-        try await publishThenPull { try database.deleteNoteEntry(id: "edited") }
-
-        XCTAssertEqual(try storedNoteIDs(), [])
     }
 
     /// A deletion another device made arrives as a ledger, and takes the

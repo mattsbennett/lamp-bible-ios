@@ -38,16 +38,6 @@ struct ModuleShelf {
         }
         try store.clearPendingModulePublication(moduleId: moduleID)
     }
-
-    /// Takes the shelf's copy in, and puts back what the merge leaves of
-    /// this device's own.
-    mutating func pull() async throws {
-        guard let file else { throw ModuleStorageError.fileNotFound(moduleID) }
-        try await manager.takeIn(file, id: moduleID, type: moduleType)
-        if try manager.database.pendingModulePublications(type: moduleType).contains(moduleID) {
-            try publish()
-        }
-    }
 }
 
 extension ModuleSyncManager {

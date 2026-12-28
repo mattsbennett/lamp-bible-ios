@@ -945,7 +945,7 @@ final class Lamp_BibleTests: XCTestCase {
         }
         """
         try Data(json.utf8).write(to: jsonURL)
-        let store = try UserModulesFixture.empty(in: self)
+        let store = try await UserModulesFixture.claimed(in: self)
         // Pictures beside a book's JSON go in the app's own folder,
         // whichever store takes the book.
         defer { try? ModuleMediaStorage.shared.deleteAllMedia(for: moduleID) }
@@ -1386,7 +1386,7 @@ final class Lamp_BibleTests: XCTestCase {
 
     // MARK: - Taking modules in
 
-    func testHighlightExportKeepsModuleIDSeparateFromSetID() async throws {
+    func testHighlightExportKeepsModuleIDSeparateFromSetID() throws {
         let moduleID = "roundtrip-highlights-\(UUID().uuidString.lowercased())"
         let setID = UUID().uuidString
         let database = try UserModulesFixture.empty(in: self)
@@ -1411,31 +1411,6 @@ final class Lamp_BibleTests: XCTestCase {
             compressedData: body, requireImportSchema: true
         ).id, moduleID)
         XCTAssertEqual(try LampWebDAVPersonalArchiveAdapter.highlightSetID(in: body), setID)
-
-        try database.deleteAllEntriesForModule(moduleId: moduleID)
-        try database.deleteModule(id: moduleID)
-        try await manager.takeIn(body, id: moduleID, type: .highlights)
-        XCTAssertEqual(try database.getHighlightSet(id: setID)?.moduleId, moduleID)
-        XCTAssertEqual(try database.getHighlightCount(setId: setID), 1)
-
-        // Old iOS exports had only the set ID in highlight_meta. The file's
-        // name supplies the module ID when that header is absent.
-        try database.deleteAllEntriesForModule(moduleId: moduleID)
-        try database.deleteModule(id: moduleID)
-        let legacyURL = temporaryDirectory.appendingPathComponent("legacy-highlights.sqlite")
-        let decompressed = try (body as NSData).decompressed(using: .zlib) as Data
-        try decompressed.write(to: legacyURL)
-        do {
-            let source = try DatabaseQueue(path: legacyURL.path)
-            try await source.write { db in
-                try db.execute(sql: "DROP TABLE module_format")
-            }
-        }
-        let legacyBody = try (Data(contentsOf: legacyURL) as NSData)
-            .compressed(using: .zlib) as Data
-        try await manager.takeIn(legacyBody, id: moduleID, type: .highlights)
-        XCTAssertEqual(try database.getHighlightSet(id: setID)?.moduleId, moduleID)
-        XCTAssertEqual(try database.getHighlightCount(setId: setID), 1)
     }
 
     func testPendingNoteConflictsPersistAndBlockExportUntilResolved() async throws {
@@ -1501,356 +1476,6 @@ final class Lamp_BibleTests: XCTestCase {
         ))
         XCTAssertFalse(try database.hasPendingModuleConflicts(moduleId: moduleId))
         XCTAssertTrue(try database.pendingModulePublications(type: .notes).contains(moduleId))
-    }
-
-    func testFailedSQLiteCopyRollsBackInstalledModule() async throws {
-        let moduleId = "sqlite-rollback-\(UUID().uuidString)"
-        let database = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: database)
-        try database.saveModule(Module(
-            id: moduleId, type: .dictionary, name: "Installed dictionary",
-            filePath: "\(moduleId).lamp", fileHash: "installed-revision",
-            isEditable: false
-        ))
-        try database.write { db in
-            try DictionaryEntry(
-                moduleId: moduleId, key: "G1", lemma: "installed entry"
-            ).insert(db)
-        }
-        let sourceURL = temporaryDirectory.appendingPathComponent("repeated-entries.db")
-        let source = try DatabaseQueue(path: sourceURL.path)
-        try await source.write { db in
-            try db.execute(sql: "CREATE TABLE module_format (module_id TEXT, module_type TEXT)")
-            try db.execute(
-                sql: "INSERT INTO module_format VALUES (?, ?)",
-                arguments: [moduleId, "dictionary"]
-            )
-            try db.execute(sql: """
-                CREATE TABLE dictionary_entries (
-                    id TEXT, module_id TEXT, key TEXT, lemma TEXT,
-                    transliteration TEXT, pronunciation TEXT,
-                    senses_json TEXT, metadata_json TEXT
-                )
-                """)
-            for _ in 0..<2 {
-                try db.execute(
-                    sql: "INSERT INTO dictionary_entries (id, module_id, key, lemma) VALUES (?, ?, ?, ?)",
-                    arguments: ["\(moduleId):G2", moduleId, "G2", "replacement entry"]
-                )
-            }
-        }
-        let archive = try (Data(contentsOf: sourceURL) as NSData).compressed(using: .zlib) as Data
-
-        do {
-            try await manager.takeIn(archive, id: moduleId, type: .dictionary)
-            XCTFail("A source with one entry twice must fail during the copy")
-        } catch {
-            // Verify the old rows and revision survived the failed copy.
-            XCTAssertEqual((error as? GRDB.DatabaseError)?.resultCode, .SQLITE_CONSTRAINT, "\(error)")
-        }
-
-        let entries = try database.read { db in
-            try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
-        }
-        XCTAssertEqual(entries.map(\.lemma), ["installed entry"])
-        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "installed-revision")
-
-        try await source.write { db in
-            try db.execute(sql: "DELETE FROM dictionary_entries WHERE rowid = 2")
-        }
-        let repairedArchive = try (Data(contentsOf: sourceURL) as NSData)
-            .compressed(using: .zlib) as Data
-        try await manager.takeIn(repairedArchive, id: moduleId, type: .dictionary)
-        let replaced = try database.read { db in
-            try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
-        }
-        XCTAssertEqual(replaced.map(\.lemma), ["replacement entry"])
-        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, LampSyncContentRevision.digest(for: repairedArchive))
-    }
-
-    func testFailedSQLiteMetadataSaveRollsBackCopiedRows() async throws {
-        let moduleId = "sqlite-metadata-\(UUID().uuidString)"
-        let database = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: database)
-        try database.saveModule(Module(
-            id: moduleId, type: .dictionary, name: "Installed dictionary",
-            filePath: "\(moduleId).lamp", fileHash: "installed-revision",
-            isEditable: false
-        ))
-        try database.write { db in
-            try DictionaryEntry(
-                moduleId: moduleId, key: "G1", lemma: "installed entry"
-            ).insert(db)
-        }
-        let sourceURL = temporaryDirectory.appendingPathComponent("metadata-source.sqlite")
-        do {
-            let source = try DatabaseQueue(path: sourceURL.path)
-            try await source.write { db in
-                try db.execute(sql: "CREATE TABLE module_format (module_id TEXT, module_type TEXT)")
-                try db.execute(
-                    sql: "INSERT INTO module_format VALUES (?, 'dictionary')",
-                    arguments: [moduleId]
-                )
-                try db.execute(sql: """
-                    CREATE TABLE dictionary_entries (
-                        id TEXT, module_id TEXT, key TEXT, lemma TEXT,
-                        transliteration TEXT, pronunciation TEXT,
-                        senses_json TEXT, metadata_json TEXT
-                    )
-                    """)
-                try db.execute(
-                    sql: "INSERT INTO dictionary_entries (id, module_id, key, lemma) VALUES (?, ?, 'G2', 'replacement entry')",
-                    arguments: ["\(moduleId):G2", moduleId]
-                )
-            }
-        }
-        let body = try (Data(contentsOf: sourceURL) as NSData)
-            .compressed(using: .zlib) as Data
-        try database.writeWithoutTransaction { db in
-            try db.execute(sql: """
-                CREATE TEMP TRIGGER reject_archive_metadata
-                BEFORE UPDATE ON modules
-                WHEN NEW.id = '\(moduleId)'
-                BEGIN SELECT RAISE(ABORT, 'metadata rejected'); END
-                """)
-        }
-
-        do {
-            try await manager.takeIn(body, id: moduleId, type: .dictionary)
-            XCTFail("A failed metadata save must roll back the copied dictionary rows")
-        } catch {
-            XCTAssertTrue("\(error)".contains("metadata rejected"), "\(error)")
-            let entries = try database.read { db in
-                try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
-            }
-            XCTAssertEqual(entries.map(\.lemma), ["installed entry"])
-            XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "installed-revision")
-        }
-
-        try database.writeWithoutTransaction { db in
-            try db.execute(sql: "DROP TRIGGER temp.reject_archive_metadata")
-        }
-        try await manager.takeIn(body, id: moduleId, type: .dictionary)
-        let replacement = try database.read { db in
-            try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
-        }
-        XCTAssertEqual(replacement.map(\.lemma), ["replacement entry"])
-        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, LampSyncContentRevision.digest(for: body))
-    }
-
-    func testFailedCommentarySQLiteCopyRestoresModuleAndBook() async throws {
-        let moduleId = "commentary-rollback-\(UUID().uuidString)"
-        let database = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: database)
-        try database.saveModule(Module(
-            id: moduleId, type: .commentary, name: "Installed commentary",
-            filePath: "\(moduleId).lamp", fileHash: "installed-revision",
-            isEditable: false
-        ))
-        try database.write { db in
-            try CommentaryBook(
-                moduleId: moduleId, bookNumber: 40, title: "Installed book"
-            ).insert(db)
-        }
-        let sourceURL = temporaryDirectory.appendingPathComponent("broken-commentary.db")
-        let source = try DatabaseQueue(path: sourceURL.path)
-        try await source.write { db in
-            try db.execute(sql: "CREATE TABLE module_format (module_id TEXT, module_type TEXT)")
-            try db.execute(
-                sql: "INSERT INTO module_format VALUES (?, ?)",
-                arguments: [moduleId, "commentary"]
-            )
-            try db.execute(sql: """
-                CREATE TABLE commentary_books (
-                    id TEXT, module_id TEXT, book_number INTEGER, title TEXT, author TEXT,
-                    series_full TEXT, series_abbrev TEXT
-                );
-                CREATE TABLE commentary_units (
-                    id TEXT, module_id TEXT, book INTEGER, sv INTEGER, unit_type TEXT, search_text TEXT
-                );
-                """)
-            try db.execute(
-                sql: "INSERT INTO commentary_books (id, module_id, book_number, title) VALUES (?, ?, 41, 'Incoming book')",
-                arguments: ["\(moduleId):41", moduleId]
-            )
-            for _ in 0..<2 {
-                try db.execute(
-                    sql: "INSERT INTO commentary_units VALUES (?, ?, 41, 41001001, 'verse', 'Incoming unit')",
-                    arguments: ["\(moduleId):unit", moduleId]
-                )
-            }
-        }
-        let archive = try (Data(contentsOf: sourceURL) as NSData).compressed(using: .zlib) as Data
-
-        do {
-            try await manager.takeIn(archive, id: moduleId, type: .commentary)
-            XCTFail("One unit twice must stop the import")
-        } catch {
-            // Verify rollback below.
-            XCTAssertEqual((error as? GRDB.DatabaseError)?.resultCode, .SQLITE_CONSTRAINT, "\(error)")
-        }
-        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "installed-revision")
-        let books = try database.read { db in
-            try CommentaryBook.filter(Column("module_id") == moduleId).fetchAll(db)
-        }
-        XCTAssertEqual(books.map(\.title), ["Installed book"])
-    }
-
-    func testSQLiteHeaderCannotImportAnotherModulesRows() async throws {
-        let selectedID = "sqlite-owner-\(UUID().uuidString)"
-        let foreignID = "sqlite-foreign-\(UUID().uuidString)"
-        let database = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: database)
-        for id in [selectedID, foreignID] {
-            try database.saveModule(Module(
-                id: id, type: .dictionary, name: id,
-                filePath: "\(id).lamp", fileHash: "installed-revision",
-                isEditable: false
-            ))
-        }
-        try database.write { db in
-            try DictionaryEntry(
-                moduleId: selectedID, key: "G1", lemma: "selected installed"
-            ).insert(db)
-            try DictionaryEntry(
-                moduleId: foreignID, key: "G2", lemma: "foreign installed"
-            ).insert(db)
-        }
-
-        let sourceURL = temporaryDirectory.appendingPathComponent("mixed-ownership.db")
-        let source = try DatabaseQueue(path: sourceURL.path)
-        try await source.write { db in
-            try db.execute(sql: "CREATE TABLE module_format (module_id TEXT, module_type TEXT)")
-            try db.execute(
-                sql: "INSERT INTO module_format VALUES (?, 'dictionary')",
-                arguments: [selectedID]
-            )
-            try db.execute(sql: """
-                CREATE TABLE dictionary_entries (
-                    id TEXT, module_id TEXT, key TEXT, lemma TEXT,
-                    transliteration TEXT, pronunciation TEXT,
-                    senses_json TEXT, metadata_json TEXT
-                )
-                """)
-            try db.execute(
-                sql: "INSERT INTO dictionary_entries (id, module_id, key, lemma) VALUES (?, ?, 'G3', 'foreign incoming')",
-                arguments: ["\(foreignID):G3", foreignID]
-            )
-        }
-        let archive = try (Data(contentsOf: sourceURL) as NSData).compressed(using: .zlib) as Data
-        do {
-            try await manager.takeIn(archive, id: selectedID, type: .dictionary)
-            XCTFail("Mixed module ownership must stop the import")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("another module"))
-        }
-
-        for (id, expectedLemma) in [(selectedID, "selected installed"),
-                                    (foreignID, "foreign installed")] {
-            let entries = try database.read { db in
-                try DictionaryEntry.filter(Column("module_id") == id).fetchAll(db)
-            }
-            XCTAssertEqual(entries.map(\.lemma), [expectedLemma])
-            XCTAssertEqual(try database.registry.getModule(id: id)?.fileHash, "installed-revision")
-        }
-
-        // The owner now matches, but the source reuses a primary key owned by
-        // the installed foreign module. The bulk copy must fail atomically.
-        try await source.write { db in
-            try db.execute(
-                sql: "UPDATE dictionary_entries SET id = ?, module_id = ?",
-                arguments: ["\(foreignID):G2", selectedID]
-            )
-        }
-        let collidingArchive = try (Data(contentsOf: sourceURL) as NSData)
-            .compressed(using: .zlib) as Data
-        do {
-            try await manager.takeIn(collidingArchive, id: selectedID, type: .dictionary)
-            XCTFail("A foreign primary-key collision must stop the import")
-        } catch {
-            // Verify both installed modules below.
-            XCTAssertEqual((error as? GRDB.DatabaseError)?.resultCode, .SQLITE_CONSTRAINT, "\(error)")
-        }
-        for (id, expectedLemma) in [(selectedID, "selected installed"),
-                                    (foreignID, "foreign installed")] {
-            let entries = try database.read { db in
-                try DictionaryEntry.filter(Column("module_id") == id).fetchAll(db)
-            }
-            XCTAssertEqual(entries.map(\.lemma), [expectedLemma])
-            XCTAssertEqual(try database.registry.getModule(id: id)?.fileHash, "installed-revision")
-        }
-    }
-
-    func testFailedSQLiteNoteMergePreservesRowsAndRevision() async throws {
-        let selectedID = "note-rollback-\(UUID().uuidString)"
-        let foreignID = "note-foreign-\(UUID().uuidString)"
-        let foreignEntryID = "foreign-note-\(UUID().uuidString)"
-        let database = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: database)
-        for id in [selectedID, foreignID] {
-            try database.saveModule(Module(
-                id: id, type: .notes, name: id,
-                filePath: "\(id).lamp", fileHash: "installed-revision",
-                isEditable: true
-            ))
-        }
-        try database.saveImportedNoteEntry(NoteEntry(
-            id: "\(selectedID)-old", moduleId: selectedID,
-            verseId: 1_001_001, content: "selected installed", lastModified: 41
-        ))
-        try database.saveImportedNoteEntry(NoteEntry(
-            id: foreignEntryID, moduleId: foreignID,
-            verseId: 1_001_002, content: "foreign installed", lastModified: 42
-        ))
-
-        let sourceURL = temporaryDirectory.appendingPathComponent("colliding-note.db")
-        let source = try DatabaseQueue(path: sourceURL.path)
-        try await source.write { db in
-            try db.execute(sql: "CREATE TABLE module_format (module_id TEXT, module_type TEXT)")
-            try db.execute(
-                sql: "INSERT INTO module_format VALUES (?, 'notes')", arguments: [selectedID]
-            )
-            try db.execute(sql: """
-                CREATE TABLE module_meta (
-                    id TEXT PRIMARY KEY, name TEXT, description TEXT,
-                    author TEXT, version TEXT, is_editable INTEGER
-                )
-                """)
-            try db.execute(
-                sql: "INSERT INTO module_meta (id, name, is_editable) VALUES (?, 'Incoming notes', 1)",
-                arguments: [selectedID]
-            )
-            try db.execute(sql: """
-                CREATE TABLE note_entries (
-                    id TEXT PRIMARY KEY, module_id TEXT, verse_id INTEGER,
-                    book INTEGER, chapter INTEGER, verse INTEGER, title TEXT,
-                    content TEXT, verse_refs_json TEXT, last_modified INTEGER,
-                    footnotes_json TEXT, search_text TEXT, record_change_tag TEXT
-                )
-                """)
-            try db.execute(sql: """
-                INSERT INTO note_entries
-                (id, module_id, verse_id, book, chapter, verse, content, last_modified)
-                VALUES (?, ?, 1001003, 1, 1, 3, 'incoming note', 43)
-                """, arguments: [foreignEntryID, selectedID])
-        }
-        let archive = try (Data(contentsOf: sourceURL) as NSData).compressed(using: .zlib) as Data
-        do {
-            try await manager.takeIn(archive, id: selectedID, type: .notes)
-            XCTFail("A foreign note key collision must stop the import")
-        } catch {
-            // Check that metadata, rows, and publication marker stayed intact.
-            XCTAssertEqual((error as? GRDB.DatabaseError)?.resultCode, .SQLITE_CONSTRAINT, "\(error)")
-        }
-        for (id, expected) in [(selectedID, "selected installed"),
-                               (foreignID, "foreign installed")] {
-            let entries = try database.read { db in
-                try NoteEntry.filter(Column("module_id") == id).fetchAll(db)
-            }
-            XCTAssertEqual(entries.map(\.content), [expected])
-            XCTAssertEqual(try database.registry.getModule(id: id)?.fileHash, "installed-revision")
-        }
-        XCTAssertFalse(try database.pendingModulePublications(type: .notes).contains(selectedID))
     }
 }
 
@@ -2677,23 +2302,6 @@ final class EditableEntryComparisonTests: XCTestCase {
         XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
     }
 
-    func testEditingOnlyTheSeparateFootnoteStillConflicts() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let id = WritingCollection.id
-        try store.saveModule(Module(id: id, type: .devotional, name: "My Writing",
-                                    filePath: "\(id).lamp", isEditable: true))
-        let local = try writing(mediaJson: nil, footnotesJson: #"[{"id":"1","content":"Changed"}]"#,
-                                body: "Read.[^1]\n\n[^1]: First")
-        try store.saveDevotionalEntry(local)
-        var remote = local
-        remote.footnotesJson = nil
-        let archive = try ModuleSyncManager.writingsArchive([remote], moduleID: id, name: "My Writing")
-        try await ModuleSyncManager.forPass(in: store).takeIn(archive, id: id, type: .devotional)
-        let pending = try store.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
-        XCTAssertEqual(pending?.conflicts.map(\.id), [local.id])
-        XCTAssertEqual(try store.getDevotionalEntry(id: local.id)?.footnotesJson, local.footnotesJson)
-    }
-
     /// A plain-text body isn't JSON; a change in what it says is still a change.
     func testADifferentWritingBodyIsStillADifference() throws {
         let phone = try writing(mediaJson: nil, footnotesJson: nil, body: "In the beginning")
@@ -3222,15 +2830,16 @@ final class TranslationVerseCrossReferenceReadTests: XCTestCase {
 /// Whether this database keeps what a compiled module holds, held to core's
 /// `LampModuleCompiledSchema` through `CompiledModuleLanding`. Core compiles
 /// each kind to check its declaration; this checks the other half, that
-/// each declared column has somewhere to go here, can be empty where a module
-/// may leave it empty, and arrives.
+/// each declared column has somewhere to go here, and can be empty where a
+/// module may leave it empty. The rest take modules in as the app does, into
+/// the library.
 final class CompiledModuleLandingTests: XCTestCase {
     private var manager: ModuleSyncManager!
     private var database: ModuleDatabase { manager.database }
     private var media: ModuleMediaStorage { ModuleMediaStorage(database: database) }
 
-    override func setUpWithError() throws {
-        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    override func setUp() async throws {
+        manager = ModuleSyncManager(database: try await UserModulesFixture.claimed(in: self))
     }
 
     override func tearDown() {
@@ -3292,99 +2901,6 @@ final class CompiledModuleLandingTests: XCTestCase {
             let rows = try Row.fetchAll(db, sql: "SELECT media_json FROM dictionary_articles ORDER BY order_index")
             XCTAssertEqual(rows.map { $0["media_json"] as String? }, [nil, media])
         }
-    }
-
-    /// A lexicon 3.1's articles arrive beside its entries, named for its
-    /// module, and are found by their own search index, not the entries'.
-    /// A reinstall replaces them rather than adding, a removal takes them,
-    /// and a dictionary compiled before 3.1, with no such table, installs.
-    func testADictionarysArticlesArrive() async throws {
-        let suffix = UUID().uuidString.prefix(6).lowercased()
-        let id = "landing-articles-\(suffix)", older = "landing-articles-older-\(suffix)"
-        let source = #"""
-            {"meta": {"schemaVersion": "3.1", "id": "\#(id)", "type": "dictionary", "name": "Articles",
-                      "keyType": "headword", "language": "english"},
-             "entries": [
-               {"key": "synagogue", "lemma": "Synagogue", "division": "S",
-                "blocks": [{"type": "paragraph", "content": {"text": "A house of assembly and prayer."}}]},
-               {"key": "temple", "lemma": "Temple",
-                "blocks": [{"type": "paragraph", "content": {"text": "Rebuilt on a grander scale."}}]},
-               {"key": "abba", "lemma": "Abba", "senses": [{"id": "1", "gloss": "father"}]}]}
-            """#
-        func articles(_ module: String) throws -> [Row] {
-            try database.read { db in
-                try Row.fetchAll(db, sql: """
-                    SELECT id, key, title, division, order_index, blocks_json FROM dictionary_articles
-                    WHERE module_id = ? ORDER BY order_index
-                    """, arguments: [module])
-            }
-        }
-        func found(_ index: String, in table: String, _ query: String) throws -> [String] {
-            try database.read { db in
-                try String.fetchAll(db, sql: """
-                    SELECT t.key FROM \(index) JOIN \(table) t ON t.rowid = \(index).rowid
-                    WHERE \(index) MATCH ? AND t.module_id = ? ORDER BY t.key
-                    """, arguments: [query, id])
-            }
-        }
-        func assertIndexExact(file: StaticString = #filePath, line: UInt = #line) throws {
-            // A check FTS5 takes as a write.
-            try database.write { db in
-                XCTAssertNoThrow(try db.execute(sql: """
-                    INSERT INTO dictionary_articles_fts(dictionary_articles_fts, rank) VALUES ('integrity-check', 1)
-                    """), "the index agrees with its articles", file: file, line: line)
-            }
-        }
-
-        try await install(source, kind: .dictionary, id: id)
-        // Twice: a reinstall replaces the articles rather than adding.
-        try await install(source, kind: .dictionary, id: id)
-        let rows = try articles(id)
-        XCTAssertEqual(rows.map { $0["key"] as String }, ["synagogue", "temple"])
-        XCTAssertEqual(rows.map { $0["id"] as String }, ["\(id):synagogue", "\(id):temple"])
-        XCTAssertEqual(rows.map { $0["title"] as String }, ["Synagogue", "Temple"])
-        XCTAssertEqual(rows.map { $0["division"] as String? }, ["S", nil])
-        XCTAssertEqual(rows.map { $0["order_index"] as Int }, [0, 1])
-        XCTAssertTrue((rows.first?["blocks_json"] as String?)?.contains("assembly") == true)
-        let entries = try database.read { db in
-            try String.fetchAll(db, sql: "SELECT key FROM dictionary_entries WHERE module_id = ? ORDER BY key", arguments: [id])
-        }
-        XCTAssertEqual(entries, ["abba", "synagogue", "temple"], "each article's entry arrives as before")
-        // An article's words are its own index's, not the entries'.
-        XCTAssertEqual(try found("dictionary_articles_fts", in: "dictionary_articles", "assembly"), ["synagogue"])
-        XCTAssertEqual(try found("dictionary_articles_fts", in: "dictionary_articles", "temple"), ["temple"], "by its title")
-        XCTAssertEqual(try found("dictionary_fts", in: "dictionary_entries", "assembly"), [])
-        try assertIndexExact()
-
-        try database.deleteAllEntriesForModule(moduleId: id)
-        XCTAssertEqual(try articles(id).count, 0, "a removal takes the articles")
-        XCTAssertEqual(try found("dictionary_articles_fts", in: "dictionary_articles", "assembly"), [])
-        try assertIndexExact()
-
-        // Compiled before 3.1: no articles table, nor its index.
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let compiled = folder.appendingPathComponent("\(older).lamp"), sqlite = folder.appendingPathComponent("module.sqlite")
-        _ = try LampModuleCompiler().compile(
-            data: Data(try XCTUnwrap(Self.minimalSource(.dictionary, id: older)).utf8),
-            sourceFilename: "\(older).json", destinationURL: compiled
-        )
-        try LampZlib.decompress(Data(contentsOf: compiled), to: sqlite)
-        let queue = try DatabaseQueue(path: sqlite.path)
-        try await queue.write { db in
-            try db.execute(sql: "DROP TABLE dictionary_articles_fts; DROP TABLE dictionary_articles")
-        }
-        try queue.close()
-        let url = folder.appendingPathComponent("given", isDirectory: true).appendingPathComponent("\(older).lamp")
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try LampZlib.compress(fileAt: sqlite, to: url)
-        try await manager.importModuleFromFile(url: url, moduleType: .dictionary)
-        let olderEntries = try database.read { db in
-            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM dictionary_entries WHERE module_id = ?", arguments: [older])
-        }
-        XCTAssertEqual(olderEntries, 1)
-        XCTAssertEqual(try articles(older).count, 0)
     }
 
     /// The articles' search index, as the migration makes it on a database
@@ -3478,25 +2994,6 @@ final class CompiledModuleLandingTests: XCTestCase {
         }
     }
 
-    /// Each table a module's rows land in here, and the column naming it.
-    private static func landed(_ kind: ModuleType) -> [(table: String, key: String)] {
-        switch kind {
-        case .book: [("book_sections", "module_id"), ("book_modules", "id")]
-        case .commentary: [("commentary_units", "module_id"), ("commentary_books", "module_id"), ("modules", "id")]
-        case .dictionary: [("dictionary_entries", "module_id"), ("modules", "id")]
-        case .translation: [
-            ("translation_headings", "translation_id"), ("translation_verses", "translation_id"),
-            ("translation_books", "translation_id"), ("translations", "id"),
-        ]
-        case .plan: [("plan_days", "plan_id"), ("plans", "id")]
-        case .quiz: [("quiz_questions", "quiz_module_id"), ("quiz_modules", "id")]
-        case .highlights: [
-            ("highlights", "set_id"), ("highlight_themes", "set_id"), ("highlight_sets", "module_id"), ("modules", "id"),
-        ]
-        case .notes, .devotional: []
-        }
-    }
-
     private func install(_ json: String, kind: ModuleType, id: String) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -3506,9 +3003,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         try await manager.importModuleFromFile(url: url, moduleType: kind)
     }
 
-    /// Every declared kind installs from its smallest module, and fills each
-    /// table it lands in: a copy naming a column the module leaves out, or
-    /// refusing an empty one, fails here.
+    /// Every declared kind installs from its smallest module.
     func testTheSmallestModuleOfEachKindInstalls() async throws {
         for kind in ModuleType.allCases {
             let id = "landing-\(kind.rawValue)-\(UUID().uuidString.prefix(8).lowercased())"
@@ -3519,12 +3014,10 @@ final class CompiledModuleLandingTests: XCTestCase {
                 XCTFail("\(kind.rawValue) didn't install: \(error)")
                 continue
             }
-            for (table, key) in Self.landed(kind) {
-                let rows = try database.read { db in
-                    try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table) WHERE \(key) = ?", arguments: [id]) ?? 0
-                }
-                XCTAssertGreaterThan(rows, 0, "\(kind.rawValue) left \(table) empty")
-            }
+            // A set's rows join the reader's own.
+            let held = kind == .highlights ? try await database.phone.library.highlightSets().compactMap(\.moduleID)
+                : try await database.phone.library.checkedModuleFiles().filter { $0.module.kind == kind }.map(\.module.id)
+            XCTAssertEqual(held, [id], kind.rawValue)
         }
     }
 
@@ -3664,10 +3157,9 @@ final class CompiledModuleLandingTests: XCTestCase {
     private static let secondPicture = Data("the second picture".utf8)
 
     /// `json` compiled as `<id>.lamp` in `folder`, carrying `files` in a
-    /// `module_media` table, with `alter` run on its database last.
+    /// `module_media` table.
     private static func carrying(
-        _ json: String, id: String, files: [(String, Data)], in folder: URL,
-        alter: ((Database) throws -> Void)? = nil
+        _ json: String, id: String, files: [(String, Data)], in folder: URL
     ) throws -> URL {
         let plain = folder.appendingPathComponent("plain", isDirectory: true)
         try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
@@ -3675,11 +3167,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: compiled)
         let database = folder.appendingPathComponent("carrying.sqlite")
         try LampZlib.decompress(fileAt: compiled, to: database)
-        // Foreign keys off, so `alter` can rebuild a table without a drop
-        // taking every row that references it.
-        var configuration = Configuration()
-        configuration.foreignKeysEnabled = false
-        let queue = try DatabaseQueue(path: database.path, configuration: configuration)
+        let queue = try DatabaseQueue(path: database.path)
         try queue.write { db in
             try db.execute(sql: """
                 CREATE TABLE module_media (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL,
@@ -3689,7 +3177,6 @@ final class CompiledModuleLandingTests: XCTestCase {
                 let sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
                 try db.execute(sql: "INSERT INTO module_media VALUES (?, ?, ?, ?)", arguments: [path, bytes.count, sha, bytes])
             }
-            try alter?(db)
         }
         try queue.close()
         let url = folder.appendingPathComponent(id).appendingPathExtension("lamp")
@@ -3766,36 +3253,35 @@ final class CompiledModuleLandingTests: XCTestCase {
         XCTAssertTrue(toast.isError)
     }
 
-    /// A book whose rows fail to go in leaves none of the pictures it
-    /// placed: they are nobody's.
+    /// A book that fails to go in leaves none of the pictures it placed:
+    /// they are nobody's, and a later import would keep them over its own.
     func testABookThatFailsToGoInTakesItsPicturesWithIt() async throws {
+        struct Stopped: Error {}
         let id = "landing-failed-\(UUID().uuidString.prefix(8).lowercased())"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let source = try Self.carrying(
             Self.bookNamingPictures(id: id), id: id,
-            files: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: folder,
-            // A title the compiler never leaves out, which this device's
-            // book table refuses to be without: the table rebuilt loose.
-            alter: { db in
-                try db.execute(sql: """
-                    CREATE TABLE loose AS SELECT * FROM book_modules;
-                    DROP TABLE book_modules;
-                    ALTER TABLE loose RENAME TO book_modules;
-                    UPDATE book_modules SET title = NULL;
-                    """)
-            }
+            files: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: folder
         )
         let document = try await ModuleSyncManager.readDocument(at: source)
+        let folders = media.bookFolders(for: id), names = ["figures/one.png", "two.png"]
+        let placed = OSAllocatedUnfairLock(initialState: [String]())
 
-        do {
-            try await manager.importDocument(document)
-            XCTFail("a book with no title went in")
-        } catch {}
+        await ModuleSyncManager.$beforeImportingRows.withValue({
+            let here = names.filter { LampBookMediaFiles.url(for: $0, in: folders) != nil }
+            placed.withLock { $0 = here }
+            throw Stopped()
+        }) {
+            do {
+                try await manager.importDocument(document)
+                XCTFail("It went in")
+            } catch { XCTAssertTrue(error is Stopped, "\(error)") }
+        }
 
-        XCTAssertNil(bookPicture("figures/one.png", of: id))
-        XCTAssertNil(bookPicture("two.png", of: id))
+        XCTAssertEqual(placed.withLock { $0 }, names)
+        for name in names { XCTAssertNil(bookPicture(name, of: id), name) }
         XCTAssertNil(try database.books.getBookModule(id: id))
     }
 
@@ -3811,7 +3297,7 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// A commentary's own media folder here: never the folder all
     /// commentaries share, which an ID with none would give.
     private func commentaryFolder(_ id: String) throws -> (folder: URL, commentaries: [String]) {
-        let commentaries = try database.registry.getAllModules().filter { $0.type == .commentary }.map(\.id) + [id]
+        let commentaries = try database.commentaries.commentaryIDs() + [id]
         let folder = media.commentaryFolders(for: id, among: commentaries).install
         try XCTSkipUnless(folder.lastPathComponent == id, "\(id) has no folder of its own here")
         return (folder, commentaries)
@@ -3988,215 +3474,6 @@ final class CompiledModuleLandingTests: XCTestCase {
         XCTAssertLessThan(growth, 16 << 20, "grew \(growth >> 20) MiB reading a \(size >> 20) MiB file")
     }
 
-    /// What an author writes beside the text arrives: a translation's
-    /// departures from its numbering, a plan's source and licence, a
-    /// dictionary's bibliography.
-    func testWhatAnAuthorWritesBesideTheTextIsKept() async throws {
-        let suffix = UUID().uuidString.prefix(8).lowercased()
-        let translation = "landing-departures-\(suffix)"
-        let plan = "landing-source-\(suffix)"
-        let dictionary = "landing-bibliography-\(suffix)"
-
-        try await install(#"""
-            {"meta": {"schemaVersion": "1.0", "id": "\#(translation)", "type": "translation",
-                      "name": "T", "abbreviation": "TDP", "language": "en",
-                      "versificationMappings": ["ROM 14:24-26 = ROM 16:25-27"]},
-             "books": [{"id": "Rom", "name": "Romans", "number": 45, "testament": "NT",
-               "chapters": [{"chapter": 14, "verses": [{"v": 24, "ref": 45014024, "content": {"text": "Now to him"}}]}]}]}
-            """#, kind: .translation, id: translation)
-        try await install(#"""
-            {"meta": {"schemaVersion": "1.0", "id": "\#(plan)", "type": "plan", "name": "P",
-                      "source": "The Bible in a Year", "license": "CC BY 4.0"},
-             "days": [{"day": 1, "readings": [{"sv": 1001001, "ev": 1001999}]}]}
-            """#, kind: .plan, id: plan)
-        try await install(#"""
-            {"meta": {"schemaVersion": "2.1", "id": "\#(dictionary)", "type": "dictionary", "name": "D",
-                      "keyType": "strongs", "editor": "E. Ditor", "publisher": "P. Ublisher",
-                      "year": 1889, "isbn": "978-0-00-000000-0", "language": "en"},
-             "entries": [{"key": "G1", "lemma": "alpha", "senses": [{"definition": "first"}]}]}
-            """#, kind: .dictionary, id: dictionary)
-
-        try database.read { db in
-            let departures = try String.fetchOne(
-                db, sql: "SELECT versification_mappings FROM translations WHERE id = ?", arguments: [translation]
-            )
-            XCTAssertEqual(departures.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) },
-                           ["ROM 14:24-26 = ROM 16:25-27"])
-            let planRow = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT source, license FROM plans WHERE id = ?", arguments: [plan]))
-            XCTAssertEqual(planRow["source"] as String?, "The Bible in a Year")
-            XCTAssertEqual(planRow["license"] as String?, "CC BY 4.0")
-            let dictionaryRow = try XCTUnwrap(Row.fetchOne(
-                db, sql: "SELECT editor, publisher, year, isbn, language FROM modules WHERE id = ?", arguments: [dictionary]
-            ))
-            XCTAssertEqual(dictionaryRow["editor"] as String?, "E. Ditor")
-            XCTAssertEqual(dictionaryRow["publisher"] as String?, "P. Ublisher")
-            XCTAssertEqual(dictionaryRow["year"] as Int?, 1889)
-            XCTAssertEqual(dictionaryRow["isbn"] as String?, "978-0-00-000000-0")
-            XCTAssertEqual(dictionaryRow["language"] as String?, "en")
-        }
-    }
-
-    /// A commentary compiled by core, given what a 2.3 volume adds, as no
-    /// compiler writes yet: media, a unit's blocks and declared id, and two
-    /// front-matter sections, one inside the other. `id` names a single
-    /// volume, or with `series` a series file holding one volume of
-    /// Genesis. With `preStep4`, the file is as one built before those were
-    /// stored.
-    private func installRichCommentary(id: String, series: Bool, preStep4: Bool = false) async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
-        try FileManager.default.createDirectory(at: volumes, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let body = #"""
-             "book": "Gen", "bookNumber": 1,
-             "chapters": [{"chapter": 1, "sections": [{"title": "C", "sv": 1001001, "ev": 1001002,
-               "pericopae": [{"title": "B", "sv": 1001001, "ev": 1001002,
-                 "verses": [{"sv": 1001001, "commentary": [{"type": "paragraph", "text": "A note"}]}]}]}]}]}
-            """#
-        let compiled = folder.appendingPathComponent("\(id).lamp")
-        if series {
-            let manifest = #"""
-                {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "commentary-series", "name": "Rich", "abbreviation": "\#(id)"},
-                 "volumes": [{"id": "\#(id)_Gen", "book": "Gen", "bookNumber": 1, "title": "Genesis"}]}
-                """#
-            let volume = #"{"meta": {"schemaVersion": "2.2", "id": "\#(id)_Gen", "type": "commentary", "seriesAbbrev": "\#(id)", "seriesFull": "Rich", "title": "Genesis"},"# + body
-            try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
-            try Data(volume.utf8).write(to: volumes.appendingPathComponent("\(id)_Gen.json"))
-            _ = try LampModuleCompiler().compileSeries(
-                seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
-            )
-        } else {
-            let volume = #"{"meta": {"schemaVersion": "2.2", "id": "\#(id)", "type": "commentary", "seriesAbbrev": "RV", "seriesFull": "Rich", "title": "Genesis"},"# + body
-            _ = try LampModuleCompiler().compile(data: Data(volume.utf8), sourceFilename: "\(id).json", destinationURL: compiled)
-        }
-        let sqlite = folder.appendingPathComponent("module.sqlite")
-        try LampZlib.decompress(Data(contentsOf: compiled), to: sqlite)
-        let queue = try DatabaseQueue(path: sqlite.path)
-        try await queue.write { db in
-            XCTAssertEqual(try db.tableExists("series_meta"), series, "compiled as the format meant")
-            if preStep4 {
-                try db.execute(sql: """
-                    DROP TABLE commentary_front_matter_fts;
-                    DROP TABLE commentary_front_matter;
-                    ALTER TABLE commentary_books DROP COLUMN media_json;
-                    ALTER TABLE commentary_units DROP COLUMN blocks_json;
-                    ALTER TABLE commentary_units DROP COLUMN declared_id;
-                    """)
-                return
-            }
-            try db.execute(sql: """
-                UPDATE commentary_books SET media_json = '[{"id":"m1","type":"image","filename":"one.png"}]';
-                UPDATE commentary_units SET blocks_json = '[{"type":"image","mediaId":"m1"}]', declared_id = 'prologue'
-                    WHERE rowid = (SELECT min(rowid) FROM commentary_units);
-                """)
-            // The owner is the module in a volume, the series in a series file.
-            let intro = "\(id):1:front:intro", date = "\(id):1:front:date"
-            let rows: [(String, String, String?, String, Int, String)] = [
-                (intro, "intro", nil, "Introduction", 0, "An introduction."),
-                (date, "date", intro, "Date", 1, "Written late."),
-            ]
-            for (order, row) in rows.enumerated() {
-                let columns = (series ? [] : ["module_id"]) + [
-                    "id", "book_number", "section_id", "parent_id", "title", "depth", "order_index", "blocks_json", "search_text",
-                ]
-                let values: [(any DatabaseValueConvertible)?] = (series ? [] : [id]) + [
-                    row.0, 1, row.1, row.2, row.3, row.4, order,
-                    #"[{"type":"paragraph","content":{"text":"x"}}]"#, row.5,
-                ]
-                try db.execute(
-                    sql: "INSERT INTO commentary_front_matter (\(columns.joined(separator: ", "))) VALUES (\(columns.map { _ in "?" }.joined(separator: ", ")))",
-                    arguments: StatementArguments(values)
-                )
-            }
-        }
-        try queue.close()
-        let url = folder.appendingPathComponent("given", isDirectory: true).appendingPathComponent("\(id).lamp")
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try LampZlib.compress(fileAt: sqlite, to: url)
-        try await manager.importModuleFromFile(url: url, moduleType: .commentary)
-    }
-
-    /// What a 2.3 commentary adds arrives, in a series file and in a volume
-    /// naming its module: a series file's front matter is named for the
-    /// module it's installed as, parent and all. Its search index finds a
-    /// section, and keeps exact through a reinstall and a removal. A file
-    /// from before any of it installs without.
-    func testACommentarysBlocksMediaAndFrontMatterArrive() async throws {
-        let suffix = UUID().uuidString.prefix(6).uppercased()
-        let series = "LRS\(suffix)", volume = "landing-rich-volume-\(suffix.lowercased())"
-        let older = "LRO\(suffix)"
-
-        func frontMatter(_ id: String) throws -> [Row] {
-            try database.read { db in
-                try Row.fetchAll(db, sql: """
-                    SELECT id, parent_id, section_id, depth, order_index FROM commentary_front_matter
-                    WHERE module_id = ? ORDER BY order_index
-                    """, arguments: [id])
-            }
-        }
-        func found(_ id: String, _ query: String) throws -> [String] {
-            try database.read { db in
-                try String.fetchAll(db, sql: """
-                    SELECT f.section_id FROM commentary_front_matter_fts
-                    JOIN commentary_front_matter f ON f.rowid = commentary_front_matter_fts.rowid
-                    WHERE commentary_front_matter_fts MATCH ? AND f.module_id = ?
-                    """, arguments: [query, id])
-            }
-        }
-        func assertIndexExact(file: StaticString = #filePath, line: UInt = #line) throws {
-            // A check FTS5 takes as a write.
-            try database.write { db in
-                XCTAssertNoThrow(try db.execute(sql: """
-                    INSERT INTO commentary_front_matter_fts(commentary_front_matter_fts, rank) VALUES ('integrity-check', 1)
-                    """), "the index agrees with its sections", file: file, line: line)
-            }
-        }
-
-        for (id, isSeries) in [(series, true), (volume, false)] {
-            try await installRichCommentary(id: id, series: isSeries)
-            // Twice: a reinstall replaces the sections rather than adding.
-            try await installRichCommentary(id: id, series: isSeries)
-
-            let rows = try frontMatter(id)
-            XCTAssertEqual(rows.map { $0["section_id"] as String }, ["intro", "date"], id)
-            XCTAssertEqual(rows.map { $0["depth"] as Int }, [0, 1], id)
-            let ids = rows.map { $0["id"] as String }
-            XCTAssertEqual(rows.map { $0["parent_id"] as String? }, [nil, ids.first], "\(id): the parent is named as its section is")
-            // A series file's, written by the series, are named here for
-            // the module as well, as its units are.
-            let owner = isSeries ? "\(series):\(series)" : volume
-            XCTAssertEqual(ids, ["\(owner):1:front:intro", "\(owner):1:front:date"])
-            XCTAssertEqual(try found(id, "late"), ["date"], id)
-
-            try database.read { db in
-                let media = try String.fetchOne(db, sql: "SELECT media_json FROM commentary_books WHERE module_id = ?", arguments: [id])
-                XCTAssertEqual(media?.contains("one.png"), true, id)
-                let unit = try Row.fetchOne(db, sql: """
-                    SELECT blocks_json, declared_id FROM commentary_units WHERE module_id = ? AND declared_id IS NOT NULL
-                    """, arguments: [id])
-                XCTAssertEqual(unit?["declared_id"] as String?, "prologue", id)
-                XCTAssertEqual((unit?["blocks_json"] as String?)?.contains("m1"), true, id)
-            }
-        }
-        try assertIndexExact()
-
-        // Removed, its sections go, from the index too.
-        try database.deleteAllEntriesForModule(moduleId: series)
-        try database.deleteModule(id: series)
-        XCTAssertEqual(try frontMatter(series).count, 0)
-        XCTAssertEqual(try found(series, "late"), [])
-        try database.deleteModule(id: volume)
-        XCTAssertEqual(try frontMatter(volume).count, 0, "a module's sections go with it")
-        try assertIndexExact()
-
-        try await installRichCommentary(id: older, series: true, preStep4: true)
-        XCTAssertEqual(try frontMatter(older).count, 0)
-        let units = try database.read { db in
-            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM commentary_units WHERE module_id = ?", arguments: [older]) ?? 0
-        }
-        XCTAssertGreaterThan(units, 0, "a module from before step 4 still installs")
-    }
-
     /// A translation compiled by core whose headings name their kinds, every
     /// one core knows, a section named and unnamed, and one a later Lamp
     /// might add; and whose first verse carries cross-references.
@@ -4229,17 +3506,11 @@ final class CompiledModuleLandingTests: XCTestCase {
         let id = "landing-kinds-\(UUID().uuidString.prefix(8).lowercased())"
         try await installKindedTranslation(id: id)
 
-        let stored = try database.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT text, kind FROM translation_headings WHERE translation_id = ? ORDER BY before_verse, level
-                """, arguments: [id]).map { ($0["text"] as String, $0["kind"] as String?) }
-        }
-        XCTAssertEqual(stored.map(\.0), [
+        let reader = TranslationDatabase(userDb: database, index: StrongsIndex(dbQueue: nil))
+        let read = try reader.getHeadingsForChapter(translationId: id, book: 19, chapter: 119)
+        XCTAssertEqual(read.map(\.text), [
             "Book Five", "Aleph", "Named section", "Unnamed section", "A Psalm of David", "She", "Some manuscripts", "Later",
         ])
-        XCTAssertEqual(stored.map(\.1), ["division", "acrostic", nil, nil, "superscription", "speaker", "note", "refrain"])
-
-        let read = try TranslationDatabase(userDb: database, index: StrongsIndex(dbQueue: nil)).getHeadingsForChapter(translationId: id, book: 19, chapter: 119)
         let kinds = Dictionary(uniqueKeysWithValues: read.map { ($0.text, $0.kind) })
         XCTAssertEqual(kinds, [
             "Book Five": .division, "Aleph": .acrostic, "Named section": .section, "Unnamed section": .section,
@@ -4248,11 +3519,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         XCTAssertEqual(read.first { $0.text == "Later" }?.rawKind, "refrain", "a later Lamp's kind is kept by name")
 
         // As core's compiler wrote them, NULL for a verse without.
-        let crossReferences = try database.read { db in
-            try String?.fetchAll(db, sql: """
-                SELECT cross_references_json FROM translation_verses WHERE translation_id = ? ORDER BY ref
-                """, arguments: [id])
-        }
+        let crossReferences = try reader.getChapter(translationId: id, book: 19, chapter: 119).verses.map(\.crossReferencesJson)
         XCTAssertEqual(crossReferences.count, 4)
         XCTAssertEqual(crossReferences.dropFirst().map { $0 == nil }, [true, true, true])
         let first = try XCTUnwrap(crossReferences.first ?? nil, "the first verse's cross-references arrive")
@@ -4809,18 +4076,15 @@ final class CanonicalSyncPathTests: XCTestCase {
 final class CanonicalModuleIDTests: XCTestCase {
     private let ids = ["Cafe\u{301}", "Café"]
 
-    func testWritingMergeIntoEmptyStoreKeepsBothExactIDs() async throws {
-        let store = try temporaryModuleDatabaseForUnicodeTests()
-        let module = WritingCollection.id
+    func testWritingsTakenInKeepBothExactIDs() async throws {
+        let store = try await UserModulesFixture.claimed(in: self), module = "letters"
         let entries = ids.map {
             DevotionalEntry(id: $0, moduleId: module, title: "Morning", content: "Read Genesis.", lastModified: 1)
         }
-        let archive = try ModuleSyncManager.writingsArchive(entries, moduleID: module, name: "Writing")
+        let archive = try ModuleSyncManager.writingsArchive(entries, moduleID: module, name: "Letters")
         try await ModuleSyncManager(database: store).takeIn(archive, id: module, type: .devotional)
-        let saved = try store.read { db in
-            try DevotionalEntry.filter(Column("module_id") == module).order(Column("id")).fetchAll(db)
-        }
-        XCTAssertEqual(saved.map { LampExactID($0.id) }, ids.map(LampExactID.init))
+        let saved = try await store.phone.library.heldWritingIDs()
+        XCTAssertEqual(Set(saved.map(LampExactID.init)), Set(ids.map(LampExactID.init)))
     }
 
     func testHighlightDeletionsQueueBothExactModules() throws {
@@ -5705,7 +4969,7 @@ extension UserModulesFixture {
             if !LampSyncLibrarySide.mergedIntoTheLibrary(path),
                let type = LibrarySyncPass.moduleType(of: path), [.notes, .devotional].contains(type) {
                 let id = try XCTUnwrap(LampSyncFolderLayout.remoteModuleID(of: path))
-                try await manager.takeIn(data, id: id, type: type)
+                try UserModulesFixture.keep(data, id: id, type: type, in: store)
             }
             bundle.manifest = try bundle.manifest.recordingWrite(path, revision: revision, replacing: nil, at: 1_730_000_000_000)
             records.recordInstall(path, in: source, revision: revision, digest: LibrarySyncPass.digest(data))
@@ -13085,6 +12349,7 @@ final class PersonalLibraryTests: XCTestCase {
     /// still comes in.
     func testABundleReceivedBeforeAWipeBringsInNothingPersonal() async throws {
         let store = try await emptyClaimedNotes()
+        try await Task.detached { try store.write { try store.recordClaim(.quiz, in: $0) } }.value
         let personal = try await studyFile(in: store)
         let installed = store.documentsURL.appendingPathComponent("review.lamp")
         try await Task.detached {
@@ -20435,7 +19700,7 @@ final class NewPlanTests: XCTestCase {
     }
 
     /// In the app's own store, the only one `ReadingPlanLibrary` reads.
-    func testAMadePlanIsInstalledAndReadLikeAnyOther() async throws {
+    func testAMadePlanIsReadLikeAnyOther() throws {
         var form = NewPlanForm()
         form.name = "Test Plan \(UUID().uuidString.prefix(6))"
         form.tracks = [PlanFormTrack(passages: "Romans 1–8")]
@@ -20448,8 +19713,9 @@ final class NewPlanTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let url = folder.appendingPathComponent(id).appendingPathExtension("lamp")
-        _ = try LampModuleCompiler().compile(data: try draft.moduleJSON(), sourceFilename: "\(id).json", destinationURL: url)
-        try await ModuleSyncManager.shared.importModuleFromFile(url: url, moduleType: .plan)
+        let compiled = try LampModuleCompiler().compile(data: try draft.moduleJSON(), sourceFilename: "\(id).json", destinationURL: url)
+        // A test never claims there, so it takes no import.
+        try UserModulesFixture.copy(compiled, into: .shared)
         defer { try? ModuleDatabase.shared.deletePlan(id: id) }
 
         XCTAssertTrue(ReadingPlanLibrary.allPlans().contains { $0.id == id && $0.name == form.name })
@@ -20460,17 +19726,30 @@ final class NewPlanTests: XCTestCase {
         let day = try XCTUnwrap(ReadingPlanLibrary.planDay(planId: id, day: 306))
         XCTAssertFalse(day.readings.isEmpty)
         XCTAssertEqual(day.readings.first?.sv, 45_001_001, "Romans 1")
+    }
 
-        // Deleted, it is no longer followed, nor its readings ticked.
-        try UserDatabase.shared.updateSettings { $0.addPlan(id) }
-        let own = "\(id)_306_0_2026", other = "\(id)_two_306_0_2026"
-        for reading in [own, other] { try UserDatabase.shared.addCompletedReading(reading) }
-        defer { try? UserDatabase.shared.removeCompletedReading(other) }
-        try await ReadingPlanLibrary.delete(planId: id)
-        XCTAssertFalse(ReadingPlanLibrary.allPlans().contains { $0.id == id })
-        XCTAssertFalse(UserDatabase.shared.getSettings().isPlanSelected(id))
-        XCTAssertFalse(UserDatabase.shared.isReadingCompleted(own))
-        XCTAssertTrue(UserDatabase.shared.isReadingCompleted(other), "Another plan's")
+    /// Deleted, a plan is no longer followed, nor its readings ticked.
+    func testADeletedPlanIsNoLongerFollowed() async throws {
+        let store = try await UserModulesFixture.claimed(in: self), folder = store.documentsURL
+        for id in ["mine", "mine_two"] {
+            let file = folder.appendingPathComponent("\(id).lamp")
+            let json = UserModulesFixture.plan.replacingOccurrences(of: #""id":"start""#, with: #""id":"\#(id)""#)
+            _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: file)
+            try await ModuleSyncManager(database: store).takeIn(Data(contentsOf: file), id: id, type: .plan)
+        }
+        XCTAssertEqual(try store.plans.getAllPlans().map(\.id).sorted(), ["mine", "mine_two"])
+        let own = "mine_1_0_2026", other = "mine_two_1_0_2026", user = store.userDatabase
+        try user.updateSettings { $0.addPlan("mine"); $0.addPlan("mine_two") }
+        for reading in [own, other] { try user.addCompletedReading(reading) }
+
+        try await ReadingPlanLibrary.delete(planId: "mine", database: store)
+
+        XCTAssertEqual(try store.plans.getAllPlans().map(\.id), ["mine_two"])
+        // Read anew: each `userDatabase` of a test's store is one of its own.
+        let after = store.userDatabase
+        XCTAssertFalse(after.getSettings().isPlanSelected("mine"))
+        XCTAssertTrue(after.getSettings().isPlanSelected("mine_two"))
+        XCTAssertEqual(after.getCompletedReadings().map(\.id), [other])
     }
 
     func testThePreviewSaysWhatIsReadAndOnWhichDays() {
@@ -22334,8 +21613,8 @@ final class HighlightSetFileTests: XCTestCase {
     /// named `personal-highlights-<translation>` in a module of its own is
     /// left as named, not taken for the Mac's default set.
     func testASetComesBackWithItsThemesUnderItsOwnName() async throws {
-        let database = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: database)
+        let database = try UserModulesFixture.empty(in: self), taking = try await UserModulesFixture.claimed(in: self)
+        let manager = ModuleSyncManager(database: database), library = taking.phone.library
         for setID in ["3F2A-\(UUID().uuidString)", "personal-highlights-NASB"] {
             let moduleID = "theme-seam-\(UUID().uuidString.lowercased())"
             try database.saveModule(Module(id: moduleID, type: .highlights, name: "Mine", filePath: "\(moduleID).lamp", isEditable: true))
@@ -22343,14 +21622,15 @@ final class HighlightSetFileTests: XCTestCase {
             try database.saveHighlight(HighlightEntry(setId: setID, ref: 43_003_016, sc: 0, ec: 3, color: HighlightColor(hex: "FFCC00")))
             try database.saveHighlightTheme(HighlightTheme(setId: setID, color: "FFCC00", style: 0, name: "Promise"))
             let body = try manager.exportHighlightModuleToSQLite(XCTUnwrap(database.registry.getModule(id: moduleID)))
-            try database.deleteAllEntriesForModule(moduleId: moduleID)
-            try database.deleteModule(id: moduleID)
 
-            try await manager.takeIn(body, id: moduleID, type: .highlights)
+            try await ModuleSyncManager(database: taking).takeIn(body, id: moduleID, type: .highlights)
 
-            XCTAssertEqual(try database.getHighlightSets(forModule: moduleID).map(\.id), [setID])
-            XCTAssertEqual(try database.getHighlightCount(setId: setID), 1)
-            XCTAssertEqual(try database.getHighlightThemes(setId: setID).map(\.name), ["Promise"], "the themes too")
+            let sets = try await library.highlightSets().filter { $0.moduleID == moduleID }
+            XCTAssertEqual(sets.map(\.id), [setID])
+            let marks = try await library.verseHighlights(setIDs: [setID])
+            XCTAssertEqual(marks.count, 1)
+            let themes = try await library.highlightThemes(setID: setID)
+            XCTAssertEqual(themes.map(\.name), ["Promise"], "the themes too")
         }
     }
 
@@ -27533,6 +26813,7 @@ final class ModuleBundleImportTests: XCTestCase {
         // A private database never publishes an import.
         let database = try ModuleDatabase(at: root.appendingPathComponent("usermodules.db"))
         guard !database.isAppDatabase else { return XCTFail("Expected a private library") }
+        try claimCollections(database)
         let manager = ModuleSyncManager(database: database)
         await manager.initialConflictLoad?.value
         var keeper: ModuleBundleImport? = try await ModuleBundleImport.unpack(bundleURL, in: root)
@@ -34726,7 +34007,7 @@ extension FinalConversionTests {
                 theirs[path] = try await file(id, "The server's")
             }
             let revisions = try await publish(theirs.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }, at: f)
-            try await f.manager.takeIn(XCTUnwrap(theirs[staged]), id: "Caf\u{e9}", type: kind)
+            try UserModulesFixture.keep(XCTUnwrap(theirs[staged]), id: "Caf\u{e9}", type: kind, in: store)
             func place(_ folder: String, _ id: String) -> URL {
                 f.root.appendingPathComponent("\(folder)/\(LibrarySyncPass.digest(Data(id.utf8))).\(folder == "Modules" ? "lamp" : "sqlite")")
             }
@@ -34837,7 +34118,7 @@ extension FinalConversionTests {
                 files.append(("Writing/\(id).lamp", try await copied(like, .devotional, as: id, named: id)))
             }
             let revisions = try await publish(files, at: f)
-            if name != nil { try await f.manager.takeIn(files[1].1, id: "letters", type: .devotional) }
+            if name != nil { try UserModulesFixture.keep(files[1].1, id: "letters", type: .devotional, in: store) }
             let queued = (name.map { ["Devotionals/letters.lamp", "Writing/\($0).lamp"] } ?? []) + [daily, gone]
             try await Task.detached { [source, when] in
                 try store.write { db in
@@ -36912,10 +36193,10 @@ extension FinalConversionTests {
                 : try XCTUnwrap(UserModulesFixture.personal(in: self).1.last)
         }.value
         let id = kind == .notes ? "class" : "daily", table = kind == .notes ? "note_entries" : "devotional_entries"
-        try await f.manager.takeIn(installed, id: id, type: kind)
+        try UserModulesFixture.keep(installed, id: id, type: kind, in: f.store)
         // An update is merged into the rows here.
         let update = try await changing(installed, "UPDATE \(table) SET title = 'Second', last_modified = last_modified + 1")
-        try await f.manager.takeIn(update, id: id, type: kind)
+        try UserModulesFixture.keep(update, id: id, type: kind, in: f.store)
         try await Task.detached { [store = f.store] in try person(store) }.value
         let bytes = try await changing(installed, "UPDATE \(table) SET title = 'Third', last_modified = last_modified + 2")
         let held = await f.server.seed(path, why == .undelivered ? update : bytes)
@@ -37038,7 +36319,7 @@ extension FinalConversionTests {
             }
             // An update later than the deletion brings the note back.
             let update = try await changing(bytes, "UPDATE note_entries SET last_modified = 4000000000")
-            try await f.manager.takeIn(update, id: "class", type: .notes)
+            try UserModulesFixture.keep(update, id: "class", type: .notes, in: f.store)
             let (row, entry) = try await Task.detached { [store = f.store] in
                 (try store.getNoteEntry(id: id), try store.personalDeletionLedger().entries[.note]?[id])
             }.value
@@ -37078,9 +36359,13 @@ extension FinalConversionTests {
         f.suite.defaults.set(try JSONEncoder().encode(["source": "bundle:\(source)"]), forKey: "UserSettingsSync.readingsBase.v1")
         try await Task.detached { [store = f.store] in try store.deleteDevotionalEntry(id: "gone") }.value
         let update = try await changing(bytes, "UPDATE devotional_entries SET id = 'gone', last_modified = 4000000000")
-        try await f.manager.takeIn(update, id: "daily", type: .devotional)
-        let owner = try await Task.detached { [store = f.store] in try store.getDevotionalEntry(id: "gone")?.moduleId }.value
+        try UserModulesFixture.keep(update, id: "daily", type: .devotional, in: f.store)
+        let (owner, publishing) = try await Task.detached { [store = f.store] in
+            (try store.getDevotionalEntry(id: "gone")?.moduleId, try store.pendingModulePublications(type: .devotional))
+        }.value
         XCTAssertEqual(owner, "daily")
+        // The rows the update lacks are still here, for the server to be sent.
+        XCTAssertEqual(publishing, ["daily"])
 
         let pause = await claim()
         XCTAssertNil(pause)

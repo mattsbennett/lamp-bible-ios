@@ -199,70 +199,58 @@ final class TranslationReadsTests: XCTestCase {
         }
     }
 
-    private func minimalAnswers(_ store: ModuleDatabase, layout: MinimalLayout) throws -> [Data] {
-        let reads = store.translations
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        var result: [Data] = []
-        func save<T: Encodable>(_ value: T) throws { result.append(try encoder.encode(value)) }
-        func content(_ module: TranslationModule) -> TranslationModule {
-            var copy = module
-            copy.fileHash = nil
-            copy.lastSynced = nil
-            copy.createdAt = nil
-            copy.updatedAt = nil
-            return copy
+    private func checkMinimalAnswers(_ store: ModuleDatabase, layout: MinimalLayout) throws {
+        let reads = store.translations, isEmpty = layout == .metadataOnly
+        let tagged = #"[{"type":"strongs","start":0,"end":4,"data":{"strongs":"H1254"}}]"#
+        let refs = isEmpty ? [] : [ref, ref + 2], texts = isEmpty ? [] : ["Made earth", "Water"]
+        func checkHeadings(_ rows: [TranslationHeading]) {
+            XCTAssertEqual(rows.map(\.text), isEmpty ? [] : ["Opening", "Names"])
         }
-        func verse(_ row: TranslationVerse) -> TranslationVerse {
-            var copy = row
-            copy.id = nil
-            return copy
+        func checkHits(_ hits: [TranslationSearchResult], snippet: String, rank: Double, rawText: String?) throws {
+            guard !isEmpty else { return XCTAssertEqual(hits.map(\.ref), []) }
+            XCTAssertEqual(hits.count, 1)
+            let hit = try XCTUnwrap(hits.first)
+            XCTAssertEqual([hit.id, hit.translationId, hit.translationName, hit.translationAbbrev, hit.snippet],
+                           ["FIRST:1001001", id, "First", "F", snippet])
+            XCTAssertEqual([hit.ref, hit.book, hit.chapter, hit.verse], [ref, 1, 1, 1])
+            XCTAssertEqual(hit.rank, rank)
+            XCTAssertEqual(hit.rawText, rawText)
         }
-        func saveHeadings(_ rows: [TranslationHeading]) throws {
-            XCTAssertEqual(rows.map(\.text), layout == .metadataOnly ? [] : ["Opening", "Names"])
-            try save(rows.map { row in var copy = row; copy.id = nil; return copy })
-        }
-        func saveHits(_ hits: [TranslationSearchResult]) throws {
-            XCTAssertEqual(hits.map(\.ref), layout == .metadataOnly ? [] : [ref])
-            try save(hits.map { [$0.id, $0.translationId, $0.translationName, $0.translationAbbrev, $0.snippet] })
-            try save(hits.map { [$0.ref, $0.book, $0.chapter, $0.verse] })
-            try save(hits.map(\.rank))
-            try save(hits.map(\.rawText))
-        }
-        try save(reads.getAllTranslations().map(content))
-        try save(reads.getTranslationsByLanguage("en").map(content))
-        try save(content(XCTUnwrap(reads.getTranslation(id: id))))
-        try save(reads.getTranslationBooks(translationId: id))
-        try save(reads.getTranslationBook(translationId: id, bookNumber: 1))
-        try save(reads.getVerse(translationId: id, ref: ref).map(verse))
-        try save(reads.getVerses(translationIds: [id], ref: ref).mapValues(verse))
-        try save(reads.getVerseRange(translationId: id, startRef: ref, endRef: ref + 2).map(verse))
+        XCTAssertEqual(try reads.getAllTranslations().map(\.name), ["First"])
+        XCTAssertEqual(try reads.getTranslationsByLanguage("en").map(\.id), [id])
+        XCTAssertEqual(try reads.getTranslation(id: id)?.versification, "org")
+        XCTAssertEqual(try reads.getVerse(translationId: id, ref: ref)?.text, texts.first)
+        XCTAssertEqual(try reads.getVerses(translationIds: [id], ref: ref).mapValues(\.text), isEmpty ? [:] : [id: "Made earth"])
+        XCTAssertEqual(try reads.getVerseRange(translationId: id, startRef: ref, endRef: ref + 2).map(\.text), texts)
         let page = try reads.getChapter(translationId: id, book: 1, chapter: 1)
         let pages = try reads.getChapters(translationId: id, chapters: [(1, 1)])
         XCTAssertEqual(pages.count, 1)
         for chapter in [page] + pages {
-            try save(chapter.verses.map(verse))
-            try saveHeadings(chapter.headings)
+            XCTAssertEqual(chapter.verses.map(\.ref), refs)
+            XCTAssertEqual(chapter.verses.map(\.text), texts)
+            checkHeadings(chapter.headings)
         }
-        try saveHeadings(reads.getHeadingsForChapter(translationId: id, book: 1, chapter: 1))
+        checkHeadings(try reads.getHeadingsForChapter(translationId: id, book: 1, chapter: 1))
         let stats = try reads.getVerseRangeStats(translationId: id, startRef: ref, endRef: ref + 2)
         XCTAssertTrue(stats.isResolved)
-        try save(stats.chapterVerseCounts)
-        try save(stats.wordCount)
-        try save(stats.firstBook)
-        try save(reads.getChapterCount(translationId: id, book: 1))
-        try save(reads.getVerseCount(translationId: id, book: 1, chapter: 1))
-        try save(reads.getVerseNumbers(translationId: id, book: 1, chapter: 1))
-        try save(reads.getLastVerseRef(translationId: id, book: 1, chapter: 1))
-        try save(reads.getTotalVerseCount(translationId: id))
-        try save(reads.titleVerses(translationId: id).sorted())
-        try save(reads.verseExists(translationId: id, ref: ref))
-        let source = try reads.verseSource(for: id)
-        try save(StrongsIndex(dbQueue: nil).fingerprint(of: id, source: source))
-        try save(reads.countStrongsOccurrences(translationId: id, strongsNum: "H1254", bookRange: nil))
-        try saveHits(reads.searchVersesByStrongs(translationId: id, strongsNum: "H1254", bookRange: nil, limit: 5))
-        try saveHits(reads.searchVerses(query: "earth", translationIds: [id], bookRange: nil, limit: 5).results)
-        return result
+        XCTAssertEqual(stats.wordCount, isEmpty ? 0 : 3)
+        XCTAssertEqual(stats.chapterVerseCounts, isEmpty ? [] : [2])
+        XCTAssertEqual(stats.firstBook, isEmpty ? nil : 1)
+        // These layouts have no table of books.
+        XCTAssertEqual(try reads.getTranslationBooks(translationId: id).map(\.bookNumber), [])
+        XCTAssertNil(try reads.getTranslationBook(translationId: id, bookNumber: 1))
+        XCTAssertEqual(try reads.getChapterCount(translationId: id, book: 1), isEmpty ? 0 : 1)
+        XCTAssertEqual(try reads.getVerseCount(translationId: id, book: 1, chapter: 1), refs.count)
+        XCTAssertEqual(try reads.getLastVerseRef(translationId: id, book: 1, chapter: 1), refs.last ?? 0)
+        XCTAssertEqual(try reads.titleVerses(translationId: id), [])
+        XCTAssertEqual(try reads.getVerseNumbers(translationId: id, book: 1, chapter: 1), isEmpty ? [] : [1, 3])
+        XCTAssertEqual(try reads.getTotalVerseCount(translationId: id), refs.count)
+        XCTAssertEqual(try reads.verseExists(translationId: id, ref: ref), !isEmpty)
+        XCTAssertEqual(try reads.countStrongsOccurrences(translationId: id, strongsNum: "H1254", bookRange: nil), isEmpty ? 0 : 1)
+        try checkHits(reads.searchVersesByStrongs(translationId: id, strongsNum: "H1254", bookRange: nil, limit: 5),
+                      snippet: "<mark>Made</mark> earth", rank: 1, rawText: tagged)
+        try checkHits(reads.searchVerses(query: "earth", translationIds: [id], bookRange: nil, limit: 5).results,
+                      snippet: "Made <mark>earth</mark>", rank: -1, rawText: nil)
     }
 
     private func checkMinimal(_ layout: MinimalLayout) async throws {
@@ -273,14 +261,12 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(try LampPortableModuleInspector.inspect(databaseAt: file, requireImportSchema: true),
                        LampPortableModuleDescriptor(id: id, kind: .translation))
         try LampZlib.compress(fileAt: file, to: archive)
-        try await ModuleSyncManager(database: store).importModuleFromFile(url: archive, moduleType: .translation)
         func columns(_ db: Database) throws -> [Set<String>] {
             try ["translations", "translation_books", "translation_verses", "translation_headings"].map { table in
                 Set(try Row.fetchAll(db, sql: "PRAGMA table_info(\(table))").map { $0["name"] as String })
             }
         }
         let expectedColumns = try store.read(columns)
-        let expected = try minimalAnswers(store, layout: layout)
         _ = try await store.phone.conversionLibrary.install(from: archive)
         try await store.phone.load()
         try claim(store)
@@ -289,7 +275,7 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(summary.refs, layout == .metadataOnly ? [] : [1_001_001, 1_001_003])
         XCTAssertEqual(summary.chapterCounts, layout == .metadataOnly ? [:] : [1: 1])
         XCTAssertEqual(summary.versification.scheme, .original)
-        XCTAssertEqual(try minimalAnswers(store, layout: layout), expected)
+        try checkMinimalAnswers(store, layout: layout)
         try store.phone.read(moduleID: id, kind: .translation) { db in
             XCTAssertEqual(try columns(db), expectedColumns)
             XCTAssertEqual(try LampTranslationCoverage.chapterCounts(in: db, translationID: id), [:])
@@ -308,9 +294,9 @@ final class TranslationReadsTests: XCTestCase {
         }
     }
 
-    func testSharedMetadataOnlyMatchesLanding() async throws { try await checkMinimal(.metadataOnly) }
-    func testSharedWithoutIDsMatchesLanding() async throws { try await checkMinimal(.shared) }
-    func testCompactWithoutIDsMatchesLanding() async throws { try await checkMinimal(.compact) }
+    func testSharedMetadataOnlyIsRead() async throws { try await checkMinimal(.metadataOnly) }
+    func testSharedWithoutIDsIsRead() async throws { try await checkMinimal(.shared) }
+    func testCompactWithoutIDsIsRead() async throws { try await checkMinimal(.compact) }
 
     func testNullableTranslationRowsKeepDefaultsAndTextOnlyFields() throws {
         let store = try UserModulesFixture.empty(in: self)
@@ -989,6 +975,8 @@ final class TranslationReadsTests: XCTestCase {
     /// number of launches, and goes back once the KJV is installed.
     func testAWindowOnTheKJVWaitsForItAndReturns() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        try await store.phone.load()
         let api = TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
         )
@@ -1047,6 +1035,8 @@ final class TranslationReadsTests: XCTestCase {
     func testAnOpenReaderReturnsToItsVerseAndItsMarks() async throws {
         for reading in [false, true] {
             let store = try UserModulesFixture.empty(in: self)
+            try claim(store)
+            try await store.phone.load()
             let api = TranslationDatabase(
                 userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
             )
@@ -1122,6 +1112,8 @@ final class TranslationReadsTests: XCTestCase {
     @MainActor
     func testEveryReaderInTheWindowReadsTheTranslationThatCame() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        try await store.phone.load()
         let api = TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
         )
@@ -1204,6 +1196,8 @@ final class TranslationReadsTests: XCTestCase {
     @MainActor
     func testAReaderInFrontAgainTakesItsMarksInTheTranslationThatCame() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        try await store.phone.load()
         let api = TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
         )
@@ -1251,6 +1245,8 @@ final class TranslationReadsTests: XCTestCase {
     /// The window itself, while no reader is open to do it.
     func testAWindowWithNoReaderOpenTakesUpTheKJVThatComes() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        try await store.phone.load()
         let api = TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
         )
@@ -1272,6 +1268,8 @@ final class TranslationReadsTests: XCTestCase {
     /// Bibles, and Read then opens it.
     func testAKJVThatComesWithTheReaderClosedOpensInIt() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        try await store.phone.load()
         let api = TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
         )
@@ -1488,6 +1486,8 @@ final class TranslationReadsTests: XCTestCase {
     /// deletion of it here doesn't change that for the reader's other devices.
     func testTheKJVStaysTheDefaultWhileItIsNotHere() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        try await store.phone.load()
         let api = TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
         )

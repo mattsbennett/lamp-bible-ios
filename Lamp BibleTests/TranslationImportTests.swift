@@ -2,8 +2,8 @@
 //  TranslationImportTests.swift
 //  Lamp BibleTests
 //
-//  A Bible the user imports is compiled by core and taken in by this
-//  device's own module store; these check the two agree.
+//  A Bible the user imports is compiled by core and taken into the library;
+//  these check the reader finds it as given.
 //
 
 import LampModuleKit
@@ -23,7 +23,7 @@ final class TranslationImportTests: XCTestCase {
             """#.utf8), filename: "psalter.usfm")
 
         let abbreviation = "T\(UUID().uuidString.prefix(6))"
-        let store = try UserModulesFixture.empty(in: self)
+        let store = try await UserModulesFixture.claimed(in: self)
         let manager = ModuleSyncManager(database: store)
         let translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
         let destination = try manager.translationImportLibrary().destination(abbreviation: abbreviation)
@@ -44,29 +44,9 @@ final class TranslationImportTests: XCTestCase {
         let second = try XCTUnwrap(translations.getVerse(translationId: destination.moduleID, ref: 19_023_002))
         XCTAssertEqual(second.annotations?.map(\.type), [.selah])
 
-        // And its verses are in the search index. Asked of the index for
-        // this translation rather than through a ranked search across the
-        // library: with other Bibles installed, "shepherd" fills any limit
-        // long before reaching a psalter imported a moment ago, so that
-        // assertion passed alone and failed in the suite.
-        //
-        // Kept from a reverted change to how the index is filled on import:
-        // whatever fills it, an imported translation has to be findable, and
-        // nothing asserted that before.
-        let indexed = try store.read { db in
-            try Int.fetchOne(
-                db,
-                sql: """
-                    SELECT count(*) FROM translation_verses
-                    WHERE translation_id = ? AND id IN (
-                        SELECT rowid FROM translation_verses_fts
-                        WHERE translation_verses_fts MATCH ?
-                    )
-                    """,
-                arguments: [destination.moduleID, "shepherd"]
-            ) ?? 0
-        }
-        XCTAssertEqual(indexed, 1, "the imported verse is not in the search index")
+        // Whatever fills the search index, its verses have to be findable.
+        let found = try store.translations.searchVerses(query: "shepherd", translationIds: [destination.moduleID], bookRange: nil, limit: 5)
+        XCTAssertEqual(found.results.map(\.ref), [19_023_001])
 
         let again = try manager.translationImportLibrary().destination(abbreviation: abbreviation)
         XCTAssertEqual(again.replacedModuleID, destination.moduleID)

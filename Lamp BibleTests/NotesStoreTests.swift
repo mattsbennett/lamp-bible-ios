@@ -3350,18 +3350,14 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertFalse(pane.load.isReadOnly)
     }
 
-    @concurrent func testUnclaimedReadOnlyFileStillImportsAndEditsOldRows() async throws {
+    @concurrent func testUnclaimedReadOnlyNotesStillEditOldRows() async throws {
         let store = try fixture([])
         let database = store.database
-        let url = database.documentsURL.appendingPathComponent("class.lamp")
-        let bytes = try UserModulesFixture.readOnlyNotes()
-        try bytes.write(to: url)
-        try await store.manager.importModuleFromFile(url: url, moduleType: .notes)
+        try UserModulesFixture.keep(UserModulesFixture.readOnlyNotes(), id: "class", type: .notes, in: database)
         XCTAssertFalse(database.isClaimed(.notes))
         XCTAssertNil(database.phone.editableNotes)
         let files = try await database.phone.library.installedModuleFiles()
         XCTAssertTrue(files.isEmpty)
-        XCTAssertEqual(try Data(contentsOf: url), bytes)
         XCTAssertEqual(try database.registry.getModule(id: "class")?.isEditable, false)
         let chapter = try await store.readChapter(installedScope, creatingMyNotes: false)
         XCTAssertFalse(chapter.isReadOnly)

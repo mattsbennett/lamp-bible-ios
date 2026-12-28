@@ -98,7 +98,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
             )
         }
         installed.append(id)
-        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: store)
         return seriesFull
     }
 
@@ -539,7 +539,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
             sourceFilename: "\(older).json", destinationURL: compiled
         )
         installed.append(older)
-        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try UserModulesFixture.keep(Data(contentsOf: compiled), id: older, type: .commentary, in: store)
         let none = try XCTUnwrap(try user.commentaries.commentaryFrontMatterContents(seriesFull: olderName, bookNumber: 43))
         XCTAssertEqual(none.moduleID, older)
         XCTAssertTrue(none.sections.isEmpty)

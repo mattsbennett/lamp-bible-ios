@@ -91,7 +91,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let compiled = try Self.compile(id: id, series: series, volume: volume, in: folder)
         installed.append(id)
-        try await manager.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: store)
     }
 
     /// Installs the volume in the app's own store, for a screen or manager
@@ -102,7 +102,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let compiled = try Self.compile(id: id, series: series, volume: Self.volume(id:seriesFull:), in: folder)
         installedInTheApp.append(id)
-        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: .shared)
         return id
     }
 

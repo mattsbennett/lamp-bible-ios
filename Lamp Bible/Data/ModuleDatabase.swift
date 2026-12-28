@@ -717,6 +717,36 @@ class ModuleDatabase {
         return false
     }
 
+    /// An import or a removal of a kind the opening left unclaimed. The next
+    /// opening claims it.
+    struct KindNotReady: LocalizedError, Equatable {
+        let kind: ModuleType
+
+        var errorDescription: String? {
+            "Lamp hasn’t finished setting up your \(kind.things). Close Lamp and open it again."
+        }
+    }
+
+    /// A kind left unclaimed takes nothing until its claim is made. The old
+    /// store isn't to be added to once the app is open, and the next try at
+    /// the move may erase what the library has of a kind it hasn't claimed.
+    func requireClaimed(_ kind: ModuleType) throws {
+        guard claimedKinds.contains(kind) else { throw KindNotReady(kind: kind) }
+    }
+
+    /// The one way in for an import or a removal by hand. The conversion can't
+    /// begin a kind while an edit of it is open, so the claim is read only
+    /// then, when it can't be one just being made.
+    func beginEdit(_ kind: ModuleType) throws {
+        try conversionGate.beginEdit(kind)
+        do { try requireClaimed(kind) } catch {
+            conversionGate.endEdit(kind)
+            throw error
+        }
+    }
+
+    func endEdit(_ kind: ModuleType) { conversionGate.endEdit(kind) }
+
     struct OldBranches {
         var seen = Set<String>()
         let log: @Sendable (LibraryConversionPreflight.LogLine) -> Void

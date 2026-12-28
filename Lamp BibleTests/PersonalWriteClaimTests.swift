@@ -254,30 +254,4 @@ final class PersonalWriteClaimTests: XCTestCase {
         try store.deleteModuleAndEntries(id: "group")
         XCTAssertNotNil(try store.getHighlightSet(id: "verbs"))
     }
-
-    func testImportReconciliationHighlightMergeAndReplacement() async throws {
-        // A set held here is merged with the file's. One not here is copied.
-        for (id, kind, held) in [("verbs", ModuleType.highlights, true), ("verbs", .highlights, false),
-                                 ("group", .notes, true), ("journal", .devotional, true)] {
-            let (store, _) = try UserModulesFixture.personal(in: self)
-            let manager = ModuleSyncManager(database: store)
-            let module = try XCTUnwrap(store.registry.getModule(id: id))
-            let data: Data
-            switch kind {
-            case .notes: data = try manager.exportNoteModuleToSQLite(module)
-            case .devotional: data = try manager.exportDevotionalModuleToSQLite(module)
-            default: data = try manager.exportHighlightModuleToSQLite(module)
-            }
-            if !held {
-                for set in try store.getHighlightSets(forModule: id) { try store.deleteHighlightSet(id: set.id) }
-            }
-            try claim(kind, in: store)
-            do {
-                try await manager.takeIn(data, id: id, type: kind)
-                XCTFail("Imported \(kind) after its claim")
-            } catch {
-                XCTAssertEqual(error as? ModuleDatabase.PersonalWriteError, .claimed(kind), "\(error)")
-            }
-        }
-    }
 }

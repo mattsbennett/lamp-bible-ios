@@ -316,9 +316,7 @@ final class LibraryConversionTests: XCTestCase {
         )
         let file = try UserModulesFixture.offeredKJV(in: store)
         let manager = ModuleSyncManager(database: store)
-        let installed = try await manager.installOffered(from: file, since: store.personalWrites.count) { reads.holds(.kjv) }
-        XCTAssertTrue(installed)
-        XCTAssertFalse(store.isClaimed(.translation))
+        try UserModulesFixture.keep(Data(contentsOf: file), id: "KJV", type: .translation, in: store)
         await conversion(store, kind: .translation).run(nil)
         XCTAssertTrue(store.isClaimed(.translation))
         XCTAssertEqual(try store.translations.getAllTranslations().map(\.id).sorted(), ["HEB1", "KJV"])
@@ -1876,9 +1874,8 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
-    /// Its rows would go into the old store, where nothing looks once the
-    /// kind is claimed.
-    func testRecoveryLeavesAKindBeingImportedForLater() async throws {
+    /// Its claim would come between the edit and what the edit reads.
+    func testRecoveryLeavesAKindBeingEditedForLater() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let folder = store.documentsURL.appendingPathComponent("Picked", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1890,16 +1887,11 @@ final class LibraryConversionTests: XCTestCase {
         _ = try await store.phone.library.installReporting(from: compiled(UserModulesFixture.practice, "practice"))
         let quiz = try compiled(UserModulesFixture.quiz, "review")
         let recovery = conversion(store)
-        let swept = OSAllocatedUnfairLock(initialState: false)
-        try await ModuleSyncManager.$beforeImportingRows.withValue({
-            do { try await recovery.recoverClaims(source: nil) } catch { XCTFail("\(error)") }
-            swept.withLock { $0 = true }
-        }) {
-            try await ModuleSyncManager(database: store).importModuleFromFile(url: quiz, moduleType: .quiz)
-        }
-        XCTAssertTrue(swept.withLock { $0 })
+        try store.conversionGate.beginEdit(.quiz)
+        try await recovery.recoverClaims(source: nil)
         XCTAssertFalse(store.isClaimed(.quiz))
-        XCTAssertNotNil(try oldQuiz(in: store, id: "review"))
+        try UserModulesFixture.keep(Data(contentsOf: quiz), id: "review", type: .quiz, in: store)
+        store.conversionGate.endEdit(.quiz)
         await recovery.run(nil)
         XCTAssertTrue(store.isClaimed(.quiz))
         XCTAssertEqual(try store.phone.installedModules().map(\.module.id).sorted(), ["practice", "review"])

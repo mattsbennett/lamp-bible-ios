@@ -523,8 +523,7 @@ struct LibraryConversion {
 
     /// Claims the kind as the library has it, if the old store has nothing of
     /// it and the library has some this store didn't stage. Call it with the
-    /// kind begun at the gate: a module imported meanwhile would go into the
-    /// old store, where nothing looks once the kind is claimed.
+    /// kind begun at the gate, so that no edit of it is under way.
     private func recoverClaim(
         _ kind: ModuleType, source: String?, installed: [LampInstalledModuleFile]? = nil, orEmpty: Bool = false
     ) async throws -> Bool {

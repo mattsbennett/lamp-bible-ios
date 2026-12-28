@@ -22,11 +22,16 @@ extension UserModulesFixture {
 final class OfferedModulesTests: XCTestCase {
     private let suite = TemporaryDefaults()
 
-    private func library(bundling ids: [String] = ["ASV", "BSB"]) throws -> (store: ModuleDatabase, reads: TranslationDatabase) {
-        let store = try UserModulesFixture.empty(in: self)
+    private func library(bundling ids: [String] = ["ASV", "BSB"]) async throws -> (store: ModuleDatabase, reads: TranslationDatabase) {
+        let store = try await UserModulesFixture.claimed(in: self)
         return (store, TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(ids, in: self), index: StrongsIndex(dbQueue: nil)
         ))
+    }
+
+    /// What the KJV has at John 3:16, read as a page reads it, off the main thread.
+    private func kjv(in reads: TranslationDatabase) async throws -> String? {
+        try await Task.detached { try reads.getVerse(translationId: "KJV", ref: 43_003_016)?.text }.value
     }
 
     private func offers(_ reads: TranslationDatabase, storefront: String?, hidden: String = "") async throws -> [String] {
@@ -34,7 +39,7 @@ final class OfferedModulesTests: XCTestCase {
     }
 
     func testBiblesOffersTheKJVOnlyWhereItMay() async throws {
-        let (_, reads) = try library()
+        let (_, reads) = try await library()
         for storefront in ["USA", "IRL", "AUS"] {
             let offered = try await offers(reads, storefront: storefront)
             XCTAssertEqual(offered, ["KJV"], storefront)
@@ -51,7 +56,7 @@ final class OfferedModulesTests: XCTestCase {
         let hiddenBundled = try await offers(library(bundling: ["BSB", "KJV"]).reads, storefront: "USA", hidden: "KJV")
         XCTAssertEqual(hiddenBundled, [])
 
-        let (store, reads) = try library()
+        let (store, reads) = try await library()
         let before = try await offers(reads, storefront: "USA")
         XCTAssertEqual(before, ["KJV"])
         try await ModuleSyncManager(database: store).importModuleFromFile(url: UserModulesFixture.offeredKJV(in: store), moduleType: .translation)
@@ -63,8 +68,8 @@ final class OfferedModulesTests: XCTestCase {
         XCTAssertFalse(hidden.sections.flatMap(\.rows).contains { $0.moduleID == "KJV" })
     }
 
-    func testThePromptIsForAWantedKJVNobodyHoldsAndComesOnce() throws {
-        let (_, reads) = try library()
+    func testThePromptIsForAWantedKJVNobodyHoldsAndComesOnce() async throws {
+        let (_, reads) = try await library()
         func due(
             _ saved: String, window: [String] = ["", ""], hidden: String = "", _ storefront: String?,
             in database: TranslationDatabase? = nil
@@ -78,7 +83,8 @@ final class OfferedModulesTests: XCTestCase {
         }
         XCTAssertNil(due("BSB", "USA"), "Never read the KJV")
         XCTAssertNil(due("imported-KJV", "USA"), "The reader's own import is another module")
-        XCTAssertNil(due("KJV", "USA", in: try library(bundling: ["BSB", "KJV"]).reads))
+        let bundled = try await library(bundling: ["BSB", "KJV"]).reads
+        XCTAssertNil(due("KJV", "USA", in: bundled))
         XCTAssertEqual(due("KJV", "USA"), .download(.kjv), "The saved default")
         XCTAssertEqual(due("KJVs", "USA"), .download(.kjv))
         XCTAssertEqual(due("BSB", window: ["KJV", "BSB"], "USA"), .download(.kjv), "An open reader")
@@ -165,7 +171,7 @@ final class OfferedModulesTests: XCTestCase {
     }
 
     func testTheFileIsInstalledThenRemoved() async throws {
-        let (store, reads) = try library()
+        let (store, reads) = try await library()
         let manager = ModuleSyncManager(database: store)
         let file = try UserModulesFixture.offeredKJV(in: store)
         let calls = Calls()
@@ -179,7 +185,7 @@ final class OfferedModulesTests: XCTestCase {
     }
 
     func testAFailedInstallIsSaidAndItsFileRemoved() async throws {
-        let (store, _) = try library()
+        let (store, _) = try await library()
         let file = try UserModulesFixture.offeredKJV(in: store)
         let calls = Calls()
         let end = await download(calls, install: { _, _, _ in throw CocoaError(.fileWriteOutOfSpace) }) { .ready(file) }.start().value
@@ -189,12 +195,23 @@ final class OfferedModulesTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
+    /// Room on the device has nothing to do with it.
+    func testADownloadWithTranslationsUnclaimedSaysToOpenLampAgain() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let file = try UserModulesFixture.offeredKJV(in: store)
+        let calls = Calls()
+        let end = await download(calls, install: ModuleSyncManager(database: store).installOffered) { .ready(file) }.start().value
+        XCTAssertEqual(end, .failed("Lamp hasn’t finished setting up your translations. Close Lamp and open it again."))
+        XCTAssertEqual(calls.finished, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
     /// A wipe clears what the reader wrote and leaves the Bibles they
     /// install, so one while the download comes down doesn't end it, as it
     /// doesn't a translation picked before it. The install says it began
     /// with the reader's tap.
     func testAWipeDuringTheDownloadDoesNotEndIt() async throws {
-        let (store, reads) = try library()
+        let (store, reads) = try await library()
         let manager = ModuleSyncManager(database: store)
         let file = try UserModulesFixture.offeredKJV(in: store)
         func wipe() async throws {
@@ -217,7 +234,8 @@ final class OfferedModulesTests: XCTestCase {
         let picked = try await ModuleSyncManager.readDocument(at: own, since: store.personalWrites.count)
         try await wipe()
         try await manager.importDocument(picked)
-        XCTAssertEqual(try reads.getVerse(translationId: "KJV", ref: 43_003_016)?.text, "The reader's own copy")
+        let words = try await kjv(in: reads)
+        XCTAssertEqual(words, "The reader's own copy")
     }
 
     /// By sync, or from the reader's own file, while the bytes come down.
@@ -287,7 +305,7 @@ final class OfferedModulesTests: XCTestCase {
             XCTAssertEqual(calls.fetched, 0)
         }
 
-        let (store, _) = try library()
+        let (store, _) = try await library()
         let file = try UserModulesFixture.offeredKJV(in: store)
         for outcome in [LampModuleDownload.Outcome.offline, .damaged, .ready(file)] {
             let calls = Calls()
@@ -341,7 +359,7 @@ final class OfferedModulesTests: XCTestCase {
         XCTAssertEqual(calls.fetched, 0)
 
         // Listed as it began, and not once it had come down.
-        let (listed, reads) = try library()
+        let (listed, reads) = try await library()
         let file = try UserModulesFixture.offeredKJV(in: listed)
         let after = Calls()
         let install = await download(
@@ -365,7 +383,7 @@ final class OfferedModulesTests: XCTestCase {
     }
 
     func testOneWindowAsksAtATimeAndOneAnswerSettlesThemAll() async throws {
-        let (_, reads) = try library()
+        let (_, reads) = try await library()
         let question = OfferedModuleQuestion()
         let first = UUID(), second = UUID()
         var settings = UserSettings()
@@ -412,7 +430,7 @@ final class OfferedModulesTests: XCTestCase {
     /// Downloading from Bibles answers the question, which can be waiting
     /// for that very screen to close, or up in another window.
     func testStartingTheDownloadSettlesTheQuestion() async throws {
-        let (_, reads) = try library()
+        let (_, reads) = try await library()
         let question = OfferedModuleQuestion()
         var settings = UserSettings()
         settings.readerTranslationId = "KJV"
@@ -456,7 +474,7 @@ final class OfferedModulesTests: XCTestCase {
     /// A window can be looking at what is due while the question is answered
     /// in another, or by a download that starts, and fails, meanwhile.
     func testAnAnswerGivenWhileAnotherWindowLooksSettlesItThereToo() async throws {
-        let (_, reads) = try library()
+        let (_, reads) = try await library()
         var settings = UserSettings()
         settings.readerTranslationId = "KJV"
         for byDownloading in [false, true] {
@@ -505,7 +523,7 @@ final class OfferedModulesTests: XCTestCase {
     }
 
     func testAKJVThatComesTakesThePromptAway() async throws {
-        let (store, reads) = try library()
+        let (store, reads) = try await library()
         let question = OfferedModuleQuestion()
         await question.ask(in: UUID(), isCovered: { false }, defaults: suite.defaults, database: reads) { .download(.kjv) }
         question.closeIfHeld(in: reads)
@@ -519,7 +537,7 @@ final class OfferedModulesTests: XCTestCase {
     /// However it came: one brought by sync or from a file was never asked
     /// about, and its reader knows of it.
     func testAReaderIsNotAskedAboutAKJVTheyDeleted() async throws {
-        let (store, reads) = try library()
+        let (store, reads) = try await library()
         var settings = UserSettings()
         settings.readerTranslationId = "KJV"
         func due() -> OfferedModulePrompt? {
@@ -540,7 +558,7 @@ final class OfferedModulesTests: XCTestCase {
     /// Their own copy goes while the app still bundles one. The update that
     /// drops that leaves them with none, and asks.
     func testAReaderWhoStillHasTheBundledKJVIsAskedOnceItGoes() async throws {
-        let (store, reads) = try library(bundling: ["BSB", "KJV"])
+        let (store, reads) = try await library(bundling: ["BSB", "KJV"])
         try await ModuleSyncManager(database: store).importModuleFromFile(url: UserModulesFixture.offeredKJV(in: store), moduleType: .translation)
         let user = UserDatabase(directory: store.documentsURL.appendingPathComponent("UserData"))
         try user.updateSettings { $0.readerTranslationId = "KJV" }
@@ -557,7 +575,7 @@ final class OfferedModulesTests: XCTestCase {
 
     /// The pass under way can be the one bringing it.
     func testTheInstallWaitsForThePassAndGivesWayToWhatItBrought() async throws {
-        let (store, reads) = try library()
+        let (store, reads) = try await library()
         let manager = ModuleSyncManager(database: store)
         let own = try UserModulesFixture.offeredKJV(in: store, text: "The reader's own copy")
         let file = try UserModulesFixture.offeredKJV(in: store)
@@ -576,14 +594,15 @@ final class OfferedModulesTests: XCTestCase {
         let end = await task?.value
         XCTAssertEqual(end, .offered)
         XCTAssertEqual(calls.finished, 0)
-        XCTAssertEqual(try reads.getVerse(translationId: "KJV", ref: 43_003_016)?.text, "The reader's own copy")
+        let words = try await kjv(in: reads)
+        XCTAssertEqual(words, "The reader's own copy")
         XCTAssertEqual(try store.translations.getAllTranslations().map(\.id), ["KJV"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     /// Two picks at once are taken in turn, so neither lands on the other.
     func testAFileTheReaderPicksMeanwhileIsNotReplaced() async throws {
-        let (store, reads) = try library()
+        let (store, reads) = try await library()
         let manager = ModuleSyncManager(database: store)
         let own = try UserModulesFixture.offeredKJV(in: store, text: "The reader's own copy")
         let file = try UserModulesFixture.offeredKJV(in: store)
@@ -604,7 +623,8 @@ final class OfferedModulesTests: XCTestCase {
         try await picked.value
         let installed = try await offered.value
         XCTAssertFalse(installed)
-        XCTAssertEqual(try reads.getVerse(translationId: "KJV", ref: 43_003_016)?.text, "The reader's own copy")
+        let words = try await kjv(in: reads)
+        XCTAssertEqual(words, "The reader's own copy")
         XCTAssertEqual(try store.translations.getAllTranslations().map(\.id), ["KJV"])
     }
 

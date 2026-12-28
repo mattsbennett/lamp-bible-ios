@@ -35,6 +35,17 @@ enum UserModulesFixture {
         return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"), phone: phone)
     }
 
+    /// An empty store with every kind claimed, as the app opens. Any other
+    /// refuses an import.
+    static func claimed(in test: XCTestCase) async throws -> ModuleDatabase {
+        let store = try empty(in: test)
+        try claimCollections(store)
+        try await store.phone.load()
+        try await store.phone.refreshEditableNotes()
+        try await store.phone.refreshEditableWriting()
+        return store
+    }
+
     /// A sync manager reads its conflicts in the background as it's made, and
     /// a test can end first. macOS answers a file that appears during a
     /// folder's removal with "not permitted", so try again until the read ends.
@@ -167,6 +178,92 @@ enum UserModulesFixture {
             try Data(exodus.utf8).write(to: folder.appendingPathComponent("OR_Exod.json"))
         }
         return try LampModuleCompiler().compileSeries(seriesURL: manifest, volumesDirectory: folder)
+    }
+
+    /// A case of an older Lamp's import that `keep` doesn't reproduce.
+    struct NotReproduced: Error { let why: String }
+
+    /// Leaves the old store as an older Lamp's import of this file did, where
+    /// - a translation, commentary or quiz wasn't there yet, or
+    /// - each note or writing was new there or later than the one held, or
+    ///   had been deleted there since, and so stayed out.
+    /// Those the file lacks stay, and a module that then says other than its
+    /// file is one to publish. Throws for anything else, such as two versions
+    /// saved in one second, which were set aside as a conflict.
+    static func keep(_ archive: Data, id: String, type: ModuleType, in store: ModuleDatabase) throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let unpacked = folder.appendingPathComponent("unpacked.sqlite"), digest = LampSyncContentRevision.digest(for: archive)
+        try LampZlib.decompress(archive, to: unpacked)
+        let queue = try DatabaseQueue(path: unpacked.path)
+        defer { try? queue.close() }
+        guard [.notes, .devotional].contains(type) else {
+            let tables: [ModuleType: String] = [.translation: "translations", .commentary: "modules", .quiz: "quiz_modules"]
+            guard let table = tables[type] else { throw NotReproduced(why: "a \(type.rawValue) file") }
+            guard try store.read({ try Row.fetchOne($0, sql: "SELECT 1 FROM \(table) WHERE id = ?", arguments: [id]) }) == nil
+            else { throw NotReproduced(why: "\(id) is there already") }
+            let file = folder.appendingPathComponent("\(id).lamp")
+            try archive.write(to: file)
+            // How many it has of these tells a series file from a volume.
+            let counts = try queue.read { db in
+                try ["series_meta", "commentary_books"].reduce(into: [String: Int]()) { counts, table in
+                    if try db.tableExists(table) { counts[table] = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)") }
+                }
+            }
+            return try copy(ModuleCompilationResult(
+                outputURL: file, moduleID: id, kind: type, formatVersion: "", tableCounts: counts,
+                uncompressedByteCount: 0, compressedByteCount: archive.count, sha256: digest
+            ), into: store)
+        }
+        // Its notes took the panel's names on the way in.
+        guard !LampExactID.same(id, LampSyncLocalDeletion.notesCollectionID) else { throw NotReproduced(why: "My Notes") }
+        let (meta, notes, writings) = try queue.read { db in
+            (try XCTUnwrap(Row.fetchOne(db, sql: "SELECT * FROM module_meta WHERE id = ?", arguments: [id])),
+             type == .notes ? try NoteEntry.fetchAll(db) : [], type == .devotional ? try DevotionalEntry.fetchAll(db) : [])
+        }
+        try store.write { db in
+            let deletions = try ModuleDatabase.personalDeletionLedger(in: db)
+            /// What the module then holds, and whether that is other than the file.
+            func joined<Entry: FetchableRecord & TableRecord>(
+                _ file: [Entry], _ kind: LampPersonalItemKind, key: (Entry) -> String, modified: (Entry) -> Int?
+            ) throws -> (rows: [Entry], differs: Bool) {
+                func isLive(_ entry: Entry) -> Bool { !deletions.isDeleted(kind, key(entry), itemModified: modified(entry)) }
+                let held = try Entry.filter(Column("module_id") == id).fetchAll(db), live = file.filter(isLive)
+                guard held.allSatisfy(isLive) else { throw NotReproduced(why: "one held is older than its deletion") }
+                let theirs = Dictionary(uniqueKeysWithValues: live.map { (LampExactID(key($0)), $0) })
+                for mine in held {
+                    if let new = theirs[LampExactID(key(mine))], (modified(new) ?? 0) <= (modified(mine) ?? 0) {
+                        throw NotReproduced(why: "the \(key(mine)) held is as late as the file's")
+                    }
+                }
+                let kept = held.filter { theirs[LampExactID(key($0))] == nil }
+                return (kept + live, !kept.isEmpty || live.count < file.count)
+            }
+            var (notes, notesDiffer) = try joined(notes, .note, key: \.id, modified: \.lastModified)
+            var (writings, writingsDiffer) = try joined(writings, .devotional, key: \.id, modified: \.lastModified)
+            // They were matched by verse, which this name holds.
+            guard notes.allSatisfy({ $0.id == NoteEntry.panelID(moduleId: id, verseId: $0.verseId) }) else {
+                throw NotReproduced(why: "a note under another name than the panel's")
+            }
+            for i in notes.indices {
+                notes[i].searchText = NoteEntry.searchText(content: notes[i].content, footnotes: notes[i].footnotes)
+            }
+            for i in writings.indices {
+                writings[i].searchText = writings[i].toDevotional()?.searchText ?? writings[i].searchText
+            }
+            try Module(id: id, type: type, name: meta["name"], description: meta["description"], author: meta["author"],
+                       version: meta["version"], filePath: "\(id).lamp", fileHash: digest,
+                       lastSynced: second, isEditable: meta["is_editable"]).save(db)
+            try ModuleDatabase.deleteAllEntriesForModule(moduleId: id, in: db)
+            for note in notes { try note.insert(db) }
+            for writing in writings { try writing.insert(db) }
+            if notesDiffer || writingsDiffer {
+                try db.execute(sql: "INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type) VALUES (?, ?)",
+                               arguments: [id, type.rawValue])
+            }
+            try db.execute(sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ?", arguments: [id])
+        }
     }
 
     static func copy(_ result: ModuleCompilationResult, into store: ModuleDatabase) throws {
