@@ -883,8 +883,6 @@ enum LibraryRecordsMove {
             if try PathKind(at: to) == .file, try LampFileIdentity(regularFileAt: to).size == source.size,
                try LampSyncContentRevision.digest(forFileAt: from) == LampSyncContentRevision.digest(forFileAt: to) { return true }
             let link = staging.appendingPathComponent(try relativePath(in: root))
-            // The longer of the two.
-            guard PathKind.fits(link) else { return false }
             if try PathKind(at: link) != .nothing {
                 try Copy(from: link, to: to, path: path).discardTrackedCopy()
             }
@@ -893,6 +891,10 @@ enum LibraryRecordsMove {
             // A kill during a copy must leave no partial file for gather.
             // One scratch file outside the trees, reused under the pass gate.
             let scratch = scratchFile(in: root)
+            // The link's path is the longer of the two, so with room for it
+            // there is room in the library.
+            do { try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true) }
+            catch CocoaError.fileWriteInvalidFileName { return false }
             do { try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true) }
             catch CocoaError.fileWriteFileExists { return false }
             if fm.fileExists(atPath: scratch.path) { try fm.removeLocked(scratch) }
@@ -900,8 +902,7 @@ enum LibraryRecordsMove {
             try fm.copyUnlocked(at: from, to: scratch)
             // Link the clone, never the original. Record ownership before
             // publishing so an interrupted rename leaves a retryable pair.
-            try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try fm.linkItem(at: scratch, to: link)
+            do { try fm.linkItem(at: scratch, to: link) } catch CocoaError.fileWriteInvalidFileName { return false }
             guard renamex_np(scratch.path, to.path, UInt32(RENAME_EXCL)) == 0 else {
                 let failure = errno
                 if failure == EEXIST {

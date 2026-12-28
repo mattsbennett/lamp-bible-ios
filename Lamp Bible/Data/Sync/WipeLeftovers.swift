@@ -174,17 +174,17 @@ struct WipeLeftovers {
         ]
     }
 
-    /// Real folders only, since a link there is the person's: nil if the
-    /// parent is one. Empty if it isn't there, and throws if it can't be read.
+    /// Real folders only. Nil if the parent is a link or a file, which is the
+    /// person's and holds none of Lamp's. Empty if it isn't there, and throws
+    /// if it can't be read.
     fileprivate static func folders(in parent: URL) throws -> [URL]? {
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        do {
-            guard try parent.resourceValues(forKeys: keys).isSymbolicLink != true else { return nil }
-            return try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: Array(keys)).filter {
-                let values = try $0.resourceValues(forKeys: keys)
-                return values.isDirectory == true && values.isSymbolicLink != true
-            }
-        } catch CocoaError.fileReadNoSuchFile { return [] }
+        switch try PathKind(at: parent) {
+        case .nothing: return []
+        case .folder:
+            return try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+                .filter { try PathKind(at: $0) == .folder }
+        default: return nil
+        }
     }
 
     /// Whether an item that couldn't be moved is the person's own rather than
@@ -331,6 +331,8 @@ struct OldStoreRemoval {
     @TaskLocal static var reached: (@Sendable (Step) throws -> Void)?
     /// For a test to refuse a copy, or change one before it is read back.
     @TaskLocal static var copying: (@Sendable (URL) throws -> Void)?
+    /// For a test to change one once it has its name.
+    @TaskLocal static var placed: (@Sendable (URL) throws -> Void)?
     /// For a test to change a folder once its files have been judged.
     @TaskLocal static var taking: (@Sendable (URL) throws -> Void)?
     /// For a test to count the old pictures read beside the library's.
@@ -794,9 +796,9 @@ struct OldStoreRemoval {
 
     static let setAsideFolder = "Older files"
 
-    /// Under its old path. Where that is too long, or leads through what isn't
-    /// a folder, it goes in `Older files` itself under its digest, since it
-    /// would be in the same trouble at every try.
+    /// Under its old path. Where that can't be had, for whatever reason, it
+    /// goes in `Older files` itself under its digest, since the reason would
+    /// be there at every try.
     private func setAside(_ entry: Entry, in folder: URL, of kind: OldFolder) throws {
         let files = FileManager.default, source = folder.appendingPathComponent(entry.path)
         if entry.identity != nil { try files.makeReadable(source) }
@@ -807,53 +809,64 @@ struct OldStoreRemoval {
             return (try? LampFileIdentity(regularFileAt: url)) != nil
                 && (try? LampSyncContentRevision.digest(forFileAt: url)) == digest
         }
-        /// The same names again after a kill, to find what it had copied. Nil
-        /// if none of them can be had.
-        func target(in place: URL, named name: String) -> (url: URL, isThere: Bool)? {
-            let stem = (name as NSString).deletingPathExtension, type = (name as NSString).pathExtension
-            var target = place.appendingPathComponent(name), number = 2
-            while PathKind.fits(target) {
-                if (try? files.attributesOfItem(atPath: target.path)) == nil { return (target, false) }
+        /// The same names again after a kill, to find what it had copied.
+        func target(in place: URL, named name: String) -> (url: URL, isThere: Bool) {
+            let name = name as NSString
+            var target = place.appendingPathComponent(name as String), number = 2
+            while (try? files.attributesOfItem(atPath: target.path)) != nil {
                 if matches(target) { return (target, true) }
-                let numbered = type.isEmpty ? "\(stem) \(number)" : "\(stem) \(number).\(type)"
-                guard numbered.decomposedStringWithCanonicalMapping.utf8.count <= Int(NAME_MAX) else { return nil }
-                target = place.appendingPathComponent(numbered)
+                let numbered = "\(name.deletingPathExtension) \(number)"
+                target = place.appendingPathComponent(name.pathExtension.isEmpty ? numbered : "\(numbered).\(name.pathExtension)")
                 number += 1
             }
-            return nil
+            return (target, false)
         }
         let place = try database.folder(inSetAside: [LibraryConversion.notMovedFolder, kind.kind.rawValue, Self.setAsideFolder])
         // As the file system splits it: a name can start with a combining
         // mark, which is one `Character` with the `/` before it.
         let parts = [kind.name(in: database)] + LampPath.components(entry.path)
-        func oldPlace() throws -> URL? {
+        func oldPlace() -> URL? {
+            // So as not to leave folders behind for nothing.
             guard PathKind.fits(parts.reduce(place) { $0.appendingPathComponent($1) }) else { return nil }
             var place = place
             for name in parts.dropLast() {
                 place.appendPathComponent(name, isDirectory: true)
-                switch try PathKind(at: place) {
-                case .folder: continue
-                case .nothing: try files.createDirectory(at: place, withIntermediateDirectories: false)
-                default: return nil
-                }
+                // Real ones only, so nothing is written through a link in Files.
+                if (try? PathKind(at: place)) == .folder { continue }
+                guard (try? files.createDirectory(at: place, withIntermediateDirectories: false)) != nil else { return nil }
             }
             return place
         }
         let type = (parts.last! as NSString).pathExtension
-        guard let (target, isThere) = try oldPlace().flatMap({ target(in: $0, named: parts.last!) })
-            ?? target(in: place, named: type.isEmpty || type.utf8.count > 16 ? digest : "\(digest).\(type)")
-        else { throw CocoaError(.fileWriteInvalidFileName) }
-        if isThere { return }
+        let old = oldPlace().map { target(in: $0, named: parts.last!) }
+        let short = target(in: place, named: type.isEmpty || type.utf8.count > 16 ? digest : "\(digest).\(type)")
+        if old?.isThere == true || short.isThere { return }
+
         let scratch = place.appendingPathComponent(".lamp-copying")
-        if (try? files.attributesOfItem(atPath: scratch.path)) != nil { try files.removeLocked(scratch) }
         defer { try? files.removeItem(at: scratch) }
-        try files.copyUnlocked(at: source, to: scratch)
-        #if DEBUG
-        try Self.copying?(scratch)
-        #endif
-        guard matches(scratch) else { throw CocoaError(.fileWriteUnknown) }
-        try files.moveItem(at: scratch, to: target)
-        guard matches(target) else { throw CocoaError(.fileWriteUnknown) }
+        func copy() throws {
+            if (try? files.attributesOfItem(atPath: scratch.path)) != nil { try files.removeLocked(scratch) }
+            try files.copyUnlocked(at: source, to: scratch)
+            #if DEBUG
+            try Self.copying?(scratch)
+            #endif
+            guard matches(scratch) else { throw CocoaError(.fileWriteUnknown) }
+        }
+        func put(at target: URL) throws {
+            try files.moveItem(at: scratch, to: target)
+            #if DEBUG
+            try Self.placed?(target)
+            #endif
+            guard matches(target) else {
+                try? files.removeItem(at: target)
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        try copy()
+        if let old {
+            do { return try put(at: old.url) } catch { if try PathKind(at: scratch) == .nothing { try copy() } }
+        }
+        try put(at: short.url)
     }
 
     /// Saves a file of an old folder's that the library has no place for,

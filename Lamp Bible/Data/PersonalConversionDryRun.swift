@@ -275,11 +275,13 @@ enum PathKind {
         return nil
     }
 
-    /// Whether the system takes a path this long: as it spells it, and with
-    /// the `/private` that a device's leads through.
+    /// Whether the system would take a path this long, as it is given it and
+    /// with the `/private` that a device's leads through. Only a guess, so
+    /// what goes by it must also stand its being wrong.
     static func fits(_ url: URL) -> Bool {
-        let path = url.path.decomposedStringWithCanonicalMapping.utf8, linked = "/private"
-        return path.count + (path.starts(with: linked.utf8) ? 0 : linked.utf8.count) < Int(PATH_MAX)
+        let path = url.path.utf8, linked = "/private"
+        let length = url.withUnsafeFileSystemRepresentation { max(path.count, $0.map { Int(strlen($0)) } ?? Int(PATH_MAX)) }
+        return length + (path.starts(with: linked.utf8) ? 0 : linked.utf8.count) < Int(PATH_MAX)
     }
 
     /// A file by where it is on the volume, whatever its name's spelling.
