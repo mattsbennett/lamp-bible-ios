@@ -1003,7 +1003,9 @@ final class TranslationReadsTests: XCTestCase {
         let set = HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV")
         try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
         try store.saveHighlightSet(set)
-        XCTAssertEqual(try store.getHighlightSets(forTranslation: "KJV").map(\.id), ["marks"])
+        try await UserModulesFixture.move([.highlights], in: store)
+        let marked = try await store.phone.library.highlightSets(translationID: "KJV").map(\.id)
+        XCTAssertEqual(marked, ["marks"])
 
         try await ModuleSyncManager(database: store)
             .importModuleFromFile(url: compile("KJV", in: store).outputURL, moduleType: .translation)
@@ -1012,7 +1014,8 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(scene(.init(shown: ""), preferred: "KJV"), .init(shown: "KJV"))
         XCTAssertEqual(api.reading("KJV"), "KJV")
         XCTAssertEqual(try api.getVerse(translationId: "KJV", ref: ref)?.text, "Made earth")
-        XCTAssertEqual(try store.getHighlightSets(forTranslation: "KJV").map(\.id), ["marks"])
+        let still = try await store.phone.library.highlightSets(translationID: "KJV").map(\.id)
+        XCTAssertEqual(still, ["marks"])
     }
 
     /// The reader's own words for it: chosen in Bibles, the BSB is no longer
@@ -1051,6 +1054,7 @@ final class TranslationReadsTests: XCTestCase {
             let set = HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV")
             try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
             try store.saveHighlightSet(set)
+            try await UserModulesFixture.move([.highlights], in: store)
             let manager = HighlightManager(database: store)
             try manager.addHighlight(
                 ref: verse, startChar: 0, endChar: 4, style: .highlight, color: .yellow,
@@ -1127,6 +1131,7 @@ final class TranslationReadsTests: XCTestCase {
         let verse = 1_001_003, beneath = 1_003_002
         try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
         try store.saveHighlightSet(HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV"))
+        try await UserModulesFixture.move([.highlights], in: store)
         let writes = HighlightWrites(database: store)
         let managers = [HighlightManager(writes: writes), HighlightManager(writes: writes)]
         try managers[0].addHighlight(
@@ -1211,6 +1216,7 @@ final class TranslationReadsTests: XCTestCase {
         let left = 1_001_003, shownVerse = 1_003_002
         try store.saveModule(Module(id: "marks", type: .highlights, name: "Marks", filePath: "marks.lamp", isEditable: true))
         try store.saveHighlightSet(HighlightSet(id: "marks", moduleId: "marks", name: "Marks", translationId: "KJV"))
+        try await UserModulesFixture.move([.highlights], in: store)
         let manager = HighlightManager(database: store)
         try manager.addHighlight(
             ref: shownVerse, startChar: 0, endChar: 3, style: .highlight, color: .yellow,
@@ -2035,6 +2041,7 @@ final class TranslationReadsTests: XCTestCase {
         let store = try UserModulesFixture.empty(in: self)
         try await install(store)
         try claim(store)
+        try store.write { try store.recordClaim(.highlights, in: $0) }
         let phone = store.phone
         let files = try await phone.library.installedModuleFiles()
         let url = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: id))
@@ -2073,7 +2080,8 @@ final class TranslationReadsTests: XCTestCase {
                 XCTAssertEqual(error as? PhoneLibrary.ReadError, .unresolved)
                 XCTAssertEqual(error.localizedDescription, "Lamp can’t read this translation yet. Please try again in a moment.")
             }
-            XCTAssertTrue(try store.getHighlightSets(forTranslation: "FIRST").isEmpty)
+            let sets = try await store.phone.library.highlightSets()
+            XCTAssertEqual(sets, [])
             return files
         }
         var settings = UserSettings()
@@ -2479,11 +2487,13 @@ final class TranslationReadsTests: XCTestCase {
         try store.saveModule(Module(id: set, type: .highlights, name: set, filePath: set + ".lamp", isEditable: true))
         try store.saveHighlightSet(HighlightSet(id: set, moduleId: set, name: set, translationId: "SECOND"))
         try store.saveHighlight(HighlightEntry(setId: set, ref: ref, sc: 0, ec: 4))
+        try await UserModulesFixture.move([.highlights], in: store)
+        let marks = try await HighlightStore(database: store).searchSource()
         var filter = ModuleSearchFilter()
         filter.types = [.translation, .highlights]
         filter.moduleIds = ["SECOND", "EMPTY", set]
         filter.preferredTranslationId = "SECOND"
-        let page = try await ModuleSearch(database: store, translationDb: api).searchByKind(query: "earthprobe", filter: filter)
+        let page = try await ModuleSearch(database: store, translationDb: api).searchByKind(query: "earthprobe", filter: filter, highlights: marks)
         XCTAssertEqual(page.unsearched, ["SECOND"])
         XCTAssertEqual(page.scripture?.preferred, "SECOND")
         XCTAssertFalse(page.preferredUnsearched)
@@ -2498,10 +2508,12 @@ final class TranslationReadsTests: XCTestCase {
             try store.saveHighlightSet(HighlightSet(id: set, moduleId: set, name: set, translationId: name))
             try store.saveHighlight(HighlightEntry(setId: set, ref: ref, sc: 0, ec: 4))
         }
+        try await UserModulesFixture.move([.highlights], in: store)
+        let marks = try await HighlightStore(database: store).searchSource()
         var filter = ModuleSearchFilter()
         filter.types = [.highlights]
         filter.listsHighlights = true
-        let page = try await ModuleSearch(database: store, translationDb: api).searchByKind(query: "", filter: filter)
+        let page = try await ModuleSearch(database: store, translationDb: api).searchByKind(query: "", filter: filter, highlights: marks)
         XCTAssertEqual(page.unsearched, [id])
         XCTAssertEqual(page.results.compactMap(\.translationId), ["SECOND"])
     }

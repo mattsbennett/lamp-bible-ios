@@ -20148,19 +20148,15 @@ final class TranslationIDRenameTests: XCTestCase {
 
     /// A highlight set records its translation's first ID and is found under
     /// either spelling.
-    func testAHighlightSetIsFoundUnderEitherSpelling() throws {
-        let database = ModuleDatabase.shared
-        let moduleID = "rename-test-\(UUID().uuidString)"
-        try database.saveModule(Module(id: moduleID, type: .highlights, name: "Rename", filePath: "\(moduleID).lamp", isEditable: true))
-        defer { try? database.deleteModule(id: moduleID) }
-        let setID = UUID().uuidString
-        try database.saveHighlightSet(HighlightSet(id: setID, moduleId: moduleID, name: "Mine", translationId: LampTranslationID.original("BSB")))
-        defer { try? database.deleteHighlightSet(id: setID) }
-
-        XCTAssertTrue(try database.getHighlightSets(forTranslation: "BSB").contains { $0.id == setID })
-        XCTAssertTrue(try database.getHighlightSets(forTranslation: "BSBs").contains { $0.id == setID })
-        XCTAssertFalse(try database.getHighlightSets(forTranslation: "KJVs").contains { $0.id == setID })
-        XCTAssertEqual(try database.getHighlightSets(forModule: moduleID).first?.translationId, "BSBs")
+    func testAHighlightSetIsFoundUnderEitherSpelling() async throws {
+        let store = HighlightStore(database: try UserModulesFixture.empty(in: self))
+        try await UserModulesFixture.move([.highlights], in: store.database)
+        let set = try await store.makeSet(name: "Mine", description: nil, translationId: "BSB")
+        for (translation, found) in [("BSB", [set.id]), ("BSBs", [set.id]), ("KJVs", [])] {
+            let passage = try await store.passage(translation: translation, chapters: [])
+            XCTAssertEqual(passage.sets.map(\.id), found, translation)
+        }
+        XCTAssertEqual(set.translationId, "BSBs")
     }
 }
 
@@ -22339,32 +22335,33 @@ final class HighlightPanelTests: XCTestCase {
     @MainActor
     func testAMarkReplacesHighlightsWhollyInsideItsWordsAndLeavesOverlapsBeneath() async throws {
         let database = try UserModulesFixture.empty(in: self)
-        let moduleId = "panel-test-\(UUID().uuidString)"
+        let moduleId = "panel-test"
         let now = Int(Date().timeIntervalSince1970)
         try database.saveModule(Module(
             id: moduleId, type: .highlights, name: "Panel Test", description: nil, author: nil, version: nil,
             filePath: "\(moduleId).lamp", fileHash: nil, lastSynced: nil, isEditable: true, keyType: nil,
             seriesFull: nil, seriesAbbrev: nil, seriesId: nil, createdAt: now, updatedAt: now
         ))
-        defer { try? database.deleteModule(id: moduleId) }
         let set = HighlightSet(
-            id: UUID().uuidString, moduleId: moduleId, name: "Panel Test", description: nil,
+            id: "panel-set", moduleId: moduleId, name: "Panel Test", description: nil,
             translationId: "BSBs", created: now, lastModified: now
         )
         try database.saveHighlightSet(set)
+        try await UserModulesFixture.move([.highlights], in: database)
 
         let manager = HighlightManager(database: database)
         let target = HighlightManager.Target(setId: set.id, translationId: "BSBs")
-        let inside = try manager.addHighlight(ref: 1001001, startChar: 4, endChar: 9, style: .highlight, color: .green, to: target)
-        let across = try manager.addHighlight(ref: 1001001, startChar: 15, endChar: 30, style: .highlight, color: .pink, to: target)
+        try manager.addHighlight(ref: 1001001, startChar: 4, endChar: 9, style: .highlight, color: .green, to: target)
+        try manager.addHighlight(ref: 1001001, startChar: 15, endChar: 30, style: .highlight, color: .pink, to: target)
 
         let made = try await manager.mark([HighlightSpan(ref: 1001001, sc: 0, ec: 20)], style: .underlineSolid, color: .blue, to: target)
 
-        let left = try database.getHighlights(setId: set.id, ref: 1001001)
-        XCTAssertFalse(left.contains { $0.id == inside.id }, "a highlight wholly inside is replaced")
-        XCTAssertTrue(left.contains { $0.id == across.id }, "one only overlapping stays beneath")
-        XCTAssertEqual(made.count, 1)
-        XCTAssertEqual(left.first { $0.id == made.first?.id }?.highlightStyle, .underlineSolid)
+        await manager.writeTail?.value
+        XCTAssertNil(manager.writeFailure)
+        let left = try await HighlightStore(database: database).marks(setId: set.id, refs: [1001001])[1001001, default: []]
+        XCTAssertEqual(left.map(\.sc).sorted(), [0, 15], "a highlight wholly inside is replaced, and one only overlapping stays")
+        XCTAssertEqual(made.map(\.sc), [0])
+        XCTAssertEqual(left.first { $0.sc == 0 }?.highlightStyle, .underlineSolid)
     }
 }
 

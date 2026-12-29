@@ -322,37 +322,10 @@ final class DictionaryReadsTests: XCTestCase {
         }
     }
 
-    @MainActor func testHighlightCreationBeforeFirstListingAvoidsClaimedDictionary() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let json = #"""
-            {"meta":{"schemaVersion":"3.1","id":"demo-highlights","type":"dictionary",
-                     "name":"Themes","keyType":"headword","language":"english"},
-             "entries":[{"key":"light","lemma":"Light",
-                         "blocks":[{"type":"paragraph","content":{"text":"The first light."}}]}]}
-            """#
-        let compiled = try LampModuleCompiler().compile(
-            data: Data(json.utf8), sourceFilename: "demo-highlights.json",
-            destinationURL: store.documentsURL.appendingPathComponent("demo-highlights.lamp")
-        )
-        _ = try await store.phone.conversionLibrary.install(from: compiled.outputURL)
-        try store.write { try store.recordClaim(.dictionary, in: $0) }
-        try store.saveModule(Module(id: "demo-highlights-2", type: .notes, name: "Notes", filePath: "notes.lamp"))
-        XCTAssertNil(store.phone.installedModuleFiles)
-        XCTAssertTrue(store.isClaimed(.dictionary))
-        let set = try await HighlightManager(database: store).createHighlightSet(translationId: "DEMO")
-        XCTAssertEqual(set.moduleId, "demo-highlights-3")
-        XCTAssertEqual(try store.getHighlightSet(id: set.id)?.moduleId, set.moduleId)
-        let module = try XCTUnwrap(store.registry.getModule(id: set.moduleId))
-        XCTAssertEqual(module.type, .highlights)
-        var competing = set
-        competing.id = UUID().uuidString
-        XCTAssertFalse(try store.createHighlightSet(competing, module: module))
-        XCTAssertNil(try store.getHighlightSet(id: competing.id))
-    }
-
     @MainActor func testMenuCapturedDuringFirstHighlightSavesBothMarksInThatSet() async throws {
         guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
         let store = try UserModulesFixture.empty(in: self)
+        try await UserModulesFixture.move([.highlights], in: store)
         let manager = HighlightManager(database: store)
         await manager.loadSetsForTranslation("DEMO")
         // Start resolution up to its first suspension. The queued creation
@@ -366,21 +339,23 @@ final class DictionaryReadsTests: XCTestCase {
         let later = try await manager.resolved(menu)
         try await manager.mark([.init(ref: 1001002, sc: 0, ec: 4)], style: .highlight, color: .pink, to: later)
         XCTAssertEqual(manager.activeSetId, id)
-        XCTAssertEqual(try store.getHighlightSets(forTranslation: "DEMO").map(\.id), [id])
-        XCTAssertEqual(try store.getHighlights(setId: id, book: 1, chapter: 1).map(\.ref), [1001001, 1001002])
+        await manager.writeTail?.value
+        let library = store.phone.library
+        let made = try await library.highlightSets(translationID: "DEMO"), marks = try await library.verseHighlights(setIDs: [id])
+        XCTAssertEqual(made.map(\.id), [id])
+        XCTAssertEqual(marks.map(\.reference).sorted(), [1001001, 1001002])
 
         // The captured translation still owns the mark after the reader moves.
         await manager.loadSetsForTranslation("OTHER")
         let away = try await manager.resolved(menu)
         XCTAssertEqual(away.setId, id)
         XCTAssertNil(manager.activeSetId)
-        XCTAssertEqual(try store.getAllHighlightSets().count, 1)
+        let sets = try await library.highlightSets()
+        XCTAssertEqual(sets.count, 1)
 
         // A reload replaces the remembered ID if sync replaced the set.
-        let original = try XCTUnwrap(store.getHighlightSet(id: id))
-        try store.deleteHighlightSet(id: id)
-        let synced = HighlightSet(moduleId: original.moduleId, name: "Synced", translationId: "DEMO")
-        try store.saveHighlightSet(synced)
+        try await library.deleteHighlightSet(id: id)
+        let synced = try await library.saveHighlightSet(.init(name: "Synced", translationID: "DEMO"))
         await manager.loadSetsForTranslation("DEMO")
         await manager.loadSetsForTranslation("OTHER")
         let refreshed = try await manager.resolved(menu)
@@ -390,6 +365,7 @@ final class DictionaryReadsTests: XCTestCase {
     @MainActor func testTwoQuickFirstHighlightsSharePendingCreation() async throws {
         guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
         let store = try UserModulesFixture.empty(in: self)
+        try await UserModulesFixture.move([.highlights], in: store)
         let manager = HighlightManager(database: store)
         await manager.loadSetsForTranslation("DEMO")
         let target = manager.target
@@ -402,12 +378,15 @@ final class DictionaryReadsTests: XCTestCase {
         try manager.addHighlight(ref: 1001002, startChar: 0, endChar: 4, style: .highlight, color: .pink, to: b)
         let id = try XCTUnwrap(a.setId)
         XCTAssertEqual(b.setId, id)
-        XCTAssertEqual(try store.getAllHighlightSets().map(\.id), [id])
-        XCTAssertEqual(try store.getHighlightCount(setId: id), 2)
+        await manager.writeTail?.value
+        let sets = try await store.phone.library.highlightSets(), count = try await HighlightStore(database: store).count(setID: id)
+        XCTAssertEqual(sets.map(\.id), [id])
+        XCTAssertEqual(count, 2)
     }
 
     @MainActor func testFirstHighlightActivatesDespiteSyncButSheetKeepsSelection() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try await UserModulesFixture.move([.highlights], in: store)
         let manager = HighlightManager(database: store)
         await manager.loadSetsForTranslation("DEMO")
         let menu = manager.target
@@ -425,12 +404,16 @@ final class DictionaryReadsTests: XCTestCase {
 
     @MainActor func testExistingSetTogglesVerseBeforeReturning() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try await UserModulesFixture.move([.highlights], in: store)
         let manager = HighlightManager(database: store)
         await manager.loadSetsForTranslation("DEMO")
         let set = try await manager.createHighlightSet()
         for count in [1, 0] {
             manager.highlightEntireVerse(1001001, textLength: 5) { XCTFail($0.localizedDescription) }
-            XCTAssertEqual(try store.getHighlightCount(setId: set.id), count)
+            XCTAssertEqual(manager.getHighlights(for: 1001001).count, count)
+            await manager.writeTail?.value
+            let saved = try await HighlightStore(database: store).count(setID: set.id)
+            XCTAssertEqual(saved, count)
         }
     }
 

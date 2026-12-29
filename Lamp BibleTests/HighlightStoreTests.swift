@@ -14,48 +14,62 @@ final class HighlightStoreTests: XCTestCase {
     /// Held for the test: nothing else keeps a window.
     private var shownWindow: UIWindow?
 
-    private class Probe: ModuleDatabase {
-        var refuse = false
-        var failOnRead: Int?
-        override func getHighlight(id: Int64) throws -> HighlightEntry? {
-            XCTAssertFalse(Thread.isMainThread)
-            return try super.getHighlight(id: id)
+    /// Counts the reads a reader waits for, and refuses those it is told to.
+    private final class ReadGate: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: (reads: 0, refuse: false, failOnRead: Int?.none))
+        var reads: Int { state.withLock { $0.reads } }
+        var refuse: Bool {
+            get { state.withLock { $0.refuse } }
+            set { state.withLock { $0.refuse = newValue } }
         }
 
-        var reads = 0
-        override func read<T>(_ block: (Database) throws -> T) throws -> T {
-            XCTAssertFalse(Thread.isMainThread)
-            reads += 1
-            if refuse || reads == failOnRead { throw HighlightError.noActiveSet }
-            return try super.read { db in
-                XCTAssertTrue(db.isInsideTransaction)
-                return try block(db)
+        init(failOnRead: Int? = nil) { state.withLock { $0.failOnRead = failOnRead } }
+
+        func beforeRead() throws {
+            let refused = state.withLock { state in
+                state.reads += 1
+                return state.refuse || state.reads == state.failOnRead
             }
-        }
-
-        override func getHighlights(setId: String, ref: Int) throws -> [HighlightEntry] {
-            XCTAssertFalse(Thread.isMainThread)
-            return try super.getHighlights(setId: setId, ref: ref)
+            if refused { throw HighlightError.noActiveSet }
         }
     }
 
-    nonisolated private func fixture() throws -> Probe {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
-        let store = try Probe(at: folder.appendingPathComponent("usermodules.db"))
+    /// Two sets of "DEMO" and what `adding` writes beside them, moved to the
+    /// library. No test may change the rows they came from.
+    nonisolated private func fixture(
+        adding: @Sendable (ModuleDatabase) throws -> Void = { _ in }
+    ) async throws -> ModuleDatabase {
+        let store = try UserModulesFixture.empty(in: self)
         for id in ["a", "b"] {
-            try store.saveModule(Module(id: id, type: .highlights, name: id, filePath: "\(id).lamp", isEditable: true))
-            try store.saveHighlightSet(HighlightSet(id: id, moduleId: id, name: id, translationId: "DEMO"))
+            try Self.saveSet(id, translation: "DEMO", in: store)
             try store.saveHighlight(HighlightEntry(setId: id, ref: 1001001, sc: 2, ec: 4, color: .yellow))
             try store.saveHighlightTheme(HighlightTheme(setId: id, color: .yellow, style: .highlight, name: id))
         }
         try store.saveHighlight(HighlightEntry(setId: "b", ref: 1002001, sc: 1, ec: 2, color: .pink))
+        try adding(store)
+        try await moved(store)
         return store
     }
 
+    nonisolated private static func saveSet(_ id: String, translation: String, in store: ModuleDatabase) throws {
+        try store.saveModule(Module(id: id, type: .highlights, name: id, filePath: "\(id).lamp", isEditable: true))
+        try store.saveHighlightSet(HighlightSet(id: id, moduleId: id, name: id, translationId: translation))
+    }
+
+    nonisolated private func moved(_ store: ModuleDatabase) async throws {
+        try await UserModulesFixture.move([.highlights], in: store)
+        let before = try Self.frozen(store)
+        addTeardownBlock { try XCTAssertEqual(Self.frozen(store), before, "A test wrote to the old tables") }
+    }
+
+    /// A mark as a sync or an import brings one: no reader is told.
+    nonisolated private func bring(_ entry: HighlightEntry, to store: ModuleDatabase) async throws {
+        try await store.phone.library.saveVerseHighlight(inExistingSet: XCTUnwrap(entry.libraryKey))
+    }
+
     @concurrent nonisolated func testAddNotifiesPersonalMarksButThemeDoesNot() async throws {
-        let database = try fixture()
+        let database = try await fixture()
+        ModuleDatabase.marksQueue.sync {}
         let store = HighlightStore(database: database)
         let count = OSAllocatedUnfairLock(initialState: 0)
         let token = NotificationCenter.default.addObserver(
@@ -64,37 +78,29 @@ final class HighlightStoreTests: XCTestCase {
         defer { NotificationCenter.default.removeObserver(token) }
 
         let mark = HighlightEntry(setId: "a", ref: 1001002, sc: 0, ec: 2, color: .pink)
-        XCTAssertNotNil(try store.writeHere(.add(mark))?.saved)
+        let written = try await store.writeLibrary(.add(mark))
+        XCTAssertNotNil(written.saved)
         ModuleDatabase.marksQueue.sync {}
         XCTAssertEqual(count.withLock { $0 }, 1, "Missing highlight notice")
 
         count.withLock { $0 = 0 }
         let theme = HighlightTheme(setId: "a", color: .pink, style: .highlight, name: "Promise")
-        XCTAssertNotNil(try store.writeHere(.theme(theme, removing: false)))
+        try await store.writeLibrary(.theme(theme, removing: false))
         ModuleDatabase.marksQueue.sync {}
         XCTAssertEqual(count.withLock { $0 }, 0, "Theme posted a notice")
+        let themes = try await store.themes(setID: "a")
+        XCTAssertEqual(themes.map(\.name), ["a", "Promise"])
     }
 
-    func testPassageUsesOneSnapshotForAllSetsMarksAndThemes() async throws {
-        let database = try fixture()
+    func testAPassageHasTheMarksAndThemesOfEverySet() async throws {
+        let database = try await fixture()
         let passage = try await HighlightStore(database: database).passage(
             translation: "DEMO", chapters: [first, second]
         )
-        XCTAssertEqual(database.reads, 1)
         XCTAssertEqual(passage.sets.map(\.id), ["a", "b"])
         XCTAssertEqual(passage.marks[LampExactID("a")]?[1001001]?.map(\.sc), [2])
         XCTAssertEqual(passage.marks[LampExactID("b")]?[1002001]?.map(\.sc), [1])
         XCTAssertEqual(passage.themes[LampExactID("a")]?.map(\.name), ["a"])
-    }
-
-    func testProbeCountsBothThemeAccessors() async throws {
-        let database = try fixture()
-        try await Task.detached {
-            _ = try database.getHighlightThemes(setId: "a")
-            XCTAssertEqual(database.reads, 1)
-            _ = try database.getAllHighlightThemes()
-            XCTAssertEqual(database.reads, 2)
-        }.value
     }
 
     func testClaimMessageAlreadyExplainsTheFailedSave() {
@@ -135,7 +141,7 @@ final class HighlightStoreTests: XCTestCase {
         let row = TranslationVerse(translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning")
         let next = TranslationVerse(translationId: "DEMO", ref: 1002001, book: 1, chapter: 2, verse: 1, text: "Thus")
         for navigation in [ReaderView.Navigation.chapterOrRange("current", nil), .plan(scrollToEnd: false)] {
-            let manager = HighlightManager(database: try fixture())
+            let manager = HighlightManager(database: try await fixture())
             var state = ReaderView.LoadState()
             let fetch: ReaderView.VerseFetch
             let rows: [TranslationVerse]
@@ -179,15 +185,13 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     private func checkMarksOfSeveralChapters(_ navigation: ReaderView.Navigation) async throws {
-        let store = try fixture()
-        try await Task.detached {
+        let store = try await fixture { store in
             for id in ["c", "d"] {
-                try store.saveModule(Module(id: id, type: .highlights, name: id, filePath: "\(id).lamp", isEditable: true))
-                try store.saveHighlightSet(HighlightSet(id: id, moduleId: id, name: id, translationId: "BSBs"))
+                try Self.saveSet(id, translation: "BSBs", in: store)
                 for ref in [1001001, 1002001] { try store.saveHighlight(HighlightEntry(setId: id, ref: ref, sc: 0, ec: 2)) }
             }
-        }.value
-        let manager = HighlightManager(database: store)
+        }
+        let gate = ReadGate(), manager = HighlightManager(database: store, beforeRead: gate.beforeRead)
         var state = ReaderView.LoadState()
         func load(_ id: String, _ navigation: ReaderView.Navigation) async throws {
             let rows = [1, 2].map {
@@ -215,9 +219,10 @@ final class HighlightStoreTests: XCTestCase {
         model.useSet("d")
         XCTAssertEqual(model.target.setId, "d", "\(navigation)")
         XCTAssertEqual(model.current.map(\.ref), [1001001, 1002001])
-        let reads = store.reads
+        let reads = gate.reads
+        XCTAssertGreaterThan(reads, 0)
         try await load("BSBs", .refresh)
-        XCTAssertEqual(store.reads, reads, "A refresh keeps the marks it has")
+        XCTAssertEqual(gate.reads, reads, "A refresh keeps the marks it has")
         try await load("BSB", .refresh)
         XCTAssertEqual(manager.highlightsByVerse.keys.sorted(), [1001001, 1002001])
         XCTAssertNotNil(manager.target(in: "BSB", chapters: [first, second]))
@@ -230,18 +235,12 @@ final class HighlightStoreTests: XCTestCase {
     /// The panel is the reader's it opens over, whatever another shows, and it
     /// doesn't open once that reader is on its way to another translation.
     func testRemoveInTheReaderTakesTheMarksOfTheSetChosen() async throws {
-        let store = try fixture()
-        try await Task.detached {
+        let store = try await fixture { store in
             // Within the words, past their end, and past both.
             for (sc, ec) in [(7, 10), (10, 20), (0, 28)] {
                 try store.saveHighlight(HighlightEntry(setId: "b", ref: 1001001, sc: sc, ec: ec, color: .pink))
             }
             try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 7, ec: 20, color: .green))
-        }.value
-        func saved(_ set: String) async throws -> [[Int]] {
-            try await Task.detached {
-                try store.getHighlights(setId: set, ref: 1001001).map { [$0.sc, $0.ec] }.sorted { $0.lexicographicallyPrecedes($1) }
-            }.value
         }
         let writes = HighlightWrites(database: store)
         let reader = HighlightManager(writes: writes), other = HighlightManager(writes: writes)
@@ -261,7 +260,8 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(model.current.map(\.setId), ["b", "b", "b", "b"])
         model.remove()
         try await settled { hosting.presentedViewController == nil }
-        let kept = try await saved("a"), chosen = try await saved("b")
+        await writes.writeTail?.value
+        let kept = try await extents(in: store), chosen = try await extents(of: "b", in: store)
         XCTAssertEqual(kept, [[2, 4], [7, 20]])
         XCTAssertEqual(chosen, [[0, 2], [17, 20], [17, 28]])
         XCTAssertEqual(reader.getHighlights(for: 1001001).map(\.setId), ["b", "b", "b"])
@@ -275,30 +275,28 @@ final class HighlightStoreTests: XCTestCase {
     /// that was there. The panel goes with the words it was opened on, and a
     /// mark just made in it is saved though its reader has gone.
     func testThePanelGoesWithTheReaderItOpenedOver() async throws {
-        for claimed in [false, true] {
-            let store = try await oneSet([], claimed: claimed), writes = HighlightWrites(database: store)
-            weak var gone: HighlightManager?
-            let hosting: UIHostingController<AnyView>
-            do {
-                let reader = HighlightManager(writes: writes)
-                gone = reader
-                await reader.loadHighlights(forChapters: [first], translation: "DEMO")
-                let (host, highlight) = try await menuItem(over: reader)
-                hosting = host
-                highlight.performWithSender(nil, target: nil)
-                let panel = try XCTUnwrap(hosting.presentedViewController as? UIHostingController<HighlightPanel>)
-                try await settled { !panel.isBeingPresented }
-                panel.rootView.model.apply(color: .pink, style: .highlight)
-            }
-            defer { hosting.view.window?.isHidden = true }
-            hosting.rootView = AnyView(Text("Another reader"))
-            try await settled { hosting.presentedViewController == nil }
-            try await settled { gone == nil }
-            await writes.writeTail?.value
-            let kept = try await extents(in: store)
-            XCTAssertEqual(kept, [[3, 16]], "claimed=\(claimed)")
-            XCTAssertNil(writes.writeFailure)
+        let store = try await oneSet([]), writes = HighlightWrites(database: store)
+        weak var gone: HighlightManager?
+        let hosting: UIHostingController<AnyView>
+        do {
+            let reader = HighlightManager(writes: writes)
+            gone = reader
+            await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+            let (host, highlight) = try await menuItem(over: reader)
+            hosting = host
+            highlight.performWithSender(nil, target: nil)
+            let panel = try XCTUnwrap(hosting.presentedViewController as? UIHostingController<HighlightPanel>)
+            try await settled { !panel.isBeingPresented }
+            panel.rootView.model.apply(color: .pink, style: .highlight)
         }
+        defer { hosting.view.window?.isHidden = true }
+        hosting.rootView = AnyView(Text("Another reader"))
+        try await settled { hosting.presentedViewController == nil }
+        try await settled { gone == nil }
+        await writes.writeTail?.value
+        let kept = try await extents(in: store)
+        XCTAssertEqual(kept, [[3, 16]])
+        XCTAssertNil(writes.writeFailure)
     }
 
     /// A chapter change closes the panel as its words go, and again as their
@@ -307,7 +305,7 @@ final class HighlightStoreTests: XCTestCase {
     func testAPanelClosedTwiceLeavesWhatPresentedIt() async throws {
         for picking in [false, true] {
             let label = "picking=\(picking)"
-            let store = try await oneSet([], claimed: false), reader = HighlightManager(database: store)
+            let store = try await oneSet([]), reader = HighlightManager(database: store)
             await reader.loadHighlights(forChapters: [first], translation: "DEMO")
             let (book, highlight) = try await menuItem(over: reader, presented: true)
             defer { book.view.window?.isHidden = true }
@@ -343,7 +341,7 @@ final class HighlightStoreTests: XCTestCase {
     func testAPanelClosedAsItOpensStillCloses() async throws {
         for (pickerLeaving, readerGoes) in [(false, false), (true, false), (false, true), (true, true)] {
             let label = "pickerLeaving=\(pickerLeaving) readerGoes=\(readerGoes)"
-            let store = try await oneSet([], claimed: false), reader = HighlightManager(database: store)
+            let store = try await oneSet([]), reader = HighlightManager(database: store)
             await reader.loadHighlights(forChapters: [first], translation: "DEMO")
             let (book, highlight) = try await menuItem(over: reader, presented: true)
             defer { book.view.window?.isHidden = true }
@@ -381,7 +379,7 @@ final class HighlightStoreTests: XCTestCase {
     /// The panel goes on pointing at its words, and closes if they were
     /// drawn again as others.
     func testThePanelFollowsItsWordsAsTheTextIsSetAgain() async throws {
-        let store = try await oneSet([], claimed: false), reader = HighlightManager(database: store)
+        let store = try await oneSet([]), reader = HighlightManager(database: store)
         await reader.loadHighlights(forChapters: [first], translation: "DEMO")
         let earlier = String(repeating: "And there was evening and there was morning. ", count: 6)
         let (hosting, highlight) = try await menuItem(over: reader, after: earlier)
@@ -461,20 +459,19 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertTrue(done(), line: line)
     }
 
-    /// One set, "a", with the marks given over 1001001, in either store.
-    private func oneSet(_ marks: [(sc: Int, ec: Int)], claimed: Bool) async throws -> ModuleDatabase {
+    /// One set, "a", with the marks given over 1001001.
+    private func oneSet(_ marks: [(sc: Int, ec: Int)]) async throws -> ModuleDatabase {
         let store = try UserModulesFixture.empty(in: self)
-        try store.saveModule(Module(id: "a", type: .highlights, name: "a", filePath: "a.lamp", isEditable: true))
-        try store.saveHighlightSet(HighlightSet(id: "a", moduleId: "a", name: "a", translationId: "DEMO"))
+        try Self.saveSet("a", translation: "DEMO", in: store)
         for mark in marks {
             try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: mark.sc, ec: mark.ec, color: .yellow))
         }
-        if claimed { await flip(store) }
+        try await moved(store)
         return store
     }
 
-    private func extents(in store: ModuleDatabase) async throws -> [[Int]] {
-        try await HighlightStore(database: store).marks(setId: "a", refs: [1001001])[1001001, default: []]
+    private func extents(of set: String = "a", in store: ModuleDatabase) async throws -> [[Int]] {
+        try await HighlightStore(database: store).marks(setId: set, refs: [1001001])[1001001, default: []]
             .map { [$0.sc, $0.ec] }.sorted { $0.lexicographicallyPrecedes($1) }
     }
 
@@ -482,10 +479,10 @@ final class HighlightStoreTests: XCTestCase {
     /// window or by a sync. Remove takes the others and leaves that one: its
     /// words aren't those it had, and what was cut from it stays cut.
     func testRemoveLeavesAMarkChangedSinceThePanelOpened() async throws {
-        for (claimed, bySync) in [(false, false), (true, false), (true, true)] {
-            let label = "claimed=\(claimed) bySync=\(bySync)"
+        for bySync in [false, true] {
+            let label = "bySync=\(bySync)"
             // The first runs past the words both ways, the second is within them.
-            let store = try await oneSet([(0, 28), (5, 14)], claimed: claimed)
+            let store = try await oneSet([(0, 28), (5, 14)])
             let (writes, reader, other) = twoReaders(store)
             for each in [reader, other] { await each.loadHighlights(forChapters: [first], translation: "DEMO") }
             let (hosting, highlight) = try await menuItem(over: reader)
@@ -536,13 +533,13 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testContinuousImportsLetTheReaderPublishThenCatchUp() async throws {
-        let store = try fixture()
+        let store = try await fixture()
         let reads = Reads()
         let manager = HighlightManager(database: store) { await reads.afterRead() }
         reads.manager = manager
         reads.action = { count, manager in
             if count == 3 {
-                try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8))
+                try await self.bring(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8), to: store)
             }
             if count <= 4 { await manager.reloadAfterExternalChange() }
         }
@@ -555,7 +552,7 @@ final class HighlightStoreTests: XCTestCase {
 
     func testLocalMarkAfterTwoImportsIsPresentAtPublication() async throws {
         let reads = Reads()
-        let manager = HighlightManager(database: try fixture()) { await reads.afterRead() }
+        let manager = HighlightManager(database: try await fixture()) { await reads.afterRead() }
         reads.manager = manager
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         reads.count = 0
@@ -573,7 +570,7 @@ final class HighlightStoreTests: XCTestCase {
 
     func testSetCreatedAfterTwoImportsStaysSelectedAtPublication() async throws {
         let reads = Reads()
-        let manager = HighlightManager(database: try fixture()) { await reads.afterRead() }
+        let manager = HighlightManager(database: try await fixture()) { await reads.afterRead() }
         reads.manager = manager
         var created: String?
         reads.action = { count, manager in
@@ -592,7 +589,7 @@ final class HighlightStoreTests: XCTestCase {
 
     func testLocalEditsLeaveBothImportRestartsAvailable() async throws {
         let reads = Reads()
-        let manager = HighlightManager(database: try fixture()) { await reads.afterRead() }
+        let manager = HighlightManager(database: try await fixture()) { await reads.afterRead() }
         reads.manager = manager
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         reads.count = 0
@@ -614,14 +611,14 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testRetiredLoadRefreshesTheChaptersStillShown() async throws {
-        let store = try fixture()
+        let store = try await fixture()
         let reads = Reads()
         let manager = HighlightManager(database: store) { await reads.afterRead() }
         reads.manager = manager
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         reads.action = { count, manager in
             guard count == 2 else { return }
-            try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8))
+            try await self.bring(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8), to: store)
             await manager.reloadAfterExternalChange()
         }
         await manager.loadHighlights(forChapters: [second], translation: "DEMO") { reads.count < 2 }
@@ -630,10 +627,10 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testFailedReadAfterTwoImportsSchedulesARefresh() async throws {
-        let store = try fixture()
-        store.failOnRead = 3
-        let reads = Reads()
-        let manager = HighlightManager(database: store) { await reads.afterRead() }
+        let gate = ReadGate(failOnRead: 3), reads = Reads()
+        let manager = HighlightManager(
+            database: try await fixture(), beforeRead: gate.beforeRead, afterRead: { await reads.afterRead() }
+        )
         reads.manager = manager
         reads.action = { count, manager in
             if count <= 2 { await manager.reloadAfterExternalChange() }
@@ -646,7 +643,7 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testUncachedMarksBoundImportsButRetryALocalEdit() async throws {
-        let store = try fixture()
+        let store = try await fixture()
         let reads = Reads()
         // A captured target can outlive its translation. No passage is showing.
         let target = HighlightManager.Target(setId: "a", translationId: "DEMO")
@@ -661,13 +658,14 @@ final class HighlightStoreTests: XCTestCase {
         }
         try await manager.mark([.init(ref: 1001001, sc: 0, ec: 10)], style: .highlight, color: .green, to: target)
         XCTAssertEqual(reads.count, 4)
-        let saved = try await Task.detached { try store.getHighlights(setId: "a", ref: 1001001) }.value
-        XCTAssertEqual(saved.map(\.sc), [0])
+        await manager.writeTail?.value
+        let saved = try await extents(in: store)
+        XCTAssertEqual(saved, [[0, 10]])
     }
 
     func testSwitchingSetsShowsMarksAndEditsImmediately() async throws {
-        let store = try fixture()
-        let manager = HighlightManager(database: store)
+        let store = try await fixture(), gate = ReadGate()
+        let manager = HighlightManager(database: store, beforeRead: gate.beforeRead)
         await manager.loadHighlights(forChapters: [first, second], translation: "DEMO")
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.setId), ["a"])
         XCTAssertFalse(manager.hasHighlights(for: 1002001))
@@ -684,17 +682,19 @@ final class HighlightStoreTests: XCTestCase {
         manager.selectSet("b")
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1, 6])
         XCTAssertNil(manager.pendingReload)
-        XCTAssertEqual(store.reads, 1)
-        try manager.removeHighlight(added)
+        XCTAssertEqual(gate.reads, 1)
+        try manager.removeHighlight(XCTUnwrap(manager.getHighlights(for: 1002001).last))
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1])
         manager.changeTheme(try XCTUnwrap(manager.themes(for: "b")?.first), removing: true)
         XCTAssertEqual(manager.themes(for: "b"), [])
         await manager.reloadAfterExternalChange()
         XCTAssertEqual(manager.themes(for: "b"), [])
+        XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1])
+        XCTAssertNil(manager.writeFailure)
     }
 
     func testCapturedTargetAfterPageTurnReadsOldVerseWithoutChangingNewPage() async throws {
-        let store = try fixture()
+        let store = try await fixture()
         let manager = HighlightManager(database: store)
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         let target = manager.target
@@ -706,7 +706,7 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testSwitchingTranslationsHidesTheOldSetsBeforeReading() async throws {
-        let manager = HighlightManager(database: try fixture())
+        let manager = HighlightManager(database: try await fixture())
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         manager.beginTranslation("OTHER")
         XCTAssertTrue(manager.availableSets.isEmpty)
@@ -715,10 +715,10 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testFailedPageLoadStillShowsNewMarksAcrossSetSwitches() async throws {
-        let store = try fixture()
-        let manager = HighlightManager(database: store)
+        let store = try await fixture(), gate = ReadGate()
+        let manager = HighlightManager(database: store, beforeRead: gate.beforeRead)
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
-        store.refuse = true
+        gate.refuse = true
         await manager.loadHighlights(forChapters: [second], translation: "DEMO")
         XCTAssertTrue(manager.loadFailed)
         XCTAssertFalse(manager.hasHighlights(for: 1001001))
@@ -730,14 +730,18 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertFalse(manager.hasHighlights(for: 1002001))
         manager.selectSet("a")
         XCTAssertEqual(manager.getHighlights(for: 1002001).first?.id, id)
+        await manager.writeTail?.value
+        XCTAssertNil(manager.writeFailure)
+        let saved = try await HighlightStore(database: store).marks(setId: "a", refs: [1002001])
+        XCTAssertEqual(saved[1002001]?.map(\.sc), [5])
     }
 
     func testDeletingActiveSetSurvivesFailedReload() async throws {
-        let store = try fixture()
-        let manager = HighlightManager(database: store)
+        let gate = ReadGate()
+        let manager = HighlightManager(database: try await fixture(), beforeRead: gate.beforeRead)
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         let deleted = manager.target
-        store.refuse = true
+        gate.refuse = true
         try await manager.deleteHighlightSet(id: "a")
         XCTAssertTrue(manager.loadFailed)
         XCTAssertEqual(manager.availableSets.map(\.id), ["b"])
@@ -748,14 +752,14 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testFailedLoadRetriesBeforeMakingAFirstSet() async throws {
-        let store = try fixture()
-        let manager = HighlightManager(database: store)
-        store.refuse = true
+        let gate = ReadGate()
+        let manager = HighlightManager(database: try await fixture(), beforeRead: gate.beforeRead)
+        gate.refuse = true
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         XCTAssertTrue(manager.loadFailed)
         XCTAssertNil(manager.pendingReload)
-        XCTAssertEqual(store.reads, 2)
-        store.refuse = false
+        XCTAssertEqual(gate.reads, 2)
+        gate.refuse = false
         let target = try await manager.resolved(manager.target)
         XCTAssertEqual(target.setId, "a")
         XCTAssertTrue(manager.hasHighlights(for: 1001001))
@@ -763,7 +767,7 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testSearchRemovalChecksTheSetAndUpdatesTheShownMarks() async throws {
-        let store = try fixture()
+        let store = try await fixture()
         let manager = HighlightManager(database: store)
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         let entry = try XCTUnwrap(manager.getHighlights(for: 1001001).first)
@@ -796,7 +800,7 @@ final class HighlightStoreTests: XCTestCase {
 
     func testOlderTranslationCannotReplaceTheNewOne() async throws {
         let pause = Pause()
-        let manager = HighlightManager(database: try fixture()) { await pause.once() }
+        let manager = HighlightManager(database: try await fixture()) { await pause.once() }
         let old = Task {
             defer { pause.started.continuation.finish() }
             await manager.loadHighlights(forChapters: [first], translation: "DEMO")
@@ -812,25 +816,25 @@ final class HighlightStoreTests: XCTestCase {
 
     func testEditDuringReadSurvivesPublication() async throws {
         let pause = Pause()
-        let manager = HighlightManager(database: try fixture()) { await pause.once() }
+        let manager = HighlightManager(database: try await fixture()) { await pause.once() }
         let reading = Task {
             defer { pause.started.continuation.finish() }
             await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         }
         for await _ in pause.started.stream {}
-        let mark = try manager.addHighlight(ref: 1001001, startChar: 5, endChar: 8, style: .highlight,
-                                            color: .pink, to: .init(setId: "a", translationId: "DEMO"))
+        try manager.addHighlight(ref: 1001001, startChar: 5, endChar: 8, style: .highlight,
+                                 color: .pink, to: .init(setId: "a", translationId: "DEMO"))
         await pause.resume()
         await reading.value
-        XCTAssertEqual(manager.getHighlights(for: 1001001).last?.id, try XCTUnwrap(mark.id))
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [2, 5])
     }
 
-    /// The marks made while a wipe is at the door, in both stores.
+    /// The marks made while a wipe is at the door.
     func testMarksMadeDuringAWipeWaitForHowItEnds() async throws {
-        for (claimed, undone) in [(false, false), (false, true), (true, false), (true, true)] {
-            let label = "claimed=\(claimed) undone=\(undone)"
+        for undone in [false, true] {
+            let label = "undone=\(undone)"
             let (database, _) = try UserModulesFixture.personal(in: self)
-            if claimed { await flip(database) }
+            await flip(database)
             let ref = UserModulesFixture.verse
             let door = database.personalWrites
             let manager = HighlightManager(database: database)
@@ -898,6 +902,7 @@ final class HighlightStoreTests: XCTestCase {
 
     func testAMarkRefusedWhileAWipeIsUnfinishedIsNotDrawn() async throws {
         let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
         let ref = UserModulesFixture.verse
         let manager = HighlightManager(database: database)
         await manager.loadHighlights(forChapters: [first], translation: "HEB1")
@@ -912,6 +917,7 @@ final class HighlightStoreTests: XCTestCase {
         }
         XCTAssertEqual(manager.writeFailure, PersonalWriteEnded.unfinished.localizedDescription)
         XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), before)
+        XCTAssertNil(manager.writeTail)
     }
 
     private func flip(_ database: ModuleDatabase) async {
@@ -921,7 +927,7 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertTrue(database.isClaimed(.highlights))
     }
 
-    private func frozen(_ database: ModuleDatabase) throws -> [[Row]] {
+    nonisolated private static func frozen(_ database: ModuleDatabase) throws -> [[Row]] {
         try database.read { db in
             try ["modules", "highlight_sets", "highlights", "highlight_themes", "personal_sync_ledger"].map {
                 try Row.fetchAll(db, sql: "SELECT * FROM \($0) ORDER BY rowid")
@@ -932,7 +938,7 @@ final class HighlightStoreTests: XCTestCase {
     func testClaimedEditsUseKeysAndLeaveOldTablesFrozen() async throws {
         let (database, _) = try UserModulesFixture.personal(in: self)
         await flip(database)
-        let before = try frozen(database)
+        let before = try Self.frozen(database)
         let store = HighlightStore(database: database)
         let manager = HighlightManager(database: database)
         let ref = UserModulesFixture.verse
@@ -966,7 +972,7 @@ final class HighlightStoreTests: XCTestCase {
         let deleted = try await store.set(id: made.id)
         XCTAssertNil(deleted)
         XCTAssertNil(manager.writeFailure)
-        XCTAssertEqual(try frozen(database), before)
+        XCTAssertEqual(try Self.frozen(database), before)
     }
 
     func testWriteMeetingFlipLandsOnce() async throws {
@@ -1268,24 +1274,23 @@ final class HighlightStoreTests: XCTestCase {
         }
     }
 
-    func testSearchRemovesUnknownStoredStyle() async throws {
-        let database = try await Task.detached {
-            let database = try self.fixture()
-            try database.write { db in
-                try db.execute(sql: "UPDATE highlights SET style = 91 WHERE set_id = 'a'")
-            }
-            return database
-        }.value
+    /// One of a style this app doesn't know moves as a plain highlight.
+    func testSearchRemovesAMarkStoredWithAnUnknownStyle() async throws {
+        let database = try await fixture { store in
+            try store.write { db in try db.execute(sql: "UPDATE highlights SET style = 91 WHERE set_id = 'a'") }
+        }
         let manager = HighlightManager(database: database)
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         let search = ModuleSearch(database: database, translationDb: Verses(userDb: database, index: StrongsIndex(dbQueue: nil)))
+        let source = try await HighlightStore(database: database).searchSource()
         let hit = try await Task.detached {
             var filter = ModuleSearchFilter()
             filter.types = [.highlights]
             filter.moduleIds = ["a"]
             filter.listsHighlights = true
-            return try await search.searchByKind(query: "", filter: filter).results.first?.highlight
+            return try await search.searchByKind(query: "", filter: filter, highlights: source).results.first?.highlight
         }.value
+        XCTAssertEqual(hit?.style, 0)
         let removed = try await manager.removeSearchHit(XCTUnwrap(hit), setId: "a")
         XCTAssertTrue(removed)
         XCTAssertFalse(manager.hasHighlights(for: 1001001))
@@ -1293,18 +1298,16 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(count, 0)
     }
 
-    func testFilterOptionsSkipMarkReadsBeforeAndAfterClaim() async throws {
+    func testFilterOptionsSkipMarkReads() async throws {
         let database = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
+        await flip(database)
         let store = HighlightStore(database: database, willReadSearchMarks: { XCTFail("Read highlight rows") })
-        for claimed in [false, true] {
-            if claimed { await flip(database) }
-            let options = try await store.searchSource(includeMarks: false)
-            XCTAssertFalse(options.failed)
-            XCTAssertTrue(options.sets.contains { $0.id == "verbs" })
-            XCTAssertFalse(options.colors.isEmpty)
-            XCTAssertFalse(options.themes.isEmpty)
-            XCTAssertTrue(options.marks.isEmpty)
-        }
+        let options = try await store.searchSource(includeMarks: false)
+        XCTAssertFalse(options.failed)
+        XCTAssertTrue(options.sets.contains { $0.id == "verbs" })
+        XCTAssertFalse(options.colors.isEmpty)
+        XCTAssertFalse(options.themes.isEmpty)
+        XCTAssertTrue(options.marks.isEmpty)
     }
 
     func testModuleListRenamesAndDeletesUnnamedSetsSeparately() async throws {
@@ -1447,9 +1450,10 @@ final class HighlightStoreTests: XCTestCase {
     /// Words highlighted in one set, the panel opened on them, another set
     /// chosen under More, then Remove.
     func testRemoveTakesTheMarksShownOnceAnotherSetIsChosen() async throws {
-        let store = try fixture()
-        try store.saveHighlight(HighlightEntry(setId: "b", ref: 1001001, sc: 6, ec: 14, style: .underlineSolid, color: .pink))
-        try store.saveHighlight(HighlightEntry(setId: "b", ref: 1001001, sc: 20, ec: 24, color: .pink))
+        let store = try await fixture { store in
+            try store.saveHighlight(HighlightEntry(setId: "b", ref: 1001001, sc: 6, ec: 14, style: .underlineSolid, color: .pink))
+            try store.saveHighlight(HighlightEntry(setId: "b", ref: 1001001, sc: 20, ec: 24, color: .pink))
+        }
         let manager = HighlightManager(database: store)
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         let model = panel(manager)
@@ -1472,15 +1476,17 @@ final class HighlightStoreTests: XCTestCase {
         model.remove()
 
         XCTAssertEqual(removed?.map(\.setId), ["b", "b"])
-        let left = try await HighlightStore(database: store).marks(setId: "a", refs: [1001001])
-        XCTAssertEqual(left[1001001]?.map(\.sc), [2], "The first set keeps its own")
+        await manager.writeTail?.value
+        let first = try await extents(in: store), second = try await extents(of: "b", in: store)
+        XCTAssertEqual(first, [[2, 4]], "The first set keeps its own")
+        XCTAssertEqual(second, [[20, 24]])
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [20])
     }
 
     /// What was made here covers the words exactly. What another set has over
     /// them may run past, so it goes to be cut, not removed whole.
     func testAMarkMadeInOneSetIsNotWhatRemoveTakesInAnother() async throws {
-        let store = try fixture()
+        let store = try await fixture()
         let manager = HighlightManager(database: store)
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         let model = panel(manager)
@@ -1506,9 +1512,9 @@ final class HighlightStoreTests: XCTestCase {
     /// Remove leaves it. A colour goes on the panel's words, in place of what
     /// they have now, so none is left beneath another.
     func testAPanelsOwnMarkChangedElsewhereIsLeftByRemoveAndReplacedByAColour() async throws {
-        for (claimed, recolours) in [(false, false), (true, false), (false, true), (true, true)] {
-            let label = "claimed=\(claimed) recolours=\(recolours)"
-            let store = try await oneSet([(2, 4)], claimed: claimed)
+        for recolours in [false, true] {
+            let label = "recolours=\(recolours)"
+            let store = try await oneSet([(2, 4)])
             let (writes, reader, other) = twoReaders(store)
             for each in [reader, other] { await each.loadHighlights(forChapters: [first], translation: "DEMO") }
             let model = panel(reader)
@@ -1530,10 +1536,8 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testAThemeIsEditedOnlyInASetItsReaderHasRead() async throws {
-        let store = try fixture()
-        try store.saveModule(Module(id: "o", type: .highlights, name: "o", filePath: "o.lamp", isEditable: true))
-        try store.saveHighlightSet(HighlightSet(id: "o", moduleId: "o", name: "o", translationId: "OTHER"))
-        let writes = HighlightWrites(database: store)
+        let store = try await fixture { try Self.saveSet("o", translation: "OTHER", in: $0) }
+        let gate = ReadGate(), writes = HighlightWrites(database: store, beforeRead: gate.beforeRead)
         let reader = HighlightManager(writes: writes), other = HighlightManager(writes: writes)
         await reader.loadHighlights(forChapters: [first], translation: "DEMO")
         await other.loadHighlights(forChapters: [first], translation: "OTHER")
@@ -1564,14 +1568,14 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(named?.existing?.name, "b")
 
         // Themes are of the set, not the chapter that couldn't be read.
-        store.refuse = true
+        gate.refuse = true
         await reader.loadHighlights(forChapters: [second], translation: "DEMO")
         XCTAssertTrue(reader.loadFailed)
         XCTAssertEqual(reader.themes(for: "b")?.map(\.name), ["b"])
     }
 
     func testThePanelClosesWhenItsWordsGoAndNotWhenTheyAreReadAgain() async throws {
-        let writes = HighlightWrites(database: try fixture())
+        let writes = HighlightWrites(database: try await fixture())
         let reader = HighlightManager(writes: writes), other = HighlightManager(writes: writes)
         await reader.loadHighlights(forChapters: [first], translation: "DEMO")
         let model = panel(reader)
@@ -1592,7 +1596,7 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testThePanelOffersTheSetsItsWordsHadAsItOpened() async throws {
-        let manager = HighlightManager(database: try fixture())
+        let manager = HighlightManager(database: try await fixture())
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         let model = panel(manager), target = manager.target
         manager.beginTranslation("OTHER")
@@ -1671,28 +1675,35 @@ final class HighlightStoreTests: XCTestCase {
 
     /// The fixture with a set of another translation, "o", whose mark covers
     /// more of the same verse.
-    private func withAnotherTranslation() throws -> Probe {
-        let database = try fixture()
-        try database.saveModule(Module(id: "o", type: .highlights, name: "o", filePath: "o.lamp", isEditable: true))
-        try database.saveHighlightSet(HighlightSet(id: "o", moduleId: "o", name: "o", translationId: "OTHER"))
-        try database.saveHighlight(HighlightEntry(setId: "o", ref: 1001001, sc: 0, ec: 9, color: .blue))
-        return database
+    private func withAnotherTranslation(
+        adding: @Sendable (ModuleDatabase) throws -> Void = { _ in }
+    ) async throws -> ModuleDatabase {
+        try await fixture { store in
+            try Self.saveSet("o", translation: "OTHER", in: store)
+            try store.saveHighlight(HighlightEntry(setId: "o", ref: 1001001, sc: 0, ec: 9, color: .blue))
+            try adding(store)
+        }
     }
 
     private func twoReaders(
-        _ database: ModuleDatabase, preferences: UserDefaults? = nil, afterRead: @escaping @Sendable () async -> Void = {}
+        _ database: ModuleDatabase, preferences: UserDefaults? = nil,
+        beforeRead: @escaping @Sendable () async throws -> Void = {}, afterRead: @escaping @Sendable () async -> Void = {}
     ) -> (HighlightWrites, HighlightManager, HighlightManager) {
-        let writes = HighlightWrites(database: database, preferences: preferences, afterRead: afterRead)
+        let writes = HighlightWrites(
+            database: database, preferences: preferences, beforeRead: beforeRead, afterRead: afterRead
+        )
         return (writes, HighlightManager(writes: writes), HighlightManager(writes: writes))
     }
 
-    private func saved(_ set: String, in database: ModuleDatabase, ref: Int = 1001001) async throws -> [Int] {
-        try await Task.detached { try database.getHighlights(setId: set, ref: ref).map(\.ec) }.value
+    /// Once what waits in line is written.
+    private func saved(_ set: String, by writes: HighlightWrites) async throws -> [Int] {
+        await writes.writeTail?.value
+        return try await writes.store.marks(setId: set, refs: [1001001])[1001001, default: []].map(\.ec)
     }
 
     func testAnotherReadersMovesLeaveTheSetThisOneShows() async throws {
-        let database = try withAnotherTranslation()
-        let (_, a, b) = twoReaders(database)
+        let database = try await withAnotherTranslation()
+        let (writes, a, b) = twoReaders(database)
         XCTAssertNil(a.target(in: "DEMO", chapters: [first]), "Nothing is loaded")
         await a.loadHighlights(forChapters: [first], translation: "DEMO")
         a.selectSet("b")
@@ -1707,7 +1718,7 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(target.translationId, "DEMO")
         try await a.mark([HighlightSpan(ref: 1001001, sc: 0, ec: 10)], style: .highlight, color: .pink, to: target)
         XCTAssertEqual(a.getHighlights(for: 1001001).map(\.ec), [10])
-        let rows = try await [saved("a", in: database), saved("b", in: database), saved("o", in: database)]
+        let rows = try await [saved("a", by: writes), saved("b", by: writes), saved("o", by: writes)]
         XCTAssertEqual(rows, [[4], [10], [9]])
         a.beginTranslation("OTHER")
         XCTAssertNil(a.target(in: "DEMO", chapters: [first]), "On its way elsewhere")
@@ -1716,7 +1727,7 @@ final class HighlightStoreTests: XCTestCase {
 
     func testAReadersLoadIsNotEndedByAnothers() async throws {
         let pause = Pause()
-        let (_, a, b) = twoReaders(try withAnotherTranslation()) { await pause.once() }
+        let (_, a, b) = twoReaders(try await withAnotherTranslation()) { await pause.once() }
         let reading = Task {
             defer { pause.started.continuation.finish() }
             await a.loadHighlights(forChapters: [first], translation: "DEMO")
@@ -1732,7 +1743,7 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testAMarkRemovedInSearchGoesFromEveryReader() async throws {
-        let (writes, a, b) = twoReaders(try fixture())
+        let (writes, a, b) = twoReaders(try await fixture())
         await a.loadHighlights(forChapters: [first], translation: "DEMO")
         let entry = try XCTUnwrap(a.getHighlights(for: 1001001).first)
         await b.loadHighlights(forChapters: [second], translation: "DEMO")
@@ -1744,40 +1755,37 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testAnEditDrawsInEveryReaderInTheSameTurn() async throws {
-        for claimed in [false, true] {
-            let label = "claimed=\(claimed)"
-            let (database, _) = try UserModulesFixture.personal(in: self)
-            if claimed { await flip(database) }
-            let ref = 1001000
-            let (writes, a, b) = twoReaders(database)
-            for reader in [a, b] {
-                await reader.loadHighlights(forChapters: [first], translation: "HEB1")
-                reader.selectSet("verbs")
-            }
-            // Nothing below waits until the turn is over.
-            let mark = try a.addHighlight(ref: ref, startChar: 0, endChar: 4, style: .highlight, color: .pink, to: a.target)
-            XCTAssertEqual(b.getHighlights(for: ref).map(\.ec), [4], label)
-            try b.updateHighlight(XCTUnwrap(b.getHighlights(for: ref).first), newSc: 1, newEc: 3)
-            XCTAssertEqual(a.getHighlights(for: ref).map(\.ec), [3], label)
-            try b.removeHighlight(XCTUnwrap(b.getHighlights(for: ref).first))
-            XCTAssertFalse(a.hasHighlights(for: ref), label)
-            XCTAssertNotNil(mark.id, label)
-            let theme = HighlightTheme(setId: "verbs", color: .blue, style: .underlineDotted, name: "Blue")
-            let revision = b.themesRevision
-            a.changeTheme(theme)
-            XCTAssertEqual(b.themes(for: "verbs")?.contains(theme), true, label)
-            XCTAssertGreaterThan(b.themesRevision, revision, label)
-            await writes.writeTail?.value
-            XCTAssertNil(b.writeFailure, label)
-            let held = try await HighlightStore(database: database).marks(setId: "verbs", refs: [ref])
-            XCTAssertEqual(held[ref, default: []].count, 0, label)
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let ref = 1001000
+        let (writes, a, b) = twoReaders(database)
+        for reader in [a, b] {
+            await reader.loadHighlights(forChapters: [first], translation: "HEB1")
+            reader.selectSet("verbs")
         }
+        // Nothing below waits until the turn is over.
+        let mark = try a.addHighlight(ref: ref, startChar: 0, endChar: 4, style: .highlight, color: .pink, to: a.target)
+        XCTAssertEqual(b.getHighlights(for: ref).map(\.ec), [4])
+        try b.updateHighlight(XCTUnwrap(b.getHighlights(for: ref).first), newSc: 1, newEc: 3)
+        XCTAssertEqual(a.getHighlights(for: ref).map(\.ec), [3])
+        try b.removeHighlight(XCTUnwrap(b.getHighlights(for: ref).first))
+        XCTAssertFalse(a.hasHighlights(for: ref))
+        XCTAssertNotNil(mark.id)
+        let theme = HighlightTheme(setId: "verbs", color: .blue, style: .underlineDotted, name: "Blue")
+        let revision = b.themesRevision
+        a.changeTheme(theme)
+        XCTAssertEqual(b.themes(for: "verbs")?.contains(theme), true)
+        XCTAssertGreaterThan(b.themesRevision, revision)
+        await writes.writeTail?.value
+        XCTAssertNil(b.writeFailure)
+        let held = try await HighlightStore(database: database).marks(setId: "verbs", refs: [ref])
+        XCTAssertEqual(held[ref, default: []].count, 0)
     }
 
     /// Its snapshot is from before the mark, whoever made it.
     func testAMarkMadeDuringAnotherReadersLoadSurvivesIt() async throws {
         let pause = Pause()
-        let (_, a, b) = twoReaders(try fixture()) { await pause.once() }
+        let (_, a, b) = twoReaders(try await fixture()) { await pause.once() }
         let reading = Task {
             defer { pause.started.continuation.finish() }
             await a.loadHighlights(forChapters: [first], translation: "DEMO")
@@ -1791,7 +1799,7 @@ final class HighlightStoreTests: XCTestCase {
     }
 
     func testEachReaderHasItsOwnTranslationsSetsAndChoice() async throws {
-        let (_, a, b) = twoReaders(try withAnotherTranslation())
+        let (_, a, b) = twoReaders(try await withAnotherTranslation())
         await a.loadHighlights(forChapters: [first], translation: "DEMO")
         await b.loadHighlights(forChapters: [first], translation: "DEMO")
         a.selectSet("b")
@@ -1810,7 +1818,7 @@ final class HighlightStoreTests: XCTestCase {
     /// A target can be put together by hand, or outlive its passage. A set
     /// of another translation must not take its characters.
     func testAMarkNeverGoesToASetOfAnotherTranslation() async throws {
-        let database = try withAnotherTranslation()
+        let database = try await withAnotherTranslation()
         let manager = HighlightManager(database: database)
         let span = [HighlightSpan(ref: 1001001, sc: 0, ec: 10)]
         for shown in ["DEMO", "OTHER"] {
@@ -1821,23 +1829,23 @@ final class HighlightStoreTests: XCTestCase {
                 try await manager.mark(span, style: .highlight, color: .pink, to: wrong)
                 XCTFail("Saved over the other translation's with \(shown) shown")
             } catch HighlightError.noActiveSet {}
-            let others = try await saved("o", in: database)
+            let others = try await saved("o", by: manager.writes)
             XCTAssertEqual(others, [9], shown)
         }
         // A set of its own still takes one, whatever is shown.
         try await manager.mark(span, style: .highlight, color: .pink,
                                to: .init(setId: "b", translationId: "DEMO", since: manager.since))
-        let own = try await saved("b", in: database)
+        let own = try await saved("b", by: manager.writes)
         XCTAssertEqual(own, [10])
     }
 
     func testAnExternalChangeIsReadByEveryReader() async throws {
-        let database = try withAnotherTranslation()
+        let database = try await withAnotherTranslation()
         let (writes, a, b) = twoReaders(database)
         await a.loadHighlights(forChapters: [first], translation: "DEMO")
         await b.loadHighlights(forChapters: [first], translation: "OTHER")
-        try database.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8))
-        try database.saveHighlight(HighlightEntry(setId: "o", ref: 1001001, sc: 10, ec: 12))
+        try await bring(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8), to: database)
+        try await bring(HighlightEntry(setId: "o", ref: 1001001, sc: 10, ec: 12), to: database)
         await writes.externalChange()
         XCTAssertEqual(a.getHighlights(for: 1001001).map(\.ec), [4, 8])
         XCTAssertEqual(b.getHighlights(for: 1001001).map(\.ec), [9, 12])
@@ -1847,12 +1855,12 @@ final class HighlightStoreTests: XCTestCase {
     /// The notice a sync pass or an import gives, which the app's own readers
     /// hear. These are given a notification centre with nobody else in it.
     func testASyncsNoticeOfHighlightsIsReadByOpenReaders() async throws {
-        let database = try fixture()
+        let database = try await fixture()
         let notices = NotificationCenter()
         let writes = HighlightWrites(database: database, notices: notices)
         let reader = HighlightManager(writes: writes)
         await reader.loadHighlights(forChapters: [first], translation: "DEMO")
-        try database.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8))
+        try await bring(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8), to: database)
         func post(_ type: ModuleType) {
             notices.post(name: .libraryModulesDidChange, object: nil,
                          userInfo: [LibraryModulesChange.typesKey: Set([type])])
@@ -1866,25 +1874,23 @@ final class HighlightStoreTests: XCTestCase {
 
     /// Marks made after a wipe can be removed from Search, without a relaunch.
     func testAMarkMadeAfterAWipeIsRemovedInSearch() async throws {
-        for claimed in [false, true] {
-            let store = try await oneSet([], claimed: claimed)
-            let (writes, reader, _) = twoReaders(store)
-            await reader.loadHighlights(forChapters: [first], translation: "DEMO")
-            store.personalWrites.commit()
-            NotificationCenter.default.post(name: .personalDataWiped, object: store)
-            await reader.pendingReload?.value
-            try reader.addHighlight(ref: 1001001, startChar: 0, endChar: 3, style: .highlight, color: .pink, to: reader.target)
-            await writes.writeTail?.value
-            let found = try await HighlightStore(database: store).marks(setId: "a", refs: [1001001])
-            let hit = try XCTUnwrap(found[1001001]?.first)
-            let removed = try await writes.removeSearchHit(hit, setId: "a")
-            XCTAssertTrue(removed, "claimed=\(claimed)")
-            XCTAssertFalse(reader.hasHighlights(for: 1001001), "claimed=\(claimed)")
-        }
+        let store = try await oneSet([])
+        let (writes, reader, _) = twoReaders(store)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        store.personalWrites.commit()
+        NotificationCenter.default.post(name: .personalDataWiped, object: store)
+        await reader.pendingReload?.value
+        try reader.addHighlight(ref: 1001001, startChar: 0, endChar: 3, style: .highlight, color: .pink, to: reader.target)
+        await writes.writeTail?.value
+        let found = try await HighlightStore(database: store).marks(setId: "a", refs: [1001001])
+        let hit = try XCTUnwrap(found[1001001]?.first)
+        let removed = try await writes.removeSearchHit(hit, setId: "a")
+        XCTAssertTrue(removed)
+        XCTAssertFalse(reader.hasHighlights(for: 1001001))
     }
 
     func testAWipeEmptiesEveryReader() async throws {
-        let database = try withAnotherTranslation()
+        let database = try await withAnotherTranslation()
         let (writes, a, b) = twoReaders(database)
         await a.loadHighlights(forChapters: [first], translation: "DEMO")
         a.selectSet("b")
@@ -1907,6 +1913,7 @@ final class HighlightStoreTests: XCTestCase {
 
     func testTwoReadersFirstMarksGoToOneSetBothShow() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try await moved(store)
         let (writes, a, b) = twoReaders(store)
         let away = HighlightManager(writes: writes), idle = HighlightManager(writes: writes)
         await away.loadHighlights(forChapters: [first], translation: "OTHER")
@@ -1917,7 +1924,8 @@ final class HighlightStoreTests: XCTestCase {
         let forA = try await asked[0].value, forB = try await asked[1].value
         let id = try XCTUnwrap(forA.setId)
         XCTAssertEqual(forB.setId, id)
-        XCTAssertEqual(try store.getAllHighlightSets().map(\.id), [id])
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertEqual(sets.map(\.id), [id])
         XCTAssertEqual([a, b, idle].map(\.activeSetId), [id, id, id])
         XCTAssertNil(away.activeSetId)
         XCTAssertTrue(away.availableSets.isEmpty)
@@ -1971,7 +1979,7 @@ final class HighlightStoreTests: XCTestCase {
     /// set, shown for want of one, is not.
     func testOnlyAChosenSetIsRememberedAndComesBackWithItsTranslation() async throws {
         let kept = TemporaryDefaults(), key = "highlight_active_set_id"
-        let database = try withAnotherTranslation()
+        let database = try await withAnotherTranslation()
         let (writes, a, b) = twoReaders(database, preferences: kept.defaults)
         await a.loadHighlights(forChapters: [first], translation: "DEMO")
         a.selectColor(.green)
@@ -2005,7 +2013,7 @@ final class HighlightStoreTests: XCTestCase {
 
     /// Module Manager's, which has no reader.
     func testASetMadeOutsideTheReadersIsShownByThoseInItsTranslation() async throws {
-        let database = try withAnotherTranslation()
+        let database = try await withAnotherTranslation()
         let (writes, a, b) = twoReaders(database)
         let c = HighlightManager(writes: writes)
         await a.loadHighlights(forChapters: [first], translation: "DEMO")
@@ -2039,10 +2047,10 @@ final class HighlightStoreTests: XCTestCase {
             (nil, "b", "DEMO", true), (nil, "b", "OTHER", false), (nil, nil, "OTHER", true),
         ] as [(String?, String?, String, Bool)] {
             let label = "read=\(read ?? "-") remembered=\(remembered ?? "-") made=\(made)"
-            let kept = TemporaryDefaults(), database = try withAnotherTranslation()
             // The first of its translation, shown where none was chosen.
-            try database.saveModule(Module(id: "n", type: .highlights, name: "n", filePath: "n.lamp", isEditable: true))
-            try database.saveHighlightSet(HighlightSet(id: "n", moduleId: "n", name: "n", translationId: "OTHER"))
+            let kept = TemporaryDefaults(), database = try await withAnotherTranslation {
+                try Self.saveSet("n", translation: "OTHER", in: $0)
+            }
             kept.defaults.set(remembered, forKey: key)
             let writes = HighlightWrites(database: database, preferences: kept.defaults)
             func shown(in translation: String, _ writes: HighlightWrites) async -> String? {
@@ -2075,7 +2083,7 @@ final class HighlightStoreTests: XCTestCase {
     /// A set made in an open reader takes the remembered one's place too, and
     /// leaves it the choice in its own translation.
     func testASetMadeInAReaderLeavesAnotherTranslationsChoice() async throws {
-        let kept = TemporaryDefaults(), database = try withAnotherTranslation()
+        let kept = TemporaryDefaults(), database = try await withAnotherTranslation()
         kept.defaults.set("b", forKey: "highlight_active_set_id")
         let reader = HighlightManager(database: database, preferences: kept.defaults)
         await reader.loadHighlights(forChapters: [first], translation: "OTHER")
@@ -2090,7 +2098,7 @@ final class HighlightStoreTests: XCTestCase {
     /// sends the merged set back in its own right.
     func testASetMadeWithNoReaderOpenIsFollowedIntoTheOneItMergesInto() async throws {
         for returns in [false, true] {
-            let kept = TemporaryDefaults(), store = try await oneSet([], claimed: true)
+            let kept = TemporaryDefaults(), store = try await oneSet([])
             kept.defaults.set("a", forKey: "highlight_active_set_id")
             let library = store.phone.library
             for id in ["first", "survivor"] {
@@ -2120,7 +2128,7 @@ final class HighlightStoreTests: XCTestCase {
 
     /// The set made is given up in turn for one chosen, or when it is deleted.
     func testASetMadeWithNoReaderOpenGivesWayToALaterChoice() async throws {
-        let database = try withAnotherTranslation()
+        let database = try await withAnotherTranslation()
         let writes = HighlightWrites(database: database)
         func open() async -> HighlightManager {
             let reader = HighlightManager(writes: writes)
@@ -2146,9 +2154,9 @@ final class HighlightStoreTests: XCTestCase {
 
     func testHidingIsKeptAndRedrawsEveryReaderAndShowingReadsAFailedLoadAgain() async throws {
         let kept = TemporaryDefaults()
-        let database = try fixture()
+        let database = try await fixture(), gate = ReadGate()
         let app = UserDefaults.standard.object(forKey: "highlightsHidden") as? Bool
-        let (_, a, b) = twoReaders(database, preferences: kept.defaults)
+        let (_, a, b) = twoReaders(database, preferences: kept.defaults, beforeRead: gate.beforeRead)
         var redraws = 0
         let observer = b.objectWillChange.sink { redraws += 1 }
         defer { observer.cancel() }
@@ -2159,10 +2167,10 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(UserDefaults.standard.object(forKey: "highlightsHidden") as? Bool, app)
         XCTAssertTrue(HighlightManager(database: database, preferences: kept.defaults).highlightsHidden)
 
-        database.refuse = true
+        gate.refuse = true
         await b.loadHighlights(forChapters: [first], translation: "DEMO")
         XCTAssertTrue(b.loadFailed)
-        database.refuse = false
+        gate.refuse = false
         a.highlightsHidden = false
         let limit = ContinuousClock.now + .seconds(10)
         while b.loadFailed, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }

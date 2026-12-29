@@ -53,10 +53,12 @@ enum UserModulesFixture {
     @concurrent static func move(_ kinds: [ModuleType], in store: ModuleDatabase) async throws {
         let held = try await store.read { db in
             try kinds.flatMap {
-                try $0 == .translation
-                    // A bundled row stays in the bundle.
-                    ? String.fetchAll(db, sql: "SELECT id FROM translations WHERE is_bundled = 0")
-                    : String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [$0.rawValue])
+                switch $0 {
+                // A bundled row stays in the bundle.
+                case .translation: try String.fetchAll(db, sql: "SELECT id FROM translations WHERE is_bundled = 0")
+                case .highlights: try String.fetchAll(db, sql: "SELECT id FROM highlight_sets")
+                default: try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [$0.rawValue])
+                }
             }
         }
         let exceptions = TemporaryDefaults()
@@ -65,8 +67,9 @@ enum UserModulesFixture {
             kinds: kinds, exceptionDefaults: exceptions.defaults, availableBytes: { _ in .max }
         ).run(nil)
         XCTAssertTrue(store.claimedKinds.isSuperset(of: kinds))
-        let moved = try store.phone.installedModules().filter { kinds.contains($0.module.kind) }
-        XCTAssertEqual(Set(moved.map { LampExactID($0.module.id) }), Set(held.map { LampExactID($0) }))
+        var moved = try store.phone.installedModules().filter { kinds.contains($0.module.kind) }.map(\.module.id)
+        if kinds.contains(.highlights) { moved += try await store.phone.library.highlightSets().map(\.id) }
+        XCTAssertEqual(Set(moved.map { LampExactID($0) }), Set(held.map { LampExactID($0) }))
     }
 
     /// Installs a translation of just these verses, or none. The store must
