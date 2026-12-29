@@ -1881,15 +1881,12 @@ extension NoteSection {
 
     /// This note with another pane's words for its verse under its own, and
     /// that one's footnotes numbered on from its own. Where one of the two
-    /// only goes on from the other, it is the longer. Two that aren't edits
-    /// of one note don't go on from each other (`goesOn`): a word one begins
-    /// with isn't the other.
-    func joined(with other: NoteSection, goesOn: Bool = true) -> NoteSection {
+    /// only goes on from the other, it is the longer.
+    func joined(with other: NoteSection) -> NoteSection {
         func holds(_ note: NoteSection, _ words: NoteSection) -> Bool {
             let footnotes = [words, note].map { ($0.footnotes ?? []).map { [$0.id, $0.plainText] } }
             return (footnotes[0].isEmpty || footnotes[0] == footnotes[1])
-                && (note.content == words.content || note.content.hasPrefix(words.content + (goesOn ? "" : "\n\n"))
-                    || note.content.hasSuffix("\n\n" + words.content))
+                && (note.content.hasPrefix(words.content) || note.content.hasSuffix("\n\n" + words.content))
         }
         var note = self
         note.mediaJson = ModuleSyncManager.combinedMedia(mediaJson, other.mediaJson)
@@ -2499,6 +2496,8 @@ final class NotesPane {
             guard section.holdsText, was.map({ noteFingerprint([$0]) != noteFingerprint([section]) }) ?? true else {
                 return section
             }
+            // Just moved onto a note this pane hasn't read, which refuses it.
+            if !recovered, was == nil, !section.movedFrom.isEmpty { return section }
             let verse = section.verseStart ?? 0
             let others = (recovered ? earlierRecovery(of: verse, in: scope).map { Self.recovered[$0].words } : nil)
                 ?? missed(at: verse, over: was, in: scope, load: number)
@@ -2553,12 +2552,23 @@ final class NotesPane {
 
     /// The draft's notes as a save leaves the rows of those it changes.
     private static func asWritten(_ draft: [NoteSection], over base: [NoteSection]) -> [NoteSection] {
-        draft.map { section in
-            guard !base.contains(where: { same($0, section) }) else { return section }
+        let changed = changed(draft, over: base)
+        return draft.map { section in
+            guard changed.contains(section.identity) else { return section }
             var section = section
             section.stored?.wasWritten()
             return section
         }
+    }
+
+    /// The draft's notes that aren't in the base as they are: `same`, for a
+    /// whole chapter at once.
+    private static func changed(_ draft: [NoteSection], over base: [NoteSection]) -> Set<UUID> {
+        func key(_ section: NoteSection) -> [LampExactID?] {
+            noteFingerprint([section]) + [section.stored?.ownTitle.map { LampExactID($0) }]
+        }
+        let before = Set(base.map(key))
+        return Set(draft.filter { !before.contains(key($0)) }.map(\.identity))
     }
 
     /// The section for a note on a verse, added if there is none. Verse 0, a
@@ -2905,14 +2915,14 @@ final class NotesPane {
             }
             var written = joined(draft, over: base, in: scope, load: number ?? load.number)
             do {
-                var kept: [Int] = [], under: [Int] = []
+                var kept: [Int] = [], lost: [Int] = []
                 do {
                     // The usual deleted-module decision. Recovery rethrows for
                     // one deleted here, whether or not another has its ID now.
                     if store.deletedHere(scope, since: localDeletions) {
                         throw ModuleSyncError.moduleNotEditable(scope.moduleId)
                     }
-                    (kept, under) = try await store.saveChapter(written, base: base, in: scope, localDeletions: localDeletions, since: since)
+                    (kept, lost) = try await store.saveChapter(written, base: base, in: scope, localDeletions: localDeletions, since: since)
                     tellOthers(Self.asWritten(draft, over: base), over: base, in: scope, except: kept, store: store)
                     Self.forgetRecovered(in: scope, of: database)
                     if recovery != nil, scope == load.scope { recovery = nil }
@@ -2949,9 +2959,12 @@ final class NotesPane {
                 where questions[index].draft.scope == scope && questions[index].draft.localDeletions == localDeletions {
                     questions[index].notes.subtract(noteFingerprint(draft))
                 }
+                // The chapter read again shows neither.
+                askAbout(draft.filter { lost.contains(scope.verseId($0.verseStart ?? 0)) }, over: [], in: scope,
+                         source: source, since: since, load: number ?? load.number, store: store)
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
                     let saved = Self.saved(draft, over: base, in: scope)
-                    var isUnseen = !(kept + under).isEmpty || noteFingerprint(written) != noteFingerprint(draft)
+                    var isUnseen = !kept.isEmpty || noteFingerprint(written) != noteFingerprint(draft)
                     if lateEdit == nil {
                         load.savedSections = saved
                     } else if let index = load.savedSections.firstIndex(where: { Self.same($0, base[0]) }) {
@@ -2960,7 +2973,7 @@ final class NotesPane {
                         isUnseen = true
                     }
                     if isUnseen { unseenNotes += 1 }
-                    let changed = Set(draft.filter { note in !base.contains { Self.same($0, note) } }.map(\.identity))
+                    let changed = Self.changed(draft, over: base)
                     for index in sections.indices where changed.contains(sections[index].identity) {
                         sections[index].stored?.wasWritten()
                     }

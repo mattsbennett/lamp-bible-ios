@@ -1447,21 +1447,20 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(pane.sections.map(\.content), ["Words", "Arrived"])
     }
 
-    /// Where its row lacks words it has now, or a new note has taken its
-    /// verse, the note goes under the one that arrived.
+    /// A move onto a note that arrived changes neither, and words the store
+    /// then has nowhere are asked about.
     @MainActor func testANoteMovedOntoAnArrivalLosesNoWords() async throws {
-        let moves: [(String, words: String, typed: String?, changed: String?, left: [String])] = [
-            ("as stored", "Words", nil, nil, ["3 Words", "5 Arrived"]),
-            ("typed since", "Words, and more", nil, nil, ["5 Arrived\n\nMine\n\nWords, and more"]),
-            ("its verse taken", "Words", "New", nil, ["3 New", "5 Arrived\n\nMine\n\nWords"]),
-            ("its row changed", "Words", nil, "Theirs", ["3 Theirs", "5 Arrived\n\nMine\n\nWords"]),
-            // Words the other begins with are no edit of it.
-            ("a longer word", "Arrivedly", nil, nil, ["5 Arrived\n\nArrivedly"])
+        let moves: [(String, words: String, typed: String?, changed: String?, left: [String], question: [String])] = [
+            ("as stored", "Words", nil, nil, ["3 Words", "5 Arrived"], []),
+            ("typed since", "Words, and more", nil, nil, ["3 Words", "5 Arrived"], ["Words, and more"]),
+            ("its verse taken", "Words", "New", nil, ["3 New", "5 Arrived"], ["Words"]),
+            ("its row changed", "Words", nil, "Theirs", ["3 Theirs", "5 Arrived"], ["Words"]),
+            ("a word it begins with", "Arr", nil, nil, ["3 Words", "5 Arrived"], ["Arr"]),
+            ("said there already", "Arrived", nil, nil, ["3 Words", "5 Arrived"], [])
         ]
-        for (name, words, typed, changed, left) in moves {
+        for (name, words, typed, changed, left, question) in moves {
             let store = try await claimedNotes(), library = store.database.phone.library
-            try await library.setPersonalVerseNote(reference: scope.verseId(3), title: name == "a longer word" ? nil : "Mine",
-                                                          content: "Words")
+            try await library.setPersonalVerseNote(reference: scope.verseId(3), title: "Mine", content: "Words")
             let pane = await panel(on: store), asked = Asked(pane)
             try await library.setPersonalVerseNote(reference: scope.verseId(5), title: "Title", content: "Arrived")
             if let changed { try await library.setPersonalVerseNote(reference: scope.verseId(3), content: changed) }
@@ -1469,43 +1468,44 @@ final class NotesStoreTests: XCTestCase {
             pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
             if let typed { pane.sections.insert(.verse(3, content: typed), at: 0) }
             for _ in 0..<2 { await save(pane, to: store) }
+            XCTAssertEqual(asked.texts, question, name)
             try await reread(pane, from: store)
+            for discard in asked.discard { discard() }
+            await pane.waitForSaves()
             let rows = try await store.all(moduleId: "notes")
             XCTAssertEqual(rows.map { "\($0.verse) \($0.content)" }, left, name)
             XCTAssertEqual(rows.last?.title, "Title", name)
             XCTAssertEqual(pane.sections.map { "\($0.verseStart ?? 0) \($0.content)" }, left, name)
             XCTAssertFalse(pane.hasEditsNotYetStored, name)
-            XCTAssertEqual(asked.texts, [], name)
         }
     }
 
-    /// What two notes at one verse say, neither of them an edit of the other.
-    @MainActor func testTwoNotesJoinedAreOneOnlyWhereOneHasAllOfTheOther() {
-        for (own, other, both) in [
-            ("No", "Noah", "No\n\nNoah"), ("Noah", "No", "Noah\n\nNo"), ("Same", "Same", "Same"),
-            ("One", "One\n\nTwo", "One\n\nTwo"), ("One\n\nTwo", "Two", "One\n\nTwo")
-        ] {
-            let note = NoteSection.verse(1, content: own).joined(with: .verse(1, content: other), goesOn: false)
-            XCTAssertEqual(note.content, both)
+    /// The note there is another pane's, which goes on with it, or has left
+    /// and hands its last words back late.
+    @MainActor func testANoteMovedOntoAnotherPanesNewNoteStaysWhereItWas() async throws {
+        for (words, others) in [("Alpha", "Bravo"), ("No", "Noah")] {
+            for isLate in [false, true] {
+                let store = try await claimedNotes(), library = store.database.phone.library
+                try await library.setPersonalVerseNote(reference: scope.verseId(3), title: "Heading", content: words)
+                let pane = await panel(on: store), other = await panel(on: store), asked = Asked(pane)
+                other.sections.append(.verse(5, content: others))
+                await save(other, to: store)
+                let editor = other.editing(other.sections[1], store: store)
+                pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
+                if isLate {
+                    let left = await other.loadNote(NotesScope(moduleId: "notes", book: 1, chapter: 2), store: store)
+                    XCTAssertTrue(left)
+                }
+                await save(pane, to: store)
+                editor.wrote("\(others), continued")
+                other.flushNotes(store: store)
+                await other.waitForSaves()
+                let rows = try await store.all(moduleId: "notes")
+                XCTAssertEqual(rows.map { "\($0.verse) \($0.title ?? "") \($0.content)" },
+                               ["3 Heading \(words)", "5  \(others), continued"], "late: \(isLate)")
+                XCTAssertEqual(asked.texts, [])
+            }
         }
-    }
-
-    /// The other pane goes on with the note this one's was moved onto, and
-    /// its next save keeps the words now under its own.
-    @MainActor func testANoteMovedOntoAnotherPanesNewNoteStaysWhenThatOneIsSavedAgain() async throws {
-        let store = try await claimedNotes()
-        try await store.saveChapter([.verse(3, content: "Alpha")], base: [], in: scope)
-        let pane = await panel(on: store), other = await panel(on: store)
-        other.sections.append(.verse(5, content: "Bravo"))
-        await save(other, to: store)
-        pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
-        await save(pane, to: store)
-        other.sections[1].content = "Bravo, continued"
-        await save(other, to: store)
-        let rows = try await store.all(moduleId: "notes")
-        let words = rows.map(\.content).joined(separator: "\n\n")
-        XCTAssertTrue(words.contains("Bravo, continued"), words)
-        XCTAssertEqual(words.components(separatedBy: "Alpha").count, 2, words)
     }
 
     @MainActor func testAMoveOntoAnArrivalIsRefusedWhereverItsRowIs() async throws {

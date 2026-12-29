@@ -150,7 +150,7 @@ extension NotesStore {
     @discardableResult
     @concurrent nonisolated func saveChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope, localDeletions: Int? = nil
-    ) async throws -> (kept: [Int], joined: [Int]) {
+    ) async throws -> (kept: [Int], lost: [Int]) {
         try await saveChapter(sections, base: base, in: scope, localDeletions: localDeletions, since: now)
     }
 

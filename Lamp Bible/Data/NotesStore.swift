@@ -497,11 +497,10 @@ struct NotesStore {
     /// Its limits:
     /// - A title changed elsewhere can keep a note once.
     /// - A note that arrived where the pane showed none is written over by
-    ///   words typed there, but not by a note moved there. That one stays
-    ///   where it was, or goes under the other where its row lacks words it
-    ///   has now or was taken by a new note. Copies of its pictures stay at
-    ///   the destination. Another change to its verses before the pane has
-    ///   read the chapter again writes over the note that arrived.
+    ///   words typed there, but a move onto it is refused. The pane asks about
+    ///   words the store then has nowhere. Copies of the moved note's pictures
+    ///   stay at the destination. Another change to its verses before the pane
+    ///   has read the chapter again writes over the note that arrived.
     /// - A change made between the read here and core's write is not seen.
     /// - An editor's reply that arrives after a delete, a footnote's deletion
     ///   or a move can bring back or lose the last text typed in it.
@@ -509,7 +508,7 @@ struct NotesStore {
     @concurrent nonisolated func saveChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
         localDeletions: Int? = nil, since count: Int
-    ) async throws -> (kept: [Int], joined: [Int]) {
+    ) async throws -> (kept: [Int], lost: [Int]) {
         let write = try await enter(since: count)
         defer { write.end() }
         try await beforeWrite()
@@ -546,7 +545,7 @@ struct NotesStore {
                                 uniquingKeysWith: { first, second in first.holdsText ? first : second })
         let drafted = NoteSection.rowsHeld(by: sections, of: base, in: scope)
         var held = drafted
-        var kept: [Int] = [], joined: [Int] = []
+        var kept: [Int] = [], lost: [Int] = []
         for var note in changes.saved where drafts[note.verseId]?.holdsText == true {
             let current = stored[note.verseId]
             let section = drafts[note.verseId]?.stored
@@ -556,15 +555,11 @@ struct NotesStore {
                // Not one moved before the last save, and typed in again here.
                !base.contains(where: { $0.identity == moved.identity && $0.verseStart == moved.verseStart }) {
                 let sources = moved.movedFrom.map(scope.verseId).filter { shown[$0] != nil && !drafted.contains($0) }
-                if sources.contains(where: { stored[$0]?.shown.saysTheWords(of: note.shown) == true }) {
-                    held.formUnion(sources)
-                    kept.append(note.verseId)
-                    continue
+                held.formUnion(sources)
+                kept.append(note.verseId)
+                if !([current] + sources.compactMap { stored[$0] }).contains(where: { $0.shown.saysTheWords(of: note.shown) }) {
+                    lost.append(note.verseId)
                 }
-                joined.append(note.verseId)
-                let both = current.joined(with: moved)
-                try copyPicturesAcrossClaim(both.mediaJson, moduleId: note.moduleId, verseId: note.verseId)
-                operations.append(.save(reference: note.verseId, edit: both.libraryEdit))
                 continue
             }
             // A new or moved note in the place of one the pane showed there
@@ -598,7 +593,7 @@ struct NotesStore {
         }
         try checkSource()
         try await applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
-        return (kept, joined)
+        return (kept, lost)
     }
 
     struct Recovery {
@@ -980,20 +975,6 @@ private extension NoteEntry {
     var libraryEdit: LampLibrary.VerseNoteEdit {
         .init(title: title, content: content, verseReferences: verseRefs ?? [],
               footnotes: (footnotes ?? []).map(LampVerseFootnote.init), mediaJSON: mediaJson)
-    }
-
-    /// This note with the words of one moved onto its verse under its own.
-    func joined(with moved: NoteSection) -> NoteEntry {
-        var moved = moved
-        if let title = moved.stored?.ownTitle { moved.content = "\(title)\n\n\(moved.content)" }
-        let own = NoteSection.verse(verse, content: content, footnotes: footnotes, mediaJson: mediaJson)
-        let both = own.joined(with: moved, goesOn: false)
-        let end = max(endVerse, moved.verseEnd ?? 0)
-        return NoteEntry(
-            id: id, moduleId: moduleId, verseId: verseId, title: titleForEditing, content: both.content,
-            verseRefs: end > endVerse ? NoteRange.references(from: verseId, through: end) : verseRefs,
-            lastModified: lastModified, footnotes: both.footnotes, mediaJson: both.mediaJson
-        )
     }
 
     func libraryCopy(id: String, owner: String) -> LampVerseNote {
