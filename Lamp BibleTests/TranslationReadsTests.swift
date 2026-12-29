@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import GRDB
 import LampCore
@@ -164,7 +165,10 @@ final class TranslationReadsTests: XCTestCase {
             XCTAssertEqual(found.rows, Self.expected, "Rebuilt: \(rebuild)")
             fingerprints.append(found.fingerprint)
         }
-        XCTAssertEqual(fingerprints.first, fingerprints.last)
+        // Core's digest of the one tagged verse, worked out here.
+        let tags = #"[{"data":{"strongs":"H1254"},"end":4,"start":0,"type":"strongs"}]"#
+        let digest = SHA256.hash(data: Data("1001001\u{1F}\(tags)\u{1E}".utf8)).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(fingerprints.map { $0.split(separator: ":").last.map(String.init) }, [digest, digest])
     }
 
     private enum MinimalLayout {
@@ -1517,16 +1521,21 @@ final class TranslationReadsTests: XCTestCase {
     }
 
     /// Before the library is listed nothing is known to be missing.
-    func testAWindowKeepsWhatItShowsUntilTheLibraryIsListed() throws {
+    func testAWindowKeepsWhatItShowsUntilTheLibraryIsListed() async throws {
         let store = try UserModulesFixture.empty(in: self, probe: { _ in true })
         try claim(store)
         let api = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self))
-        XCTAssertThrowsError(try api.resolvedID("KJV"))
-        XCTAssertTrue(api.mayHold(.kjv))
-        XCTAssertEqual(try api.getAllTranslations().map(\.id), ["ASV", "BSB"], "The bundle is listed all the same")
-        XCTAssertEqual(api.installedTranslationIDs(), ["ASV", "BSB"])
-        for restored in [ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV"), .init(shown: "KJV")] {
-            XCTAssertEqual(ReaderView.sceneTranslation(restored: restored, preferred: "BSB", database: api), restored)
+        try await store.phone.load {
+            let files = try await store.phone.library.installedModuleFiles()
+            XCTAssertThrowsError(try api.resolvedID("KJV"))
+            XCTAssertTrue(api.mayHold(.kjv))
+            XCTAssertEqual(try api.getAllTranslations().map(\.id), ["ASV", "BSB"], "The bundle is listed all the same")
+            XCTAssertEqual(api.installedTranslationIDs(), ["ASV", "BSB"])
+            for restored in [ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV"), .init(shown: "KJV")] {
+                XCTAssertEqual(ReaderView.sceneTranslation(restored: restored, preferred: "BSB", database: api), restored)
+            }
+            XCTAssertNil(store.phone.installedModuleFiles, "The listing is still held back")
+            return files
         }
     }
 

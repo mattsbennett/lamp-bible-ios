@@ -502,15 +502,16 @@ final class RealmMigrationTests: XCTestCase {
     }
 
     /// The import follows the move, which has taken a translation of the
-    /// reader's own out of the old store.
+    /// reader's own out of the old store. Its new spelling can only come from
+    /// finding it: a lookup that fails keeps the old one.
     func testAReadersOwnTranslationIsFoundOnceItHasMoved() async throws {
         let store = try UserModulesFixture.empty(in: self)
-        try await store.write { try UserModulesFixture.addTranslation("MINE", in: $0) }
+        try await store.write { try UserModulesFixture.addTranslation("ESV", in: $0) }
         try await UserModulesFixture.move([.translation], in: store)
         let catalog = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["BSB"], in: self))
-        try writeRealm(translationID: "MINE")
+        try writeRealm(translationID: "ESVs")
         RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: catalog)
-        XCTAssertEqual(try database.syncSnapshot().settings.readerTranslationId, "MINE")
+        XCTAssertEqual(try database.syncSnapshot().settings.readerTranslationId, "ESV")
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
@@ -521,8 +522,12 @@ final class RealmMigrationTests: XCTestCase {
         try claimCollections(store)
         let catalog = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self))
         try writeRealm(translationID: "BBE")
-        XCTAssertNil(store.phone.installedModuleFiles)
-        RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: catalog)
+        try await store.phone.load { [self] in
+            let files = try await store.phone.library.installedModuleFiles()
+            RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: catalog)
+            XCTAssertNil(store.phone.installedModuleFiles, "The listing is still held back")
+            return files
+        }
         XCTAssertEqual(try database.syncSnapshot().settings.readerTranslationId, "BSB")
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }

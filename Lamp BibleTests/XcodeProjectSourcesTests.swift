@@ -1098,12 +1098,15 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(app.contains("privatestaticletrealmMigration=Task.detached(priority:.userInitiated){"
             + "guardRealmMigrator.hasLegacyFileelse{return}_=BundledModuleDatabase.shared"
             + "awaitPhoneLibrary.waitForLaunch()RealmMigrator.migrateIfNeeded()}"))
-        var imports: [String] = []
+        var imports: [String] = [], openings: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             imports += try capture(#"\bRealmMigrator\s*\.\s*migrateIfNeeded\b"#, in: source).map { _ in file.lastPathComponent }
+            openings += try capture(#"\bLibraryOpening\s*\.\s*open\b"#, in: source).map { _ in file.lastPathComponent }
         }
         XCTAssertEqual(imports, ["LampBibleApp.swift"])
+        // Opening the library lets the sync that waited for it go ahead.
+        XCTAssertEqual(openings, ["LampBibleApp.swift"])
     }
 
     func testCatalogWaitIsBoundedBeforeIndexAndReader() throws {
