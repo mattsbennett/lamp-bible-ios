@@ -1976,6 +1976,9 @@ final class NotesPane {
         var load: Int?
     }
     @ObservationIgnored private var elsewhere: [Elsewhere] = []
+    /// What this pane last put in My Notes of a module that has gone, which
+    /// newer words of its own replace.
+    @ObservationIgnored private var recovered: [(scope: NotesScope, section: NoteSection)] = []
     /// The note whose deletion is being confirmed.
     var deletionAsked: NoteDeletion?
     /// The note whose verses are being changed, in a sheet.
@@ -2366,6 +2369,7 @@ final class NotesPane {
         pickerWaits = false
         questions = []
         elsewhere = []
+        recovered = []
         sections = []
         load.clear()
     }
@@ -2469,6 +2473,39 @@ final class NotesPane {
                 // That pane can have read this one's last words, and gone on
                 // under them. The draft has them as they are now.
                 return note.joined(with: other.section.without(was))
+            }
+        }
+    }
+
+    /// Each verse's note as this pane last knew it to be stored: its own
+    /// recovery of it, another pane's words it was told of, or the base.
+    private func held(over base: [NoteSection], in scope: NotesScope, load number: Int) -> [NoteSection] {
+        let told = elsewhere.filter { $0.scope == scope && ($0.load ?? .max) > number }.map(\.section)
+        let known = base + told + recovered.filter { $0.scope == scope }.map(\.section)
+        return Array(Dictionary(known.map { ($0.verseStart ?? 0, $0) }, uniquingKeysWith: { $1 }).values)
+    }
+
+    private func didRecover(_ verse: Int, of written: [NoteSection], over base: [NoteSection], in scope: NotesScope) {
+        guard var section = written.first(where: { ($0.verseStart ?? 0) == verse && $0.holdsText }) else { return }
+        // Written with the references of the note it was typed in place of.
+        section.stored = section.stored ?? base.first { $0.id == section.id }?.stored
+        section.stored?.wasWritten()
+        recovered.removeAll { $0.scope == scope && ($0.section.verseStart ?? 0) == verse }
+        recovered.append((scope, section))
+    }
+
+    /// Notes whose move was refused with words the store hasn't got: the
+    /// chapter read again shows both notes as stored.
+    private static func lost(
+        _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, kept: [Int]
+    ) -> [NoteSection] {
+        draft.filter { section in
+            guard section.holdsText, kept.contains(scope.verseId(section.verseStart ?? 0)) else { return false }
+            return !base.contains { stored in
+                stored.verseStart.map(section.movedFrom.contains) == true
+                    && LampExactID.same(stored.content, section.content)
+                    && (stored.footnotes ?? []).map { [$0.id, $0.plainText] }
+                        == (section.footnotes ?? []).map { [$0.id, $0.plainText] }
             }
         }
     }
@@ -2699,7 +2736,8 @@ final class NotesPane {
             scope: scope, localDeletions: source?.localDeletions ?? 0, since: since, load: number
         )) else { return }
         if scope == load.scope, since == load.since, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
-           let index = Self.index(of: section, in: sections) ?? sections.firstIndex(where: { moved in
+           let index = sections.firstIndex(where: { $0.identity == section.identity })
+            ?? Self.index(of: section, in: sections) ?? sections.firstIndex(where: { moved in
                // Given other verses while its editor was open, not another
                // note that was once at the same verse.
                section.verseStart.map(moved.movedFrom.contains) == true && moved.content == section.content
@@ -2717,11 +2755,10 @@ final class NotesPane {
     func scheduleSave(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
         // A sheet can still call back after a failed load leaves no chapter to save.
         guard let scope = load.scope, !isReadOnly else {
-            if isClosed {
-                // New words, after those before them were discarded.
-                if hasEditsNotYetStored { hasUnsavedNotes = true }
-                flushNotes(store: store, didSave: didSave)
-            }
+            // New words, after those before them were discarded, or the last
+            // of an editor closed by what stopped the pane.
+            if isClosed || stopped != nil, load.scope != nil, hasEditsNotYetStored { hasUnsavedNotes = true }
+            if isClosed { flushNotes(store: store, didSave: didSave) }
             return
         }
         saveTask?.cancel()
@@ -2814,6 +2851,7 @@ final class NotesPane {
                 hasUnsavedNotes = false
             }
             let written = joined(draft, over: base, in: scope, load: number ?? load.number)
+            let held = held(over: base, in: scope, load: number ?? load.number)
             do {
                 var kept: [Int] = []
                 do {
@@ -2824,6 +2862,7 @@ final class NotesPane {
                     }
                     kept = try await store.saveChapter(written, base: base, in: scope, localDeletions: localDeletions, since: since)
                     tellOthers(draft, over: base, in: scope, except: kept, store: store)
+                    recovered.removeAll { $0.scope == scope }
                     if recovery != nil, scope == load.scope { recovery = nil }
                     if notReady != nil { notReady = nil }
                 } catch where error is PersonalWriteEnded || error is ModuleDatabase.KindNotReady {
@@ -2831,7 +2870,8 @@ final class NotesPane {
                 } catch {
                     do {
                         if let result = try await store.recoverChapter(
-                            written, base: base, in: scope, source: source, after: error, since: since
+                            written, base: base, in: scope, source: source, held: held, after: error, since: since,
+                            recovered: { didRecover($0, of: written, over: base, in: scope) }
                         ) {
                             let notice = RecoveryNotice(scope: scope, caption: result.caption(source?.name))
                             if let current = load.scope, current == scope || notice.belongs(to: current) {
@@ -2852,6 +2892,8 @@ final class NotesPane {
                 where questions[index].draft.scope == scope && questions[index].draft.localDeletions == localDeletions {
                     questions[index].notes.subtract(noteFingerprint(draft))
                 }
+                askAbout(Self.lost(draft, over: base, in: scope, kept: kept), over: [], in: scope, source: source,
+                         since: since, load: number ?? load.number, store: store)
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
                     let saved = Self.saved(draft, over: base, in: scope)
                     var isUnseen = !kept.isEmpty || noteFingerprint(written) != noteFingerprint(draft)
@@ -2916,9 +2958,12 @@ final class NotesPane {
         // A note typed where an empty one was moved from has taken its row.
         let typed = Set(draft.filter(\.holdsText).map { scope.verseId($0.verseStart ?? 0) })
         return draft.map { section in
+            let isWritten = !base.contains { same($0, section) }
             var section = section
             if section.holdsText {
-                section.stored?.reference = scope.verseId(section.verseStart ?? 0)
+                let verseId = scope.verseId(section.verseStart ?? 0)
+                section.stored?.reference = verseId
+                if isWritten { section.stored?.wasWritten() }
             } else if let reference = section.stored?.reference, !typed.contains(reference),
                       let row = section.emptyRow(in: base) {
                 section.content = row.content

@@ -3581,6 +3581,8 @@ struct ImportModuleSheet: View {
     @State private var selectedModuleId: String = ""
     @State private var showingModuleSelector: Bool = false
     @State private var pendingMarkdownContent: String = ""
+    /// Why there is nowhere to import Markdown to.
+    @State private var refusal: String?
 
     private var notesModules: [Module] {
         modules.filter { $0.type == .notes && $0.isEditable }
@@ -3643,8 +3645,7 @@ struct ImportModuleSheet: View {
                 // Markdown import
                 Section {
                     Button {
-                        importType = .notes
-                        showingMarkdownImporter = true
+                        chooseMarkdown(for: .notes)
                     } label: {
                         HStack {
                             Image(systemName: "note.text")
@@ -3662,8 +3663,7 @@ struct ImportModuleSheet: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        importType = .devotional
-                        showingMarkdownImporter = true
+                        chooseMarkdown(for: .devotional)
                     } label: {
                         HStack {
                             Image(systemName: "book.closed")
@@ -3714,6 +3714,11 @@ struct ImportModuleSheet: View {
             ) { result in
                 handleMarkdownImport(result)
             }
+            .alert("Couldn’t Import", isPresented: Binding(get: { refusal != nil }, set: { if !$0 { refusal = nil } })) {
+                Button("OK") {}
+            } message: {
+                Text(refusal ?? "")
+            }
             .lampSheet(isPresented: $showingModuleSelector) {
                 MarkdownImportModuleSelectorView(
                     markdownContent: pendingMarkdownContent,
@@ -3725,6 +3730,17 @@ struct ImportModuleSheet: View {
                 )
             }
         }
+    }
+
+    /// My Notes and My Writing are always among the modules once their kind is
+    /// set up, so with none to import to nothing is asked for.
+    private func chooseMarkdown(for type: ModuleType) {
+        importType = type
+        guard !(type == .notes ? notesModules : devotionalModules).isEmpty else {
+            refusal = ModuleDatabase.KindNotReady(kind: type).notice(holdingText: false)
+            return
+        }
+        showingMarkdownImporter = true
     }
 
     private func handleMarkdownImport(_ result: Result<[URL], Error>) {
@@ -3764,15 +3780,7 @@ struct ImportModuleSheet: View {
 
                 pendingMarkdownContent = content
 
-                // Show module selector
-                let targetModules = importType == .notes ? notesModules : devotionalModules
-                if targetModules.isEmpty {
-                    // No modules exist, need to create one first
-                    print("[ImportModuleSheet] No \(importType.rawValue) modules exist")
-                } else {
-                    showingModuleSelector = true
-                }
-
+                showingModuleSelector = true
             } catch {
                 print("[ImportModuleSheet] Failed to read markdown: \(error)")
             }

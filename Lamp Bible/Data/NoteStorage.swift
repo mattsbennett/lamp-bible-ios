@@ -167,9 +167,9 @@ struct NoteSection: Identifiable {
         /// The verse the row is stored under, which a section whose verses
         /// change leaves behind.
         var reference: Int
-        let title: String?
+        private(set) var title: String?
         var references: [Int]?
-        let isLabel: Bool
+        private(set) var isLabel: Bool
         /// The title it was given, not one that only names its verses.
         var ownTitle: String? { isLabel ? nil : title }
 
@@ -181,11 +181,20 @@ struct NoteSection: Identifiable {
         }
 
         var chapterReference: Int { reference / 1_000 * 1_000 }
+
+        /// A save keeps no title that only names its verses.
+        mutating func wasWritten() {
+            title = ownTitle
+            isLabel = false
+        }
     }
     var stored: Stored?
     /// The verses it was moved from since it was read, first to last. Its row
     /// is at one of them until a save moves it.
     var movedFrom: [Int] = []
+    /// The note itself, whatever verses it is given while it is on screen. A
+    /// chapter read again has new ones.
+    private(set) var identity = UUID()
 
     func changingVerses(start: Int, end: Int) -> NoteSection {
         var section: NoteSection = end > start
@@ -193,6 +202,7 @@ struct NoteSection: Identifiable {
             : .verse(start, content: content, footnotes: footnotes, mediaJson: mediaJson)
         section.stored = stored
         section.movedFrom = movedFrom + [verseStart].compactMap(\.self)
+        section.identity = identity
         if section.id != id, let chapter = stored?.chapterReference {
             section.stored?.references = NoteRange.references(from: chapter + start, through: end)
         }

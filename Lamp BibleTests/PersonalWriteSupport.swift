@@ -157,7 +157,9 @@ extension NotesStore {
     @concurrent func recoverChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope, source: DraftSource?, after error: Error
     ) async throws -> Recovery? {
-        try await recoverChapter(sections, base: base, in: scope, source: source, after: error, since: now)
+        try await recoverChapter(
+            sections, base: base, in: scope, source: source, held: base, after: error, since: now, recovered: { _ in }
+        )
     }
 
     @concurrent nonisolated func importNotes(

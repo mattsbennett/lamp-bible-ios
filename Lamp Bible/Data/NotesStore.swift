@@ -497,8 +497,8 @@ struct NotesStore {
     /// Its limits:
     /// - A title changed elsewhere can keep a note once.
     /// - A note that arrived where the pane showed none is written over by
-    ///   words typed there, but a move onto it is refused. Words typed before
-    ///   that move was saved go with it, and copies of the moved note's
+    ///   words typed there, but a move onto it is refused. The pane asks about
+    ///   words typed before that move was saved. Copies of the moved note's
     ///   pictures stay at the destination. Another change to its verses
     ///   before the pane has read the chapter again writes over that note.
     /// - A change made between the read here and core's write is not seen.
@@ -614,9 +614,14 @@ struct NotesStore {
 
     // Only the pane can vouch for an open draft. The module may disappear
     // before the editability check or between that check and core's write.
+    /// `held` is each verse's note as the pane last knew it to be stored: what
+    /// My Notes got from the module, or from the pane's last recovery. Only
+    /// that is replaced. Anything else there is another pane's or device's,
+    /// and stays. `recovered` hears of each verse stored.
     @concurrent func recoverChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
-        source: DraftSource?, after error: Error, since count: Int
+        source: DraftSource?, held: [NoteSection], after error: Error, since count: Int,
+        recovered: @MainActor @Sendable (_ verse: Int) -> Void
     ) async throws -> Recovery? {
         let write = try await enter(since: count)
         defer { write.end() }
@@ -644,6 +649,11 @@ struct NotesStore {
             exactFootnoteIDs: true
         )
         guard !changes.saved.isEmpty else { return nil }
+        let known = Dictionary(zip(held, convertSectionsToEntries(held, in: scope)).map { section, entry in
+            var entry = entry
+            entry.title = section.stored?.title ?? source?.titles[entry.verseId]
+            return (entry.verseId, entry)
+        }, uniquingKeysWith: { first, _ in first })
         var recovery = Recovery()
         defer { if recovery.saved > 0 { database.personalMarksDidChange() } }
         for var entry in changes.saved {
@@ -653,8 +663,11 @@ struct NotesStore {
             entry.title = entry.title ?? source?.titles[entry.verseId]
             let key = LampLibrary.noteID(moduleID: id, reference: entry.verseId)
             let draft = entry.libraryCopy(id: key, owner: id)
-            // Only core can check whether My Notes has changed since a previous recovery.
-            guard let saved = try await library.recoverNote(draft) else { continue }
+            // Only core can check whether My Notes has changed since.
+            guard let saved = try await library.recoverNote(
+                draft, over: known[entry.verseId]?.libraryCopy(id: key, owner: id)
+            ) else { continue }
+            await recovered(entry.verse)
             recovery.saved += 1
             if saved.appended { recovery.appended += 1 }
             recovery.droppedPictures = recovery.droppedPictures || saved.droppedPictures
