@@ -57,6 +57,11 @@ enum UserModulesFixture {
                 // A bundled row stays in the bundle.
                 case .translation: try String.fetchAll(db, sql: "SELECT id FROM translations WHERE is_bundled = 0")
                 case .highlights: try String.fetchAll(db, sql: "SELECT id FROM highlight_sets")
+                // My Notes is there without a row, and a verse has one note.
+                case .notes: try String.fetchAll(db, sql: """
+                    SELECT id FROM modules WHERE type = 'notes' AND id <> 'notes'
+                    UNION SELECT module_id || '/' || verse_id FROM note_entries
+                    """)
                 default: try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [$0.rawValue])
                 }
             }
@@ -69,6 +74,14 @@ enum UserModulesFixture {
         XCTAssertTrue(store.claimedKinds.isSuperset(of: kinds))
         var moved = try store.phone.installedModules().filter { kinds.contains($0.module.kind) }.map(\.module.id)
         if kinds.contains(.highlights) { moved += try await store.phone.library.highlightSets().map(\.id) }
+        if kinds.contains(.notes) {
+            let library = store.phone.library
+            moved += try await library.editableModules(kind: .notes).map(\.id)
+            for id in [LampPersonalModule.notes.id] + moved {
+                let module = LampExactID.same(id, LampPersonalModule.notes.id) ? "notes" : id
+                moved += try await library.verseNotes(moduleID: id).map { "\(module)/\($0.reference)" }
+            }
+        }
         XCTAssertEqual(Set(moved.map { LampExactID($0) }), Set(held.map { LampExactID($0) }))
     }
 

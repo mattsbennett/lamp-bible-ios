@@ -2069,14 +2069,28 @@ final class NotesPane {
         return media[ref.id] == nil ? nil : (ref.id, media)
     }
 
-    /// Why nothing can be written here: a wipe is unfinished, or the module
-    /// was deleted here with words typed in it still to save.
-    private(set) var stopped: String?
+    /// Why nothing can be written here: notes aren't set up yet, a wipe is
+    /// unfinished, or the module was deleted here with words typed in it
+    /// still to save.
+    var stopped: String? { notReadyNotice ?? stop }
+    private var stop: String?
     var isReadOnly: Bool { load.isReadOnly || stopped != nil }
 
-    func refused(_ why: PersonalWriteEnded, holdingText: Bool) {
-        guard why == .unfinished else { return }
-        stopped = PersonalWriteEnded.notice(holdingText: holdingText)
+    /// Notes were refused, read or saved, as not set up yet.
+    private(set) var notReady: ModuleDatabase.KindNotReady?
+    /// Asked as it is shown: an editor hands back its last words after the
+    /// save that stopped it.
+    private var notReadyNotice: String? {
+        notReady?.notice(holdingText: !Self.typed(sections, over: load.savedSections).isEmpty || !pendingEditorEdits.isEmpty
+            || questions.contains { !$0.isAnswered && !$0.notes.isEmpty })
+    }
+    /// What stands in the place of a chapter that isn't here.
+    var loadFailure: String { notReadyNotice ?? "Couldn’t load notes." }
+
+    func refused(_ why: Error, holdingText: Bool) {
+        if let why = why as? ModuleDatabase.KindNotReady { notReady = why }
+        guard why as? PersonalWriteEnded == .unfinished else { return }
+        stop = PersonalWriteEnded.notice(holdingText: holdingText)
     }
 
     // MARK: Words that can't be stored
@@ -2190,7 +2204,7 @@ final class NotesPane {
         saveTask?.cancel()
         saveTask = nil
         hasUnsavedNotes = true
-        stopped = WritingSaveLine.Access.notice("This module was deleted here.")
+        stop = WritingSaveLine.Access.notice("This module was deleted here.")
     }
 
     private func askAbout(
@@ -2215,11 +2229,13 @@ final class NotesPane {
         } else {
             "Your last changes couldn’t be saved."
         }
+        let message = if let error = error as? ModuleDatabase.KindNotReady { error.notice(holdingText: true) }
+            else { "\(why) You can still copy your text." }
         let question = Question(draft: asked, notes: Set(noteFingerprint(typed)), isAnswered: ask == nil)
         questions.append(question)
         // The question holds the pane, and so the words, until it's answered:
         // the panel may have gone, and another there be opened on them.
-        ask?(.init(message: "\(why) You can still copy your text.", text: Self.text(of: typed), since: since, discard: {
+        ask?(.init(message: message, text: Self.text(of: typed), since: since, discard: {
             self.discard(question.id, store: store)
         }, copied: {
             self.answered(question.id)
@@ -2349,7 +2365,8 @@ final class NotesPane {
         pendingEditorEdits = []
         deletionAsked = nil
         recovery = nil
-        stopped = nil
+        stop = nil
+        notReady = nil
         pickerWaits = false
         questions = []
         elsewhere = []
@@ -2542,6 +2559,7 @@ final class NotesPane {
                 )
             } catch {
                 print("[Notes] Failed to move a note's pictures: \(error)")
+                if error is ModuleDatabase.KindNotReady { refused(error, holdingText: hasEditsNotYetStored) }
                 if store.claimed { return false }
             }
         }
@@ -2812,8 +2830,9 @@ final class NotesPane {
                     kept = try await store.saveChapter(written, base: base, in: scope, localDeletions: localDeletions, since: since)
                     tellOthers(draft, over: base, in: scope, except: kept, store: store)
                     if recovery != nil, scope == load.scope { recovery = nil }
-                } catch let ended as PersonalWriteEnded {
-                    throw ended
+                    if notReady != nil { notReady = nil }
+                } catch where error is PersonalWriteEnded || error is ModuleDatabase.KindNotReady {
+                    throw error
                 } catch where store.claimed {
                     do {
                         if let result = try await store.recoverChapter(
@@ -2853,7 +2872,7 @@ final class NotesPane {
             } catch PersonalWriteEnded.wiped {
                 return
             } catch {
-                if let ended = error as? PersonalWriteEnded { refused(ended, holdingText: true) }
+                refused(error, holdingText: true)
                 let isDeleted = store.deletedHere(scope, since: localDeletions)
                 if let lateEdit {
                     // A deletion under way can fail, and the words be saved.
@@ -2982,7 +3001,8 @@ final class NotesPane {
                 hasUnsavedNotes = false
             }
             isLoading = false
-            stopped = door.isUnfinished ? PersonalWriteEnded.notice(holdingText: false) : nil
+            stop = door.isUnfinished ? PersonalWriteEnded.notice(holdingText: false) : nil
+            if case .failure(let error) = result { notReady = error as? ModuleDatabase.KindNotReady } else { notReady = nil }
             let last = load.scope
             load.apply(result, for: asked)
             if let recovery, !recovery.belongs(to: asked) { self.recovery = nil }
@@ -4273,7 +4293,13 @@ struct ToolPanelView: View {
             Spacer()
         } else if loadedNotes != requestedNotes {
             VStack {
-                Text("Couldn’t load notes.")
+                Text(verbatim: notesPane.loadFailure)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                // Of another chapter, kept by a save that was refused.
+                if notesPane.notReady != nil, let text = notesPane.textToCopy {
+                    Button("Copy Text") { UIPasteboard.general.string = text }
+                }
                 Button("Retry") {
                     Task { await loadNote() }
                 }
@@ -5470,8 +5496,7 @@ struct ToolPanelView: View {
                     defer { write.end() }
                     body(write)
                 } catch {
-                    guard let why = error as? PersonalWriteEnded else { return }
-                    notesPane.refused(why, holdingText: notesPane.hasEditsNotYetStored)
+                    notesPane.refused(error, holdingText: notesPane.hasEditsNotYetStored)
                 }
             }
         }
@@ -5488,6 +5513,9 @@ struct ToolPanelView: View {
             scheduleSave()
         } catch {
             print("[Notes] Failed to add a picture: \(error)")
+            if error is ModuleDatabase.KindNotReady {
+                notesPane.refused(error, holdingText: notesPane.hasEditsNotYetStored)
+            }
         }
     }
 

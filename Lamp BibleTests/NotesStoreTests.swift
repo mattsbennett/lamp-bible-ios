@@ -2387,6 +2387,157 @@ final class NotesStoreTests: XCTestCase {
         }
     }
 
+    // MARK: Notes refused as not set up yet
+
+    private let notSetUp = "Lamp hasn’t finished setting up your notes. Close Lamp and open it again."
+    private let copyThenClose = "Lamp hasn’t finished setting up your notes. Copy your text, then close Lamp and open it again."
+
+    /// A store with a note on verse 1, whose reads and saves are refused for
+    /// as long as `why` has a reason.
+    @concurrent private func refusing() async throws -> (NotesStore, why: OSAllocatedUnfairLock<(any Error)?>) {
+        var store = try await claimedNotes()
+        try await store.saveChapter([.verse(1, content: "Here")], base: [], in: scope)
+        let why = OSAllocatedUnfairLock<(any Error)?>(initialState: nil)
+        store.beforeRead = { if let error = why.withLock({ $0 }) { throw error } }
+        store.beforeWrite = { if let error = why.withLock({ $0 }) { throw error } }
+        return (store, why)
+    }
+
+    /// No chapter is open to write in, and it says why until a read works.
+    @MainActor func testAReadRefusedBeforeNotesAreSetUpOpensNoEditor() async throws {
+        let (store, why) = try await refusing(), pane = NotesPane()
+        for (error, said) in [(ModuleDatabase.KindNotReady(kind: .notes) as any Error, notSetUp),
+                              (CocoaError(.fileReadUnknown), "Couldn’t load notes.")] {
+            why.withLock { $0 = error }
+            let opened = await pane.loadNote(scope, store: store)
+            XCTAssertFalse(opened)
+            XCTAssertFalse(pane.isLoading)
+            XCTAssertNil(pane.load.scope)
+            XCTAssertEqual(pane.loadFailure, said)
+            XCTAssertFalse(pane.canAdd(2, 2, in: scope))
+            XCTAssertNil(pane.textToCopy)
+            XCTAssertEqual(pane.stopped, said == notSetUp ? notSetUp : nil)
+        }
+        why.withLock { $0 = ModuleDatabase.KindNotReady(kind: .notes) }
+        _ = await pane.loadNote(scope, store: store)
+        why.withLock { $0 = nil }
+        let opened = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(opened)
+        XCTAssertNil(pane.stopped)
+        XCTAssertFalse(pane.isReadOnly)
+        XCTAssertEqual(pane.sections.map(\.content), ["Here"])
+    }
+
+    /// Words typed are never followed by "Close Lamp" alone, wherever the
+    /// pane goes with them.
+    @MainActor func testASaveRefusedBeforeNotesAreSetUpStopsThePaneAndKeepsItsWords() async throws {
+        let (store, why) = try await refusing(), pane = await panel(on: store), asked = Asked(pane)
+        why.withLock { $0 = ModuleDatabase.KindNotReady(kind: .notes) }
+        let editor = pane.editing(pane.sections[0], store: store)
+        editor.wrote("Typed")
+        await save(pane, to: store)
+        XCTAssertEqual(pane.stopped, copyThenClose)
+        XCTAssertTrue(pane.isReadOnly)
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        XCTAssertNil(pane.recovery)
+        XCTAssertEqual(pane.textToCopy, "Typed")
+        // The editor closes, and hands back its last words.
+        editor.wrote("Typed last")
+        XCTAssertEqual(pane.textToCopy, "Typed last")
+        XCTAssertEqual(pane.stopped, copyThenClose)
+
+        let next = NotesScope(moduleId: "notes", book: 1, chapter: 2)
+        let moved = await pane.loadNote(next, store: store)
+        XCTAssertFalse(moved)
+        XCTAssertEqual(pane.load.scope, scope)
+        XCTAssertEqual(pane.loadFailure, copyThenClose)
+        XCTAssertEqual(pane.textToCopy, "Typed last")
+        XCTAssertEqual(asked.texts, [], "On screen still")
+
+        pane.closed(store: store)
+        try await asked.wait(for: 1, "closed")
+        XCTAssertEqual(asked.texts, ["Typed last"])
+        XCTAssertEqual(asked.messages, [copyThenClose])
+        XCTAssertEqual(pane.sections.map(\.content), ["Typed last"])
+
+        why.withLock { $0 = nil }
+        pane.appeared { _ in }
+        let opened = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(opened)
+        XCTAssertNil(pane.stopped)
+        let rows = try await store.database.phone.library.verseNotes()
+        XCTAssertEqual(rows.map(\.content), ["Typed last"])
+    }
+
+    /// Nothing was typed, so there is nothing to copy, until there is.
+    @MainActor func testADeletionRefusedBeforeNotesAreSetUpAsksForNothingToBeCopied() async throws {
+        let (store, why) = try await refusing(), pane = await panel(on: store), asked = Asked(pane)
+        let held = pane.editing(.verse(4, content: ""), store: store)
+        why.withLock { $0 = ModuleDatabase.KindNotReady(kind: .notes) }
+        pane.deleteSection(at: 0)
+        await save(pane, to: store)
+        XCTAssertEqual(pane.stopped, notSetUp)
+        XCTAssertNil(pane.textToCopy)
+        // An editor whose note isn't here hands back its last words.
+        held.wrote("Late")
+        await pane.waitForSaves()
+        XCTAssertEqual(asked.texts, ["Late"])
+        XCTAssertEqual(asked.messages, [copyThenClose])
+        XCTAssertEqual(pane.stopped, copyThenClose)
+        asked.copied[0]()
+        XCTAssertEqual(pane.stopped, notSetUp)
+
+        why.withLock { $0 = nil }
+        await save(pane, to: store)
+        XCTAssertNil(pane.stopped, "A save that works says they are set up")
+        let rows = try await store.database.phone.library.verseNotes()
+        XCTAssertEqual(rows.map(\.content), [])
+    }
+
+    /// The panel itself, with pictures of what it shows.
+    @MainActor func testThePanelSaysNotesAreNotSetUpYet() async throws {
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        tools.mode = .notes
+        let (store, why) = try await refusing()
+        let reader = Reader(store, tools: tools), pane = reader.pane
+        reader.module = "notes"
+        why.withLock { $0 = ModuleDatabase.KindNotReady(kind: .notes) }
+        let shown = Hosted(ReaderView(reader: reader))
+        defer { shown.close() }
+        try await shown.eventually("why") { shown.says(notSetUp) }
+        XCTAssertFalse(shown.says("Copy Text"))
+        XCTAssertNil(pane.load.scope)
+        keepShot("notes-not-set-up", of: shown)
+        why.withLock { $0 = nil }
+        try await shown.tap("Retry")
+        try await shown.eventually("the notes") { pane.load.scope == scope && !shown.says(notSetUp) }
+        XCTAssertEqual(pane.sections.map(\.content), ["Here"])
+
+        why.withLock { $0 = ModuleDatabase.KindNotReady(kind: .notes) }
+        pane.editing(pane.sections[0], store: store).wrote("The words typed last")
+        try await shown.eventually("the sentence") { shown.says(copyThenClose) }
+        for place in ["here", "in another chapter"] {
+            UIPasteboard.general.string = ""
+            try await shown.tap("Copy Text")
+            try await shown.eventually("the copy, \(place)") { UIPasteboard.general.string == "The words typed last" }
+            keepShot("notes-refused-\(place.last ?? "-")", of: shown)
+            guard reader.chapter == 1 else { break }
+            reader.chapter = 2
+            try await shown.eventually("the other chapter") { !pane.isLoading && shown.says("Retry") }
+            XCTAssertTrue(shown.says(copyThenClose))
+        }
+        XCTAssertNil(shown.alertOverAll)
+
+        why.withLock { $0 = nil }
+        try await shown.tap("Retry")
+        try await shown.eventually("the chapter asked for") { pane.load.scope?.chapter == 2 }
+        XCTAssertNil(pane.stopped)
+        let rows = try await store.database.phone.library.verseNotes()
+        XCTAssertEqual(rows.map(\.content), ["The words typed last"])
+    }
+
     /// A pass takes the note from the library, then says that notes changed.
     @MainActor func testTheOpenPanelLetsGoOfANoteAnotherDeviceDeleted() async throws {
         for typed in ["", "in another note", "in the note itself"] {

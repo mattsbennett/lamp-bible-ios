@@ -714,8 +714,13 @@ class ModuleDatabase {
     struct KindNotReady: LocalizedError, Equatable {
         let kind: ModuleType
 
-        var errorDescription: String? {
-            "Lamp hasn’t finished setting up your \(kind.things). Close Lamp and open it again."
+        var errorDescription: String? { notice(holdingText: false) }
+
+        /// What an open editor says. Words typed in it are kept nowhere else,
+        /// so they are to be copied before Lamp is closed.
+        func notice(holdingText: Bool) -> String {
+            "Lamp hasn’t finished setting up your \(kind.things). "
+                + (holdingText ? "Copy your text, then close Lamp and open it again." : "Close Lamp and open it again.")
         }
     }
 
