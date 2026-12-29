@@ -1574,7 +1574,7 @@ final class VerseListFocusTests: XCTestCase {
             let saved = notes.pane.load.savedSections
             let moved = saved.map { $0.id == "v3" ? $0.changingVerses(start: 4, end: 4) : $0 }
             try await notes.store.saveChapter(moved, base: saved, in: chapter)
-            let copy = try await notes.store.readChapter(chapter, creatingMyNotes: false)
+            let copy = try await notes.store.readChapter(chapter)
             XCTAssertTrue(notes.pane.takeInSyncedNotes(copy, for: chapter) {})
         }
     }

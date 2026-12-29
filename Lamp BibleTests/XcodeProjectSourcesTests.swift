@@ -344,11 +344,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
             #"\.\s*(?:saveNoteEntry|saveImportedNoteEntry|deleteNoteEntry|getNoteEntry|saveChapterNotes|getNotesForChapter|getNotesForVerse|getAllNotesForBook|getBookNumbersWithNotes)\s*\("#,
             #"\bNoteEntry\s*\.\s*(?:(?:fetch\w*|filter|all|order|select|deleteOne|deleteAll|exists)\b|panelID\s*\()"#,
             #"(?i:\b(?:FROM|JOIN|INTO|UPDATE)\s+["\x60\[]?note_entries\b|note_fts)"#,
-            #"\bNoteMedia\s*\.\s*(?:folder|expectedURL|url|map|move)\s*\("#,
+            #"\bNoteMedia\s*\.\s*(?:folder|expectedURL|url|map)\s*\("#,
             #"\bDevotionalMediaStorage\s*\.\s*notes\b"#,
             #"\bfirstPendingModuleConflicts\s*\(\s*type\s*:\s*\.\s*notes\b"#,
             #"\bNoteConflict\s*\.\s*self\b"#,
-            #"\b(?:oldNoteConflicts|resolveOldNoteConflict|resetPersonalModule)\s*\("#,
+            #"\bresetPersonalModule\s*\("#,
             #"\bcanonicalNoteKey\b"#,
         ]
         return try capture(patterns.joined(separator: "|"), in: code).map { $0[0] }
@@ -368,11 +368,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             case "Lamp Bible/Data/NotesStore.swift":
                 continue
             case "Lamp Bible/Data/ModuleSyncManager.swift":
-                let names = [
-                    "saveNoteChoice", "dropSettledPendingConflicts",
-                    "exportNoteModuleToSQLite", "exportModule",
-                    "ensureDefaultNotesModule", "oldNoteConflicts", "resolveOldNoteConflict",
-                ].joined(separator: "|")
+                let names = ["exportNoteModuleToSQLite", "exportModule"].joined(separator: "|")
                 code = code.replacingOccurrences(
                     of: #"(?ms)^    [^\n]*?\bfunc (?:\#(names))\s*\(.*?^    \}"#,
                     with: "", options: .regularExpression
@@ -417,22 +413,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
                     try database.phone.read(moduleID: moduleId, kind: .notes) { db in
                         try Row.fetchAll(db, sql:
                     """)
-                try allow("readChapter", requiring: """
-                    let useLibrary = claimed
-                    let entries: [NoteEntry]
-                    let readOnly: Bool
-                    if !useLibrary {
-                        entries = try database.getNotesForChapter(
-                    """)
-                try allow("note", requiring: """
-                    if !claimed {
-                        let rows = try database.getNotesForVerse(
-                    """)
-                try allow("all", requiring: """
-                    if !claimed {
-                        rows = try database.read { db in
-                            try NoteEntry.filter(
-                    """)
             case "Lamp Bible/Data/ModuleDatabase.swift":
                 // Schema, index maintenance and legacy collection migrations.
                 try allow("migrator", 35)
@@ -461,8 +441,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("detected")
                 remaining -= try capture(#"static let databaseTableName = "note_entries""#, in: code).count
             case "Lamp Bible/Data/ModuleSyncManager.swift":
-                // Conflict choices and export for old modules.
-                try allow("saveNoteChoice")
+                // Export for old modules.
                 try allow("exportNoteModuleToSQLite")
             // Conversion compares the old rows and archives before the flip.
             case "Lamp Bible/Data/ConversionInventory.swift":
@@ -648,9 +627,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "NoteEntry.all", "NoteEntry.order", "NoteEntry.select", "NoteEntry.deleteOne", "NoteEntry.deleteAll",
             "NoteEntry.exists", "NoteEntry.panelID(", "\"from\nnote_entries\"", "JOIN note_entries",
             "INTO note_entries", "UPDATE note_entries", "note_fts", "NoteMedia.folder(", "NoteMedia.expectedURL(",
-            "NoteMedia.url(", "NoteMedia.map(", "NoteMedia.move(", "DevotionalMediaStorage.notes",
-            "firstPendingModuleConflicts(type:\n.notes", "NoteConflict.self", "manager.oldNoteConflicts(",
-            "manager.resolveOldNoteConflict(", "canonicalNoteKey", "database.resetPersonalModule(",
+            "NoteMedia.url(", "NoteMedia.map(", "DevotionalMediaStorage.notes",
+            "firstPendingModuleConflicts(type:\n.notes", "NoteConflict.self",
+            "canonicalNoteKey", "database.resetPersonalModule(",
         ] {
             XCTAssertFalse(try notesBypasses(sample).isEmpty, sample)
         }
@@ -706,18 +685,31 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// has moved in one place, by a question that throws, and leaves the old
     /// store alone. The records' move counts what is left to move.
     func testMovedPersonalKindsAskForTheirClaimByRefusing() throws {
-        let asks = #"\bisClaimed\(\s*(?:ModuleType\s*)?\.highlights\s*\)|\bclaimedKinds\s*\)?\s*\.\s*contains\(\s*(?:ModuleType\s*)?\.highlights\b"#
-        var asked: [String: Int] = [:]
-        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
-            let count = try capture(asks, in: strippingTrivia(String(contentsOf: file, encoding: .utf8)), acrossLines: true).count
-            if count > 0 { asked[file.lastPathComponent] = count }
+        func asks(_ kind: String) throws -> [String: Int] {
+            let ways = #"\bisClaimed\(\s*(?:ModuleType\s*)?\.\#(kind)\s*\)|"#
+                + #"\bclaimedKinds\s*\)?\s*\.\s*contains\(\s*(?:ModuleType\s*)?\.\#(kind)\b"#
+            var asked: [String: Int] = [:]
+            for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+                let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+                let count = try capture(ways, in: source, acrossLines: true).count
+                if count > 0 { asked[file.lastPathComponent] = count }
+            }
+            return asked
         }
-        XCTAssertEqual(asked, ["LibraryRecordsMove.swift": 1])
-        for name in ["HighlightStore", "HighlightWrites", "HighlightManager"] {
+        XCTAssertEqual(try asks("highlights"), ["LibraryRecordsMove.swift": 1])
+        // Each of these does nothing, or shows nothing, until notes have moved.
+        XCTAssertEqual(try asks("notes"), [
+            "LibraryConversion.swift": 1, "ModuleManagerView.swift": 3, "ModuleSearch.swift": 1,
+            "ModuleSyncManager.swift": 1, "NotesStore.swift": 2, "SplitReaderView.swift": 2,
+        ])
+        for (name, ways) in [("HighlightStore", 1), ("HighlightWrites", 0), ("HighlightManager", 0), ("NotesStore", 1)] {
             let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
-            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            var source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            if name == "NotesStore" {
+                source = try XCTUnwrap(capture(#"(?ms)^struct NotesStore\b.*?^\}"#, in: source).first?[0])
+            }
             XCTAssertEqual(try capture(#"\bclaimed(?:Kinds)?\b|\bdatabase\s*\.\s*(?:read|write)\b"#, in: source).map { $0[0] }, [], name)
-            XCTAssertEqual(try capture(#"\bphone\s*\.\s*library\b"#, in: source).count, name == "HighlightStore" ? 1 : 0, name)
+            XCTAssertEqual(try capture(#"\bphone\s*\.\s*library\b"#, in: source).count, ways, name)
         }
     }
 

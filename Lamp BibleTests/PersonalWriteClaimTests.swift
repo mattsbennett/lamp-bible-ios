@@ -90,9 +90,6 @@ final class PersonalWriteClaimTests: XCTestCase {
         refused(.notes, try store.saveChapterNotes([], base: [note], moduleId: "notes", book: 1, chapter: 1))
         refused(.notes, try store.deleteNoteEntry(id: note.id))
         refused(.notes, try store.resetPersonalModule(moduleId: "notes"))
-        refused(.notes, try ModuleSyncManager(database: store).saveNoteChoice(
-            conflict, resolution: .keepCloud, moduleId: "notes"
-        ))
         refused(.notes, try store.removePendingModuleConflict(moduleId: "notes", type: .notes, key: conflict.id))
     }
 

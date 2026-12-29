@@ -222,9 +222,10 @@ extension ModuleDatabase {
 
     @discardableResult
     @concurrent func createNotesModule(_ module: Module, since count: Int) async throws -> String {
+        guard module.type == .notes else { throw ModuleSyncError.moduleNotEditable(module.id) }
+        try requireClaimed(.notes)
         let write = try await personalWrites.entry(since: count)
         defer { write.end() }
-        guard module.type == .notes, isClaimed(.notes) else { throw ModuleSyncError.moduleNotEditable(module.id) }
         return try await creatingPersonalModule {
             try await phone.library.createEditableModule(
                 kind: .notes, name: module.name, description: module.description,
@@ -255,10 +256,11 @@ extension ModuleDatabase {
     }
 
     @concurrent func updateNotesModule(_ module: Module, since count: Int) async throws {
+        guard module.type == .notes else { throw ModuleSyncError.moduleNotEditable(module.id) }
+        try requireClaimed(.notes)
         let write = try await personalWrites.entry(since: count)
         defer { write.end() }
-        guard module.type == .notes, isClaimed(.notes),
-              try await phone.library.editableModule(id: module.id)?.kind == .notes else {
+        guard try await phone.library.editableModule(id: module.id)?.kind == .notes else {
             throw ModuleSyncError.moduleNotEditable(module.id)
         }
         try await phone.library.updateEditableModule(
@@ -298,6 +300,10 @@ struct NotesScope: Equatable {
     var editorKeyPrefix: String { "\(moduleId)|\(book)|\(chapter)|" }
 }
 
+/// Notes in the library. Until they have moved there, what only shows them
+/// shows none, and everything else throws `KindNotReady`, so no editor opens
+/// on a chapter that can't be saved. Nothing here asks the old store.
+///
 /// Callers name a verse in a module. Only this adapter needs to know
 /// which row a panel save or a Markdown import would name.
 struct NotesStore {
@@ -312,8 +318,21 @@ struct NotesStore {
 
     static let shared = NotesStore(database: .shared, manager: .shared)
 
-    var claimed: Bool { database.isClaimed(.notes) }
-    private var library: LampLibrary { database.phone.library }
+    /// Every call to the library comes this way, so none reaches one that
+    /// notes haven't moved to.
+    private var library: LampLibrary {
+        get throws {
+            try database.requireClaimed(.notes)
+            return database.phone.library
+        }
+    }
+
+    /// The way in for a save that can wait. Words typed stay with whoever
+    /// asked, as nothing has been written.
+    private func enter(since count: Int) async throws -> PersonalWriteDoor.Entry {
+        try database.requireClaimed(.notes)
+        return try await database.personalWrites.entry(since: count)
+    }
 
     private static func owner(_ moduleId: String) -> String {
         NoteMedia.isKeptByVerse(moduleId) ? LampPersonalModule.notes.id : moduleId
@@ -384,76 +403,60 @@ struct NotesStore {
         let since: Int
     }
 
-    @concurrent nonisolated func chapter(_ scope: NotesScope, creatingMyNotes: Bool) async throws -> [NoteSection] {
-        try await readChapter(scope, creatingMyNotes: creatingMyNotes).sections
+    @concurrent nonisolated func chapter(_ scope: NotesScope) async throws -> [NoteSection] {
+        try await readChapter(scope).sections
     }
 
-    @concurrent nonisolated func readChapter(_ scope: NotesScope, creatingMyNotes: Bool) async throws -> Chapter {
+    /// The way into an editor: it opens on no chapter that this hasn't read.
+    @concurrent nonisolated func readChapter(_ scope: NotesScope) async throws -> Chapter {
+        let library = try library
         let since = database.personalWrites.count
-        if creatingMyNotes && !claimed {
-            do {
-                try await database.personalWrites.write(since: since) { try await manager.ensureDefaultNotesModule() }
-            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {
-            } catch is PersonalWriteEnded {}
-        }
         try Task.checkCancellation()
         #if DEBUG
         try await beforeRead?()
         #endif
         let start = DispatchTime.now().uptimeNanoseconds
         var source: DraftSource?
-        let useLibrary = claimed
         let entries: [NoteEntry]
         let readOnly: Bool
-        if !useLibrary {
-            entries = try database.getNotesForChapter(moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter)
+        let personal = Self.isMyNotes(scope.moduleId)
+        let localDeletions = personal ? nil : database.moduleDeletions(scope.moduleId).completed
+        let module = personal ? nil : try await library.editableModule(id: scope.moduleId)
+        if personal || module?.kind == .notes {
+            entries = try await libraryChapter(scope)
+            if let localDeletions {
+                let titles = entries.compactMap { entry -> (Int, String)? in
+                    guard let title = entry.titleForEditing else { return nil }
+                    return (entry.verseId, title)
+                }
+                source = DraftSource(localDeletions: localDeletions, name: module?.name,
+                                     titles: Dictionary(uniqueKeysWithValues: titles))
+            }
             readOnly = false
         } else {
-            let personal = Self.isMyNotes(scope.moduleId)
-            let localDeletions = personal ? nil : database.moduleDeletions(scope.moduleId).completed
-            let module = personal ? nil : try await library.editableModule(id: scope.moduleId)
-            if personal || module?.kind == .notes {
-                entries = try await libraryChapter(scope)
-                if let localDeletions {
-                    let titles = entries.compactMap { entry -> (Int, String)? in
-                        guard let title = entry.titleForEditing else { return nil }
-                        return (entry.verseId, title)
-                    }
-                    source = DraftSource(localDeletions: localDeletions, name: module?.name,
-                                         titles: Dictionary(uniqueKeysWithValues: titles))
-                }
-                readOnly = false
-            } else {
-                try requireInstalledNotes(scope.moduleId)
-                entries = try await library.moduleVerseNotes(
-                    moduleID: scope.moduleId, bookNumber: scope.book, chapterNumber: scope.chapter
-                ).map(NoteEntry.init)
-                readOnly = true
-            }
+            try requireInstalledNotes(scope.moduleId)
+            entries = try await library.moduleVerseNotes(
+                moduleID: scope.moduleId, bookNumber: scope.book, chapterNumber: scope.chapter
+            ).map(NoteEntry.init)
+            readOnly = true
         }
         let sections = NotesLoad.sections(entries)
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-        let store = useLibrary ? "library" : "legacy"
         Logger(subsystem: "com.neus.Lamp-Bible", category: "NotesStore")
-            .notice("NOTES READ store=\(store, privacy: .public) ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
+            .notice("NOTES READ ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
         await afterRead()
         return Chapter(sections: sections, isReadOnly: readOnly, source: source, since: since)
     }
 
     func searchTitle(moduleId: String) -> String {
-        if claimed, LampExactID.same(moduleId, LampPersonalModule.notes.id) {
+        if LampExactID.same(moduleId, LampPersonalModule.notes.id) {
             return LampPersonalModule.notes.name
         }
         return (try? database.registry.getModule(id: moduleId))?.name ?? "Note"
     }
 
     @concurrent nonisolated func note(moduleId: String, verseId: Int, named id: String?) async throws -> NoteEntry? {
-        if !claimed {
-            let rows = try database.getNotesForVerse(moduleId: moduleId, verseId: verseId)
-            await afterRead()
-            if let id, let row = rows.first(where: { LampExactID.same($0.id, id) }) { return row }
-            return rows.max { ($0.lastModified ?? 0) < ($1.lastModified ?? 0) }
-        }
+        let library = try library
         if try await canEditInLibrary(moduleId) {
             let rows = try await library.verseNotes(reference: verseId, moduleID: Self.owner(moduleId))
             await afterRead()
@@ -468,13 +471,8 @@ struct NotesStore {
 
     @concurrent nonisolated func all(moduleId: String) async throws -> [NoteEntry] {
         let rows: [NoteEntry]
-        if !claimed {
-            rows = try database.read { db in
-                try NoteEntry.filter(Column("module_id") == moduleId)
-                    .order(Column("book"), Column("chapter"), Column("verse"))
-                    .fetchAll(db)
-            }
-        } else if try await canEditInLibrary(moduleId) {
+        let library = try library
+        if try await canEditInLibrary(moduleId) {
             rows = try await Self.newest(library.verseNotes(moduleID: Self.owner(moduleId)))
         } else {
             rows = try await installedNotes(moduleId)
@@ -483,14 +481,12 @@ struct NotesStore {
         return rows
     }
 
-    // An editor opened before the claim predates all local deletions.
     func deletedHere(_ scope: NotesScope, since localDeletions: Int) -> Bool {
         Self.deletedHere(scope, since: localDeletions, in: database)
     }
 
     static func deletedHere(_ scope: NotesScope, since localDeletions: Int, in database: ModuleDatabase) -> Bool {
-        database.isClaimed(.notes) && !isMyNotes(scope.moduleId) &&
-            database.moduleDeletions(scope.moduleId).completed != localDeletions
+        !isMyNotes(scope.moduleId) && database.moduleDeletions(scope.moduleId).completed != localDeletions
     }
 
     /// Saves what the person changed between `base` and `sections`. A stored
@@ -499,8 +495,7 @@ struct NotesStore {
     /// the chapter again.
     ///
     /// Its limits:
-    /// - A title changed elsewhere, or a base read before the claim, can keep
-    ///   a note once.
+    /// - A title changed elsewhere can keep a note once.
     /// - A note that arrived where the pane showed none is written over by
     ///   words typed there, but a move onto it is refused. Words typed before
     ///   that move was saved go with it, and copies of the moved note's
@@ -514,22 +509,11 @@ struct NotesStore {
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
         localDeletions: Int? = nil, since count: Int
     ) async throws -> [Int] {
-        let write = try await database.personalWrites.entry(since: count)
+        let write = try await enter(since: count)
         defer { write.end() }
-        let useLibrary = claimed
         try await beforeWrite()
         let entries = convertSectionsToEntries(sections, in: scope, base: base)
         let original = convertSectionsToEntries(base, in: scope)
-        if !useLibrary {
-            do {
-                try database.saveChapterNotes(
-                    entries, base: original, moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
-                )
-                database.personalMarksDidChange()
-                return []
-            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
-        }
-
         // A late editor save can outlive the editable module it opened.
         guard try await canEditInLibrary(scope.moduleId) else {
             throw ModuleSyncError.moduleNotEditable(scope.moduleId)
@@ -591,8 +575,6 @@ struct NotesStore {
                     note.footnotesJson = current.footnotesJson
                 }
             }
-            // The claim may also have landed during the pane's debounce,
-            // after savePicture wrote the file but before this call began.
             try copyPicturesAcrossClaim(note.mediaJson, moduleId: note.moduleId, verseId: note.verseId)
             operations.append(.save(reference: note.verseId, edit: note.libraryEdit))
         }
@@ -636,15 +618,16 @@ struct NotesStore {
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
         source: DraftSource?, after error: Error, since count: Int
     ) async throws -> Recovery? {
-        let write = try await database.personalWrites.entry(since: count)
+        let write = try await enter(since: count)
         defer { write.end() }
+        let library = try library
         let id: String
         switch error {
         case ModuleSyncError.moduleNotEditable(let missing), LampLibraryError.moduleNotFound(let missing):
             id = missing
         default: throw error
         }
-        guard claimed, !Self.isMyNotes(id), LampExactID.same(scope.moduleId, id),
+        guard !Self.isMyNotes(id), LampExactID.same(scope.moduleId, id),
               try await library.editableModule(id: id)?.kind != .notes else { throw error }
         do {
             try requireInstalledNotes(id)
@@ -741,28 +724,17 @@ struct NotesStore {
     @concurrent nonisolated func importNotes(
         _ notes: [Imported], into moduleId: String, named name: String, since count: Int
     ) async throws -> Int {
-        let entry = try await database.personalWrites.entry(since: count)
+        let entry = try await enter(since: count)
         defer { entry.end() }
-        let useLibrary = claimed
+        let library = try library
         try await beforeWrite()
-        let notes = notes.compactMap(\.withoutNULs)
-        var remaining = notes[...]
-        // Both the legacy importer and dated saves can commit a prefix before an error.
-        var savedInLibrary = false
-        defer {
-            if remaining.count < notes.count || savedInLibrary { database.personalMarksDidChange() }
-        }
-        if !useLibrary {
-            do {
-                try await importHere(&remaining, into: moduleId, named: name)
-                return notes.count
-            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
-        }
+        // Dated saves can commit a prefix before an error.
+        var saved = false
+        defer { if saved { database.personalMarksDidChange() } }
         // A Markdown heading can yield no body after stripping its title.
         // An empty batch edit would delete the note already on that verse.
-        let imports = remaining.filter { !$0.libraryEdit.isEmpty }
-        let count = notes.count - remaining.count + imports.count
-        guard !imports.isEmpty else { return count }
+        let imports = notes.compactMap(\.withoutNULs).filter { !$0.libraryEdit.isEmpty }
+        guard !imports.isEmpty else { return 0 }
         let owner = Self.owner(moduleId)
         if !LampExactID.same(owner, LampPersonalModule.notes.id), try await library.editableModule(id: owner) == nil {
             try await database.creatingPersonalModule {
@@ -786,84 +758,43 @@ struct NotesStore {
                     mediaJSON: media,
                     lastModified: Date(timeIntervalSince1970: TimeInterval(time))
                 ), preserveLastModified: true)
-                savedInLibrary = true
+                saved = true
             } else {
                 // Markdown has no picture list. Leave existing pictures alone.
                 operations.append(.save(reference: note.verseId, edit: note.libraryEdit))
             }
         }
         try await library.applyVerseNoteOperations(operations, moduleID: owner)
-        if !operations.isEmpty { savedInLibrary = true }
-        return count
-    }
-
-    private func importHere(_ notes: inout ArraySlice<Imported>, into moduleId: String, named name: String) async throws {
-        let module = Module(
-            id: moduleId, type: .notes, name: name, filePath: "",
-            lastSynced: Int(Date().timeIntervalSince1970), isEditable: true
-        )
-        try await database.insertModule(module, creation: .ifMissing)
-        while let note = notes.first {
-            let entry = NoteEntry(
-                id: NoteEntry.panelID(moduleId: moduleId, verseId: note.verseId),
-                moduleId: moduleId, verseId: note.verseId, title: note.title, content: note.content,
-                verseRefs: note.verseRefs, lastModified: note.lastModified, footnotes: note.footnotes
-            )
-            // NoteEntry supplies a time even when the source had none.
-            if note.lastModified != nil {
-                try database.saveImportedNoteEntry(entry)
-            } else {
-                try database.saveNoteEntry(entry)
-            }
-            // A flip includes the already committed prefix.
-            notes.removeFirst()
-        }
+        if !operations.isEmpty { saved = true }
+        return imports.count
     }
 
     @concurrent nonisolated func reset(moduleId: String, since count: Int) async throws {
-        let write = try await database.personalWrites.entry(since: count)
+        let write = try await enter(since: count)
         defer { write.end() }
-        let useLibrary = claimed
         try await beforeWrite()
-        if !useLibrary {
-            do {
-                try database.resetPersonalModule(moduleId: moduleId)
-                database.personalMarksDidChange()
-                return
-            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
-        }
         let owner = Self.owner(moduleId)
         let notes = try await library.verseNotes(moduleID: owner)
         try await applyVerseNoteOperations(notes.map { .delete(reference: $0.reference) }, moduleID: owner)
     }
 
     @concurrent nonisolated func publish(moduleId: String) async throws {
+        try database.requireClaimed(.notes)
         try await beforeWrite()
-        if !claimed {
-            do { return try await manager.exportModule(id: moduleId) }
-            catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
-            catch ModuleSyncError.moduleNotFound where claimed {}
-        }
         await manager.scheduleLibraryPass()
     }
 
     /// Settled conflicts are dropped as the list is read, but never waited
-    /// for: a file being taken in can be waiting for the list.
+    /// for: a file being taken in can be waiting for the list. There are none
+    /// before notes have moved, which is no failure to read them.
     @concurrent nonisolated func conflicts(
         droppingSettled asked: Bool, since count: Int
     ) async throws -> (moduleId: String, conflicts: [NoteConflict])? {
+        do { try database.requireClaimed(.notes) } catch { return nil }
         let sweep = database.personalWrites.sweep(since: count)
         defer { sweep?.end() }
-        let droppingSettled = asked && sweep != nil
-        if droppingSettled { try await beforeWrite() }
-        let pending: (moduleId: String, conflicts: [NoteConflict])?
-        do {
-            pending = claimed
-                ? try await libraryConflicts(sweeping: sweep != nil)
-                : try manager.oldNoteConflicts(droppingSettled: droppingSettled)
-        } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {
-            pending = try await libraryConflicts(sweeping: sweep != nil)
-        }
+        if asked, sweep != nil { try await beforeWrite() }
+        let pending = try await libraryConflicts(sweeping: sweep != nil)
         await afterRead()
         guard var pending else { return nil }
         for index in pending.conflicts.indices { pending.conflicts[index].loadLocation() }
@@ -871,6 +802,7 @@ struct NotesStore {
     }
 
     private func libraryConflicts(sweeping: Bool) async throws -> (moduleId: String, conflicts: [NoteConflict])? {
+        let library = try library
         var groups: [LampExactID: [NoteConflict]] = [:]
         let held = sweeping ? try await library.sweepStaleSyncConflicts(kind: .note)
             : try await library.pendingSyncConflicts(kind: .note)
@@ -889,18 +821,10 @@ struct NotesStore {
     @concurrent nonisolated func resolve(
         _ conflict: NoteConflict, in moduleId: String, keeping choice: ConflictResolution, since count: Int
     ) async throws -> Bool {
-        let write = try await database.personalWrites.entry(since: count)
+        let write = try await enter(since: count)
         defer { write.end() }
-        let useLibrary = claimed
+        let library = try library
         try await beforeWrite()
-        if !useLibrary {
-            do {
-                let resolved = try manager.resolveOldNoteConflict(conflict, in: moduleId, keeping: choice)
-                database.personalMarksDidChange()
-                return resolved
-            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
-        }
-        // A sheet loaded before conversion still holds the old payload.
         guard LampExactID.same(conflict.localEntry.moduleId, moduleId) else { return false }
         let owner = Self.owner(moduleId)
         let key = LampLibrary.noteID(moduleID: owner, reference: conflict.verseId)
@@ -932,9 +856,7 @@ struct NotesStore {
     }
 
     func pictureFolder(moduleId: String, verseId: Int) throws -> URL {
-        guard claimed else {
-            return NoteMedia.folder(moduleId: moduleId, verseId: verseId, documents: database.documentsURL)
-        }
+        let library = try library
         let folder = Self.isMyNotes(moduleId)
             ? LampLibrary.noteMediaFolderURL(rootURL: library.rootURL, reference: verseId)
             : LampPortableDevotionalMedia.folderURL(
@@ -965,14 +887,14 @@ struct NotesStore {
         try DevotionalMediaStorage.notes.saveImage(image, into: pictureFolder(moduleId: moduleId, verseId: verseId))
     }
 
-    /// A flip during image encoding can put the new file in Documents
-    /// while the editor already looks in the library. Without its URL the
-    /// editor cannot insert the link or schedule the chapter save.
+    /// A picture that isn't in the library may be in the old folder still.
+    /// Without its URL the editor can't insert the link.
     func picturesAfterAdding(
         _ ref: DevotionalMediaReference, to json: String, moduleId: String, verseId: Int, in write: PersonalWriteDoor.Entry
     ) throws -> NotePictureMap {
+        try database.requireClaimed(.notes)
         let map = pictures(json, moduleId: moduleId, verseId: verseId)
-        guard map[ref.id] == nil, claimed else { return map }
+        guard map[ref.id] == nil else { return map }
         try copyPicturesAcrossClaim(json, moduleId: moduleId, verseId: verseId)
         return pictures(json, moduleId: moduleId, verseId: verseId)
     }
@@ -980,9 +902,7 @@ struct NotesStore {
     func movePictures(
         moduleId: String, from: Int, to: Int, mediaJson: String? = nil, in write: PersonalWriteDoor.Entry
     ) throws {
-        guard claimed else {
-            return try NoteMedia.move(moduleId: moduleId, from: from, to: to, documents: database.documentsURL)
-        }
+        try database.requireClaimed(.notes)
         guard Self.isMyNotes(moduleId), from != to else { return }
         try copyPicturesAcrossClaim(mediaJson, moduleId: moduleId, verseId: from)
         let source = try pictureFolder(moduleId: moduleId, verseId: from)
@@ -1001,6 +921,8 @@ struct NotesStore {
         }
     }
 
+    /// Brings over what an earlier version left in the old folder, its note's
+    /// row never saved with it.
     private func copyPicturesAcrossClaim(_ json: String?, moduleId: String, verseId: Int) throws {
         guard let json, json != "[]", LampPortableDevotionalMedia.isSafePathComponent(moduleId) else { return }
         let files = FileManager.default

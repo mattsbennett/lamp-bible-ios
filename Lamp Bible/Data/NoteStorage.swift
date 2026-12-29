@@ -67,23 +67,6 @@ enum NoteMedia {
         list.append(try JSONSerialization.jsonObject(with: JSONEncoder().encode(ref)))
         return String(decoding: try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys]), as: UTF8.self)
     }
-
-    /// A note moved to another verse takes its pictures with it, where the
-    /// folder is named for the verse.
-    static func move(moduleId: String, from oldVerseId: Int, to newVerseId: Int, documents: URL) throws {
-        guard isKeptByVerse(moduleId), oldVerseId != newVerseId else { return }
-        let source = folder(moduleId: moduleId, verseId: oldVerseId, documents: documents)
-        let destination = folder(moduleId: moduleId, verseId: newVerseId, documents: documents)
-        let manager = FileManager.default
-        guard let files = try? manager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) else { return }
-        try manager.createDirectory(at: destination, withIntermediateDirectories: true)
-        for file in files {
-            let target = destination.appendingPathComponent(file.lastPathComponent)
-            try? manager.removeItem(at: target)
-            try manager.moveItem(at: file, to: target)
-        }
-        try? manager.removeItem(at: source)
-    }
 }
 
 // MARK: - Note Section Model

@@ -809,26 +809,6 @@ final class NotesAndHighlightsTests: XCTestCase {
         try queue.read { try query.page(in: $0, after: after, limit: limit) }
     }
 
-    func testMixedStoresPageFromTheSameCursor() async throws {
-        let library = try store(note: 1_001_004, mark: 1_001_002)
-        let local = try store(note: 1_001_001, mark: 1_001_003)
-        for notesClaimed in [true, false] {
-            func page(_ cursor: Query.Cursor?) async throws -> Query.Page {
-                try await PhoneNotesAndHighlights.page(.init(), after: cursor, limit: 1,
-                    notesClaimed: notesClaimed, highlightsClaimed: !notesClaimed) { query, cursor, size in
-                    try self.read(library, query, after: cursor, limit: size)
-                } local: { query, cursor, size in
-                    try self.read(local, query, after: cursor, limit: size)
-                }
-            }
-            let first = try await page(nil)
-            let second = try await page(XCTUnwrap(first.next))
-            XCTAssertEqual(first.items.map(\.reference), [notesClaimed ? 1_001_003 : 1_001_001])
-            XCTAssertEqual(second.items.map(\.reference), [notesClaimed ? 1_001_004 : 1_001_002])
-            XCTAssertNil(second.next)
-        }
-    }
-
     func testMovedRowIsNotAppendedTwice() async throws {
         let db = try store(note: 1_001_001, mark: 1_001_002)
         let list = NotesAndHighlightsList(limit: 1)

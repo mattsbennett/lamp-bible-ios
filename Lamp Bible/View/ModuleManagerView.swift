@@ -505,6 +505,7 @@ struct ModuleReset {
             }
         } else if module.type == .notes {
             let store = NotesStore(database: database, manager: manager)
+            try database.requireClaimed(.notes)
             try await database.personalWrites.write(since: since) {
                 try await store.reset(moduleId: module.id, since: since)
                 try await store.publish(moduleId: module.id)
@@ -534,14 +535,26 @@ struct ModuleMetadataEdit: Identifiable {
                 try await store.updateModule(module, since: since)
                 try await store.publish(moduleId: module.id)
             }
-        } else if module.type == .notes, database.isClaimed(.notes) {
+        } else if module.type == .notes {
             try await database.updateNotesModule(module, since: since)
             await manager.scheduleLibraryPass()
         } else {
-            try await database.personalWrites.write(since: since) {
-                try await Task.detached { try database.saveModule(module) }.value
-                try await manager.exportModule(id: module.id)
-            }
+            throw ModuleSyncError.moduleNotEditable(module.id)
+        }
+    }
+}
+
+/// A new module for writing in. The library chooses its ID.
+struct NewModule {
+    let module: Module
+    /// Of the sheet it was named in.
+    let since: Int
+
+    func perform(in database: ModuleDatabase, manager: ModuleSyncManager) async throws -> String {
+        switch module.type {
+        case .notes: try await database.createNotesModule(module, since: since)
+        case .devotional: try await WritingStore(database: database, manager: manager).createModule(module, since: since)
+        default: throw ModuleSyncError.moduleNotEditable(module.id)
         }
     }
 }
@@ -668,7 +681,8 @@ struct ModuleDeletion: Sendable {
                 try await store.deleteModule(id: moduleID, source: source, since: since)
             }
             return
-        case .notes where database.isClaimed(.notes), .devotional where database.isClaimed(.devotional):
+        case .notes,
+             .devotional where database.isClaimed(.devotional):
             let asked = database.isSyncClaimed
             queuedByCore = asked
             let stamp: Int64?
@@ -696,7 +710,7 @@ struct ModuleDeletion: Sendable {
             if type == .notes { await database.refreshNotesList() }
             else { await database.refreshWritingList() }
             return
-        case .commentary, .dictionary, .book, .notes, .devotional, .quiz:
+        case .commentary, .dictionary, .book, .devotional, .quiz:
             if database.isClaimed(type) {
                 queuedByCore = database.isSyncClaimed
                 try await database.phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
@@ -965,14 +979,12 @@ struct ModuleManagerView: View {
                     }
                 }
             }) {
-                let claimedNotes = database.isClaimed(.notes)
                 let claimedWriting = database.isClaimed(.devotional)
                 ImportModuleSheet(
                     modules: library.modules
                         .filter { !$0.isBundled && (($0.type == .devotional && (!claimedWriting || $0.isEditable)) ||
-                            ($0.type == .notes && (!claimedNotes || $0.isEditable))) }
+                            ($0.type == .notes && $0.isEditable)) }
                         .compactMap { $0.userModule },
-                    claimedNotes: claimedNotes,
                     onRequestLampImport: {
                         pendingLampImport = true
                         showingImportSheet = false
@@ -1899,20 +1911,16 @@ struct ModuleManagerView: View {
 
     private func createModule(_ module: Module, since: Int) async {
         do {
+            let creation = NewModule(module: module, since: since)
             if module.type == .devotional {
                 let store = WritingStore(database: database, manager: syncManager)
                 try await database.personalWrites.write(since: since) {
-                    let created = try await store.createModule(module, since: since)
+                    let created = try await creation.perform(in: database, manager: syncManager)
                     try await store.publish(moduleId: created)
                 }
-            } else if module.type == .notes, database.isClaimed(.notes) {
-                try await database.createNotesModule(module, since: since)
-                await syncManager.scheduleLibraryPass()
             } else {
-                try await database.personalWrites.write(since: since) {
-                    try await database.insertModule(module)
-                    try await syncManager.exportModule(id: module.id)
-                }
+                _ = try await creation.perform(in: database, manager: syncManager)
+                await syncManager.scheduleLibraryPass()
             }
 
             await loadModules()
@@ -1933,6 +1941,7 @@ struct ModuleManagerView: View {
             switch type {
             case .notes:
                 let store = NotesStore(database: database, manager: syncManager)
+                try database.requireClaimed(.notes)
                 count = try await database.personalWrites.write(since: since) {
                     let count = try await MarkdownConverter.importNotesFromMarkdown(
                         pendingMarkdownContent, moduleId: moduleId, store: store, since: since
@@ -2817,14 +2826,18 @@ struct MarkdownImportModuleSelectorView: View {
     @State private var createNewModule: Bool = false
     @State private var newModuleName: String = ""
     @State private var newModuleType: ModuleType = .notes
+    /// Why the module wasn't made, with the text still here to import.
+    @State private var refusal: String?
 
-    private let database = ModuleDatabase.shared
+    var database = ModuleDatabase.shared
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     Toggle("Create new module", isOn: $createNewModule)
+                } footer: {
+                    if let refusal { Text(refusal).foregroundStyle(.red) }
                 }
 
                 if createNewModule {
@@ -2902,7 +2915,6 @@ struct MarkdownImportModuleSelectorView: View {
 
     private func performImport() async {
         if createNewModule {
-            // The old store uses the slug. Core chooses a free ID in the library.
             let trimmedName = newModuleName.trimmingCharacters(in: .whitespaces)
             let moduleId = trimmedName
                 .lowercased()
@@ -2918,17 +2930,11 @@ struct MarkdownImportModuleSelectorView: View {
                 isEditable: true
             )
             do {
-                if module.type == .devotional {
-                    let store = WritingStore(database: database, manager: .shared)
-                    let createdID = try await store.createModule(module, since: since)
-                    onImport?(createdID, newModuleType)
-                } else if module.type == .notes, database.isClaimed(.notes) {
-                    let createdID = try await database.createNotesModule(module, since: since)
-                    onImport?(createdID, newModuleType)
-                } else {
-                    _ = try await database.personalWrites.write(since: since) { try await database.insertModule(module) }
-                    onImport?(module.id, newModuleType)
-                }
+                let createdID = try await NewModule(module: module, since: since).perform(in: database, manager: .shared)
+                onImport?(createdID, newModuleType)
+            } catch let error as ModuleDatabase.KindNotReady {
+                refusal = error.localizedDescription
+                return
             } catch {
                 print("Failed to create module: \(error)")
             }
@@ -3562,7 +3568,6 @@ struct CreateModuleView: View {
 
 struct ImportModuleSheet: View {
     let modules: [Module]
-    let claimedNotes: Bool
     var onRequestLampImport: (() -> Void)?
     var onRequestBibleImport: (() -> Void)?
     var onImportMarkdown: ((String, ModuleType, String, _ since: Int) -> Void)?
@@ -3578,7 +3583,7 @@ struct ImportModuleSheet: View {
     @State private var pendingMarkdownContent: String = ""
 
     private var notesModules: [Module] {
-        modules.filter { $0.type == .notes && (!claimedNotes || $0.isEditable) }
+        modules.filter { $0.type == .notes && $0.isEditable }
     }
 
     private var devotionalModules: [Module] {

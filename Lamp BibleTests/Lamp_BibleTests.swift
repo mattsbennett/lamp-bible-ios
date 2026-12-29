@@ -1374,12 +1374,10 @@ final class Lamp_BibleTests: XCTestCase {
         await coordinator.prepareForSettings()
         XCTAssertEqual(coordinator.settings.backend, .none)
         let manager = ModuleSyncManager(database: database)
-        try await manager.ensureDefaultNotesModule()
         async let firstWriting: Void = manager.ensureDefaultDevotionalsModule()
         async let secondWriting: Void = manager.ensureDefaultDevotionalsModule()
         try await firstWriting
         try await secondWriting
-        XCTAssertFalse(try database.registry.getAllModules(type: .notes).isEmpty)
         XCTAssertTrue(try database.registry.getAllModules(type: .devotional)
             .contains(where: { $0.isEditable }))
     }
@@ -3778,57 +3776,6 @@ final class ModuleDatabaseWriteTests: XCTestCase {
         }
     }
 
-    @MainActor func testOverlappingDefaultNotesLoadsShareOneCreation() async throws {
-        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
-        let store = try FirstPassStore(at: UserModulesFixture.empty(in: self).fileURL)
-        let manager = ModuleSyncManager(database: store)
-        let first = Task.immediate { try await manager.ensureDefaultNotesModule() }
-        let second = Task.immediate { try await manager.ensureDefaultNotesModule() }
-        try await first.value
-        try await second.value
-        XCTAssertEqual(store.creations, 1)
-        XCTAssertEqual(try store.registry.getAllModules(type: .notes).map(\.id), ["notes"])
-        XCTAssertEqual(try store.pendingModulePublications(type: .notes), ["notes"])
-    }
-
-    @MainActor func testDefaultNotesWaiterRetriesWhenOwnerIsCancelled() async throws {
-        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
-        let store = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: store)
-        // Both callers reach their await before the main actor can start
-        // the shared attempt. Cancel its owner while the other is waiting.
-        let owner = Task.immediate { try await manager.ensureDefaultNotesModule() }
-        let waiter = Task.immediate { try await manager.ensureDefaultNotesModule() }
-        owner.cancel()
-        do {
-            try await owner.value
-            XCTFail("The cancelled owner succeeded")
-        } catch is CancellationError {}
-        try await waiter.value
-        XCTAssertEqual(try store.pendingModulePublications(type: .notes), ["notes"])
-    }
-
-    func testDefaultNotesCanBeSavedAfterDeletionAndReset() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: store)
-        let scope = NotesScope(moduleId: "notes", book: 43, chapter: 3)
-        func reopenAndSave() async throws {
-            XCTAssertNil(try store.registry.getModule(id: "notes"))
-            let loaded = await NotesLoad.read(scope, store: NotesStore(database: store, manager: manager))
-            XCTAssertTrue(try loaded.get().sections.isEmpty)
-            XCTAssertEqual(try store.registry.getModule(id: "notes")?.type, .notes)
-            let note = NoteEntry(moduleId: "notes", verseId: scope.verseId(16), content: "Saved")
-            try store.saveChapterNotes([note], base: [], moduleId: "notes", book: 43, chapter: 3)
-            try await manager.exportModule(id: "notes")
-            XCTAssertEqual(try store.getNotesForChapter(moduleId: "notes", book: 43, chapter: 3).map(\.content), ["Saved"])
-        }
-        try await manager.ensureDefaultNotesModule()
-        try store.deleteModuleAndEntries(id: "notes")
-        try await reopenAndSave()
-        try store.forceResetDatabase()
-        try await reopenAndSave()
-    }
-
     func testDefaultWritingCanBeSavedAfterDeletionAndReset() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let manager = ModuleSyncManager(database: store)
@@ -3856,11 +3803,8 @@ final class ModuleDatabaseWriteTests: XCTestCase {
     func testDefaultCreationRetriesFailedPublicationWithoutRepublishing() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let manager = ModuleSyncManager(database: store)
-        for (id, type) in [("notes", ModuleType.notes), (WritingCollection.id, .devotional)] {
-            func ensure() async throws {
-                if type == .notes { try await manager.ensureDefaultNotesModule() }
-                else { try await manager.ensureDefaultDevotionalsModule() }
-            }
+        for (id, type) in [(WritingCollection.id, ModuleType.devotional)] {
+            func ensure() async throws { try await manager.ensureDefaultDevotionalsModule() }
             try store.write { db in
                 try db.execute(sql: """
                     CREATE TRIGGER refusePublication BEFORE INSERT ON sync_pending_module_publications
@@ -3898,10 +3842,9 @@ final class ModuleDatabaseWriteTests: XCTestCase {
     func testDefaultCollectionsInstalledDuringCreationKeepTheirMetadata() async throws {
         let store = try FirstPassStore(at: UserModulesFixture.empty(in: self).fileURL)
         let manager = ModuleSyncManager(database: store)
-        for (id, type) in [("notes", ModuleType.notes), (WritingCollection.id, .devotional)] {
+        for (id, type) in [(WritingCollection.id, ModuleType.devotional)] {
             store.arriving = Module(id: id, type: type, name: "From the Mac", filePath: "\(id).lamp", isEditable: true)
-            if type == .notes { try await manager.ensureDefaultNotesModule() }
-            else { try await manager.ensureDefaultDevotionalsModule() }
+            try await manager.ensureDefaultDevotionalsModule()
             XCTAssertNil(store.arriving)
             XCTAssertEqual(try store.registry.getModule(id: id)?.name, "From the Mac")
             XCTAssertEqual(try store.pendingModulePublications(type: type), [])
@@ -3927,28 +3870,6 @@ final class ModuleDatabaseWriteTests: XCTestCase {
             try await store.insertModule(copy, creation: .ifMissing)
             XCTFail("An unknown type was mistaken for notes")
         } catch ModuleSyncError.importFailed {}
-    }
-
-    func testFailedNotesCreationKeepsSavedSectionsAndClosesEditorUntilRetry() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: store)
-        let asked = NotesScope(moduleId: "notes", book: 43, chapter: 3)
-        var load = NotesLoad()
-        load.apply(.success(.init(sections: [.verse(16, content: "Already saved")], isReadOnly: false)), for: asked)
-        try store.saveModule(Module(id: "notes", type: .book, name: "Taken", filePath: "notes.lamp"))
-        let result = await NotesLoad.read(asked, store: NotesStore(database: store, manager: manager))
-        XCTAssertThrowsError(try result.get()) { error in
-            guard case ModuleSyncError.importFailed = error else { return XCTFail("Unexpected error \(error)") }
-        }
-        load.apply(result, for: asked)
-        XCTAssertEqual(load.savedSections.map(\.content), ["Already saved"])
-        XCTAssertNil(load.scope)
-        try store.deleteModule(id: "notes")
-        let retry = await NotesLoad.read(asked, store: NotesStore(database: store, manager: manager))
-        load.apply(retry, for: asked)
-        XCTAssertEqual(load.scope, asked)
-        XCTAssertTrue(load.savedSections.isEmpty)
-        XCTAssertEqual(try store.registry.getModule(id: "notes")?.type, .notes)
     }
 
     /// A write here holds the write lock from its start. Another connection
@@ -14765,7 +14686,7 @@ final class PersonalLibraryTests: XCTestCase {
         let scope = NotesScope(moduleId: "notes", book: 31, chapter: 1), reference = scope.verseId(verse)
         var section = NoteSection.verse(verse, content: "![](media/map)")
         section.mediaJson = try NoteMedia.appending(picture, to: nil)
-        let base = try await notes.chapter(scope, creatingMyNotes: true)
+        let base = try await notes.chapter(scope)
         try await notes.saveChapter(base + [section], base: base, in: scope, since: store.personalWrites.count)
         let saved = try await store.phone.library.verseNotes().first { $0.reference == reference }
         XCTAssertTrue(try XCTUnwrap(saved).mediaJSON?.contains("map.png") == true, label)
@@ -17572,7 +17493,7 @@ final class NoteEditorPageTests: XCTestCase {
         let store = NotesStore(database: database, manager: manager)
         try await store.saveChapter(sections, base: [], in: chapter)
         let pane = NotesPane()
-        pane.load.apply(.success(try await store.readChapter(chapter, creatingMyNotes: false)), for: chapter)
+        pane.load.apply(.success(try await store.readChapter(chapter)), for: chapter)
         pane.sections = pane.load.displaySections
         return (pane, store)
     }
@@ -20991,22 +20912,6 @@ final class NoteMediaTests: XCTestCase {
         var pictured = plain
         pictured.mediaJson = try NoteMedia.appending(picture, to: nil)
         XCTAssertFalse(ModuleSyncManager.sameNoteContent(plain, pictured))
-    }
-
-    /// Moved to another verse, a note's pictures go to that verse's folder,
-    /// where they sync from.
-    func testANoteMovedToAnotherVerseTakesItsPictures() throws {
-        // The reader's own collection, whose pictures are kept by verse, at
-        // verses no other test writes.
-        let notes = LampSyncLocalDeletion.notesCollectionID
-        let (from, to) = (66_022_019, 66_022_021)
-        try FileManager.default.createDirectory(at: NoteMedia.folder(moduleId: notes, verseId: from, documents: database.documentsURL), withIntermediateDirectories: true)
-        try Data("a picture".utf8).write(to: NoteMedia.expectedURL(for: picture, moduleId: notes, verseId: from, documents: database.documentsURL))
-
-        try NoteMedia.move(moduleId: notes, from: from, to: to, documents: database.documentsURL)
-
-        XCTAssertNil(NoteMedia.url(for: picture, moduleId: notes, verseId: from, documents: database.documentsURL))
-        XCTAssertNotNil(NoteMedia.url(for: picture, moduleId: notes, verseId: to, documents: database.documentsURL))
     }
 
     /// The reader's own notes keep a picture by its note's verse; a notes

@@ -152,7 +152,6 @@ class ModuleSyncManager: ObservableObject {
 
     /// One pass at a time, archive or library.
     var isSyncing = false
-    private let notesCreation = DefaultCollectionCreation()
     private let devotionalCreation = DefaultCollectionCreation()
 
     @MainActor @Published private(set) var rescueNotice: LampRescueNotice?
@@ -294,9 +293,7 @@ class ModuleSyncManager: ObservableObject {
                 print("[Sync] Failed to restore pending module conflicts: \(error)")
                 await MainActor.run { [weak self] in self?.restoredConflicts = true }
             }
-            if let self, self.notesStore.claimed || self.writingStore.usesLibrary {
-                await self.readRescueNotices()
-            }
+            await self?.readRescueNotices()
         }
     }
 
@@ -1188,16 +1185,8 @@ class ModuleSyncManager: ObservableObject {
     /// say the same thing, so there is nothing for anyone to choose. They
     /// would otherwise stay until the remote file changed again, and block
     /// publishing the module meanwhile.
-    private func dropSettledPendingConflicts(_ kind: ModuleType) throws {
-        if kind == .notes, let notes = try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self) {
-            for conflict in notes.conflicts
-            where Self.sameNoteContent(conflict.localEntry, conflict.cloudEntry) {
-                _ = try database.removePendingModuleConflict(
-                    moduleId: notes.moduleId, type: .notes, key: conflict.id
-                )
-            }
-        }
-        if kind == .devotional, let devotionals = try database.firstPendingModuleConflicts(
+    private func dropSettledPendingConflicts() throws {
+        if let devotionals = try database.firstPendingModuleConflicts(
             type: .devotional, as: DevotionalConflict.self
         ) {
             for conflict in devotionals.conflicts where Self.sameDevotionalContent(
@@ -1209,22 +1198,6 @@ class ModuleSyncManager: ObservableObject {
                 )
             }
         }
-    }
-
-    func oldNoteConflicts(droppingSettled: Bool) throws -> (moduleId: String, conflicts: [NoteConflict])? {
-        if droppingSettled && dropsSettledConflicts { try dropSettledPendingConflicts(.notes) }
-        return try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self)
-    }
-
-    /// True only when this choice settled the last conflict in its module.
-    func resolveOldNoteConflict(
-        _ conflict: NoteConflict, in moduleId: String, keeping choice: ConflictResolution
-    ) throws -> Bool {
-        guard try database.pendingModuleConflictExists(
-            moduleId: moduleId, type: .notes, key: conflict.id
-        ) else { return false }
-        try saveNoteChoice(conflict, resolution: choice, moduleId: moduleId)
-        return try !database.removePendingModuleConflict(moduleId: moduleId, type: .notes, key: conflict.id)
     }
 
     @MainActor
@@ -1267,39 +1240,6 @@ class ModuleSyncManager: ObservableObject {
                 do { try await notesStore.publish(moduleId: moduleId) }
                 catch { print("[NoteSync] Failed to export resolved conflict: \(error)") }
             }
-        }
-    }
-
-    /// Writes the note the person chose for a conflict, nothing more:
-    /// as an edit made here is saved, by core, dated after both copies and
-    /// any deletion, and recorded present at that time. Dated a second
-    /// ahead with its presence at the clock, as before, a deletion made just
-    /// after the choice on another device lost to it.
-    func saveNoteChoice(_ conflict: NoteConflict, resolution: ConflictResolution, moduleId: String) throws {
-        let bothCopies = [conflict.localEntry.lastModified, conflict.cloudEntry.lastModified]
-            .compactMap { $0 }.max()
-        // The note's id as it is now, which may have changed since the
-        // conflict was set aside (`nameCollectionNotesAsTheMacDoes`):
-        // saved under the old one, the choice would add a second note.
-        let currentID = try database.read { db in
-            try String.fetchOne(db, sql: """
-                SELECT id FROM note_entries WHERE module_id = ? AND verse_id = ? ORDER BY id LIMIT 1
-                """, arguments: [moduleId, conflict.verseId])
-        } ?? conflict.localEntry.id
-        switch resolution {
-        case .keepLocal:
-            var entry = conflict.localEntry
-            entry.id = currentID
-            try database.saveNoteEntry(entry, datedAfter: bothCopies)
-
-        case .keepCloud:
-            var entry = conflict.cloudEntry
-            entry.id = currentID
-            try database.saveNoteEntry(entry, datedAfter: bothCopies)
-
-        case .keepBoth:
-            let entry = Self.mergedNote(conflict, id: currentID, moduleId: moduleId)
-            try database.saveNoteEntry(entry, datedAfter: bothCopies)
         }
     }
 
@@ -1348,7 +1288,7 @@ class ModuleSyncManager: ObservableObject {
     // MARK: - Devotional Conflict Resolution
 
     func oldWritingConflicts(droppingSettled: Bool) throws -> (moduleId: String, conflicts: [DevotionalConflict])? {
-        if droppingSettled && dropsSettledConflicts { try dropSettledPendingConflicts(.devotional) }
+        if droppingSettled && dropsSettledConflicts { try dropSettledPendingConflicts() }
         return try database.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
     }
 
@@ -1782,20 +1722,6 @@ class ModuleSyncManager: ObservableObject {
     private func ensureDefaultCollection(_ module: Module) async throws {
         if try await database.insertModule(module, creation: .defaultCollection), database.isAppDatabase {
             await scheduleLibraryPass()
-        }
-    }
-
-    @MainActor func ensureDefaultNotesModule() async throws {
-        try await notesCreation.run {
-            try await self.ensureDefaultCollection(Module(
-                id: "notes",
-                type: .notes,
-                name: "My Notes",
-                description: "Personal Bible study notes",
-                filePath: "notes.lamp",
-                isEditable: true,
-                createdAt: Int(Date().timeIntervalSince1970)
-            ))
         }
     }
 

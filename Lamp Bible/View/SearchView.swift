@@ -3547,7 +3547,6 @@ struct NoteEntrySheet: View {
     /// sheet renders again each time the match offset or scroll view lands.
     @State private var entry: NoteEntry?
     @State private var moduleTitle = "Note"
-    @State private var claimed = false
     @State private var hasLoaded = false
 
     private var verseReference: String? {
@@ -3567,11 +3566,11 @@ struct NoteEntrySheet: View {
         return true
     }
 
-    static func scrollTarget(for offset: CGFloat, in scrollView: UIScrollView, claimed: Bool) -> CGFloat? {
+    static func scrollTarget(for offset: CGFloat, in scrollView: UIScrollView) -> CGFloat? {
         let context: CGFloat = 120
         // A first-line match needs no scroll. Moving to zero from the
         // negative resting offset would put the reference under the bar.
-        if claimed, offset <= context { return nil }
+        if offset <= context { return nil }
         let visibleTop = scrollView.contentOffset.y + context
         let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
         guard offset < visibleTop || offset > visibleBottom - 50 else { return nil }
@@ -3581,7 +3580,7 @@ struct NoteEntrySheet: View {
     }
 
     private func scrollToMatch(_ offset: CGFloat, in scrollView: UIScrollView) {
-        guard let targetY = Self.scrollTarget(for: offset, in: scrollView, claimed: claimed) else { return }
+        guard let targetY = Self.scrollTarget(for: offset, in: scrollView) else { return }
         scrollView.setContentOffset(CGPoint(x: 0, y: targetY), animated: true)
     }
 
@@ -3658,15 +3657,14 @@ struct NoteEntrySheet: View {
                     return
                 }
                 let (entryId, moduleId) = (entryId, moduleId)
-                let (loadedEntry, loadedTitle, isClaimed) = await Task.detached(priority: .userInitiated) {
+                let (loadedEntry, loadedTitle) = await Task.detached(priority: .userInitiated) {
                     let store = NotesStore.shared
                     let note = try? await store.note(moduleId: moduleId, verseId: verseId, named: entryId)
-                    return (note, store.searchTitle(moduleId: moduleId), store.claimed)
+                    return (note, store.searchTitle(moduleId: moduleId))
                 }.value
                 guard !Task.isCancelled else { return }
                 entry = loadedEntry
                 moduleTitle = loadedTitle
-                claimed = isClaimed
                 hasLoaded = true
             }
             .navigationTitle(moduleTitle)

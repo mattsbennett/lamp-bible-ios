@@ -1,3 +1,4 @@
+import GRDB
 import LampCore
 import LampModuleKit
 import SwiftUI
@@ -53,14 +54,10 @@ enum PhoneNotesAndHighlights {
     @concurrent static func read(
         _ query: Query, after cursor: Query.Cursor?, limit: Int, in database: ModuleDatabase
     ) async throws -> Query.Page {
-        // Before highlights have moved, the list has none of them.
-        let ready = (try? database.requireClaimed(.highlights)) != nil
-        let page = try await page(ready ? query : withoutHighlights(query), after: cursor, limit: limit,
-                                  notesClaimed: database.isClaimed(.notes), highlightsClaimed: true) { part, after, size in
-            try await database.phone.library.notesAndHighlights(part, after: after, limit: size)
-        } local: { part, after, size in
-            try database.read { try part.page(in: $0, after: after, limit: size) }
+        guard let query = ready(query, in: database) else {
+            return try await DatabaseQueue().read { try query.page(in: $0, after: cursor, limit: limit) }
         }
+        let page = try await database.phone.library.notesAndHighlights(query, after: cursor, limit: limit)
         let missing = page.items.filter { $0.kind == .highlight && $0.excerpt.isEmpty }
         guard !missing.isEmpty else { return page }
         return try page.resolvingHighlights { translation, _ in
@@ -71,34 +68,16 @@ enum PhoneNotesAndHighlights {
         }
     }
 
-    /// The same list with no highlights in it.
-    private static func withoutHighlights(_ query: Query) -> Query {
-        var notes = query
-        // No note has a colour, so a list of highlights alone comes back empty.
-        if query.kind == .highlight { notes.color = query.color ?? "" }
-        notes.kind = .note
-        return notes
-    }
-
-    static func page(
-        _ query: Query, after cursor: Query.Cursor?, limit: Int, notesClaimed: Bool, highlightsClaimed: Bool,
-        library: (Query, Query.Cursor?, Int) async throws -> Query.Page,
-        local: (Query, Query.Cursor?, Int) throws -> Query.Page
-    ) async throws -> Query.Page {
-        if notesClaimed == highlightsClaimed {
-            if notesClaimed { return try await library(query, cursor, limit) }
-            return try local(query, cursor, limit)
-        }
-        var notes = query
-        notes.kind = .note
-        var marks = query
-        marks.kind = .highlight
-        let claimed = notesClaimed ? notes : marks
-        let unclaimed = notesClaimed ? marks : notes
-        if query.kind == unclaimed.kind { return try local(query, cursor, limit) }
-        let first = try await library(claimed, cursor, limit)
-        if query.kind == claimed.kind { return first }
-        return try first.merging(local(unclaimed, cursor, limit))
+    /// The same list without what hasn't moved yet, or nil where that is all
+    /// it was to have.
+    private static func ready(_ query: Query, in database: ModuleDatabase) -> Query? {
+        let kinds = [(Query.Kind.note, ModuleType.notes), (.highlight, .highlights)]
+            .filter { (try? database.requireClaimed($0.1)) != nil }.map(\.0)
+        guard kinds.count == 1 else { return kinds.isEmpty ? nil : query }
+        guard query.kind == nil || query.kind == kinds[0] else { return nil }
+        var part = query
+        part.kind = kinds[0]
+        return part
     }
 }
 

@@ -1232,7 +1232,7 @@ struct StudyUITestLibrary {
         if marks == "empty" { return }
         let scope = NotesScope(moduleId: "notes", book: 1, chapter: 1)
         let notes = NotesStore.shared
-        let base = try await notes.chapter(scope, creatingMyNotes: true)
+        let base = try await notes.chapter(scope)
         let link = "[Read about Eden](lampbible://dictionary?module=places&entry=eden)"
         if marks == "both" {
             try await notes.saveChapter([.verse(1, content: link)], base: base, in: scope, since: since)

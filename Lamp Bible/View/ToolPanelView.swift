@@ -1797,7 +1797,7 @@ struct NotesLoad {
         _ scope: NotesScope, store: NotesStore
     ) async -> Result<NotesStore.Chapter, Error> {
         do {
-            return .success(try await store.readChapter(scope, creatingMyNotes: true))
+            return .success(try await store.readChapter(scope))
         } catch {
             return .failure(error)
         }
@@ -2280,16 +2280,12 @@ final class NotesPane {
         guard questions.contains(where: \.isDiscarded), let scope = load.scope else { return }
         let draft = Draft(scope: scope, localDeletions: load.source?.localDeletions ?? 0, since: load.since, load: load.number)
         func dropped() -> [NoteSection] {
-            Self.typed(sections, over: load.savedSections).filter {
-                isDiscarded($0, in: draft)
-                    // Before the library, its pictures left the old verse with it.
-                    && ($0.movedFrom.isEmpty || ($0.mediaJson ?? "").isEmpty || store.claimed)
-            }
+            Self.typed(sections, over: load.savedSections).filter { isDiscarded($0, in: draft) }
         }
         guard !dropped().isEmpty else { return }
         // A module deleted here has nothing left to read, or to save to.
         if !store.deletedHere(scope, since: draft.localDeletions) {
-            let stored = try? await store.readChapter(scope, creatingMyNotes: false)
+            let stored = try? await store.readChapter(scope)
             guard let stored, stored.since == draft.since, (stored.source?.localDeletions ?? 0) == draft.localDeletions else {
                 questions.removeAll { $0.isDiscarded && $0.draft == draft }
                 return
@@ -2550,8 +2546,7 @@ final class NotesPane {
         guard canChange(target), let scope = target?.scope, let index = index(of: target),
               section(overlapping: start, end, besides: target) == nil else { return false }
         let section = sections[index]
-        if let old = section.verseStart, old != start,
-           store.claimed || !store.pictures(section.mediaJson, moduleId: scope.moduleId, verseId: scope.verseId(old)).isEmpty {
+        if let old = section.verseStart, old != start {
             do {
                 try store.movePictures(
                     moduleId: scope.moduleId, from: scope.verseId(old), to: scope.verseId(start),
@@ -2560,7 +2555,7 @@ final class NotesPane {
             } catch {
                 print("[Notes] Failed to move a note's pictures: \(error)")
                 if error is ModuleDatabase.KindNotReady { refused(error, holdingText: hasEditsNotYetStored) }
-                if store.claimed { return false }
+                return false
             }
         }
         forgetPage(of: section.id)
@@ -2833,7 +2828,7 @@ final class NotesPane {
                     if notReady != nil { notReady = nil }
                 } catch where error is PersonalWriteEnded || error is ModuleDatabase.KindNotReady {
                     throw error
-                } catch where store.claimed {
+                } catch {
                     do {
                         if let result = try await store.recoverChapter(
                             written, base: base, in: scope, source: source, after: error, since: since
@@ -2876,7 +2871,7 @@ final class NotesPane {
                 let isDeleted = store.deletedHere(scope, since: localDeletions)
                 if let lateEdit {
                     // A deletion under way can fail, and the words be saved.
-                    if !isClosed, !isDeleted, store.claimed, store.database.moduleDeletions(scope.moduleId).pending > 0 {
+                    if !isClosed, !isDeleted, store.database.moduleDeletions(scope.moduleId).pending > 0 {
                         pendingEditorEdits.append(.init(scope: scope, source: source, section: lateEdit.section,
                                                         content: lateEdit.content, load: number ?? load.number,
                                                         since: since))
@@ -5278,7 +5273,7 @@ struct ToolPanelView: View {
         // The notes as they stand now: a save or deletion made while the
         // read runs leaves them otherwise, and the read is older than it.
         let before = (noteFingerprint(sections), noteFingerprint(notesPane.load.savedSections)), told = notesPane.unseenNotes
-        guard let chapter = try? await notesStore.readChapter(scope, creatingMyNotes: false) else {
+        guard let chapter = try? await notesStore.readChapter(scope) else {
             syncedNotesWaiting = true
             return
         }

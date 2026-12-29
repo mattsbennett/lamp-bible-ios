@@ -11,18 +11,6 @@ import os
 final class NotesStoreTests: XCTestCase {
     private let scope = NotesScope(moduleId: "notes", book: 1, chapter: 1)
 
-    private func fixture(_ ids: [String] = ["notes"]) throws -> NotesStore {
-        let db = try UserModulesFixture.empty(in: self)
-        for id in ids {
-            try db.saveModule(Module(id: id, type: .notes, name: "Study", filePath: "\(id).lamp", isEditable: true))
-        }
-        let manager = ModuleSyncManager(database: db)
-        // Even a picture-only test must finish the manager's detached read
-        // before UserModulesFixture removes the database and its sidecars.
-        addTeardownBlock { [load = manager.initialConflictLoad] in await load?.value }
-        return NotesStore(database: db, manager: manager)
-    }
-
     /// What the library holds of a module, verse by verse, as core reads it.
     @concurrent private func held(
         in store: NotesStore, _ module: String = LampPersonalModule.notes.id
@@ -73,14 +61,6 @@ final class NotesStoreTests: XCTestCase {
     /// The library's own file, for what core has no call to break or watch.
     private func file(of store: NotesStore) throws -> DatabaseQueue {
         try DatabaseQueue(path: store.database.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
-    }
-
-    private func pending(_ store: NotesStore, module: String = "notes") throws -> NoteConflict {
-        let conflict = NoteConflict(id: String(scope.verseId(1)), verseId: scope.verseId(1),
-                                    localEntry: row("here", module: module), cloudEntry: row("there", module: module))
-        try store.database.replacePendingModuleConflicts(moduleId: module, type: .notes,
-                                                         conflicts: [conflict], key: { $0.id })
-        return conflict
     }
 
     func testDeleteNoteFollowsSectionAfterInsertion() throws {
@@ -172,7 +152,7 @@ final class NotesStoreTests: XCTestCase {
             .init(verseId: scope.verseId(4), title: "v.4", content: "Phone", verseRefs: [], lastModified: 102),
             .init(verseId: scope.verseId(5), title: "Five", content: "Other", verseRefs: [scope.verseId(5)], lastModified: 103)
         ], into: "notes", named: "Study")
-        let base = try await store.chapter(scope, creatingMyNotes: false)
+        let base = try await store.chapter(scope)
         var draft = base
         draft[0].content = "Changed"
         try await store.saveChapter(draft, base: base, in: scope)
@@ -184,7 +164,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(base[1].stored?.title, "v.4")
         XCTAssertEqual(base[1].stored?.references, [])
         draft[0] = draft[0].changingVerses(start: 2, end: 3)
-        let saved = try await store.chapter(scope, creatingMyNotes: false)
+        let saved = try await store.chapter(scope)
         try await store.saveChapter(draft, base: saved, in: scope)
         let moved = try await held(in: store)
         XCTAssertEqual(moved.first?.title, "Beginning")
@@ -197,7 +177,7 @@ final class NotesStoreTests: XCTestCase {
             .init(verseId: scope.verseId(1), title: "vv.1-3", content: "Old", verseRefs: [3]),
             .init(verseId: scope.verseId(5), title: "vv.5-6", content: "Untouched", verseRefs: [6], lastModified: 102)
         ], into: "notes", named: "Study")
-        let base = try await store.chapter(scope, creatingMyNotes: false)
+        let base = try await store.chapter(scope)
         var draft = base
         draft[0].content = "Edited"
         try await store.saveChapter(draft, base: base, in: scope)
@@ -214,7 +194,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertTrue(ledger.isEmpty, "\(ledger)")
 
         try await store.saveChapter([.verse(3, content: "Words")], base: [.verse(3, content: " \n")], in: scope)
-        let saved = try await store.chapter(scope, creatingMyNotes: false)
+        let saved = try await store.chapter(scope)
         XCTAssertEqual(saved.map(\.content), ["Words"])
         var draft = saved
         draft[0].content = " "
@@ -227,7 +207,7 @@ final class NotesStoreTests: XCTestCase {
         let store = try await claimedNotes()
         let r = scope.verseId(1)
         _ = try await store.importNotes([.init(verseId: r, content: "Before", verseRefs: [r])], into: "notes", named: "Study")
-        let base = try await store.chapter(scope, creatingMyNotes: false)
+        let base = try await store.chapter(scope)
         let arrived = [base[0].changingVerses(start: 1, end: 3)]
         try await store.saveChapter(arrived, base: base, in: scope)
         var draft = base
@@ -256,7 +236,7 @@ final class NotesStoreTests: XCTestCase {
     /// A pane showing the chapter as a load leaves it.
     @MainActor private func pane(on store: NotesStore) async throws -> NotesPane {
         let pane = NotesPane()
-        let chapter = try await store.readChapter(scope, creatingMyNotes: false)
+        let chapter = try await store.readChapter(scope)
         pane.load.apply(.success(chapter), for: scope)
         pane.sections = pane.load.displaySections
         return pane
@@ -280,7 +260,7 @@ final class NotesStoreTests: XCTestCase {
     /// What the panel does when told, once no note is open in it.
     @MainActor private func reread(_ pane: NotesPane, from store: NotesStore) async throws {
         let told = pane.unseenNotes
-        let chapter = try await store.readChapter(scope, creatingMyNotes: false)
+        let chapter = try await store.readChapter(scope)
         _ = pane.takeInSyncedNotes(chapter, for: scope, told: told, beforeReplacing: {})
     }
 
@@ -955,7 +935,7 @@ final class NotesStoreTests: XCTestCase {
             .init(verseId: scope.verseId(1), content: "Mine", verseRefs: [scope.verseId(1)])
         ], into: "notes", named: "Study")
         let pane = NotesPane()
-        let shown = try await store.readChapter(scope, creatingMyNotes: false)
+        let shown = try await store.readChapter(scope)
         pane.load.apply(.success(shown), for: scope)
         pane.sections = pane.load.displaySections
         let held = try XCTUnwrap(pane.sections.first)
@@ -974,7 +954,7 @@ final class NotesStoreTests: XCTestCase {
     /// Reads the chapter again, as the view does when the pane asks.
     @MainActor private func refresh(_ pane: NotesPane, from store: NotesStore) async throws {
         XCTAssertFalse(pane.hasEditsNotYetStored)
-        let chapter = try await store.readChapter(scope, creatingMyNotes: false)
+        let chapter = try await store.readChapter(scope)
         XCTAssertTrue(pane.takeInSyncedNotes(chapter, for: scope, beforeReplacing: {}))
     }
 
@@ -1594,7 +1574,7 @@ final class NotesStoreTests: XCTestCase {
         _ = try await store.importNotes([
             .init(verseId: r, title: "v.7", content: "Same", verseRefs: [3])
         ], into: "notes", named: "Study")
-        var base = try await store.chapter(scope, creatingMyNotes: false)
+        var base = try await store.chapter(scope)
         for end in [4, 3] {
             let draft = [base[0].changingVerses(start: 1, end: end)]
             try await store.saveChapter(draft, base: base, in: scope)
@@ -1659,7 +1639,7 @@ final class NotesStoreTests: XCTestCase {
 
     func testChapterOnlySavesEditsAndRecordsOneDeletion() async throws {
         let store = try await moved(rows: [row("foreign"), row("removed", verse: 2), row("untouched", verse: 3)])
-        let base = try await store.chapter(scope, creatingMyNotes: false)
+        let base = try await store.chapter(scope)
         XCTAssertEqual(base.map(\.content), ["foreign", "removed", "untouched"])
         var edited = base[0]
         edited.content = "edited"
@@ -1672,37 +1652,6 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(rows.last?.lastModified.timeIntervalSince1970, 100)
         let recorded = try await deleted(in: store)
         XCTAssertEqual(recorded, ["personal-notes:1001002"])
-    }
-
-    @MainActor
-    func testEveryDatabaseOperationRunsOffMain() async throws {
-        let store = try fixture([])
-        await store.manager.initialConflictLoad?.value
-        let calls = OSAllocatedUnfairLock(initialState: [Bool]())
-        // GRDB executes these synchronous statements on the caller's thread.
-        try store.database.write { db in
-            db.trace { _ in calls.withLock { $0.append(Thread.isMainThread) } }
-        }
-        defer { try? store.database.write { $0.trace() } }
-        @MainActor func check(_ operation: String, _ body: @MainActor () async throws -> Void) async throws {
-            calls.withLock { $0.removeAll() }
-            try await body()
-            let threads = calls.withLock { $0 }
-            XCTAssertFalse(threads.isEmpty, operation)
-            XCTAssertFalse(threads.contains(true), operation)
-        }
-        try await check("chapter") { _ = try await store.chapter(scope, creatingMyNotes: true) }
-        try await check("save") { try await store.saveChapter([.general(content: "A")], base: [], in: scope) }
-        try await check("note") { _ = try await store.note(moduleId: "notes", verseId: scope.verseId(0), named: nil) }
-        try await check("all") { _ = try await store.all(moduleId: "notes") }
-        try await check("import") {
-            _ = try await store.importNotes([.init(verseId: scope.verseId(2), content: "B")], into: "notes", named: "Study")
-        }
-        let conflict = try pending(store)
-        try await check("conflicts") { _ = try await store.conflicts(droppingSettled: true) }
-        try await check("resolve") { _ = try await store.resolve(conflict, in: "notes", keeping: .keepLocal) }
-        try await check("reset") { try await store.reset(moduleId: "notes") }
-        try await check("publish") { try await store.publish(moduleId: "notes") }
     }
 
     private final class FixtureManager: ModuleSyncManager {
@@ -1849,27 +1798,6 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(notes.first?.footnotes.first?.content, "Source")
         XCTAssertEqual(pane.recovery?.caption,
                        "The notes module was deleted, so this note was saved in My Notes. It was added under the existing note.")
-    }
-
-    @MainActor func testUnclaimedLaunchAndSaveLeaveRecoveryAlone() async throws {
-        final class Manager: ModuleSyncManager {
-            @MainActor override func readRescueNotices() async {
-                XCTFail("Entered the rescue notice reader before the claim")
-            }
-        }
-        let fixture = try await Task.detached { try self.fixture() }.value
-        let manager = Manager(database: fixture.database)
-        await manager.initialConflictLoad?.value
-        let pane = NotesPane()
-        _ = await pane.loadNote(scope, store: fixture)
-        withObservationTracking {
-            _ = pane.recovery
-        } onChange: {
-            XCTFail("Wrote the recovery caption before the claim")
-        }
-        pane.sections = [.verse(1, content: "Edit")]
-        await pane.save(in: scope, store: fixture).value
-        XCTAssertFalse(pane.hasUnsavedNotes)
     }
 
     @MainActor private func openStudy(title: String? = nil) async throws -> (NotesPane, NotesStore) {
@@ -2113,28 +2041,6 @@ final class NotesStoreTests: XCTestCase {
         await pane.save(in: installedScope, store: store).value
         let recovered = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
         XCTAssertEqual(recovered.map(\.content), ["After failure"])
-    }
-
-    @MainActor func testLocalDeletionSkipsEditorOpenedBeforeClaim() async throws {
-        let fixture = try await Task.detached { try self.fixture(["notes", "class"]) }.value
-        let database = fixture.database
-        let manager = FixtureManager(database: database)
-        await manager.initialConflictLoad?.value
-        let store = NotesStore(database: database, manager: manager)
-        let pane = NotesPane()
-        let opened = await pane.loadNote(installedScope, store: store)
-        XCTAssertTrue(opened)
-        XCTAssertNil(pane.load.source)
-        pane.sections = [.verse(1, content: "Pre-claim draft")]
-        try await database.phone.library.createEditableModule(kind: .notes, name: "Study", id: "class")
-        try await Task.detached { try database.write { try database.recordClaim(.notes, in: $0) } }.value
-        let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
-        try await deletion.perform(in: database, removed: {})
-        await pane.save(in: installedScope, store: store).value
-        let notes = try await database.phone.library.verseNotes(moduleID: LampPersonalModule.notes.id)
-        XCTAssertTrue(notes.isEmpty)
-        XCTAssertNil(pane.recovery)
-        XCTAssertEqual(pane.textToCopy, "Pre-claim draft")
     }
 
     // MARK: Words a deletion here or a failure leaves nowhere to go
@@ -2405,6 +2311,317 @@ final class NotesStoreTests: XCTestCase {
         }
     }
 
+    // MARK: Before notes have moved
+
+    /// A store whose notes haven't moved: two modules' rows, a conflict and a
+    /// picture, as they'd move from.
+    @concurrent private func unmoved() async throws -> NotesStore {
+        let database = try UserModulesFixture.empty(in: self)
+        for id in ["notes", "class"] {
+            try database.saveModule(Module(id: id, type: .notes, name: "Study", filePath: "\(id).lamp", isEditable: true))
+        }
+        let manager = FixtureManager(database: database), store = NotesStore(database: database, manager: manager)
+        var local = row("old"), cloud = row("old", time: 200)
+        (local.mediaJson, _, _) = try oldPicture(store)
+        cloud.content = "Other"
+        try database.write { [local, study = row("study", module: "class")] db in
+            try local.insert(db)
+            try study.insert(db)
+        }
+        try database.replacePendingModuleConflicts(
+            moduleId: "notes", type: .notes,
+            conflicts: [NoteConflict(id: "1001001", verseId: 1_001_001, localEntry: local, cloudEntry: cloud)], key: { $0.id }
+        )
+        await manager.initialConflictLoad?.value
+        return store
+    }
+
+    /// The old store, whole.
+    private func frozen(_ store: NotesStore) throws -> [[Row]] {
+        try store.database.read { db in
+            try ["modules", "note_entries", "personal_sync_ledger", "sync_pending_module_conflicts",
+                 "sync_pending_module_publications"].map { try Row.fetchAll(db, sql: "SELECT * FROM \($0) ORDER BY rowid") }
+        }
+    }
+
+    /// Every file of the store's but the old database's own.
+    private func files(of store: NotesStore) throws -> [String: Data?] {
+        let root = store.database.documentsURL.resolvingSymlinksInPath()
+        var found: [String: Data?] = [:]
+        for case let url as URL in try XCTUnwrap(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
+        where !url.lastPathComponent.hasPrefix(store.database.fileURL.lastPathComponent) {
+            found[String(url.resolvingSymlinksInPath().path.dropFirst(root.path.count))] = try? Data(contentsOf: url)
+        }
+        return found
+    }
+
+    private func refused(_ what: String, _ body: () async throws -> Void) async {
+        do {
+            try await body()
+            XCTFail("\(what) was let through")
+        } catch {
+            XCTAssertEqual(error as? ModuleDatabase.KindNotReady, .init(kind: .notes), what)
+            XCTAssertEqual(error.localizedDescription, notSetUp, what)
+        }
+    }
+
+    private struct Attempt {
+        let what: String
+        let act: () async throws -> Void
+        init(_ what: String, _ act: @escaping () async throws -> Void) { (self.what, self.act) = (what, act) }
+    }
+
+    /// Everything that saves notes, and could wait to.
+    private func saves(_ store: NotesStore) -> [Attempt] {
+        let database = store.database, manager = store.manager, scope = scope
+        let module = Module(id: "class", type: .notes, name: "New", filePath: "class.lamp", isEditable: true)
+        var mine = module, fresh = module
+        mine.id = "notes"
+        fresh.id = "fresh"
+        let draft: [NoteSection] = [.verse(1, content: "Typed")]
+        let conflict = NoteConflict(id: "1001001", verseId: 1_001_001, localEntry: row("old"), cloudEntry: row("other"))
+        return [
+            .init("A chapter") { try await store.saveChapter(draft, base: [], in: scope) },
+            .init("Another module's") { try await store.saveChapter(draft, base: [], in: .init(moduleId: "class", book: 1, chapter: 1)) },
+            .init("A draft brought back") {
+                _ = try await store.recoverChapter(draft, base: [], in: .init(moduleId: "class", book: 1, chapter: 1), source: nil,
+                                                   after: LampLibraryError.moduleNotFound("class"))
+            },
+            .init("An import") { _ = try await store.importNotes([.init(verseId: 1_001_002, content: "In")], into: "notes", named: "Study") },
+            .init("An import into a new module") {
+                _ = try await store.importNotes([.init(verseId: 1_001_002, content: "In")], into: "new", named: "New")
+            },
+            .init("Markdown") {
+                _ = try await MarkdownConverter.importNotesFromMarkdown(
+                    "## Genesis 1:2\nIn", moduleId: "notes", store: store, since: 0
+                )
+            },
+            .init("Every note deleted") { try await store.reset(moduleId: "notes") },
+            .init("Every note deleted from the list") { try await ModuleReset(module: mine, since: 0).perform(in: database, manager: manager) },
+            .init("A choice of copy") { try await store.resolve(conflict, in: "notes", keeping: .keepBoth) },
+            .init("A new module") { try await database.createNotesModule(fresh, since: 0) },
+            .init("A new module from a form") { _ = try await NewModule(module: fresh, since: 0).perform(in: database, manager: manager) },
+            .init("A rename") { try await database.updateNotesModule(module, since: 0) },
+            .init("A rename in the list") { try await ModuleMetadataEdit(module: module, since: 0).save(module, in: database, manager: manager) },
+        ]
+    }
+
+    /// The old rows stay as they are, for the move, and nothing is put in a
+    /// library they haven't moved to.
+    @MainActor func testEveryUseOfNotesYetToMoveIsRefusedAndChangesNothing() async throws {
+        let store = try await unmoved(), database = store.database, door = database.personalWrites
+        let manager = try XCTUnwrap(store.manager as? FixtureManager)
+        let before = try frozen(store), kept = try files(of: store), count = door.count
+        XCTAssertEqual(before.map(\.count), [2, 2, 0, 1, 0])
+        XCTAssertNotNil(kept["/NoteMedia/notes/1001001/photo.jpg"] ?? nil)
+        func untouched(_ what: String) throws {
+            XCTAssertEqual(try frozen(store), before, what)
+            XCTAssertEqual(try files(of: store), kept, what)
+            XCTAssertEqual([door.count, door.insideCount, door.waitingCount], [count, 0, 0], what)
+            XCTAssertEqual(manager.scheduled.withLock { $0 }, 0, what)
+        }
+        let verse = scope.verseId(1), image = UIImage(systemName: "photo")!, (json, ref, _) = try oldPicture(store)
+        let uses = saves(store) + [
+            .init("A chapter opened") { [scope] in _ = try await store.readChapter(scope) },
+            .init("Its notes") { [scope] in _ = try await store.chapter(scope) },
+            .init("A note") { _ = try await store.note(moduleId: "notes", verseId: verse, named: "old") },
+            .init("Every note") { _ = try await store.all(moduleId: "notes") },
+            .init("Another module's") { _ = try await store.all(moduleId: "class") },
+            .init("An export") { _ = try await MarkdownConverter.exportNotesToMarkdown(moduleId: "notes", store: store) },
+            .init("Publishing") { try await store.publish(moduleId: "notes") },
+            .init("A picture's folder") { _ = try store.pictureFolder(moduleId: "notes", verseId: verse) },
+            .init("A picture") { _ = try store.savePicture(image, moduleId: "notes", verseId: verse) },
+            .init("Another module's picture") { _ = try store.savePicture(image, moduleId: "class", verseId: verse) },
+            .init("A picture put in") { _ = try store.picturesAfterAdding(ref, to: json, moduleId: "notes", verseId: verse) },
+            .init("Pictures moved") { try store.movePictures(moduleId: "notes", from: verse, to: verse + 1, mediaJson: json) },
+            .init("Another module's moved") { try store.movePictures(moduleId: "class", from: verse, to: verse + 1) },
+            .init("A module deleted") {
+                try await ModuleDeletion(type: .notes, moduleID: "class", name: "Study").perform(in: database, source: nil)
+            },
+        ]
+        for use in uses {
+            await refused(use.what, use.act)
+            try untouched(use.what)
+        }
+        XCTAssertTrue(store.pictures(json, moduleId: "notes", verseId: verse).isEmpty)
+        XCTAssertEqual(store.searchTitle(moduleId: "personal-notes"), "My Notes")
+        try untouched("What is drawn")
+    }
+
+    /// No conflict is offered that couldn't be settled, and there being none
+    /// is no failure to print at every launch.
+    @MainActor func testConflictsOfNotesYetToMoveAreNotListed() async throws {
+        let store = try await unmoved(), manager = store.manager, before = try frozen(store)
+        for asked in [true, false] {
+            let list = try await store.conflicts(droppingSettled: asked)
+            XCTAssertNil(list)
+        }
+        try await manager.reloadPendingModuleConflicts()
+        XCTAssertEqual(manager.pendingConflicts.map(\.id), [])
+        XCTAssertNil(manager.conflictModuleId)
+        XCTAssertEqual(try frozen(store), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file(at: store).path))
+
+        try await UserModulesFixture.move([.notes], in: store.database)
+        try await manager.reloadPendingModuleConflicts()
+        XCTAssertEqual(manager.pendingConflicts.map(\.id), ["1001001"])
+        XCTAssertEqual(manager.pendingConflicts.map(\.cloudEntry.content), ["Other"])
+    }
+
+    private func file(at store: NotesStore) -> URL {
+        store.database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+    }
+
+    /// While a wipe is under way a save waits for how it ends. One that would
+    /// be refused in any case is refused then, not made to wait.
+    @MainActor func testASaveOfNotesYetToMoveDoesNotWaitForAWipe() async throws {
+        let store = try await unmoved(), door = store.database.personalWrites
+        try await door.close()
+        for save in saves(store) {
+            var over = false
+            let asked = Task { await refused(save.what, save.act); over = true }
+            let deadline = Date().addingTimeInterval(5)
+            while !over, door.waitingCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(door.waitingCount, 0, save.what)
+            XCTAssertTrue(over, save.what)
+            if !over { break }
+            await asked.value
+        }
+        door.reopen()
+    }
+
+    /// What a try at moving them that didn't finish left in the library is not
+    /// shown as notes, and the list of notes and highlights has the marks alone.
+    func testNotesYetToMoveAreNotShownUntilTheyHave() async throws {
+        let store = try await unmoved(), database = store.database, library = database.phone.library
+        let before = try frozen(store)
+        func listed(_ kind: LampNotesAndHighlights.Kind?, _ text: String = "") async throws -> [Int] {
+            try await PhoneNotesAndHighlights.read(.init(kind: kind, text: text), after: nil, limit: 5, in: database).items.map(\.reference)
+        }
+        for kind in [nil, .note, .highlight] as [LampNotesAndHighlights.Kind?] {
+            let references = try await listed(kind)
+            XCTAssertEqual(references, [])
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file(at: store).path), "The list made a library to look in")
+
+        try await library.setPersonalVerseNote(reference: 1_001_009, content: "Half a move")
+        try await library.saveHighlightSet(.init(id: "set", name: "Creation", translationID: "DEMO"))
+        try await library.saveVerseHighlight(inExistingSet: .init(
+            setID: "set", reference: 1_001_003, startOffset: 0, endOffset: 3, color: HighlightColor.yellow.hex
+        ))
+        try database.write { try database.recordClaim(.highlights, in: $0) }
+        for (kind, text, expected) in [(nil, "", [1_001_003]), (.note, "", []), (.highlight, "", [1_001_003]), (nil, "move", [])]
+            as [(LampNotesAndHighlights.Kind?, String, [Int])] {
+            let references = try await listed(kind, text)
+            XCTAssertEqual(references, expected, "\(kind.map { "\($0)" } ?? "both") \(text)")
+        }
+        await refused("Half a move") { [scope] in _ = try await store.readChapter(scope) }
+
+        // The next try clears that away, then moves them.
+        try await library.erasePersonalData(kinds: [.notes], includingLedger: true, keepingModules: false)
+        try await UserModulesFixture.move([.notes], in: database)
+        for (kind, expected) in [(nil, [1_001_001, 1_001_001, 1_001_003]), (.note, [1_001_001, 1_001_001])]
+            as [(LampNotesAndHighlights.Kind?, [Int])] {
+            let references = try await listed(kind)
+            XCTAssertEqual(references, expected)
+        }
+        let moved = try await store.chapter(scope)
+        XCTAssertEqual(moved.map(\.content), ["old"])
+        XCTAssertEqual(try frozen(store).dropLast(2), before.dropLast(2))
+    }
+
+    /// The editor opens on the next try once notes have moved.
+    @MainActor func testAChapterOpensOnATryAfterNotesHaveMoved() async throws {
+        let store = try await unmoved(), pane = NotesPane()
+        var opened = await pane.loadNote(scope, store: store)
+        XCTAssertFalse(opened)
+        XCTAssertEqual(pane.loadFailure, notSetUp)
+        XCTAssertNil(pane.load.scope)
+        XCTAssertFalse(pane.canAdd(2, 2, in: scope))
+        try await UserModulesFixture.move([.notes], in: store.database)
+        opened = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(opened)
+        XCTAssertNil(pane.stopped)
+        XCTAssertEqual(pane.sections.map(\.content), ["old"])
+        pane.sections[0].content = "Typed"
+        await save(pane, to: store)
+        XCTAssertFalse(pane.hasUnsavedNotes)
+        let rows = try await held(in: store)
+        XCTAssertEqual(rows.map(\.content), ["Typed"])
+    }
+
+    /// A pane open as the store is started over, which takes the claims. Its
+    /// words stay, to copy, and go nowhere.
+    @MainActor func testWordsTypedInAKindNoLongerReadyStayToBeCopied() async throws {
+        let store = try await moved(rows: [row("old")]), pane = NotesPane(), asked = Asked(pane)
+        _ = await pane.loadNote(scope, store: store)
+        try await Task.detached { try store.database.forceResetDatabase() }.value
+        let before = try frozen(store)
+        pane.sections[0].content = "Typed"
+        await save(pane, to: store)
+        XCTAssertEqual(pane.stopped, copyThenClose)
+        XCTAssertEqual(pane.textToCopy, "Typed")
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        pane.closed(store: store)
+        try await asked.wait(for: 1, "closed")
+        XCTAssertEqual(asked.texts, ["Typed"])
+        XCTAssertEqual(asked.messages, [copyThenClose])
+        let rows = try await held(in: store)
+        XCTAssertEqual(rows.map(\.content), ["old"])
+        XCTAssertEqual(try frozen(store), before)
+    }
+
+    /// The sheet a Markdown file is imported from stays, with why its new
+    /// module wasn't made, and imports into nothing.
+    @MainActor func testTheImportSheetSaysANewModuleWasRefused() async throws {
+        let store = try await unmoved(), before = try frozen(store)
+        var imported: [String] = []
+        let shown = Hosted(MarkdownImportModuleSelectorView(
+            markdownContent: "# My Notes", modules: [], onImport: { id, _ in imported.append(id) }, database: store.database
+        ))
+        defer { shown.close() }
+        try await shown.eventually("the switch") { shown.find(UISwitch.self) != nil }
+        let control = try XCTUnwrap(shown.find(UISwitch.self))
+        control.setOn(true, animated: false)
+        control.sendActions(for: .valueChanged)
+        try await shown.eventually("the name") { shown.find(UITextField.self) != nil }
+        let field = try XCTUnwrap(shown.find(UITextField.self))
+        field.becomeFirstResponder()
+        field.insertText("New")
+        try await shown.press("Import")
+        try await shown.eventually("why") { shown.says(notSetUp) }
+        keepShot("import-refused", of: shown)
+        XCTAssertEqual(imported, [])
+        XCTAssertEqual(field.text, "New")
+        XCTAssertEqual(try frozen(store), before)
+
+        try await UserModulesFixture.move([.notes], in: store.database)
+        try await shown.press("Import")
+        try await shown.eventually("the module") { !imported.isEmpty }
+        let made = try await store.database.phone.library.editableModules()
+        XCTAssertEqual(made.map(\.name).sorted(), ["New", "Study"])
+        XCTAssertEqual(imported, made.filter { $0.name == "New" }.map(\.id))
+    }
+
+    /// Each part of a note, as the library has it.
+    func testEveryPartOfANoteIsReadFromTheLibrary() async throws {
+        let store = try await claimedNotes()
+        let media = #"[{"id":"photo","type":"image","filename":"photo.jpg","mimeType":"image/jpeg"}]"#
+        try await store.database.phone.library.saveVerseNote(.init(
+            id: "personal-notes:1001001", reference: 1_001_001, title: "Heading", content: "Words",
+            verseReferences: [1_001_001, 1_001_002], footnotes: [.init(id: "one", kind: "f", content: "Aside")],
+            mediaJSON: media, lastModified: Date(timeIntervalSince1970: 300)
+        ), preserveLastModified: true)
+        let notes = try await store.all(moduleId: "notes")
+        let note = try XCTUnwrap(notes.first)
+        XCTAssertEqual(notes.count, 1)
+        XCTAssertEqual([note.id, note.moduleId, note.title, note.content, note.mediaJson],
+                       ["personal-notes:1001001", "notes", "Heading", "Words", media])
+        XCTAssertEqual([note.verseId, note.lastModified], [1_001_001, 300])
+        XCTAssertEqual(note.verseRefs, [1_001_001, 1_001_002])
+        XCTAssertEqual(note.footnotes?.map { [$0.id, $0.type, $0.plainText] }, [["one", "f", "Aside"]])
+    }
+
     // MARK: Notes refused as not set up yet
 
     private let notSetUp = "Lamp hasn’t finished setting up your notes. Close Lamp and open it again."
@@ -2589,7 +2806,7 @@ final class NotesStoreTests: XCTestCase {
             ledger.recordDeletion(.note, "personal-notes:\(scope.verseId(1))", at: ModuleDatabase.nowMilliseconds() + 1_000)
             try await library.mergePersonalDeletionLedger(ledger)
             try await library.applyPersonalDeletionLedger()
-            let left = try await store.readChapter(scope, creatingMyNotes: false)
+            let left = try await store.readChapter(scope)
             XCTAssertEqual(left.sections.map(\.content), ["Kept"], typed)
             // In the picker once the panel has taken the notice up.
             _ = try await library.createEditableModule(kind: .notes, name: "Study", id: "study")
@@ -2600,7 +2817,7 @@ final class NotesStoreTests: XCTestCase {
             if !typed.isEmpty {
                 try await shown.eventually("the notice taken up, \(typed)") { pane.modules.contains { $0.id == "study" } }
                 // As long as the panel's own read would take, had it begun one.
-                _ = try await store.readChapter(scope, creatingMyNotes: false)
+                _ = try await store.readChapter(scope)
                 XCTAssertEqual(reads.withLock { $0 }, read, "Read under words not saved yet, \(typed)")
                 XCTAssertEqual(pane.sections.map(\.content), before, "Words not saved yet stay, \(typed)")
                 pane.flushNotes(store: store)
@@ -2611,7 +2828,7 @@ final class NotesStoreTests: XCTestCase {
             default: ["Gone and more", "Kept"]
             }
             try await shown.eventually("the notes left, \(typed)") { pane.sections.map(\.content) == after && !pane.holdsNotes }
-            let stored = try await store.readChapter(scope, creatingMyNotes: false)
+            let stored = try await store.readChapter(scope)
             XCTAssertEqual(stored.sections.map(\.content), after, typed)
         }
     }
@@ -3516,25 +3733,6 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertFalse(pane.load.isReadOnly)
     }
 
-    @concurrent func testUnclaimedReadOnlyNotesStillEditOldRows() async throws {
-        let store = try fixture([])
-        let database = store.database
-        try UserModulesFixture.keep(UserModulesFixture.readOnlyNotes(), id: "class", type: .notes, in: database)
-        XCTAssertFalse(database.isClaimed(.notes))
-        XCTAssertNil(database.phone.editableNotes)
-        let files = try await database.phone.library.installedModuleFiles()
-        XCTAssertTrue(files.isEmpty)
-        XCTAssertEqual(try database.registry.getModule(id: "class")?.isEditable, false)
-        let chapter = try await store.readChapter(installedScope, creatingMyNotes: false)
-        XCTAssertFalse(chapter.isReadOnly)
-        XCTAssertEqual(chapter.sections.map(\.content), ["Opening words."])
-        try await store.saveChapter([.verse(1, content: "Old store")], base: chapter.sections, in: installedScope)
-        let rows = try database.getNotesForChapter(moduleId: "class", book: 1, chapter: 1)
-        XCTAssertEqual(rows.map(\.content), ["Old store"])
-        let personal = try await database.phone.library.verseNotes()
-        XCTAssertTrue(personal.isEmpty)
-    }
-
     @concurrent private func searchableNotes() async throws -> NotesStore {
         let store = try await claimedNotes()
         let library = store.database.phone.library
@@ -3578,9 +3776,8 @@ final class NotesStoreTests: XCTestCase {
         scroll.contentInset.top = 64
         scroll.contentSize = CGSize(width: 360, height: 690)
         scroll.contentOffset.y = -64
-        XCTAssertNil(NoteEntrySheet.scrollTarget(for: 50, in: scroll, claimed: true))
-        XCTAssertEqual(NoteEntrySheet.scrollTarget(for: 650, in: scroll, claimed: true), 0)
-        XCTAssertEqual(NoteEntrySheet.scrollTarget(for: 50, in: scroll, claimed: false), 0)
+        XCTAssertNil(NoteEntrySheet.scrollTarget(for: 50, in: scroll))
+        XCTAssertEqual(NoteEntrySheet.scrollTarget(for: 650, in: scroll), 0)
     }
 
     @concurrent func testNoteEntrySheetTitlesForSearchHits() async throws {
@@ -3595,7 +3792,7 @@ final class NotesStoreTests: XCTestCase {
         let store = try await searchableNotes()
         let owner = LampPersonalModule.notes.id
         let scope = NotesScope(moduleId: owner, book: 43, chapter: 3)
-        let chapter = try await store.readChapter(scope, creatingMyNotes: false)
+        let chapter = try await store.readChapter(scope)
         XCTAssertFalse(chapter.isReadOnly)
         XCTAssertEqual(chapter.sections.map(\.content), ["Zuntz in \(owner)"])
         let rows = try await store.all(moduleId: owner)
@@ -3736,7 +3933,7 @@ final class NotesStoreTests: XCTestCase {
             .init(verseId: scope.verseId(2), content: "second")
         ], into: "notes", named: "Study")
         XCTAssertEqual(count, 2)
-        let chapter = try await store.chapter(scope, creatingMyNotes: true)
+        let chapter = try await store.chapter(scope)
         XCTAssertEqual(chapter.map(\.content), ["newer", "second"])
         let note = try await store.note(moduleId: "notes", verseId: ref, named: "legacy")
         XCTAssertEqual(note?.id, LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: ref))
@@ -3794,7 +3991,7 @@ final class NotesStoreTests: XCTestCase {
             .init(verseId: scope.verseId(2), content: "two", lastModified: 102),
             .init(verseId: scope.verseId(3), content: "three", lastModified: 103)
         ], into: "notes", named: "Study")
-        let base = try await store.chapter(scope, creatingMyNotes: false)
+        let base = try await store.chapter(scope)
         XCTAssertEqual(base.first?.footnotes?.first?.type, "note")
         try await library.setPersonalVerseNote(reference: scope.verseId(4), content: "arrived")
         let queue = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
@@ -3925,27 +4122,6 @@ final class NotesStoreTests: XCTestCase {
                        root.appendingPathComponent("module-group/\(other.filename)").path)
     }
 
-    func testChapterFlipRetriesOnceWithPictures() async throws {
-        var store = try fixture()
-        let db = store.database
-        await store.manager.initialConflictLoad?.value
-        let (json, ref) = try picture(store)
-        let source = try XCTUnwrap(store.pictures(json, moduleId: "notes", verseId: scope.verseId(1))[ref.id])
-        let data = try Data(contentsOf: source)
-        store.beforeWrite = { try db.write { try db.recordClaim(.notes, in: $0) } }
-        try await store.saveChapter([.verse(1, content: "words", mediaJson: json)], base: [], in: scope)
-        XCTAssertTrue(try db.getNotesForChapter(moduleId: "notes", book: 1, chapter: 1).isEmpty)
-        let notes = try await db.phone.library.verseNotes()
-        XCTAssertEqual(notes.map(\.content), ["words"])
-        XCTAssertEqual(notes.first?.mediaJSON, json)
-        let queue = try DatabaseQueue(path: db.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
-        let revision = try await queue.read { try Int.fetchOne($0, sql: "SELECT revision FROM personal_revisions WHERE kind='note'") }
-        XCTAssertEqual(revision, 1)
-        let copied = try XCTUnwrap(store.pictures(json, moduleId: "notes", verseId: scope.verseId(1))[ref.id])
-        XCTAssertEqual(try Data(contentsOf: copied), data)
-        XCTAssertEqual(try Data(contentsOf: source), data)
-    }
-
     /// A picture an earlier version left in the old folder, its note's row
     /// never saved with it.
     private func oldPicture(_ store: NotesStore) throws -> (String, DevotionalMediaReference, Data) {
@@ -4047,7 +4223,7 @@ final class NotesStoreTests: XCTestCase {
         let store = try await claimedNotes()
         let library = store.database.phone.library
         try await library.setPersonalVerseNote(reference: scope.verseId(1), title: "From Mac", content: "first")
-        let base = try await store.chapter(scope, creatingMyNotes: false)
+        let base = try await store.chapter(scope)
         // Edited as the pane does: the section it loaded, with new text.
         var draft = base
         draft[0].content = "second"
@@ -4068,7 +4244,7 @@ final class NotesStoreTests: XCTestCase {
         try await setAside(store)
         let library = store.database.phone.library
         let id = "personal-notes:1001001"
-        let base = try await store.chapter(scope, creatingMyNotes: false)
+        let base = try await store.chapter(scope)
         try await store.saveChapter([], base: base, in: scope)
         let deleted = try await library.verseNotes()
         XCTAssertTrue(deleted.isEmpty)
@@ -4260,9 +4436,9 @@ final class NotesStoreTests: XCTestCase {
         // ownership check before the first database access in each operation.
         final class Probe: ModuleDatabase {
             let calls = OSAllocatedUnfairLock(initialState: [Bool]())
-            override func isClaimed(_ kind: ModuleType, file: StaticString, line: UInt) -> Bool {
+            override func requireClaimed(_ kind: ModuleType) throws {
                 if kind == .notes { calls.withLock { $0.append(Thread.isMainThread) } }
-                return super.isClaimed(kind, file: file, line: line)
+                try super.requireClaimed(kind)
             }
         }
         let fixture = try await claimedNotes()
@@ -4279,7 +4455,7 @@ final class NotesStoreTests: XCTestCase {
             XCTAssertFalse(threads.isEmpty, name)
             XCTAssertFalse(threads.contains(true), name)
         }
-        try await check("chapter") { _ = try await store.chapter(scope, creatingMyNotes: true) }
+        try await check("chapter") { _ = try await store.chapter(scope) }
         try await check("note") { _ = try await store.note(moduleId: "notes", verseId: scope.verseId(1), named: nil) }
         try await check("all") { _ = try await store.all(moduleId: "notes") }
         try await check("save") { try await store.saveChapter([.general(content: "new")], base: [], in: scope) }
@@ -4727,7 +4903,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertTrue(switched)
         XCTAssertEqual(pane.load.scope, next)
         XCTAssertFalse(pane.hasUnsavedNotes)
-        let rows = try await store.chapter(scope, creatingMyNotes: false)
+        let rows = try await store.chapter(scope)
         XCTAssertEqual(rows.map(\.content), ["in flight"])
     }
 
@@ -4753,7 +4929,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertTrue(switched)
         XCTAssertEqual(pane.load.scope, next)
         XCTAssertFalse(pane.hasUnsavedNotes)
-        let rows = try await store.chapter(scope, creatingMyNotes: false)
+        let rows = try await store.chapter(scope)
         XCTAssertEqual(rows.map(\.content), ["carry me"])
     }
 
