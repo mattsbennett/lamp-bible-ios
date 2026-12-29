@@ -29,6 +29,7 @@ final class AppNavigator {
         var notesModule: LampExactID?
         var planMode = false
         var planID: LampExactID?
+        var readingID: LampExactID?
         // A second link to the same verse must reopen it after scrolling.
         private let opening = UUID()
     }

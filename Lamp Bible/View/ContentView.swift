@@ -145,8 +145,12 @@ struct ContentView: View {
         return true
     }
 
-    static func reader(verseID: Int, translationID: String?, planMode: Bool) -> AppNavigator.Screen {
-        .passage(.init(verseID: verseID, translationID: translationID.map(LampExactID.init), planMode: planMode))
+    static func reader(
+        verseID: Int, translationID: String?, planMode: Bool, reading: PlanReadingLink? = nil
+    ) -> AppNavigator.Screen {
+        .passage(.init(verseID: verseID, translationID: translationID.map(LampExactID.init), planMode: planMode,
+                       planID: (reading?.planID).map(LampExactID.init),
+                       readingID: (reading?.readingID).map(LampExactID.init)))
     }
 
     var body: some View {

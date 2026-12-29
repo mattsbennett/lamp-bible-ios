@@ -279,7 +279,8 @@ struct ReadingsView: View {
     }
 
     static func reader(at reading: ReadingMetaData?, planID: String) -> AppNavigator.Screen {
-        .passage(.init(verseID: reading?.sv, planMode: true, planID: LampExactID(planID)))
+        .passage(.init(verseID: reading?.sv, planMode: true, planID: LampExactID(planID),
+                       readingID: (reading?.id).map(LampExactID.init)))
     }
 
     // MARK: - Up Next

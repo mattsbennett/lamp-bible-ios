@@ -332,7 +332,8 @@ struct PlanView: View {
                 initialVerseId: passage.verseID,
                 initialTranslationId: passage.translationID?.string,
                 initialToolbarMode: passage.planMode ? .plan : nil,
-                initialPlanId: passage.planID?.string
+                initialPlanId: passage.planID?.string,
+                initialReadingId: passage.readingID?.string
             )
             .background { PassageObserver(passage: passage) }
         case .search:

@@ -1447,6 +1447,12 @@ class TranslationDatabase {
         CommentaryReaderNumbering.forgetAll()
     }
 
+    /// Has a translation found missing looked for again, before a choice of it
+    /// is given up.
+    func forgetAbsences() {
+        userDb.phone.forgetAbsences()
+    }
+
     // MARK: - Renamed Translations
 
     /// The installed translations' IDs.

@@ -2,6 +2,15 @@ import Foundation
 import UIKit
 import WidgetKit
 
+extension WidgetReading {
+    init(_ reading: ReadingMetaData, planID: String, isCompleted: Bool) {
+        self.init(
+            id: reading.id, description: reading.description, sv: reading.sv, ev: reading.ev,
+            readingTime: reading.readingTime, genre: reading.genre, isCompleted: isCompleted, planId: planID
+        )
+    }
+}
+
 class WidgetDataService {
     static let shared = WidgetDataService()
 
@@ -44,12 +53,7 @@ class WidgetDataService {
 
                 let readings = meta.readingMetaData.map { reading in
                     WidgetReading(
-                        id: reading.id,
-                        description: reading.description,
-                        sv: reading.sv,
-                        ev: reading.ev,
-                        readingTime: reading.readingTime,
-                        genre: reading.genre,
+                        reading, planID: plan.id,
                         isCompleted: dayOffset == 0 ? completedIds.contains(reading.id) : false
                     )
                 }

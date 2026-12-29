@@ -2212,13 +2212,28 @@ struct ReaderView: View {
         restored: SceneTranslation, preferred: String, opening: String? = nil, database: TranslationDatabase
     ) -> SceneTranslation {
         let scene = sceneTranslation(restored: restored, preferred: preferred, opening: opening, database: database)
-        guard LampOfferedModule.named(scene.shown) == nil, case .switchTo(let fallback) = VerseFetch.translationAfterChange(
-            of: scene.shown, preferred: database.reading(preferred),
-            defaultID: database.reading(UserSettings().readerTranslationId), lookup: database.getTranslation(id:)
-        ) else { return scene }
-        // As a new window opens: it waits for a default still to be downloaded.
+        guard LampOfferedModule.named(scene.shown) == nil,
+              let fallback = fallback(preferred: preferred, database: database, change: {
+                  VerseFetch.translationAfterChange(
+                      of: scene.shown, preferred: database.reading(preferred),
+                      defaultID: database.reading(UserSettings().readerTranslationId), lookup: database.getTranslation(id:)
+                  )
+              }) else { return scene }
+        return .init(shown: fallback.translation.id, waiting: fallback.waiting)
+    }
+
+    /// The translation `change` switches a window to, if it still does once
+    /// the missing one is looked for again: the window keeps the answer. And
+    /// what the window then waits for, as a new one does: a default still to
+    /// be downloaded.
+    nonisolated static func fallback(
+        preferred: String, database: TranslationDatabase, change: () -> VerseFetch.TranslationChange
+    ) -> (translation: TranslationModule, waiting: String)? {
+        guard case .switchTo = change() else { return nil }
+        database.forgetAbsences()
+        guard case .switchTo(let translation) = change() else { return nil }
         let saved = sceneTranslation(restored: .init(shown: ""), preferred: preferred, database: database)
-        return LampExactID.same(saved.shown, fallback.id) ? saved : .init(shown: fallback.id)
+        return (translation, LampExactID.same(saved.shown, translation.id) ? saved.waiting : "")
     }
 
     /// What an open reader shows once the translation it waits for has come,
@@ -2369,8 +2384,10 @@ struct ReaderView: View {
 
     // Initial verse to scroll to on load (handled internally with proper timing)
     private let initialVerseId: Int?
-    /// The plan to look for `initialVerseId` in first, in plan mode.
+    /// The plan and the reading `initialVerseId` was chosen from, in plan
+    /// mode, where they are known.
     private let initialPlanId: String?
+    private let initialReadingId: String?
 
     // Initial translation to use on load (overrides SceneStorage)
     private let initialTranslationId: String?
@@ -2404,6 +2421,7 @@ struct ReaderView: View {
         translationId: String? = nil,
         initialVerseId: Int? = nil,
         initialPlanId: String? = nil,
+        initialReadingId: String? = nil,
         onVerseAction: ((Int, VerseAction) -> Void)? = nil,
         requestScrollToVerseId: Binding<Int?> = .constant(nil),
         requestScrollAnimated: Binding<Bool> = .constant(true),
@@ -2437,6 +2455,7 @@ struct ReaderView: View {
 
         self.initialVerseId = initialVerseId
         self.initialPlanId = initialPlanId
+        self.initialReadingId = initialReadingId
         self.initialTranslationId = translationId
         _date = date
         _readingMetaData = State(initialValue: readingMetaData)
@@ -2756,7 +2775,7 @@ struct ReaderView: View {
         enum Read {
             case unavailable
             case passage(LoadedVerses, missingBook: Int?, translation: TranslationModule?)
-            case removed(fallback: TranslationModule, fetch: VerseFetch)
+            case removed(fallback: TranslationModule, waiting: String, fetch: VerseFetch)
         }
 
         enum TranslationChange {
@@ -2788,23 +2807,25 @@ struct ReaderView: View {
 
         @concurrent nonisolated func read(
             refreshTranslation: Bool, database: TranslationDatabase = .shared,
-            lookup: (@Sendable (String) throws -> TranslationModule?)? = nil
+            lookup: (@Sendable (String) throws -> TranslationModule?)? = nil,
+            saved: @Sendable () -> String = { UserDatabase.shared.getSettings().readerTranslationId }
         ) async -> Read {
             let lookup = lookup ?? database.getTranslation(id:)
             func change() -> TranslationChange {
                 translationAfterChange(
-                    preferred: UserDatabase.shared.getSettings().readerTranslation,
-                    defaultID: UserSettings().readerTranslation, lookup: lookup
+                    preferred: database.reading(saved()),
+                    defaultID: database.reading(UserSettings().readerTranslationId), lookup: lookup
                 )
+            }
+            func removed() -> Read? {
+                ReaderView.fallback(preferred: saved(), database: database, change: change).map {
+                    .removed(fallback: $0.translation, waiting: $0.waiting, fetch: switching(to: $0.translation.id))
+                }
             }
             var translation: TranslationModule?
             if refreshTranslation {
-                switch change() {
-                case .reload(let selected):
-                    translation = selected
-                case .switchTo(let fallback):
-                    return .removed(fallback: fallback, fetch: switching(to: fallback.id))
-                }
+                if let removed = removed() { return removed }
+                if case .reload(let selected) = change() { translation = selected }
             }
             var loaded: LoadedVerses
             do {
@@ -2816,19 +2837,24 @@ struct ReaderView: View {
             // The library can be listed after the reader opened, and only
             // then show that the translation isn't here. The reader waits
             // for one Lamp offers itself (`sceneReplacement`).
-            if loaded.verses.isEmpty, isAbsent(lookup) {
-                if LampOfferedModule.named(place.translationId) == nil, case .switchTo(let fallback) = change() {
-                    return .removed(fallback: fallback, fetch: switching(to: fallback.id))
+            if loaded.verses.isEmpty {
+                database.forgetAbsences()
+                do {
+                    if try database.resolvedID(place.translationId) == nil {
+                        if LampOfferedModule.named(place.translationId) == nil, let removed = removed() { return removed }
+                        loaded.translationIsAbsent = true
+                    } else {
+                        // It can have come since that read. One that is here
+                        // and still gives nothing lacks the passage.
+                        loaded = try await run(database: database)
+                    }
+                } catch {
+                    // On its way in, or not listed yet: read again once it is.
+                    return .unavailable
                 }
-                loaded.translationIsAbsent = true
             }
             let missing = loaded.verses.isEmpty && database.covers(place.book, translationId: place.translationId) == false
             return .passage(loaded, missingBook: missing ? place.book : nil, translation: translation)
-        }
-
-        /// Whether the translation certainly isn't here. A failed lookup can't say.
-        private func isAbsent(_ lookup: (String) throws -> TranslationModule?) -> Bool {
-            do { return try lookup(place.translationId) == nil } catch { return false }
         }
 
         /// The window keeps one place for all its readers. One that isn't in
@@ -3198,8 +3224,8 @@ struct ReaderView: View {
                 verseSource.failed()
                 uncoveredBook = nil
                 return
-            case let .removed(fallback, next):
-                replaceTranslation(with: fallback, next: next, landing: fetch.navigationAfterRemoval(
+            case let .removed(fallback, waiting, next):
+                replaceTranslation(with: fallback, waitingFor: waiting, next: next, landing: fetch.navigationAfterRemoval(
                     to: next, pending: navigation, currentVerseId: currentVerseId, onScreen: verseOnScreen
                 ), refreshing: navigation.isRefresh)
                 return
@@ -3229,9 +3255,11 @@ struct ReaderView: View {
     }
 
     /// Reads the same place in another translation, when the one shown has
-    /// gone or the one waited for has arrived.
+    /// gone or the one waited for has arrived. `waiting`: what the window
+    /// waits for from here on, if anything.
     private func replaceTranslation(
-        with translation: TranslationModule, next: VerseFetch, landing: Navigation, refreshing: Bool
+        with translation: TranslationModule, waitingFor waiting: String,
+        next: VerseFetch, landing: Navigation, refreshing: Bool
     ) {
         if case .planReading = next {
             planSpeech.stop()
@@ -3248,6 +3276,7 @@ struct ReaderView: View {
         translationAbbreviation = translation.abbreviation
         translationName = translation.name
         translationId = translation.id
+        waitingTranslationId = waiting
         load(next, navigation: landing)
     }
 
@@ -3257,7 +3286,8 @@ struct ReaderView: View {
         guard let replacement = Self.sceneMismatch(
             shown: translationId, state: loadState, verse: currentVerseId, onScreen: verseOnScreen, database: .shared
         ), let passage = replacement.passage else { return false }
-        replaceTranslation(with: replacement.translation, next: passage.fetch, landing: passage.landing,
+        replaceTranslation(with: replacement.translation, waitingFor: waitingTranslationId,
+                           next: passage.fetch, landing: passage.landing,
                            refreshing: loadState.reloadNavigation.isRefresh)
         return true
     }
@@ -4468,7 +4498,8 @@ struct ReaderView: View {
                 let arrived = replacement.translation
                 waitingTranslationId = replacement.scene.waiting
                 if let passage = replacement.passage {
-                    replaceTranslation(with: arrived, next: passage.fetch, landing: passage.landing,
+                    replaceTranslation(with: arrived, waitingFor: replacement.scene.waiting,
+                                       next: passage.fetch, landing: passage.landing,
                                        refreshing: loadState.reloadNavigation.isRefresh)
                 } else {
                     // Still opening, with no place yet: it opens in this one.
@@ -4591,11 +4622,13 @@ struct ReaderView: View {
     /// toolbar mode asked for, a deep link's translation and verse, and what
     /// to show first.
     private func finishAppearing() {
+            let chosen = initialVerseId.flatMap {
+                Self.planReading(at: $0, planID: initialPlanId, readingID: initialReadingId, in: plansWithReadings)
+            }
             // Apply initial toolbar mode if provided (must be after loadPlanReadings)
             if let mode = requestedToolbarMode {
-                // Only apply plan mode if there are readings
-                if mode == .plan && plansWithReadings.isEmpty {
-                    toolbarMode = .search  // Fall back to search if no plan readings
+                if mode == .plan && !Self.opensInPlanMode(at: initialVerseId, planID: initialPlanId, in: plansWithReadings) {
+                    toolbarMode = .search  // Fall back to search
                 } else {
                     toolbarMode = mode
                 }
@@ -4603,20 +4636,12 @@ struct ReaderView: View {
 
             // Handle initial verse navigation (from deep links)
             if let verseId = initialVerseId {
-                // If in plan mode, find and load the matching reading: in the
-                // plan it was chosen from first, since plans can share one.
-                if toolbarMode == .plan, !plansWithReadings.isEmpty {
-                    let plans = Array(plansWithReadings.enumerated())
-                    let chosenFirst = plans.filter { $0.element.id == initialPlanId }
-                        + plans.filter { $0.element.id != initialPlanId }
-                    for (planIdx, plan) in chosenFirst {
-                        if let readingIdx = plan.readings.firstIndex(where: { $0.sv == verseId }) {
-                            selectedPlanIndex = planIdx
-                            currentReadingIndex = readingIdx
-                            loadPlanReading(at: readingIdx)
-                            return
-                        }
-                    }
+                // If in plan mode, find and load the matching reading.
+                if toolbarMode == .plan, let chosen {
+                    selectedPlanIndex = chosen.plan
+                    currentReadingIndex = chosen.reading
+                    loadPlanReading(at: chosen.reading)
+                    return
                 }
 
                 currentVerseId = verseId
@@ -4776,6 +4801,28 @@ struct ReaderView: View {
         planReadingIndex = 0
         currentReadingIndex = 0
         return true
+    }
+
+    /// Which of the day's readings to open for one chosen elsewhere: the very
+    /// one, where it was named, or the first that starts at the verse. Plans
+    /// can share a passage, and opening a reading marks it read, so one
+    /// chosen from a plan never opens another plan's.
+    nonisolated static func planReading(
+        at verse: Int, planID: String?, readingID: String?, in plans: [PlanWithReadings]
+    ) -> (plan: Int, reading: Int)? {
+        for (index, plan) in plans.enumerated() where planID.map({ LampExactID.same($0, plan.id) }) ?? true {
+            let starting = plan.readings.indices.filter { plan.readings[$0].sv == verse }
+            let named = starting.first { index in readingID.map { LampExactID.same($0, plan.readings[index].id) } ?? false }
+            if let reading = named ?? starting.first { return (index, reading) }
+        }
+        return nil
+    }
+
+    /// Plan mode opens a reading, and so marks it read: only on a day with
+    /// readings, and not for one its own plan doesn't have that day.
+    nonisolated static func opensInPlanMode(at verse: Int?, planID: String?, in plans: [PlanWithReadings]) -> Bool {
+        guard let verse, let planID else { return !plans.isEmpty }
+        return planReading(at: verse, planID: planID, readingID: nil, in: plans) != nil
     }
 
     private nonisolated static func plansWithReadings(

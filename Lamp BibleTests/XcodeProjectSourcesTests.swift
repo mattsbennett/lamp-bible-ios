@@ -1008,7 +1008,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         // are outside the matrix. Exempt one declaration per entry.
         let excluded = [
             "index", "resolve", "route", "shape", "counts", "allTranslations", "analyze", "share",
-            "forgetCoverage", "installedTranslationIDs", "getAllTranslations",
+            "forgetCoverage", "forgetAbsences", "installedTranslationIDs", "getAllTranslations",
             "translationsForSearch", "unreadableTranslations"
         ]
         let tests = repositoryRoot.appendingPathComponent("Lamp BibleTests/TranslationReadsTests.swift")
@@ -1024,8 +1024,15 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let receive = try XCTUnwrap(capture(#"publisher\(for: \.translationsDidChange\).*?\n        \}"#,
                                             in: reader, acrossLines: true).first?[0])
         for step in ["Self.sceneReplacement(", "waitingTranslationId = replacement.scene.waiting",
-                     "replaceTranslation(with: arrived, next: passage.fetch, landing: passage.landing"] {
+                     "replaceTranslation(with: arrived, waitingFor: replacement.scene.waiting,",
+                     "next: passage.fetch, landing: passage.landing"] {
             XCTAssertTrue(receive.contains(step), step)
+        }
+        let load = try XCTUnwrap(capture(#"private func load\(.*?\n    \}"#, in: reader, acrossLines: true).first?[0])
+        XCTAssertTrue(load.contains("replaceTranslation(with: fallback, waitingFor: waiting, next: next,"))
+        let replace = try XCTUnwrap(capture(#"private func replaceTranslation\(.*?\n    \}"#, in: reader, acrossLines: true).first?[0])
+        for step in ["translationId = translation.id", "waitingTranslationId = waiting"] {
+            XCTAssertTrue(replace.contains(step), step)
         }
         XCTAssertTrue(receive.contains("Self.sceneTranslationUpdate("))
         XCTAssertTrue(reader.contains("let scene = Self.openingTranslation("))

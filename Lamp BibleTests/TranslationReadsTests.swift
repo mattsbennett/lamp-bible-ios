@@ -1300,10 +1300,11 @@ final class TranslationReadsTests: XCTestCase {
     /// in which translation.
     @MainActor
     private func openReading(
-        in shown: String, _ api: TranslationDatabase, book: Int = 1, state: inout ReaderView.LoadState,
+        in shown: String, _ api: TranslationDatabase, book: Int = 1, saved: String = "BSB",
+        refreshing: Bool = false, state: inout ReaderView.LoadState,
         lookup: (@Sendable (String) throws -> TranslationModule?)? = nil
-    ) async throws -> (shown: String, texts: [String], missing: Int?, marked: [String]) {
-        var live = state, shown = shown, marked: [String] = [], missing: Int?
+    ) async throws -> (shown: String, waiting: String, texts: [String], missing: Int?, marked: [String]) {
+        var live = state, shown = shown, waiting = "", marked: [String] = [], missing: Int?
         let manager = HighlightManager(database: try UserModulesFixture.empty(in: self))
         let start = book * 1_000_000 + 1_001
         var fetch = ReaderView.VerseFetch.planReading(translationId: shown, startRef: start, endRef: start + 2)
@@ -1315,17 +1316,17 @@ final class TranslationReadsTests: XCTestCase {
                 break
             }
             opening = nil
-            let result = await fetch.read(refreshTranslation: false, database: api, lookup: lookup)
+            let result = await fetch.read(refreshTranslation: refreshing, database: api, lookup: lookup, saved: { saved })
             _ = await ReaderView.publish(
                 result, generation: generation, navigation: navigation, state: Binding(get: { live }, set: { live = $0 }),
                 translationId: shown, currentVerseId: start, highlightManager: manager, markRead: { marked.append("\($0) \(shown)") }
             )
             if case .passage(_, let book, _) = result { missing = book }
-            guard case let .removed(fallback, next) = result else { break }
-            (shown, fetch) = (fallback.id, next)
+            guard case let .removed(fallback, waits, next) = result else { break }
+            (shown, waiting, fetch) = (fallback.id, waits, next)
         }
         state = live
-        return (shown, live.passage(for: shown).verses.map(\.text), missing, marked)
+        return (shown, waiting, live.passage(for: shown).verses.map(\.text), missing, marked)
     }
 
     /// A window on a translation of the reader's own, deleted while no
@@ -1334,6 +1335,8 @@ final class TranslationReadsTests: XCTestCase {
     func testAReadingOpensInTheDefaultOnceTheWindowsTranslationIsDeleted() async throws {
         for (saved, expected) in [("ASV", "ASV"), ("ESV", "BSB")] {
             let store = try UserModulesFixture.empty(in: self)
+            try claim(store)
+            try await store.phone.load()
             let api = TranslationDatabase(
                 userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
             )
@@ -1349,6 +1352,9 @@ final class TranslationReadsTests: XCTestCase {
             api.forgetCoverage()
             let window = ReaderView.SceneTranslation(shown: "ESV")
             XCTAssertEqual(opens(window), window, "It is here")
+            var open = ReaderView.LoadState()
+            let before = try await openReading(in: "ESV", api, state: &open)
+            XCTAssertEqual(before.marked, ["reading ESV"])
 
             let suite = TemporaryDefaults()
             try await ModuleDeletion(type: .translation, moduleID: "ESV", name: "ESV")
@@ -1362,6 +1368,14 @@ final class TranslationReadsTests: XCTestCase {
             let read = try await openReading(in: opens(window).shown, api, state: &state)
             XCTAssertEqual(read.texts, ["Beginning"])
             XCTAssertEqual(read.marked, ["reading \(expected)"])
+            // Under a reader that is open on it.
+            for (choice, shown, waiting) in [(saved, expected, ""), ("KJV", "BSB", "KJV")] {
+                var under = open
+                let live = try await openReading(in: "ESV", api, saved: choice, refreshing: true, state: &under)
+                XCTAssertEqual(live.shown, shown)
+                XCTAssertEqual(live.waiting, waiting)
+                XCTAssertEqual(live.texts, ["Beginning"])
+            }
 
             try user.updateSettings { $0.readerTranslationId = "KJV" }
             XCTAssertEqual(opens(window), .init(shown: "BSB", waiting: "KJV"), "As a new window opens")
@@ -1397,10 +1411,14 @@ final class TranslationReadsTests: XCTestCase {
         listed.withLock { $0 = true }
         try await store.phone.load { [] }
         XCTAssertNil(try api.resolvedID("ESV"))
-        let late = try await openReading(in: "ESV", api, state: &own)
-        XCTAssertEqual(late.shown, "BSB")
-        XCTAssertEqual(late.texts, ["Beginning"])
-        XCTAssertEqual(late.marked, ["reading BSB"])
+        for (saved, shown, waiting) in [("ASV", "ASV", ""), ("ESV", "BSB", ""), ("KJV", "BSB", "KJV")] {
+            var opening = own
+            let late = try await openReading(in: "ESV", api, saved: saved, state: &opening)
+            XCTAssertEqual(late.shown, shown)
+            XCTAssertEqual(late.waiting, waiting)
+            XCTAssertEqual(late.texts, ["Beginning"])
+            XCTAssertEqual(late.marked, ["reading \(shown)"])
+        }
         // The reader itself moves from one Lamp offers, to go back to it later.
         let waiting = try await openReading(in: "KJV", api, state: &offered)
         XCTAssertEqual(waiting.shown, "KJV")
@@ -1411,6 +1429,127 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(replacement.scene, .init(shown: "BSB", waiting: "KJV"))
         let back = try await openReading(in: replacement.scene.shown, api, state: &offered)
         XCTAssertEqual(back.marked, ["reading BSB"])
+    }
+
+    /// A sync installs a translation the library was found to lack, and lists
+    /// it only once the pass is over. A window's choice of it is kept, and so
+    /// is the window's while the default is on its way.
+    func testATranslationASyncHasInstalledKeepsItsWindowBeforeItIsListed() async throws {
+        for (window, preferred, installed) in [("ESV", "ASV", "ESV"), ("ESV", "BBE", "BBE")] {
+            let store = try UserModulesFixture.empty(in: self)
+            try claim(store)
+            try await store.phone.load()
+            let api = TranslationDatabase(
+                userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+            )
+            XCTAssertNil(try api.resolvedID("ESV"))
+            XCTAssertNil(try api.resolvedID("BBE"))
+            _ = try await store.phone.conversionLibrary.install(from: compile(installed, in: store).outputURL)
+            func opens() -> ReaderView.SceneTranslation {
+                ReaderView.openingTranslation(restored: .init(shown: window), preferred: preferred, database: api)
+            }
+            XCTAssertEqual(opens(), .init(shown: "ESV"), installed)
+            try await store.phone.load()
+            XCTAssertEqual(opens(), .init(shown: installed), installed)
+        }
+    }
+
+    /// The reading is tried again once the library lists the translation, and
+    /// marked then.
+    @MainActor
+    func testAReadingIsNotMarkedReadWhileItsTranslationIsOnItsWayIn() async throws {
+        for refreshing in [false, true] {
+            let store = try UserModulesFixture.empty(in: self)
+            try claim(store)
+            try await store.phone.load()
+            let api = TranslationDatabase(
+                userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+            )
+            XCTAssertNil(try api.resolvedID("ESV"))
+            _ = try await store.phone.conversionLibrary.install(from: compile("ESV", in: store).outputURL)
+            var state = ReaderView.LoadState()
+            let early = try await openReading(in: "ESV", api, refreshing: refreshing, state: &state)
+            XCTAssertEqual(early.shown, "ESV")
+            XCTAssertEqual(early.texts, [])
+            XCTAssertEqual(early.marked, [])
+            XCTAssertEqual(state.reloadNavigation, .plan(scrollToEnd: false), "Still to be read")
+
+            // What the open reader reads again at.
+            let listed = expectation(forNotification: .translationsDidChange, object: store.phone)
+            try await store.phone.load()
+            await fulfillment(of: [listed], timeout: 5)
+            let later = try await openReading(in: "ESV", api, refreshing: true, state: &state)
+            XCTAssertEqual(later.shown, "ESV")
+            XCTAssertEqual(later.texts, ["Made earth", "Made earth again"])
+            XCTAssertEqual(later.marked, ["reading ESV"])
+        }
+    }
+
+    /// The translation is installed and listed between the reading's empty
+    /// answer and the look at whether it is here.
+    @MainActor
+    func testAReadingIsReadAgainWhereItsTranslationHasJustCome() async throws {
+        final class Arriving: TranslationDatabase, @unchecked Sendable {
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            override func getVerseRange(translationId: String, startRef: Int, endRef: Int) throws -> [TranslationVerse] {
+                guard reads.withLock({ $0 += 1; return $0 > 1 }) else { return [] }
+                return try super.getVerseRange(translationId: translationId, startRef: startRef, endRef: endRef)
+            }
+        }
+        let api = Arriving(
+            userDb: try UserModulesFixture.empty(in: self),
+            bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        var state = ReaderView.LoadState()
+        let read = try await openReading(in: "ASV", api, state: &state)
+        XCTAssertEqual(read.texts, ["Beginning"])
+        XCTAssertNil(read.missing)
+        XCTAssertEqual(read.marked, ["reading ASV"])
+    }
+
+    /// The default is installed as a day's card is built. Its figures aren't
+    /// kept as those of the translation that stood in for it.
+    @concurrent func testADaysCardIsBuiltInTheTranslationItIsKeptUnder() async throws {
+        final class Arriving: TranslationDatabase, @unchecked Sendable {
+            struct State { var isHere = false, asked = 0, counted: [String] = [] }
+            let state = OSAllocatedUnfairLock(initialState: State())
+            var arrives: () -> Void = {}
+            override func resolvedID(_ id: String) throws -> String? {
+                guard id == "BBE" else { return try super.resolvedID(id) }
+                let (isHere, isFirst) = state.withLock { state in
+                    defer { state.isHere = true; state.asked += 1 }
+                    return (state.isHere, state.asked == 0)
+                }
+                if isFirst { arrives() }
+                return isHere ? id : nil
+            }
+            override func getVerseRangeStats(translationId: String, startRef: Int, endRef: Int) throws -> VerseRangeStats {
+                state.withLock { $0.counted.append(translationId) }
+                return try super.getVerseRangeStats(translationId: "BSB", startRef: startRef, endRef: endRef)
+            }
+        }
+        let api = Arriving(
+            userDb: try UserModulesFixture.empty(in: self),
+            bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        let cache = PlanMetaDataCache()
+        api.arrives = { cache.invalidate(translationID: "BBE") }
+        let plan = try XCTUnwrap(PlanReads.bundled.getAllPlans().first)
+        let date = try XCTUnwrap(Calendar.iso8601.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        var settings = UserSettings()
+        settings.readerTranslationId = "BBE"
+        let card = cache.metaData(for: plan, date: date, userSettings: settings, translations: api)
+        XCTAssertTrue(card.isFullyResolved)
+        XCTAssertFalse(card.readingMetaData.isEmpty)
+        XCTAssertEqual(Set(api.state.withLock { $0.counted }), ["BSB"])
+
+        settings.readerTranslationId = "BSB"
+        XCTAssertFalse(card === cache.metaData(for: plan, date: date, userSettings: settings, translations: api),
+                       "Built across a change, so not kept")
+        api.state.withLock { $0.counted = [] }
+        settings.readerTranslationId = "BBE"
+        _ = cache.metaData(for: plan, date: date, userSettings: settings, translations: api)
+        XCTAssertEqual(Set(api.state.withLock { $0.counted }), ["BBE"])
     }
 
     /// The library is listed between the two lookups an opening reader makes.
@@ -1456,9 +1595,10 @@ final class TranslationReadsTests: XCTestCase {
 
     /// A default Lamp no longer ships, kept from the old app by an upgrade
     /// that couldn't look it up, is read as the app's own and stays saved.
-    @MainActor
-    func testADefaultThatIsNotHereIsReadAsTheAppsOwn() async throws {
+    @concurrent func testADefaultThatIsNotHereIsReadAsTheAppsOwn() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        try await store.phone.load()
         let api = TranslationDatabase(
             userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
         )

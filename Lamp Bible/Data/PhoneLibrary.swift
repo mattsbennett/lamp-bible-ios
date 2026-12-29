@@ -382,6 +382,12 @@ final class PhoneLibrary: Sendable {
         }
     }
 
+    /// Has files found missing looked for again. A sync installs a module
+    /// before it lists the library.
+    func forgetAbsences() {
+        state.withLock { $0.absence = .init(initialState: [:]) }
+    }
+
     /// Coalesce redraws into one retry. A failed retry alone doesn't request
     /// another one, but a reader joining a load can still ask for one.
     private func requestCatalog(_ current: inout State) {

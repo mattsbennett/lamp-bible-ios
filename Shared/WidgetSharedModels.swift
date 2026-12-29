@@ -34,13 +34,49 @@ struct WidgetReading: Codable, Identifiable {
     let readingTime: Int
     let genre: String
     let isCompleted: Bool
+    /// Nil in what an older version of the app saved.
+    var planId: String?
 
-    var deepLinkURL: URL? {
-        return URL(string: "lampbible://reading/\(sv)/\(ev)")
+    var deepLinkURL: URL? { link(external: false) }
+
+    var externalAppDeepLinkURL: URL? { link(external: true) }
+
+    private func link(external: Bool) -> URL? {
+        var components = URLComponents()
+        components.scheme = "lampbible"
+        components.host = "reading"
+        components.path = "/\(sv)/\(ev)"
+        let query = (external ? [URLQueryItem(name: "external", value: "1")] : [])
+            + (planId.map { PlanReadingLink(planID: $0, readingID: id).queryItems } ?? [])
+        components.queryItems = query.isEmpty ? nil : query
+        return components.url
+    }
+}
+
+/// Which plan's reading a link to a passage is for. Two plans, or two
+/// readings of one day, can start at the same verse.
+struct PlanReadingLink: Equatable {
+    let planID: String
+    let readingID: String?
+
+    init(planID: String, readingID: String?) {
+        self.planID = planID
+        self.readingID = readingID
     }
 
-    var externalAppDeepLinkURL: URL? {
-        return URL(string: "lampbible://reading/\(sv)/\(ev)?external=1")
+    /// Nil for a link that names no plan.
+    init?(_ url: URL) {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func value(_ name: String) -> String? {
+            items.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        guard let plan = value("plan") else { return nil }
+        self.init(planID: plan, readingID: value("reading"))
+    }
+
+    var queryItems: [URLQueryItem] {
+        [URLQueryItem(name: "plan", value: planID)]
+            + (readingID.map { [URLQueryItem(name: "reading", value: $0)] } ?? [])
     }
 }
 

@@ -2536,6 +2536,73 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertEqual(passage.verseID, reading.sv)
         XCTAssertTrue(passage.planMode)
         XCTAssertEqual(passage.planID, LampExactID("plan"))
+        XCTAssertEqual(passage.readingID, LampExactID("reading"))
+    }
+
+    /// Two plans start a reading at the same verse, and one of them two on
+    /// one day. A widget's link opens, and so marks read, the one tapped.
+    func testAWidgetsLinkOpensTheReadingOfItsOwnPlan() throws {
+        func reading(_ id: String, _ ev: Int) -> ReadingMetaData {
+            ReadingMetaData(id: id, index: 0, readingTime: 1, description: "John 11", genre: "",
+                            sv: 43_011_001, ev: ev, chapterVerseCounts: [57])
+        }
+        let first = "M\u{2019}Cheyne", second = "a+b & c=1?external=1#%2F/\u{e9}e\u{301}"
+        let plans = [
+            PlanWithReadings(id: first, name: "", readings: [reading("\(first)_1_0_2026", 43_011_057)]),
+            PlanWithReadings(id: second, name: "", readings: [
+                reading("\(second)_1_0_2026", 43_011_016), reading("\(second)_1_1_2026", 43_011_057)
+            ])
+        ]
+        let links = DeepLinkManager.shared
+        defer { links.clearPending() }
+        func opened(_ url: URL) throws -> AppNavigator.Passage {
+            let nav = AppNavigator.seeing(), scene = UUID().uuidString
+            nav.belongs(to: .init(scene: scene, isInFront: { true }, bringForward: { _ in true }))
+            links.handleURL(url, scene: scene)
+            links.openArrival(in: nav)
+            guard case .passage(let passage) = nav.path.last else { throw CocoaError(.featureUnsupported) }
+            XCTAssertTrue(passage.planMode)
+            XCTAssertEqual(passage.verseID, 43_011_001)
+            return passage
+        }
+        func chosen(_ passage: AppNavigator.Passage, in plans: [PlanWithReadings]) -> String? {
+            ReaderView.planReading(at: 43_011_001, planID: passage.planID?.string, readingID: passage.readingID?.string, in: plans)
+                .map { plans[$0.plan].readings[$0.reading].id }
+        }
+        for plan in plans {
+            for reading in plan.readings {
+                let shown = WidgetReading(reading, planID: plan.id, isCompleted: false)
+                let kept = try JSONDecoder().decode(WidgetReading.self, from: JSONEncoder().encode(shown))
+                XCTAssertEqual(chosen(try opened(XCTUnwrap(kept.deepLinkURL)), in: plans), reading.id)
+
+                let outside = try XCTUnwrap(kept.externalAppDeepLinkURL)
+                guard case .reading(43_011_001, reading.ev, true) = LampbibleURL.parse(outside) else {
+                    return XCTFail("Doesn't open in another app: \(outside)")
+                }
+                XCTAssertEqual(PlanReadingLink(outside), PlanReadingLink(planID: plan.id, readingID: reading.id))
+                guard case .reading(_, _, false)? = kept.deepLinkURL.flatMap(LampbibleURL.parse) else { return XCTFail() }
+            }
+        }
+
+        // The next day, or with the plan no longer followed.
+        let gone = try opened(XCTUnwrap(WidgetReading(plans[1].readings[0], planID: second, isCompleted: false).deepLinkURL))
+        XCTAssertNil(chosen(gone, in: [plans[0]]), "Another plan's reading stays unread")
+        XCTAssertFalse(ReaderView.opensInPlanMode(at: gone.verseID, planID: gone.planID?.string, in: [plans[0]]))
+        XCTAssertTrue(ReaderView.opensInPlanMode(at: gone.verseID, planID: gone.planID?.string, in: plans))
+        XCTAssertEqual(ReaderView.planReading(at: 43_011_001, planID: second, readingID: "\(second)_9_1_2026", in: plans)?.reading, 0)
+
+        // What an older version saved for the widget, and its links.
+        let old = try JSONDecoder().decode(WidgetReading.self, from: Data(
+            #"{"id":"r","description":"John 11","sv":43011001,"ev":43011057,"readingTime":1,"genre":"","isCompleted":false}"#.utf8
+        ))
+        XCTAssertEqual(old.deepLinkURL?.absoluteString, "lampbible://reading/43011001/43011057")
+        XCTAssertEqual(old.externalAppDeepLinkURL?.absoluteString, "lampbible://reading/43011001/43011057?external=1")
+        let unnamed = try opened(XCTUnwrap(old.deepLinkURL))
+        XCTAssertNil(unnamed.planID)
+        XCTAssertEqual(chosen(unnamed, in: plans), plans[0].readings[0].id)
+        XCTAssertTrue(ReaderView.opensInPlanMode(at: unnamed.verseID, planID: nil, in: plans))
+        XCTAssertTrue(ReaderView.opensInPlanMode(at: 1_001_001, planID: nil, in: plans))
+        XCTAssertFalse(ReaderView.opensInPlanMode(at: nil, planID: nil, in: []))
     }
 
     func testDeepLinksCarryTheVerseTranslationAndPlanMode() {

@@ -34,6 +34,8 @@ class DeepLinkManager: ObservableObject {
     @Published var pendingVerseId: Int? = nil
     @Published var pendingTranslationId: String? = nil
     @Published var pendingPlanMode: Bool = false
+    /// The plan's reading a link named, in plan mode.
+    private var pendingReading: PlanReadingLink?
     // All scenes claim work from the same queue. Only a delivery, or an answer
     // given in any of them, needs to wake the view. The import itself drives
     // the queue until it must wait.
@@ -139,7 +141,8 @@ class DeepLinkManager: ObservableObject {
         switch takeArrival(for: navigator) {
         case .reader:
             guard let verse = pendingVerseId else { return }
-            navigator.open(ContentView.reader(verseID: verse, translationID: pendingTranslationId, planMode: pendingPlanMode))
+            navigator.open(ContentView.reader(verseID: verse, translationID: pendingTranslationId,
+                                              planMode: pendingPlanMode, reading: pendingReading))
             clearPending()
         case .writing(let id, let opensAssistant):
             navigator.openWriting(id: id, opensAssistant: opensAssistant)
@@ -279,15 +282,17 @@ class DeepLinkManager: ObservableObject {
             print("DeepLinkManager: Navigating to verse \(verseId), translation: \(availableTranslationId ?? "default")")
             openReader(at: verseId, translationID: availableTranslationId, scene: scene)
         case .reading(let verseId, let endVerseId, let openExternal):
+            let reading = PlanReadingLink(url)
             if openExternal {
                 print("DeepLinkManager: Opening reading in external app sv=\(verseId)")
-                openInExternalApp(sv: verseId, ev: endVerseId ?? verseId, scene: scene)
+                openInExternalApp(sv: verseId, ev: endVerseId ?? verseId, reading: reading, scene: scene)
             } else {
                 print("DeepLinkManager: Opening reading at verse \(verseId) in plan mode")
                 arrive(.reader, scene: scene)
                 pendingVerseId = verseId
                 pendingTranslationId = nil
                 pendingPlanMode = true
+                pendingReading = reading
             }
         case .strongs(let key):
             print("DeepLinkManager: Strongs link \(key) not yet supported for deep linking")
@@ -312,6 +317,7 @@ class DeepLinkManager: ObservableObject {
         pendingVerseId = verse
         pendingTranslationId = translationID
         pendingPlanMode = false
+        pendingReading = nil
     }
 
     private func cancelCommentaryRead() {
@@ -373,13 +379,14 @@ class DeepLinkManager: ObservableObject {
         pendingVerseId = nil
         pendingTranslationId = nil
         pendingPlanMode = false
+        pendingReading = nil
     }
 
     func clearPendingDeckImport() {
         pendingDeckImportURL = nil
     }
 
-    private func openInExternalApp(sv: Int, ev: Int, scene: String?) {
+    private func openInExternalApp(sv: Int, ev: Int, reading: PlanReadingLink?, scene: String?) {
         let settings = UserDatabase.shared.getSettings()
         guard let appName = settings.planExternalBible,
               appName != "None",
@@ -391,6 +398,7 @@ class DeepLinkManager: ObservableObject {
             arrive(.reader, scene: scene)
             pendingVerseId = sv
             pendingPlanMode = true
+            pendingReading = reading
             return
         }
         UIApplication.shared.open(url)

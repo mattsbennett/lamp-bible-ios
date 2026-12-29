@@ -33,7 +33,7 @@ class PlanMetaData {
 
     init(
         id: String, plan: Plan, date: Date, userSettings: UserSettings,
-        translations: TranslationDatabase = .shared,
+        translations: TranslationDatabase = .shared, translationID: String? = nil,
         readDay: (String, Int) throws -> PlanDay? = { try ReadingPlanLibrary.planDay(planId: $0, day: $1) }
     ) {
         var readingTimeAcc: Int = 0
@@ -58,7 +58,8 @@ class PlanMetaData {
         self.description = planDay.getReadingsDescription()
         let readings = planDay.readings
 
-        let translationId = UserSettings.readerTranslation(savedAs: userSettings.readerTranslationId, in: translations)
+        let translationId = translationID
+            ?? UserSettings.readerTranslation(savedAs: userSettings.readerTranslationId, in: translations)
 
         for (index, reading) in readings.enumerated() {
             let sv = reading.sv
@@ -197,16 +198,21 @@ final class PlanMetaDataCache: @unchecked Sendable {
         translations: TranslationDatabase = .shared,
         readDay: (String, Int) throws -> PlanDay? = { try ReadingPlanLibrary.planDay(planId: $0, day: $1) }
     ) -> PlanMetaData {
+        lock.lock()
+        let started = generation
+        lock.unlock()
+
+        // Looked up once: the figures kept under a translation are its own.
+        let translationID = UserSettings.readerTranslation(savedAs: userSettings.readerTranslationId, in: translations)
         let key = Key(
             planId: LampExactID(plan.id),
             dayNum: plan.getPlanDay(date: date),
             year: Calendar.iso8601.component(.year, from: date),
-            translationId: LampExactID(UserSettings.readerTranslation(savedAs: userSettings.readerTranslationId, in: translations)),
+            translationId: LampExactID(translationID),
             wpm: userSettings.planWpm
         )
 
         lock.lock()
-        let started = generation
         if let cached = entries[key] {
             lock.unlock()
             return cached
@@ -216,7 +222,7 @@ final class PlanMetaDataCache: @unchecked Sendable {
         // Built outside the lock: this is the expensive part, and building the
         // same entry twice is harmless.
         let built = PlanMetaData(id: plan.id, plan: plan, date: date, userSettings: userSettings,
-                                 translations: translations, readDay: readDay)
+                                 translations: translations, translationID: translationID, readDay: readDay)
 
         // Never memoise a build whose databases could not be read: the key
         // cannot change afterwards, so a cached failure would survive every

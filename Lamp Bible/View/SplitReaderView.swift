@@ -44,6 +44,7 @@ struct SplitReaderView: View {
     /// The plan `initialVerseId` was chosen from, in plan mode: plans can
     /// share a passage, and the reading opens in the one it was tapped in.
     var initialPlanId: String? = nil
+    var initialReadingId: String? = nil
 
     @State private var requestScrollToVerseId: Int? = nil
     @State private var requestScrollAnimated: Bool = true
@@ -560,6 +561,7 @@ struct SplitReaderView: View {
             translationId: initialTranslationId,
             initialVerseId: initialVerseId,
             initialPlanId: initialPlanId,
+            initialReadingId: initialReadingId,
             onVerseAction: handleVerseAction,
             requestScrollToVerseId: $requestScrollToVerseId,
             requestScrollAnimated: $requestScrollAnimated,
