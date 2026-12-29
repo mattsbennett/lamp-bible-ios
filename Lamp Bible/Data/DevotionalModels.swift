@@ -781,6 +781,26 @@ extension Devotional {
         markdownContent = text
     }
 
+    /// Drops the pictures and recordings nothing in the writing names. The
+    /// list keeps one whose link was taken out of the text, and whoever is
+    /// sent the writing would have it still.
+    mutating func leaveOutUnnamedMedia() {
+        guard let listed = media else { return }
+        media = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        func json(_ value: some Encodable) -> String? { (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } }
+        let words = json(self) ?? ""
+        let named = listed.filter { ref in
+            [ref.id, ref.filename].contains { name in
+                // As it stands inside the quotes of a string.
+                guard let quoted = json([name])?.dropFirst(2).dropLast(2), !quoted.isEmpty else { return true }
+                return words.contains(quoted) || words.removingPercentEncoding?.contains(quoted) == true
+            }
+        }
+        media = named.isEmpty ? nil : named
+    }
+
     /// The text of a writing kept as blocks. Blocks hold no definitions, so
     /// all there are go back to the field.
     private mutating func takeBlocks(_ text: String, from opened: Opened) throws {

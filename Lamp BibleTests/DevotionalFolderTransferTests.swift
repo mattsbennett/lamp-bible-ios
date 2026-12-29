@@ -532,13 +532,14 @@ final class DevotionalFolderTransferTests: XCTestCase {
     /// Titles alike, or alike once what a file name can't hold is taken out,
     /// each keep a file of their own.
     func testWritingsOfOneTitleAreWrittenOutApart() throws {
-        let titles = ["Morning", "morning", "A/B", "A:B", "Morning 2", "Caf\u{E9}", "Cafe\u{301}"]
+        let titles = ["Morning", "morning", "A/B", "A:B", "Morning 2", "Caf\u{E9}", "Cafe\u{301}", "Stra\u{DF}e", "Strasse"]
         let ids = titles.indices.map { "writing-\($0)" }
         let urls = try manager.exportAllDevotionals(
             zip(titles, ids).map { makeDevotional(id: $1, title: $0) }, moduleId: moduleId, to: folder, store: store
         )
         XCTAssertEqual(urls.map { $0.lastPathComponent.precomposedStringWithCanonicalMapping }, [
             "Morning.md", "morning 2.md", "A-B.md", "A-B 2.md", "Morning 2 2.md", "Caf\u{E9}.md", "Caf\u{E9} 2.md",
+            "Stra\u{DF}e.md", "Strasse 2.md",
         ])
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "md" }
@@ -546,6 +547,29 @@ final class DevotionalFolderTransferTests: XCTestCase {
         for (url, id) in zip(urls, ids) {
             XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains(id), id)
         }
+    }
+
+    /// A file here from another writing, edited since perhaps, is left as it
+    /// is. A writing's own is written over, whatever it's exported with.
+    func testAnExportLeavesAnotherWritingsFileAlone() throws {
+        func names(_ ids: [String], _ title: String = "Morning") throws -> [String] {
+            try manager.exportAllDevotionals(
+                ids.map { makeDevotional(id: $0, title: title) }, moduleId: moduleId, to: folder, store: store
+            ).map(\.lastPathComponent)
+        }
+        XCTAssertEqual(try names(["earlier"], "Morning 2"), ["Morning 2.md"])
+        let earlier = folder.appendingPathComponent("Morning 2.md")
+        let edited = try String(contentsOf: earlier, encoding: .utf8) + "\nMine."
+        try edited.write(to: earlier, atomically: true, encoding: .utf8)
+        let own = folder.appendingPathComponent("Evening.md")
+        try "No front matter.".write(to: own, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(try names(["a", "b"]), ["Morning.md", "Morning 3.md"])
+        XCTAssertEqual(try names(["b", "a"]), ["Morning 3.md", "Morning.md"])
+        let one = try manager.exportDevotional(makeDevotional(id: "c", title: "Evening"), moduleId: moduleId, to: folder, store: store)
+        XCTAssertEqual(one.lastPathComponent, "Evening 2.md")
+        XCTAssertEqual(try String(contentsOf: earlier, encoding: .utf8), edited)
+        XCTAssertEqual(try String(contentsOf: own, encoding: .utf8), "No front matter.")
     }
 
     /// The combined document is what someone reads outside the app: every

@@ -145,9 +145,15 @@ class DevotionalSharingManager {
     }
 
     /// Share a devotional using the system share sheet (with media support)
-    func share(_ devotional: Devotional, moduleId: String, from viewController: UIViewController? = nil, sourceView: UIView? = nil) {
+    func share(
+        _ devotional: Devotional, moduleId: String, store: WritingStore = .shared,
+        from viewController: UIViewController? = nil, sourceView: UIView? = nil
+    ) {
         do {
-            let fileURL = try exportForSharing(devotional, moduleId: moduleId)
+            let fileURL = try exportForSharing(devotional, moduleId: moduleId, store: store)
+            #if DEBUG && targetEnvironment(simulator)
+            if let share = Self.sharesInstead { return share(fileURL) }
+            #endif
 
             var items: [Any] = [fileURL]
 
@@ -162,6 +168,11 @@ class DevotionalSharingManager {
             print("[DevotionalSharingManager] Export failed: \(error)")
         }
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// Set by a test, to be given the file in place of the share sheet.
+    static var sharesInstead: ((URL) -> Void)?
+    #endif
 
     // MARK: What a shared writing goes without
 

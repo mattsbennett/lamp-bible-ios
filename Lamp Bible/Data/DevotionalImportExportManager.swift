@@ -6,6 +6,8 @@
 //
 
 import Foundation
+import LampCore
+import LampModuleKit
 import UIKit
 
 /// Manages markdown import/export for writing
@@ -193,11 +195,11 @@ class DevotionalImportExportManager {
 
         // Generate markdown with media references
         let markdown = generateMarkdownWithMedia(devotional)
-        let fileName = sanitizeFilename(devotional.meta.title) + ".md"
-        let fileURL = exportDir.appendingPathComponent(fileName)
+        var used = Set<String>()
+        let fileURL = exportURL(for: devotional, in: exportDir, used: &used)
 
         try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
-        print("[DevotionalExport] Exported \(fileName)")
+        print("[DevotionalExport] Exported \(fileURL.lastPathComponent)")
 
         return fileURL
     }
@@ -249,12 +251,11 @@ class DevotionalImportExportManager {
 
                 // Generate markdown with media references
                 let markdown = generateMarkdownWithMedia(devotional)
-                let fileName = Self.unusedName(sanitizeFilename(devotional.meta.title), in: &names) + ".md"
-                let fileURL = exportDir.appendingPathComponent(fileName)
+                let fileURL = exportURL(for: devotional, in: exportDir, used: &names)
 
                 try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
                 exportedURLs.append(fileURL)
-                print("[DevotionalExport] Exported \(fileName)")
+                print("[DevotionalExport] Exported \(fileURL.lastPathComponent)")
             } catch {
                 print("[DevotionalExport] Failed to export '\(devotional.meta.title)': \(error)")
             }
@@ -372,15 +373,29 @@ class DevotionalImportExportManager {
         return folder
     }
 
-    /// `name`, or with a number where another writing of this export has it,
-    /// as a disk that ignores case and accents' spelling would say.
-    private static func unusedName(_ name: String, in used: inout Set<String>) -> String {
-        var unused = name, number = 2
-        while !used.insert(unused.precomposedStringWithCanonicalMapping.lowercased()).inserted {
-            unused = "\(name) \(number)"
+    /// The file `devotional` is written out to: named by its title, with a
+    /// number where that's another writing's, of this export or one before it.
+    /// `used` holds this export's names, as a disk that ignores case has them.
+    private func exportURL(for devotional: Devotional, in folder: URL, used: inout Set<String>) -> URL {
+        let title = sanitizeFilename(devotional.meta.title)
+        var name = title, number = 2
+        while true {
+            let url = folder.appendingPathComponent(name + ".md")
+            let key = LampBookMediaFiles.fileSystemKey(name)
+            if !used.contains(key), isFree(url, for: devotional.meta.id) {
+                used.insert(key)
+                return url
+            }
+            name = "\(title) \(number)"
             number += 1
         }
-        return unused
+    }
+
+    /// Nothing is there, or what is was written out from this writing.
+    private func isFree(_ url: URL, for id: String) -> Bool {
+        guard fileManager.fileExists(atPath: url.path) else { return true }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return LampExactID.same(MarkdownDevotionalConverter.parseMarkdown(text).meta.id, id)
     }
 
     private func sanitizeFilename(_ title: String) -> String {

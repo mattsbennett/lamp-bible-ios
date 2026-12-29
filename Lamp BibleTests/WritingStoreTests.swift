@@ -1616,47 +1616,154 @@ final class WritingStoreTests: XCTestCase {
     }
 
     /// Shared before a save, and before the page has reported: the file has
-    /// the words on the page, and none taken out of them.
+    /// the words on the page, and nothing taken out of them.
     @MainActor func testASharedWritingHasTheWordsOnThePage() async throws {
         DevotionalView.autosaveIsHeld = true
-        var given: [Devotional] = []
-        DevotionalView.sharesInstead = { given.append($0) }
+        var given: [URL] = []
+        DevotionalSharingManager.sharesInstead = { given.append($0) }
         defer {
             DevotionalView.autosaveIsHeld = false
-            DevotionalView.sharesInstead = nil
+            DevotionalSharingManager.sharesInstead = nil
         }
+        enum Read: CaseIterable { case never, before, after }
         for mode in ["Visual Edit", "Markdown Edit"] {
-            given = []
-            let (hosted, store, id) = try await hostedWriting("Opening words. Between us only.")
-            defer { hosted.close() }
-            try await startEditing(hosted, mode)
-            let share = try await hosted.modeChoice("Share Writing File")
-            try await type(" Between us only.", insert: false, in: hosted, markdown: mode == "Markdown Edit")
-            share.performWithSender(nil, target: nil)
-            try await hosted.eventually("the file, \(mode)") { !given.isEmpty }
-            let writing = try XCTUnwrap(given.first)
-            let url = try DevotionalSharingManager.shared.exportForSharing(writing, moduleId: "journal", store: store)
-            defer { try? FileManager.default.removeItem(at: url) }
-            let file = try String(contentsOf: url, encoding: .utf8)
-            XCTAssertTrue(file.contains("Opening words."), mode)
-            XCTAssertFalse(file.contains("Between us"), mode)
-            // Nothing was saved for it.
-            let stored = try await text(store, id)
-            XCTAssertEqual(stored, "Opening words. Between us only.", mode)
-            guard mode == "Visual Edit" else { continue }
-            // A page that doesn't answer may hold more taken out: said, and
-            // nothing is given.
-            given = []
-            _ = hosted.spoken
-            let stuck = StuckPage(try XCTUnwrap(hosted.find(WKWebView.self)), upTo: .seconds(20))
-            defer { stuck.letGo() }
-            try await hosted.eventually("the page stuck") { stuck.isHeld }
-            share.performWithSender(nil, target: nil)
-            try await hosted.eventually("what happened") { hosted.says("Not Shared") }
-            XCTAssertTrue(stuck.isHeld)
-            XCTAssertEqual(given.count, 0)
-            keepShot("writing-not-shared", of: hosted)
+            for reading in Read.allCases {
+                given = []
+                let name = "\(mode), read \(reading)"
+                let (hosted, store, id) = try await hostedWriting("Opening words. Between us only.")
+                defer { hosted.close() }
+                try await startEditing(hosted, mode)
+                let share = try await hosted.modeChoice("Share Writing File"), read = try await hosted.modeChoice("Read")
+                let page = try XCTUnwrap(hosted.find(WKWebView.self))
+                // The page reports only as editing ends.
+                _ = try await page.evaluateJavaScript("window.later = window.setTimeout; window.setTimeout = () => 1; true")
+                try await type(" Between us only.", insert: false, in: hosted, markdown: mode == "Markdown Edit")
+                _ = try await page.evaluateJavaScript("window.setTimeout = window.later; true")
+                if reading != .never {
+                    page.evaluateJavaScript(
+                        "(() => { const end = Date.now() + 1000; while (Date.now() < end) {} })()", completionHandler: nil)
+                }
+                if reading == .before {
+                    read.performWithSender(nil, target: nil)
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+                share.performWithSender(nil, target: nil)
+                if reading == .after {
+                    try await Task.sleep(for: .milliseconds(150))
+                    read.performWithSender(nil, target: nil)
+                }
+                try await hosted.eventually("the file, \(name)") { !given.isEmpty }
+                let url = try XCTUnwrap(given.first)
+                defer { try? FileManager.default.removeItem(at: url) }
+                let file = try String(contentsOf: url, encoding: .utf8)
+                XCTAssertTrue(file.contains("Opening words."), name)
+                XCTAssertFalse(file.contains("Between us"), name)
+                guard reading == .never else { continue }
+                // Nothing was saved for it.
+                let stored = try await text(store, id)
+                XCTAssertEqual(stored, "Opening words. Between us only.", name)
+            }
         }
+    }
+
+    @MainActor func testAPictureTakenOutOfTheTextIsNotShared() async throws {
+        DevotionalView.autosaveIsHeld = true
+        var given: URL?
+        DevotionalSharingManager.sharesInstead = { given = $0 }
+        defer {
+            DevotionalView.autosaveIsHeld = false
+            DevotionalSharingManager.sharesInstead = nil
+        }
+        let store = try await claimedStore(), link = "![Map](lamp-media://abc/map.png)"
+        try store.ensureMediaFolder(writingId: "abc", moduleId: "journal")
+        try Data([1]).write(to: store.mediaFolder(writingId: "abc", moduleId: "journal").appendingPathComponent("map.png"))
+        try await arrive("Opening words. \(link)", 100, in: store)
+        let entry = try await store.writing(id: "abc", in: "journal")
+        let writing = try XCTUnwrap(entry?.toDevotional())
+        XCTAssertEqual(writing.media?.map(\.filename), ["map.png"])
+        let hosted = Hosted(NavigationStack {
+            DevotionalView(devotional: writing, moduleId: "journal", store: store, since: store.database.personalWrites.count)
+        })
+        defer { hosted.close() }
+        try await hosted.eventually("the page") { await hosted.pageText()?.isEmpty == false }
+        try await startEditing(hosted, "Markdown Edit")
+        let share = try await hosted.modeChoice("Share Writing File")
+        try await type(link, insert: false, in: hosted, markdown: true)
+        share.performWithSender(nil, target: nil)
+        try await hosted.eventually("the file") { given != nil }
+        let url = try XCTUnwrap(given)
+        defer { try? FileManager.default.removeItem(at: url) }
+        // With a picture listed it would be an archive.
+        let file = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(file.contains("Opening words."))
+        XCTAssertFalse(file.contains("map.png"))
+    }
+
+    /// A page that doesn't answer may hold more taken out: said, and nothing
+    /// is given.
+    @MainActor func testAPageThatDoesNotAnswerSharesNothing() async throws {
+        var given: [URL] = []
+        DevotionalSharingManager.sharesInstead = { given.append($0) }
+        defer { DevotionalSharingManager.sharesInstead = nil }
+        let (hosted, _, _) = try await hostedWriting("Opening words.")
+        defer { hosted.close() }
+        try await startEditing(hosted, "Visual Edit")
+        let share = try await hosted.modeChoice("Share Writing File")
+        _ = hosted.spoken
+        let stuck = StuckPage(try XCTUnwrap(hosted.find(WKWebView.self)), upTo: .seconds(20))
+        defer { stuck.letGo() }
+        try await hosted.eventually("the page stuck") { stuck.isHeld }
+        share.performWithSender(nil, target: nil)
+        try await hosted.eventually("what happened") { hosted.says("Not Shared") }
+        XCTAssertTrue(stuck.isHeld)
+        XCTAssertEqual(given.count, 0)
+        // It slides in.
+        try await Task.sleep(for: .milliseconds(800))
+        keepShot("writing-not-shared", of: hosted)
+    }
+
+    /// Shared, and closed before the page answers: nothing comes up over
+    /// what's shown next, nor writes over a file it's sharing.
+    @MainActor func testAWritingClosedAsItIsSharedSharesNothing() async throws {
+        var given: [URL] = []
+        DevotionalSharingManager.sharesInstead = { given.append($0) }
+        defer { DevotionalSharingManager.sharesInstead = nil }
+        let store = try await claimedStore(), shown = HeldHost.Shown()
+        let (hosted, line) = try await openHeld(store, in: shown)
+        defer { hosted.close() }
+        try await startEditing(hosted, "Visual Edit")
+        let share = try await hosted.modeChoice("Share Writing File")
+        let page = try XCTUnwrap(hosted.find(WKWebView.self))
+        page.evaluateJavaScript("(() => { const end = Date.now() + 500; while (Date.now() < end) {} })()", completionHandler: nil)
+        share.performWithSender(nil, target: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        shown.isOpen = false
+        try await hosted.eventually("the view to go") { line.putBack == nil }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(given.count, 0)
+        withExtendedLifetime(page) {}
+    }
+
+    /// The list keeps a picture whose link was taken out of the text. What's
+    /// shared goes without it, but for one named anywhere else.
+    func testASharedWritingLeavesOutPicturesNothingNames() {
+        func ref(_ id: String, _ file: String) -> DevotionalMediaReference {
+            .init(id: id, type: .image, filename: file, mimeType: "image/png")
+        }
+        var writing = draft("Held")
+        writing.markdownContent = "![A](media/kept) ![B](media/by%20file.png) ![C](lamp-media://abc/a%20\"b\".png)"
+        writing.content = .blocks([])
+        writing.footnotesText = "[^1]: ![D](media/noted)"
+        writing.media = [
+            ref("kept", "1.png"), ref("x1", "by file.png"), ref("lamp-media://abc/a%20\"b\".png", "a \"b\".png"),
+            ref("noted", "2.png"), ref("gone", "gone.png"),
+        ]
+        writing.leaveOutUnnamedMedia()
+        XCTAssertEqual(writing.media?.map(\.filename), ["1.png", "by file.png", "a \"b\".png", "2.png"])
+        writing.markdownContent = "Words."
+        writing.footnotesText = nil
+        writing.leaveOutUnnamedMedia()
+        XCTAssertNil(writing.media)
     }
 
     /// The page is slow with its last report while another device's version
@@ -4992,7 +5099,13 @@ final class WritingStoreTests: XCTestCase {
     @MainActor func testClosingEditUsesMediaRegisteredAfterRecovery() async throws {
         DevotionalView.autosaveIsHeld = true
         defer { DevotionalView.autosaveIsHeld = false }
-        let store = try await claimedStore(), shown = HeldHost.Shown()
+        var store = try await claimedStore()
+        let shown = HeldHost.Shown(), isRecovering = OSAllocatedUnfairLock(initialState: false)
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        store.beforePutBack = {
+            isRecovering.withLock { $0 = true }
+            for await _ in gate {}
+        }
         let (hosted, line) = try await openHeld(store, in: shown)
         defer { hosted.close() }
         try await startEditing(hosted, "Visual Edit")
@@ -5006,13 +5119,10 @@ final class WritingStoreTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(600))
         try await loseJournalElsewhere(store)
 
-        let (gate, open) = AsyncStream<Void>.makeStream()
-        line.enqueue {
-            for await _ in gate {}
-            return .ended
-        }
         shown.phase = .background
-        try await Task.sleep(for: .milliseconds(300))
+        try await hosted.eventually("the save that moves it") { isRecovering.withLock { $0 } }
+        try await type(" Last.", in: hosted, markdown: false)
+        try await Task.sleep(for: .milliseconds(600))
         picker.onImageSelected(UIGraphicsImageRenderer(size: .init(width: 2, height: 2)).image { _ in })
         shown.isOpen = false
         try await hosted.eventually("the view to go") { line.putBack == nil }
@@ -5026,7 +5136,7 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(everywhere.map(\.id), [recovered])
         let held = try await store.database.phone.library.heldWriting(id: recovered)
         let writing = try XCTUnwrap(held)
-        XCTAssertTrue(writing.content.hasPrefix("Text of Held Later."), writing.content)
+        XCTAssertTrue(writing.content.hasPrefix("Text of Held Later. Last."), writing.content)
         let media = DevotionalMediaReference.list(fromJSON: writing.mediaJSON) ?? []
         XCTAssertEqual(media.count, 1)
         let picture = try XCTUnwrap(media.first)

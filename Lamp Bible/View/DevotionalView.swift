@@ -1046,6 +1046,7 @@ struct DevotionalView: View {
 
     // Auto-save - use longer debounce and simpler mechanism
     @State private var saveTask: Task<Void, Never>?
+    @State private var sharing: Task<Void, Never>?
     @State private var lastSaveTime: Date = Date.distantPast
 
     // Save/Sync status
@@ -1286,6 +1287,7 @@ struct DevotionalView: View {
         }
         .onDisappear {
             pinTask?.cancel()
+            sharing?.cancel()
             assistantRequest = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in letGo() }
@@ -2777,10 +2779,14 @@ struct DevotionalView: View {
     private var isSaving: Bool { saveLine.isBusy }
 
     /// Shares the writing as a file, with the words now on the page. Those
-    /// last saved or reported can hold a passage taken out since.
+    /// last saved or reported can hold a passage taken out since. Ends with
+    /// the view: a page slow to answer mustn't share over what's shown next.
     private func shareDevotional() {
-        Task { @MainActor in
-            guard await takeUnreported(within: 5) != .unread else {
+        sharing?.cancel()
+        sharing = Task { @MainActor in
+            let words = await wordsOnPage()
+            guard !Task.isCancelled else { return }
+            guard let words else {
                 putBackToast = LampToast(
                     title: "Not Shared", message: "The writing is slow to respond. Please try again in a moment.",
                     systemImage: "exclamationmark.circle.fill", isError: true, seconds: 8
@@ -2788,20 +2794,30 @@ struct DevotionalView: View {
                 return
             }
             var shared = devotional
-            do { try shared.take(markdownContent, from: opened) } catch {
+            do { try shared.take(words, from: opened) } catch {
                 saveState = .error
                 return
             }
-            #if DEBUG && targetEnvironment(simulator)
-            if let share = Self.sharesInstead { return share(shared) }
-            #endif
-            DevotionalSharingManager.shared.share(shared, moduleId: moduleId)
+            shared.leaveOutUnnamedMedia()
+            DevotionalSharingManager.shared.share(shared, moduleId: moduleId, store: store)
         }
     }
 
+    /// The text as the page has it, or nil where the page doesn't say. It's
+    /// asked again if another text was loaded, or editing ended, meanwhile.
+    private func wordsOnPage() async -> String? {
+        for _ in 0..<3 {
+            guard let page = tiptapCoordinator else { return markdownContent }
+            let generation = documentGeneration, asked = mode
+            guard let live = await Self.readPage(page, within: 5) else { return nil }
+            guard generation == documentGeneration, page === tiptapCoordinator, asked == mode else { continue }
+            // Once editing has ended, its last report is in before this answer.
+            return mode == .edit && live != markdownContent && isTyped(live) ? saveLine.pageText(live) : markdownContent
+        }
+        return nil
+    }
+
     #if DEBUG && targetEnvironment(simulator)
-    /// Set by a test, to be given what would be shared.
-    static var sharesInstead: ((Devotional) -> Void)?
     /// Set by a test that must see another save do the saving.
     static var autosaveIsHeld = false
     #endif
