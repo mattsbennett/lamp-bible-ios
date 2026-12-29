@@ -2491,7 +2491,8 @@ final class NotesPane {
     private func joined(
         _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, load number: Int, recovered: Bool = false
     ) -> [NoteSection] {
-        draft.map { section in
+        guard recovered || elsewhere.contains(where: { $0.scope == scope }) else { return draft }
+        return draft.map { section in
             let was = base.first { $0.verseStart == section.verseStart }
             guard section.holdsText, was.map({ noteFingerprint([$0]) != noteFingerprint([section]) }) ?? true else {
                 return section
@@ -2798,6 +2799,15 @@ final class NotesPane {
         guard !isDiscarded(written, in: Draft(
             scope: scope, localDeletions: source?.localDeletions ?? 0, since: since, load: number
         )) else { return }
+        // Moved since, and changed by another editor: newer words than these,
+        // which are asked about unless they are there too.
+        if scope == load.scope, number == load.number, let moved = sections.first(where: { $0.identity == section.identity }),
+           moved.verseStart != section.verseStart, moved.content != section.content, !content.hasPrefix(moved.content) {
+            if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !moved.content.contains(content) {
+                askAbout([written], over: [], in: scope, source: source, since: since, load: number, store: store)
+            }
+            return
+        }
         if scope == load.scope, since == load.since, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
            let index = sections.firstIndex(where: { $0.identity == section.identity })
             ?? Self.index(of: section, in: sections) ?? sections.firstIndex(where: { moved in

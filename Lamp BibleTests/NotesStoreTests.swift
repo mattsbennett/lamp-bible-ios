@@ -859,6 +859,26 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(rows.map { "\($0.verse) \($0.content)" }, ["5 First", "7 Second, and more"])
     }
 
+    /// Two editors had one note. The one closed first hands back its words
+    /// once the note has others, at other verses.
+    @MainActor func testALateReplyLeavesTheNewerWordsOfANoteMovedSince() async throws {
+        for (late, question) in [("", []), ("First, and more", ["First, and more"]), ("Newer", [])] {
+            let store = try await claimedNotes()
+            try await store.saveChapter([.verse(3, content: "First")], base: [], in: scope)
+            let pane = await panel(on: store), asked = Asked(pane)
+            let editor = pane.editing(pane.sections[0], store: store)
+            pane.sections[0].content = "Newer words"
+            pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
+            await save(pane, to: store)
+            editor.wrote(late)
+            pane.flushNotes(store: store)
+            await pane.waitForSaves()
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.map { "\($0.verse) \($0.content)" }, ["5 Newer words"], late)
+            XCTAssertEqual(asked.texts, question, late)
+        }
+    }
+
     /// Nor do they go to the note now at the verse it was moved from.
     @MainActor func testLateWordsDoNotGoToTheNoteNowAtTheVerseTheirsWasMovedFrom() async throws {
         for typedBefore in [false, true] {
@@ -1281,6 +1301,20 @@ final class NotesStoreTests: XCTestCase {
             let recorded = try await deleted(in: store)
             XCTAssertEqual(recorded, ["personal-notes:1001003"])
         }
+    }
+
+    /// The title is still in its old row, though the move was saved.
+    @MainActor func testTypingInAMovedNoteWithOnlyATitleLeavesOneThatArrivedThere() async throws {
+        let store = try await titledNotes([3: "Title"]), library = store.database.phone.library
+        let pane = await panel(on: store), asked = Asked(pane)
+        pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
+        await save(pane, to: store)
+        try await library.setPersonalVerseNote(reference: scope.verseId(5), content: "Arrived")
+        pane.sections[0].content = "Typed"
+        await save(pane, to: store)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertEqual(rows.map { "\($0.verse) \($0.title ?? "") \($0.content)" }, ["3 Title ", "5  Arrived"])
+        XCTAssertEqual(asked.texts, ["Typed"])
     }
 
     @MainActor func testANoteTypedWhereATitledOneWasMovedFromCanBeDeleted() async throws {

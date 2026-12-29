@@ -551,10 +551,14 @@ struct NotesStore {
             let section = drafts[note.verseId]?.stored
             // Moved onto a note the pane didn't show there: both stay. Any of
             // the verses it left may have its row, so none is deleted.
-            if let current, shown[note.verseId] == nil, let moved = drafts[note.verseId], !moved.movedFrom.isEmpty,
-               // Not one moved before the last save, and typed in again here.
-               !base.contains(where: { $0.identity == moved.identity && $0.verseStart == moved.verseStart }) {
-                let sources = moved.movedFrom.map(scope.verseId).filter { shown[$0] != nil && !drafted.contains($0) }
+            let moved = drafts[note.verseId]
+            let sources = (moved?.movedFrom ?? []).map(scope.verseId).filter { shown[$0] != nil && !drafted.contains($0) }
+            // One whose row has come here with an earlier save is only typed in.
+            let isMoving = !sources.isEmpty || moved.map { moved in
+                !moved.movedFrom.isEmpty
+                    && !base.contains { $0.identity == moved.identity && $0.verseStart == moved.verseStart }
+            } == true
+            if let current, shown[note.verseId] == nil, isMoving {
                 held.formUnion(sources)
                 kept.append(note.verseId)
                 if !([current] + sources.compactMap { stored[$0] }).contains(where: { $0.shown.saysTheWords(of: note.shown) }) {
