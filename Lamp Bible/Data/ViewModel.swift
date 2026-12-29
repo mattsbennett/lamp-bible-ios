@@ -34,7 +34,7 @@ class PlanMetaData {
     init(
         id: String, plan: Plan, date: Date, userSettings: UserSettings,
         translations: TranslationDatabase = .shared,
-        readDay: (String, Int) throws -> PlanDay? = ReadingPlanLibrary.planDay
+        readDay: (String, Int) throws -> PlanDay? = { try ReadingPlanLibrary.planDay(planId: $0, day: $1) }
     ) {
         var readingTimeAcc: Int = 0
         var readingMetaDataInit: [ReadingMetaData] = []
@@ -195,7 +195,7 @@ final class PlanMetaDataCache: @unchecked Sendable {
     func metaData(
         for plan: Plan, date: Date, userSettings: UserSettings,
         translations: TranslationDatabase = .shared,
-        readDay: (String, Int) throws -> PlanDay? = ReadingPlanLibrary.planDay
+        readDay: (String, Int) throws -> PlanDay? = { try ReadingPlanLibrary.planDay(planId: $0, day: $1) }
     ) -> PlanMetaData {
         let key = Key(
             planId: LampExactID(plan.id),

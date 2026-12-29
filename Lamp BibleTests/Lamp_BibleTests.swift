@@ -17625,10 +17625,11 @@ final class NoteEditorPageTests: XCTestCase {
             pane.closed(store: store)
             await pane.waitForSaves()
             XCTAssertEqual(discard.count, 1)
+            let leaveIt = try XCTUnwrap(discard.first)
             pane.appeared(asking: ask)
             run("insertFootnoteRef('8'); { const until = performance.now() + 5000; while (performance.now() < until) {} }", on: view)
             let start = Date()
-            discard[0]()
+            leaveIt()
             if closesMeanwhile {
                 try await Task.sleep(for: .milliseconds(200))
                 pane.closed(store: store)
@@ -19043,9 +19044,9 @@ final class CoreModuleSearchTests: XCTestCase {
                 """)
         }
         let hits = try queue.read { db in
-            try ModuleSearch.quizResults(in: db, source: "user", query: LampSearchQuery("hope"), filter: ModuleSearchFilter(), limit: 10)
+            try ModuleSearch.quizResults(in: db, source: "quiz:daily", query: LampSearchQuery("hope"), filter: ModuleSearchFilter(), limit: 10)
         }
-        XCTAssertEqual(hits.map(\.id), ["quiz:user:daily:7"], "the question, in the database its sheet reads it from")
+        XCTAssertEqual(hits.map(\.id), ["quiz:installed:daily:7"], "the question, in the module its sheet reads it from")
         XCTAssertEqual(hits.first?.title, "Who made the world?")
         XCTAssertEqual(hits.first?.moduleName, "Daily Quiz")
         XCTAssertEqual(hits.first?.verseId, 1_001_001)
@@ -19276,7 +19277,7 @@ final class SearchFeatureTests: XCTestCase {
         XCTAssertEqual(SearchBookRange.shortName(of: 40...66), "NT")
     }
 
-    func testReadingPlansAreSearchedByTheirDescriptions() throws {
+    func testReadingPlansAreSearchedByTheirDescriptions() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.plan]
@@ -19285,7 +19286,7 @@ final class SearchFeatureTests: XCTestCase {
         XCTAssertTrue(ModuleSearch.shared.getSearchableModules().contains { $0.type == .plan })
     }
 
-    func testQuizQuestionsAreFoundByTheirWordsNotTheirFieldNames() throws {
+    func testQuizQuestionsAreFoundByTheirWordsNotTheirFieldNames() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.quiz]
@@ -19685,8 +19686,8 @@ final class NewPlanTests: XCTestCase {
         XCTAssertEqual(form.restDays, [.saturday, .sunday])
     }
 
-    /// In the app's own store, the only one `ReadingPlanLibrary` reads.
-    func testAMadePlanIsReadLikeAnyOther() throws {
+    func testAMadePlanIsReadLikeAnyOther() async throws {
+        let store = try await UserModulesFixture.claimed(in: self)
         var form = NewPlanForm()
         form.name = "Test Plan \(UUID().uuidString.prefix(6))"
         form.tracks = [PlanFormTrack(passages: "Romans 1–8")]
@@ -19699,17 +19700,15 @@ final class NewPlanTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let url = folder.appendingPathComponent(id).appendingPathExtension("lamp")
-        let compiled = try LampModuleCompiler().compile(data: try draft.moduleJSON(), sourceFilename: "\(id).json", destinationURL: url)
-        // A test never claims there, so it takes no import.
-        try UserModulesFixture.copy(compiled, into: .shared)
-        defer { try? ModuleDatabase.shared.deletePlan(id: id) }
+        _ = try LampModuleCompiler().compile(data: try draft.moduleJSON(), sourceFilename: "\(id).json", destinationURL: url)
+        try await ModuleSyncManager(database: store).takeIn(Data(contentsOf: url), id: id, type: .plan)
 
-        XCTAssertTrue(ReadingPlanLibrary.allPlans().contains { $0.id == id && $0.name == form.name })
-        XCTAssertTrue(ReadingPlanLibrary.isUserPlan(id: id))
-        let bySource = ReadingPlanLibrary.plansBySource()
+        XCTAssertTrue(ReadingPlanLibrary.allPlans(database: store).contains { $0.id == id && $0.name == form.name })
+        XCTAssertTrue(ReadingPlanLibrary.isUserPlan(id: id, database: store))
+        let bySource = ReadingPlanLibrary.plansBySource(database: store)
         XCTAssertTrue(bySource.user.contains { $0.id == id })
         XCTAssertFalse(bySource.bundled.contains { $0.id == id })
-        let day = try XCTUnwrap(ReadingPlanLibrary.planDay(planId: id, day: 306))
+        let day = try XCTUnwrap(ReadingPlanLibrary.planDay(planId: id, day: 306, database: store))
         XCTAssertFalse(day.readings.isEmpty)
         XCTAssertEqual(day.readings.first?.sv, 45_001_001, "Romans 1")
     }
@@ -25753,11 +25752,11 @@ final class ModuleShareSelectionTests: XCTestCase {
         XCTAssertEqual(requests.map(\.type), [.translation, .dictionary, .dictionary, .commentary, .book, .plan, .quiz])
         XCTAssertEqual(requests.map(\.moduleID), ["t", "mine", "d", "c", "b", "reading", "q"])
         XCTAssertEqual(batch.deletions.map(\.type), [
-            .highlights, .translation, .dictionary, .dictionary, .commentary, .book, .plan, .devotional, .notes
+            .highlights, .translation, .dictionary, .dictionary, .commentary, .book, .plan, .devotional, .quiz, .notes
         ])
-        XCTAssertEqual(batch.deletions.map(\.moduleID), ["h", "t", "mine", "d", "c", "b", "reading", "w", "n"])
+        XCTAssertEqual(batch.deletions.map(\.moduleID), ["h", "t", "mine", "d", "c", "b", "reading", "w", "q", "n"])
         XCTAssertFalse(batch.canShare)
-        XCTAssertFalse(batch.canDelete)
+        XCTAssertTrue(batch.canDelete)
         for row in checked { selection.toggle(row) }
         XCTAssertFalse(selection.batch(in: sections).canShare)
         XCTAssertFalse(selection.batch(in: sections).canDelete)
@@ -25775,7 +25774,8 @@ final class ModuleShareSelectionTests: XCTestCase {
         selection.toggle(questions)
         let withQuiz = selection.batch(in: sections)
         XCTAssertTrue(withQuiz.canShare)
-        XCTAssertFalse(withQuiz.canDelete)
+        XCTAssertTrue(withQuiz.canDelete)
+        XCTAssertEqual(withQuiz.deletions.map(\.type), [.book, .quiz])
         selection.toggle(questions)
         for row in personal {
             selection.toggle(row)
@@ -25852,9 +25852,9 @@ final class ModuleShareSelectionTests: XCTestCase {
         let ids = ["t", "café", "d", "cafe\u{301}", "z", "a", "b", "café", "reading", "quiz"]
         XCTAssertEqual(requests.map { LampExactID($0.moduleID) }, ids.map { LampExactID($0) })
         XCTAssertEqual(requests.first { $0.moduleID == "a" }?.name, "a")
-        XCTAssertEqual(batch.deletions.map { LampExactID($0.moduleID) }, ids.dropLast().map { LampExactID($0) })
+        XCTAssertEqual(batch.deletions.map { LampExactID($0.moduleID) }, ids.map { LampExactID($0) })
         XCTAssertEqual(batch.deletions.map(\.type), [
-            .translation, .dictionary, .dictionary, .dictionary, .commentary, .commentary, .commentary, .book, .plan
+            .translation, .dictionary, .dictionary, .dictionary, .commentary, .commentary, .commentary, .book, .plan, .quiz
         ])
     }
 
@@ -27937,9 +27937,11 @@ extension XCTestCase {
     }
 }
 
-func claimCollections(_ database: ModuleDatabase) throws {
+func claimCollections(_ database: ModuleDatabase, except unclaimed: Set<ModuleType> = []) throws {
     try database.write { db in
-        for kind in ModuleType.allCases where !database.isClaimed(kind) { try database.recordClaim(kind, in: db) }
+        for kind in ModuleType.allCases where !unclaimed.contains(kind) && !database.isClaimed(kind) {
+            try database.recordClaim(kind, in: db)
+        }
     }
 }
 
@@ -34787,15 +34789,16 @@ extension FinalConversionTests {
             XCTAssertFalse(f.store.isSyncClaimed)
             let files = try await f.library.installedModuleFiles()
             XCTAssertTrue(files.isEmpty)
-            func questions() async throws -> Int {
-                try await Task.detached { [store = f.store] in try store.quizzes.getQuizQuestionCount(moduleId: "review") }.value
+            let old = try await f.store.read { db in
+                try QuizQuestion.filter(Column("quiz_module_id") == "review").fetchCount(db)
             }
-            let old = try await questions()
             XCTAssertEqual(old, 2)
             // Moved without that server's word, they are in a file still to be compared.
             f.store.conversionGate.clearRests()
             await moveHere(f)
-            let moved = try await questions()
+            let moved = try await Task.detached { [store = f.store] in
+                try store.quizzes.getQuizQuestionCount(moduleId: "review")
+            }.value
             XCTAssertEqual(moved, 2)
             XCTAssertEqual(try exceptions(f).standIns(unsettledAt: source).map(\.path), [quiz])
         }

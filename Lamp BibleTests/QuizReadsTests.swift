@@ -33,12 +33,12 @@ final class QuizReadsTests: XCTestCase {
     }
 
     func testLibraryWithoutQuizzesIsEmpty() async throws {
-        let store = try UserModulesFixture.empty(in: self)
+        let store = try await UserModulesFixture.claimed(in: self)
         let rows = try await QuizLibraryItem.load(database: store, includeBundle: false)
         XCTAssertTrue(rows.isEmpty)
     }
 
-    func testLibraryDayIncludesEveryReadingInPassageOrder() throws {
+    func testLibraryDayIncludesEveryReadingInPassageOrder() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { db in
             try db.execute(sql: """
@@ -46,16 +46,19 @@ final class QuizReadsTests: XCTestCase {
                 WHERE quiz_module_id = 'review' AND question_index = 0
                 """)
         }
+        try await convert(store, fetching: nil)
         let questions = try store.quizzes.questionsForDay(moduleId: "review", day: 1, ageGroup: "adult")
         XCTAssertEqual(questions.map(\.sv), [1001001, 1001002])
         XCTAssertTrue(try store.quizzes.questionsForDay(moduleId: "review", day: 2, ageGroup: "adult").isEmpty)
         XCTAssertTrue(try store.quizzes.questionsForDay(moduleId: "review", day: 1, ageGroup: "child").isEmpty)
     }
 
-    private func convert(_ store: ModuleDatabase, fetching server: LibraryServer?) async throws {
+    private func convert(
+        _ store: ModuleDatabase, fetching server: LibraryServer?, kinds: [ModuleType] = [.quiz]
+    ) async throws {
         let job = LibraryConversion(database: store, phone: store.phone,
                                     support: store.documentsURL.appendingPathComponent("Support"),
-                                    kinds: [.quiz], exceptionDefaults: conversionDefaults(), availableBytes: { _ in .max })
+                                    kinds: kinds, exceptionDefaults: conversionDefaults(), availableBytes: { _ in .max })
         if let server {
             let bundle = await server.file(LampSyncSettingsStore.path)
             let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
@@ -72,16 +75,20 @@ final class QuizReadsTests: XCTestCase {
         try store.write { try $0.execute(sql: "DELETE FROM quiz_questions; DELETE FROM quiz_modules") }
     }
 
-    /// One list for both owners. Encode the complete phone records, including
-    /// the raw JSON and optional count. Only question row IDs are local.
+    /// Encode the complete phone records, including the raw JSON and
+    /// optional count. Only question row IDs are local.
     private func answers(_ store: ModuleDatabase) throws -> [Data] {
         let reads = store.quizzes
-        let installed = store.isClaimed(.quiz)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let modules = try reads.getAllQuizModules()
         XCTAssertEqual(modules.map(\.id), ["review", "practice"])
         XCTAssertEqual(modules.map(\.questionsPerReading), [nil, 1])
+        XCTAssertEqual(modules.map(\.name), ["Day one", "Practice"])
+        XCTAssertEqual(modules.map(\.planId), ["start", "start"])
+        XCTAssertEqual(modules.map(\.description), ["Creation", nil])
+        XCTAssertEqual(modules.map { $0.ageGroups.map { [$0.id, $0.label, $0.ageRange] } },
+                       [[["adult", "Adult", "18+"]], [["adult", "Adult", "18+"]]])
         var values = [try encoder.encode(modules)]
         let plan = try reads.getQuizModulesForPlan(planId: "start")
         XCTAssertEqual(plan.map(\.id), modules.map(\.id))
@@ -90,7 +97,7 @@ final class QuizReadsTests: XCTestCase {
 
         var headers: [LampSearchedModule] = []
         let sources = try ModuleSearch(database: store).userQuizDatabases(filter: .default)
-        XCTAssertEqual(sources.map(\.id).sorted(), store.isClaimed(.quiz) ? ["quiz:practice", "quiz:review"] : ["user"])
+        XCTAssertEqual(sources.map(\.id).sorted(), ["quiz:practice", "quiz:review"])
         var indexes: [Int] = []
         for source in sources {
             try source.read { db in
@@ -123,32 +130,40 @@ final class QuizReadsTests: XCTestCase {
             )
             XCTAssertEqual(try reads.questionsForDay(moduleId: id, day: 1, ageGroup: "adult"), questions)
             XCTAssertEqual(questions.map(\.questionIndex), Array(0..<count))
+            XCTAssertEqual(questions.map { QuizTextParser.parse($0.questionJson).text }, id == "review"
+                ? ["Who was with God in the beginning?", "Who created the heavens?"] : ["What did God create?"])
+            XCTAssertEqual(questions.map { QuizTextParser.parse($0.answerJson).text }, id == "review"
+                ? ["The Word.", "God."] : ["The heavens and the earth."])
+            XCTAssertEqual(questions.map(\.theme), Array(repeating: "narrative", count: count))
+            XCTAssertEqual(questions.map(\.christFocused), id == "review" ? [true, false] : [false])
+            XCTAssertEqual(questions.map(\.references), Array(repeating: [1_001_001], count: count))
+            XCTAssertEqual(questions.map(\.crossReferences), id == "review" ? [[43_001_001], nil] : [nil])
             for var question in questions {
-                let single = try XCTUnwrap(reads.getQuizQuestion(moduleId: id, rowID: question.id, installed: installed))
+                let single = try XCTUnwrap(reads.getQuizQuestion(moduleId: id, rowID: question.id))
                 XCTAssertEqual(try encoder.encode(single), try encoder.encode(question))
-                XCTAssertNil(try reads.getQuizQuestion(moduleId: id, rowID: question.id, installed: !installed))
                 question.id = 0
                 values.append(try encoder.encode(question))
             }
         }
         XCTAssertNil(try reads.getQuizModule(id: "missing"))
-        XCTAssertNil(try reads.getQuizQuestion(moduleId: "missing", rowID: 1, installed: nil))
+        XCTAssertNil(try reads.getQuizQuestion(moduleId: "missing", rowID: 1))
         return values
     }
 
     func testEveryReadAfterFetchAndRebuild() async throws {
+        var found: [[Data]] = []
         for fetch in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(in: self)
-            let before = try answers(store)
             try await convert(store, fetching: fetch ? server : nil)
-            XCTAssertEqual(try answers(store), before)
+            found.append(try answers(store))
         }
+        XCTAssertEqual(found[0], found[1])
     }
 
     func testRemovedFileKeepsOtherQuizzesAndOtherKinds() async throws {
         let store = try UserModulesFixture.settled(in: self)
-        try await convert(store, fetching: nil)
         try store.write { try $0.execute(sql: "UPDATE plans SET name = 'God' WHERE id = 'start'") }
+        try await convert(store, fetching: nil, kinds: [.quiz, .plan])
         // Keep the published listing, as a reader racing a removal would see it.
         let files = try store.phone.installedModules()
         let removed = try XCTUnwrap(files.first { $0.module.id == "practice" })
@@ -216,14 +231,13 @@ final class QuizReadsTests: XCTestCase {
         }
     }
 
-    func testEqualNamesUseIDBeforeAndAfterClaim() async throws {
+    func testEqualNamesUseID() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { try $0.execute(sql: "UPDATE quiz_modules SET name = 'Quiz'") }
         func checkOrder() throws {
             XCTAssertEqual(try store.quizzes.getAllQuizModules().map(\.id), ["practice", "review"])
             XCTAssertEqual(try store.quizzes.getQuizModulesForPlan(planId: "start").map(\.id), ["practice", "review"])
         }
-        try checkOrder()
         try await convert(store, fetching: nil)
         let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
         try await store.phone.load { files }
@@ -246,8 +260,9 @@ final class QuizReadsTests: XCTestCase {
         }
     }
 
-    func testSheetWaitsForGroupAndResetsForShorterList() throws {
+    func testSheetWaitsForGroupAndResetsForShorterList() async throws {
         let store = try UserModulesFixture.settled(in: self)
+        try await convert(store, fetching: nil)
         let questions = try store.quizzes.getQuizQuestionsForReading(
             moduleId: "review", day: 1, sv: 1_001_001, ev: 1_001_001, ageGroup: "adult"
         )
@@ -281,6 +296,13 @@ final class QuizReadsTests: XCTestCase {
         let phrase: Bool
     }
 
+    private let withGod = Hit(module: "review", name: "Day one", question: "Who was with God in the beginning?",
+                              answer: "The Word.", verse: 1_001_001, phrase: false)
+    private let creator = Hit(module: "review", name: "Day one", question: "Who created the heavens?",
+                              answer: "<mark>God</mark>.", verse: 1_001_001, phrase: false)
+    private let created = Hit(module: "practice", name: "Practice", question: "What did God create?",
+                              answer: "The heavens and the earth.", verse: 1_001_001, phrase: false)
+
     private func search(_ store: ModuleDatabase) throws -> [[Hit]] {
         let search = ModuleSearch(database: store)
         var filter = ModuleSearchFilter(types: [.quiz], moduleIds: ["practice", "review"])
@@ -291,8 +313,7 @@ final class QuizReadsTests: XCTestCase {
             XCTAssertEqual(page.results.count, min(limit, 3))
             XCTAssertEqual(Set(page.results.map(\.id)).count, page.results.count)
             pages.append(page.results.map { hit in
-                let source = store.isClaimed(.quiz) ? "installed" : "user"
-                XCTAssertTrue(hit.id.hasPrefix("quiz:\(source):\(hit.moduleId):"))
+                XCTAssertTrue(hit.id.hasPrefix("quiz:installed:\(hit.moduleId):"))
                 return Hit(module: hit.moduleId, name: hit.moduleName, question: hit.title, answer: hit.snippet,
                            verse: hit.verseId, phrase: hit.holdsPhrase)
             })
@@ -305,9 +326,8 @@ final class QuizReadsTests: XCTestCase {
     func testSearchKeepsOrderAfterFetchAndRebuild() async throws {
         for fetch in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(in: self)
-            let before = try search(store)
             try await convert(store, fetching: fetch ? server : nil)
-            XCTAssertEqual(try search(store), before)
+            XCTAssertEqual(try search(store), [[created], [created, withGod], [created, withGod, creator]])
         }
     }
 
@@ -318,10 +338,8 @@ final class QuizReadsTests: XCTestCase {
         try store.write { db in
             try db.execute(sql: "UPDATE quiz_questions SET day = 2 WHERE quiz_module_id = 'practice'")
         }
-        let before = try search(store)
-        XCTAssertEqual(before.first?.first?.module, "review")
         try await convert(store, fetching: nil)
-        XCTAssertEqual(try search(store), before)
+        XCTAssertEqual(try search(store), [[withGod], [withGod, created], [withGod, created, creator]])
     }
 
     func testTiedFilesShareGatherLimitBesideBundledQuiz() async throws {
@@ -394,10 +412,8 @@ final class QuizReadsTests: XCTestCase {
             let found = try XCTUnwrap(LampModuleSearch.gather(request, perKind: 4, from: sources))
             return try ModuleSearch.rankedPage(found, limit: 3, perKind: 4).results.map(\.moduleType)
         }
-        let before = try page()
-        XCTAssertEqual(before, [.quiz, .highlights, .highlights])
         try await convert(store, fetching: nil)
-        XCTAssertEqual(try page(), before)
+        XCTAssertEqual(try page(), [.quiz, .highlights, .highlights])
     }
 
     // PhoneLibrary refuses every read on main. Start there and require both

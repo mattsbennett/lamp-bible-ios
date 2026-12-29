@@ -767,13 +767,9 @@ class ModuleSearch {
         )
     }
 
-    /// A search takes one ownership snapshot. Never include the old quiz
-    /// rows alongside the files staged from them.
+    /// One database for each installed quiz module.
     func userQuizDatabases(filter: ModuleSearchFilter) throws -> [LampModuleSearchDatabase] {
         let modules = { (db: Database) in try Self.searchedModules(of: .quiz, in: db, filter: filter) }
-        guard database.isClaimed(.quiz) else {
-            return [LampModuleSearchDatabase(id: "user", modules: modules, read: { try self.database.read($0) })]
-        }
         let phone = database.phone
         return try phone.installedModules().filter { $0.module.kind == .quiz }.map { file in
             let id = file.module.id
@@ -1404,9 +1400,9 @@ class ModuleSearch {
     }
 
     /// Core breaks equal ranks and turns in discovery order. Its database
-    /// limit also affects how it divides a page between kinds. Before the
-    /// claim the user's quizzes contributed one reading-ordered prefix.
-    /// Restore it from this one gather, with the bundled hits still beside it.
+    /// limit also affects how it divides a page between kinds. The installed
+    /// quizzes count as one list in reading order, whichever file each is in,
+    /// with the bundled hits still beside it.
     static func rankedPage(
         _ found: LampModuleSearchGathering<ModuleSearchResult>, limit: Int, perKind: Int
     ) throws -> ModuleSearchPage {

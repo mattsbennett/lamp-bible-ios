@@ -7,8 +7,7 @@ extension ModuleDatabase {
     var plans: PlanReads { .user(self) }
 }
 
-/// The bundle stays separate. Take the claim once per user query, including
-/// a list or search spanning several installed databases.
+/// Bundled plans stay in the bundle. Installed ones are read from the library.
 enum PlanReads {
     case bundled
     case user(ModuleDatabase)
@@ -20,7 +19,6 @@ enum PlanReads {
             guard bundle.available else { return nil }
             return try bundle.read(body)
         case .user(let store):
-            guard store.isClaimed(.plan) else { return try store.read(body) }
             do {
                 return try store.phone.read(moduleID: id, kind: .plan, body)
             } catch LampLibraryError.moduleNotFound {
@@ -49,7 +47,6 @@ enum PlanReads {
             guard bundle.available else { return [] }
             return try bundle.read(fetch)
         case .user(let store):
-            guard store.isClaimed(.plan) else { return try store.read(fetch) }
             return try installedPlans(store).sorted {
                 (LampExactID($0.name), LampExactID($0.id)) < (LampExactID($1.name), LampExactID($1.id))
             }
@@ -68,24 +65,26 @@ enum PlanReads {
         return plans
     }
 
+    /// `claims` is the conversion's: before plans have moved, it checks the
+    /// files the old store's rows name.
     func installedPlanFiles(
-        claims snapshot: Set<ModuleType>? = nil
+        claims: Set<ModuleType>? = nil
     ) throws -> [(id: String, filePath: String, fileHash: String?)] {
         guard case .user(let store) = self else { return [] }
-        if (snapshot ?? store.claimedKinds).contains(.plan) {
-            // Sharing needs the archive name even if a database is damaged.
-            // The published listing can outlive an archive removed by sync.
-            return try store.phone.installedModules()
-                .filter { $0.module.kind == .plan && FileManager.default.fileExists(atPath: $0.fileURL.path) }
-                .map { $0.module.id }
-                .sorted { LampExactID($0) < LampExactID($1) }
-                .map { ($0, "\($0).lamp", nil) }
+        if let claims, !claims.contains(.plan) {
+            return try store.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT id, file_path, file_hash FROM plans
+                    WHERE file_path IS NOT NULL AND file_path != '' ORDER BY id
+                    """).map { ($0["id"], $0["file_path"], $0["file_hash"]) }
+            }
         }
-        return try store.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT id, file_path, file_hash FROM plans
-                WHERE file_path IS NOT NULL AND file_path != '' ORDER BY id
-                """).map { ($0["id"], $0["file_path"], $0["file_hash"]) }
-        }
+        // Sharing needs the archive name even if a database is damaged.
+        // The published listing can outlive an archive removed by sync.
+        return try store.phone.installedModules()
+            .filter { $0.module.kind == .plan && FileManager.default.fileExists(atPath: $0.fileURL.path) }
+            .map { $0.module.id }
+            .sorted { LampExactID($0) < LampExactID($1) }
+            .map { ($0, "\($0).lamp", nil) }
     }
 }

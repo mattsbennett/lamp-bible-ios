@@ -326,7 +326,7 @@ enum ModuleListRow: Identifiable {
         case .plan(let plan, let bundled):
             return bundled ? [] : [.init(type: .plan, moduleID: plan.id, name: plan.name, since: count)]
         case .quiz(let quiz, let bundled):
-            guard !bundled, ModuleDatabase.shared.isClaimed(.quiz) else { return [] }
+            guard !bundled else { return [] }
             return [.init(type: .quiz, moduleID: quiz.id, name: quiz.name, since: count)]
         }
     }

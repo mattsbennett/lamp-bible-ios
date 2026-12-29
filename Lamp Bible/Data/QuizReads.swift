@@ -7,15 +7,13 @@ extension ModuleDatabase {
     var quizzes: QuizReads { .user(self) }
 }
 
-/// Bundled quizzes stay in the bundle. User quizzes have exactly one owner,
-/// even while the conversion has copies in both stores.
+/// Bundled quizzes stay in the bundle. Installed ones are read from the
+/// library.
 enum QuizReads {
     case bundled
     case user(ModuleDatabase)
 
-    private func read<T>(
-        _ id: String, missing: T, installed: Bool? = nil, _ body: (Database) throws -> T
-    ) throws -> T {
+    private func read<T>(_ id: String, missing: T, _ body: (Database) throws -> T) throws -> T {
         switch self {
         case .bundled:
             let bundle = BundledModuleDatabase.shared
@@ -24,15 +22,9 @@ enum QuizReads {
                 try db.tableExists("quiz_modules") ? body(db) : missing
             }
         case .user(let store):
-            let claimed = store.isClaimed(.quiz)
-            // A search made before conversion may still be on screen. Its
-            // row number could identify another question in the new file.
-            if let installed, installed != claimed { return missing }
-            guard claimed else { return try store.read(body) }
             do {
                 return try store.phone.read(moduleID: id, kind: .quiz, body)
             } catch LampLibraryError.moduleNotFound {
-                // A removed module has no rows, even if its old copy still does.
                 return missing
             }
         }
@@ -52,7 +44,6 @@ enum QuizReads {
             guard bundle.available else { return [] }
             return try bundle.read { db in try db.tableExists("quiz_modules") ? fetch(db) : [] }
         case .user(let store):
-            guard store.isClaimed(.quiz) else { return try store.read(fetch) }
             var modules: [QuizModule] = []
             for file in try store.phone.installedModules() where file.module.kind == .quiz {
                 modules += try store.phone.readForListing(moduleID: file.module.id, kind: .quiz, fetch) { [] }
@@ -76,8 +67,8 @@ enum QuizReads {
         try modules(planId: planId)
     }
 
-    func getQuizQuestion(moduleId: String, rowID: Int64, installed: Bool? = nil) throws -> QuizQuestion? {
-        try read(moduleId, missing: nil, installed: installed) { db in
+    func getQuizQuestion(moduleId: String, rowID: Int64) throws -> QuizQuestion? {
+        try read(moduleId, missing: nil) { db in
             try QuizQuestion.filter(Column("quiz_module_id") == moduleId)
                 .filter(Column("id") == rowID).fetchOne(db)
         }

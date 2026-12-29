@@ -8,8 +8,8 @@ import LampModuleKit
 
 /// A user's plan stands in for a bundled one of the same ID.
 enum ReadingPlanLibrary {
-    static func allPlans() -> [Plan] {
-        let plans = plansBySource()
+    static func allPlans(database: ModuleDatabase = .shared) -> [Plan] {
+        let plans = plansBySource(database: database)
         return plans.bundled + plans.user
     }
 
@@ -19,17 +19,17 @@ enum ReadingPlanLibrary {
     }
 
     /// A missing day in a user's plan never falls through to the bundle.
-    static func planDay(planId: String, day: Int) throws -> PlanDay? {
-        let owner = isUserPlan(id: planId) ? ModuleDatabase.shared.plans : PlanReads.bundled
+    static func planDay(planId: String, day: Int, database: ModuleDatabase = .shared) throws -> PlanDay? {
+        let owner = isUserPlan(id: planId, database: database) ? database.plans : PlanReads.bundled
         return try owner.getPlanDay(planId: planId, day: day)
     }
 
-    static func isUserPlan(id: String) -> Bool {
-        (try? ModuleDatabase.shared.plans.getPlan(id: id)) != nil
+    static func isUserPlan(id: String, database: ModuleDatabase = .shared) -> Bool {
+        (try? database.plans.getPlan(id: id)) != nil
     }
 
-    static func plansBySource() -> (bundled: [Plan], user: [Plan]) {
-        let users = (try? ModuleDatabase.shared.plans.getAllPlans()) ?? []
+    static func plansBySource(database: ModuleDatabase = .shared) -> (bundled: [Plan], user: [Plan]) {
+        let users = (try? database.plans.getAllPlans()) ?? []
         let userIDs = Set(users.map { LampExactID($0.id) })
         let bundled = ((try? PlanReads.bundled.getAllPlans()) ?? []).filter { !userIDs.contains(LampExactID($0.id)) }
         return (bundled, users.sorted {
@@ -45,18 +45,13 @@ enum ReadingPlanLibrary {
         try database.beginEdit(.plan)
         defer { database.endEdit(.plan) }
         let manager = ModuleSyncManager.forPass(in: database)
-        var queuedByCore = false
-        if database.isClaimed(.plan) {
-            queuedByCore = database.isSyncClaimed
-            // Only the person's explicit removal can also deselect a plan.
-            do {
-                try await database.phone.remove(moduleID: planId, kind: .plan, queuingForSync: queuedByCore)
-            } catch let error as RemovalUnfinished {
-                await manager.scheduleRemoval(at: manager.getStorage())
-                throw error
-            }
-        } else {
-            try database.deletePlan(id: planId)
+        let queuedByCore = database.isSyncClaimed
+        // Only the person's explicit removal can also deselect a plan.
+        do {
+            try await database.phone.remove(moduleID: planId, kind: .plan, queuingForSync: queuedByCore)
+        } catch let error as RemovalUnfinished {
+            await manager.scheduleRemoval(at: manager.getStorage())
+            throw error
         }
         let storage = await manager.getStorage()
         if queuedByCore {

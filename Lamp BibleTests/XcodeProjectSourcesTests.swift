@@ -1911,6 +1911,51 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    /// The kinds read only from the library: whether they have moved is
+    /// asked nowhere, and their façades leave the old store alone.
+    func testQuizzesAndPlansAreReadOnlyFromTheLibrary() throws {
+        let asks = #"\bisClaimed\(\s*\.(?:quiz|plan)\s*\)"#
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            XCTAssertEqual(try capture(asks, in: source).map { $0[0] }, [], file.lastPathComponent)
+            // The conversion checks the files of plans it has yet to move.
+            XCTAssertEqual(try capture(#"\binstalledPlanFiles\(\s*claims:(?!\s*Set)"#, in: source).count,
+                           file.lastPathComponent == "LibraryConversionPreflight.swift" ? 1 : 0, file.lastPathComponent)
+        }
+        for (name, reads) in [("QuizReads", 0), ("PlanReads", 1)] {
+            let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            XCTAssertEqual(try capture(#"\bstore\s*\.\s*read\b"#, in: source).count, reads, name)
+            XCTAssertFalse(source.contains("claimedKinds"), name)
+        }
+        let plans = try strippingTrivia(String(
+            contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/Data/PlanReads.swift"), encoding: .utf8
+        )).filter { !$0.isWhitespace }
+        XCTAssertTrue(plans.contains("ifletclaims,!claims.contains(.plan){returntrystore.read"))
+    }
+
+    /// Tests give `ReadingPlanLibrary` a store of their own. The app reads
+    /// and deletes the plans of its own store.
+    func testTheAppReadsItsOwnStoresPlans() throws {
+        let library = try strippingTrivia(String(
+            contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/Data/ReadingPlanLibrary.swift"), encoding: .utf8
+        ))
+        let stores = try capture(#"\bdatabase:\s*ModuleDatabase\b([^,)]*)"#, in: library)
+        XCTAssertEqual(stores.count, 6)
+        XCTAssertEqual(Set(stores.map { $0[1].filter { !$0.isWhitespace } }), ["=.shared"])
+
+        var given: [String] = [], calls = 0
+        for file in try swiftFiles(under: "Lamp Bible") where file.lastPathComponent != "ReadingPlanLibrary.swift" {
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            for call in try capture(#"\bReadingPlanLibrary\s*\.\s*\w+\s*\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)"#, in: source) {
+                calls += 1
+                if let store = try capture(#"\bdatabase:\s*([^,)]+)"#, in: call[1]).first { given.append(store[1]) }
+            }
+        }
+        XCTAssertGreaterThan(calls, 10)
+        XCTAssertEqual(given, ["database ?? .shared"])
+    }
+
     func testEveryCommentaryAccessorHasAParityCall() throws {
         try checkParityCalls("CommentaryReads")
     }

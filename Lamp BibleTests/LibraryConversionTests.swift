@@ -1034,6 +1034,7 @@ final class LibraryConversionTests: XCTestCase {
 
     func testClaimedTranslationHandReplacementRefreshesReaderAndPlan() async throws {
         let (store, _, _) = try await claimedTranslation()
+        await conversion(store, kind: .plan).run(nil)
         let reader = TranslationDatabase(userDb: store)
         let plan = try XCTUnwrap(store.plans.getPlan(id: "start"))
         let date = try XCTUnwrap(Calendar.iso8601.date(from: DateComponents(year: 2026, month: 1, day: 1)))

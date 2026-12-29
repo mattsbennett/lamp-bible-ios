@@ -36,32 +36,43 @@ final class PlanReadsTests: XCTestCase {
         XCTAssertEqual(plans.map(\.id), ["start"])
         let plan = try XCTUnwrap(reads.getPlan(id: "start"))
         XCTAssertEqual(plan.name, "Beginnings")
+        XCTAssertEqual(plan.planDescription, "Genesis")
+        XCTAssertEqual(plan.author, "J. Smith")
+        XCTAssertEqual(plan.fullDescription, "Read the opening verse.")
+        XCTAssertEqual(plan.duration, 1)
+        XCTAssertEqual(plan.readingsPerDay, 1)
+        XCTAssertEqual(try encoder.encode(plans), try encoder.encode([plan]))
         let day = try XCTUnwrap(reads.getPlanDay(planId: "start", day: 1))
-        XCTAssertEqual(day.readings.first?.sv, 1_001_001)
+        XCTAssertEqual(day.planId, "start")
+        XCTAssertEqual(day.day, 1)
+        XCTAssertEqual(day.readings.map { [$0.sv, $0.ev] }, [[1_001_001, 1_001_001]])
         XCTAssertNil(try reads.getPlanDay(planId: "start", day: 2))
         XCTAssertNil(try reads.getPlan(id: "missing"))
         XCTAssertNil(try reads.getPlanDay(planId: "missing", day: 1))
         let files = try reads.installedPlanFiles(claims: store.claimedKinds)
         XCTAssertEqual(files.map { $0.filePath }, ["start.lamp"])
-        // The hash isn't carried into the library (the parity test's one exception).
-        if store.isClaimed(.plan) { XCTAssertNil(files.first?.fileHash) }
+        XCTAssertEqual(files.map(\.id), ["start"])
+        XCTAssertNil(files.first?.fileHash)
         let search = ModuleSearch(database: store)
         let filter = ModuleSearchFilter(types: [.plan], moduleIds: ["start"])
         let hits = try search.search(query: "Genesis", filter: filter)
         XCTAssertEqual(hits.map(\.moduleId), ["start"])
         XCTAssertEqual(hits.map(\.moduleName), ["J. Smith"])
+        XCTAssertEqual(hits.map(\.title), ["Beginnings"])
+        XCTAssertEqual(hits.map(\.snippet), ["Read the opening verse."])
         return try [encoder.encode(plans), encoder.encode(plan), encoder.encode(day),
                     encoder.encode(files.map { [$0.id, $0.filePath] }),
                     encoder.encode(hits.map { [$0.id, $0.moduleId, $0.moduleName, $0.title, $0.snippet] })]
     }
 
     func testEveryReadAfterFetchAndRebuild() async throws {
+        var found: [[Data]] = []
         for fetch in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(in: self)
-            let before = try answers(store)
             try await convert(store, fetching: fetch ? server : nil)
-            XCTAssertEqual(try answers(store), before)
+            found.append(try answers(store))
         }
+        XCTAssertEqual(found[0], found[1])
     }
 
     private func twoPlans() throws -> ModuleDatabase {
@@ -112,7 +123,6 @@ final class PlanReadsTests: XCTestCase {
             XCTAssertEqual(hits.map(\.moduleId), ["alpha", "start"])
             XCTAssertEqual(hits.map(\.moduleName), ["Other", "J. Smith"])
         }
-        try check()
         try await convert(store)
         let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
         try await store.phone.load { files }
@@ -125,7 +135,7 @@ final class PlanReadsTests: XCTestCase {
         XCTAssertEqual(try search.search(query: "Beginnings", filter: filter).map(\.moduleId), ["start"])
     }
 
-    func testSearchFiltersByExactID() throws {
+    func testSearchFiltersByExactID() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { db in
             try db.execute(sql: """
@@ -133,6 +143,7 @@ final class PlanReadsTests: XCTestCase {
                 ('Café', 'Spelling', 'First', 1), ('Cafe\u{301}', 'Spelling', 'Second', 1)
                 """)
         }
+        try await convert(store)
         for (id, author) in [("Café", "First"), ("Cafe\u{301}", "Second")] {
             let filter = ModuleSearchFilter(types: [.plan], moduleIds: [id])
             let hits = try ModuleSearch(database: store).search(query: "Spelling", filter: filter)

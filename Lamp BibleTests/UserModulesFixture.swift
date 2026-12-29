@@ -35,11 +35,12 @@ enum UserModulesFixture {
         return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"), phone: phone)
     }
 
-    /// An empty store with every kind claimed, as the app opens. Any other
-    /// refuses an import.
-    static func claimed(in test: XCTestCase) async throws -> ModuleDatabase {
+    /// An empty store with every kind claimed but `unclaimed`, whose old rows
+    /// a test still writes itself. With none left out it is as the app opens.
+    /// An unclaimed kind refuses an import.
+    static func claimed(in test: XCTestCase, except unclaimed: Set<ModuleType> = []) async throws -> ModuleDatabase {
         let store = try empty(in: test)
-        try claimCollections(store)
+        try claimCollections(store, except: unclaimed)
         try await store.phone.load()
         try await store.phone.refreshEditableNotes()
         try await store.phone.refreshEditableWriting()
@@ -930,11 +931,14 @@ final class UserModulesFixtureTests: XCTestCase {
         XCTAssertEqual(note.footnotes?.first?.plainText, "Compare John.")
         XCTAssertEqual(note.media.first?.filename, "map.png")
         XCTAssertEqual(try store.translations.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "בראשית ברא אלהים")
-        XCTAssertNil(try XCTUnwrap(store.quizzes.getQuizModule(id: "review")).questionsPerReading)
-        let questions = try store.quizzes.getQuizQuestionsForReading(
-            moduleId: "review", day: 1, sv: 1_001_001, ev: 1_001_001, ageGroup: "adult"
-        )
-        let question = try XCTUnwrap(questions.first)
+        let (review, asked) = try store.read { db in
+            (try QuizModule.fetchOne(db, key: "review"),
+             try QuizQuestion.filter(Column("quiz_module_id") == "review").order(Column("question_index")).fetchAll(db))
+        }
+        XCTAssertNil(try XCTUnwrap(review).questionsPerReading)
+        let question = try XCTUnwrap(asked.first)
+        XCTAssertEqual([question.day, question.sv, question.ev], [1, 1_001_001, 1_001_001])
+        XCTAssertEqual(question.ageGroup, "adult")
         XCTAssertTrue(question.christFocused)
         XCTAssertEqual(question.references, [1_001_001])
         XCTAssertEqual(question.crossReferences, [43_001_001])

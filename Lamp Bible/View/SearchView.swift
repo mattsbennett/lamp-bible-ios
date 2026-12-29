@@ -4550,11 +4550,11 @@ struct QuizSearchResultSheet: View {
         let reads: QuizReads
         switch parts[1] {
         case "bundled": reads = .bundled
-        case "user", "installed": reads = (database ?? .shared).quizzes
+        case "installed": reads = (database ?? .shared).quizzes
         default: return nil
         }
         let module = parts.dropFirst(2).dropLast().joined(separator: ":")
-        return try? reads.getQuizQuestion(moduleId: module, rowID: id, installed: parts[1] == "installed")
+        return try? reads.getQuizQuestion(moduleId: module, rowID: id)
     }
 
     var body: some View {
