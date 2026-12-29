@@ -2204,6 +2204,23 @@ struct ReaderView: View {
         return scene
     }
 
+    /// What a reader opens in. A translation that certainly isn't here, as
+    /// one deleted since the window showed it, gives way as it would under an
+    /// open reader. One that can't be looked up yet stays the choice. Looks
+    /// translations up, so off the main thread.
+    nonisolated static func openingTranslation(
+        restored: SceneTranslation, preferred: String, opening: String? = nil, database: TranslationDatabase
+    ) -> SceneTranslation {
+        let scene = sceneTranslation(restored: restored, preferred: preferred, opening: opening, database: database)
+        guard LampOfferedModule.named(scene.shown) == nil, case .switchTo(let fallback) = VerseFetch.translationAfterChange(
+            of: scene.shown, preferred: database.reading(preferred),
+            defaultID: database.reading(UserSettings().readerTranslationId), lookup: database.getTranslation(id:)
+        ) else { return scene }
+        // As a new window opens: it waits for a default still to be downloaded.
+        let saved = sceneTranslation(restored: .init(shown: ""), preferred: preferred, database: database)
+        return LampExactID.same(saved.shown, fallback.id) ? saved : .init(shown: fallback.id)
+    }
+
     /// What an open reader shows once the translation it waits for has come,
     /// or the one it shows has gone. No passage while it is still opening.
     struct SceneReplacement {
@@ -2753,8 +2770,15 @@ struct ReaderView: View {
             preferred: @autoclosure () -> String, defaultID: @autoclosure () -> String,
             lookup: (String) throws -> TranslationModule?
         ) -> TranslationChange {
+            Self.translationAfterChange(of: place.translationId, preferred: preferred(), defaultID: defaultID(), lookup: lookup)
+        }
+
+        static func translationAfterChange(
+            of id: String, preferred: @autoclosure () -> String, defaultID: @autoclosure () -> String,
+            lookup: (String) throws -> TranslationModule?
+        ) -> TranslationChange {
             func resolve() throws -> TranslationChange {
-                if let selected = try lookup(place.translationId) { return .reload(selected) }
+                if let selected = try lookup(id) { return .reload(selected) }
                 if let fallback = try lookup(preferred()) ?? lookup(defaultID()) { return .switchTo(fallback) }
                 return .reload(nil)
             }
@@ -2766,27 +2790,45 @@ struct ReaderView: View {
             refreshTranslation: Bool, database: TranslationDatabase = .shared,
             lookup: (@Sendable (String) throws -> TranslationModule?)? = nil
         ) async -> Read {
+            let lookup = lookup ?? database.getTranslation(id:)
+            func change() -> TranslationChange {
+                translationAfterChange(
+                    preferred: UserDatabase.shared.getSettings().readerTranslation,
+                    defaultID: UserSettings().readerTranslation, lookup: lookup
+                )
+            }
             var translation: TranslationModule?
             if refreshTranslation {
-                switch translationAfterChange(
-                    preferred: UserDatabase.shared.getSettings().readerTranslation,
-                    defaultID: UserSettings().readerTranslation, lookup: lookup ?? database.getTranslation(id:)
-                ) {
+                switch change() {
                 case .reload(let selected):
                     translation = selected
                 case .switchTo(let fallback):
                     return .removed(fallback: fallback, fetch: switching(to: fallback.id))
                 }
             }
-            let loaded: LoadedVerses
+            var loaded: LoadedVerses
             do {
                 loaded = try await run(database: database)
             } catch {
                 print("ReaderView: Error loading verses: \(error)")
                 return .unavailable
             }
+            // The library can be listed after the reader opened, and only
+            // then show that the translation isn't here. The reader waits
+            // for one Lamp offers itself (`sceneReplacement`).
+            if loaded.verses.isEmpty, isAbsent(lookup) {
+                if LampOfferedModule.named(place.translationId) == nil, case .switchTo(let fallback) = change() {
+                    return .removed(fallback: fallback, fetch: switching(to: fallback.id))
+                }
+                loaded.translationIsAbsent = true
+            }
             let missing = loaded.verses.isEmpty && database.covers(place.book, translationId: place.translationId) == false
             return .passage(loaded, missingBook: missing ? place.book : nil, translation: translation)
+        }
+
+        /// Whether the translation certainly isn't here. A failed lookup can't say.
+        private func isAbsent(_ lookup: (String) throws -> TranslationModule?) -> Bool {
+            do { return try lookup(place.translationId) == nil } catch { return false }
         }
 
         /// The window keeps one place for all its readers. One that isn't in
@@ -2881,6 +2923,9 @@ struct ReaderView: View {
         let headings: [TranslationHeading]
         let apparatus: [Int: LampVerseApparatus]
         let markers: [Int: [LampReaderFootnoteMarks.Insertion]]
+        /// Empty because the translation isn't here, and not because it
+        /// lacks the passage.
+        var translationIsAbsent = false
 
         static let empty = LoadedVerses()
 
@@ -3064,7 +3109,7 @@ struct ReaderView: View {
             if case .passage(let loaded, _, _) = result {
                 loadedPassage = loaded
                 contentGeneration = generation
-                openingReading = nil
+                if !loaded.translationIsAbsent { openingReading = nil }
             }
             return true
         }
@@ -3083,7 +3128,8 @@ struct ReaderView: View {
     /// Keep the live state and translation across the suspension. A newer
     /// navigation can retire this result while its marks are being read.
     /// `markRead` gets the plan's reading whose verses are now in, empty or
-    /// not; a read that failed leaves it to the next try.
+    /// not; a read that failed, or found the translation gone, leaves it to
+    /// the next try.
     static func publish(
         _ result: VerseFetch.Read, generation: Int, navigation: Navigation,
         state: Binding<LoadState>, translationId: @autoclosure () -> String,
@@ -3118,7 +3164,7 @@ struct ReaderView: View {
         }
         let reading = state.wrappedValue.openingReading
         guard state.wrappedValue.finish(result, generation: generation, translationId: translationId()) else { return false }
-        if case .passage = result, let reading { markRead(reading) }
+        if case .passage(let loaded, _, _) = result, !loaded.translationIsAbsent, let reading { markRead(reading) }
         return true
     }
 
@@ -4468,7 +4514,7 @@ struct ReaderView: View {
                 let initial = initialTranslationId
                 let (opening, held, settings) = await Task.detached {
                     let settings = UserDatabase.shared.getSettings()
-                    let scene = Self.sceneTranslation(
+                    let scene = Self.openingTranslation(
                         restored: restored, preferred: settings.readerTranslationId, opening: initial, database: .shared
                     )
                     return (scene, try? TranslationDatabase.shared.getTranslation(id: scene.shown), settings)

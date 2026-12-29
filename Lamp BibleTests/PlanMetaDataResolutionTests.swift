@@ -37,11 +37,15 @@ final class PlanMetaDataResolutionTests: XCTestCase {
         var settings = UserSettings()
         settings.readerTranslationId = translationID + "-missing"
 
-        let first = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings)
+        // On disk, in a library that isn't listed yet.
+        let store = try UserModulesFixture.empty(in: self, probe: { _ in true })
+        try store.write { try store.recordClaim(.translation, in: $0) }
+        let unlisted = TranslationDatabase(userDb: store)
+        let first = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings, translations: unlisted)
         XCTAssertFalse(first.readingMetaData.isEmpty, "The bundled plan must contain a reading on day one")
         XCTAssertFalse(first.isFullyResolved)
         XCTAssertTrue(first.readingMetaData.allSatisfy { !$0.isResolved })
-        let retry = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings)
+        let retry = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings, translations: unlisted)
         XCTAssertFalse(first === retry, "Unavailable data must be retried")
 
         settings.readerTranslationId = translationID

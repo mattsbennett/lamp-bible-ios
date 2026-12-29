@@ -337,7 +337,7 @@ struct ReadingsView: View {
         nonisolated static func read(
             _ refs: Set<Int>, preferred: String, database: TranslationDatabase = .shared
         ) -> [Int: Self] {
-            let translation = database.reading(preferred)
+            let translation = UserSettings.readerTranslation(savedAs: preferred, in: database)
             var result: [Int: Self] = [:]
             for ref in refs {
                 guard !Task.isCancelled else { break }

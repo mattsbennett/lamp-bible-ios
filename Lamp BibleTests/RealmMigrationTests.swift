@@ -445,6 +445,22 @@ final class RealmMigrationTests: XCTestCase {
         }
     }
 
+    /// The next launch can look it up, and finds that Lamp no longer has it.
+    func testATranslationTheAppNoLongerHasStaysSavedAndIsReadAsTheBSB() throws {
+        final class Unread: TranslationDatabase {
+            override func resolvedID(_ id: String) throws -> String? { throw PhoneLibrary.ReadError.unresolved }
+        }
+        let store = try UserModulesFixture.empty(in: self)
+        let bundle = try UserModulesFixture.bundle(["ASV", "BSB"], in: self)
+        try writeRealm(translationID: "BBE")
+        RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: Unread(userDb: store, bundledDb: bundle))
+        let healthy = TranslationDatabase(userDb: store, bundledDb: bundle)
+        RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: healthy)
+        let stored = try database.syncSnapshot().settings.readerTranslationId
+        XCTAssertEqual(stored, "BBE", "Another device can have it")
+        XCTAssertEqual(UserSettings.readerTranslation(savedAs: stored, in: healthy), "BSB")
+    }
+
     /// What is read in its place never reaches the stored choice, nor what
     /// the reader's other devices are sent.
     @MainActor

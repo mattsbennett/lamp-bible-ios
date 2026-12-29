@@ -1031,6 +1031,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             XCTAssertTrue(receive.contains(step), step)
         }
         XCTAssertTrue(receive.contains("Self.sceneTranslationUpdate("))
+        XCTAssertTrue(reader.contains("let scene = Self.openingTranslation("))
         // Another reader in the window, or the window, can change it first.
         XCTAssertTrue(receive.contains("guard !showSceneTranslation() else { return }"))
         XCTAssertTrue(reader.contains(".onChange(of: translationId) { showSceneTranslation() }"))
@@ -1149,7 +1150,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             // The two sides of the facade, and its old-store queries.
             "StrongsIndex.swift": ["database.getAllTranslations", "database.getTranslation"],
             "RealmMigrator.swift": ["translations.getAllTranslations"],
-            "ReaderView.swift": Array(repeating: "database.getTranslation", count: 3),
+            "ReaderView.swift": Array(repeating: "database.getTranslation", count: 4),
             "BundledModuleDatabase.swift": ["reads.getTranslation", "reads.getAllTranslations",
                                             "reads.getTranslationBooks", "reads.getTranslationBook"],
             "TranslationReads.swift": ["TranslationRows.getAllTranslations", "TranslationRows.getTranslationsByLanguage",

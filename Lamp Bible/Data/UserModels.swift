@@ -194,9 +194,18 @@ extension UserSettings {
     /// was picked, and syncs as it is, so a device on an older build still
     /// reads it; read here, "BSBs" is "BSB" once the bundle says BSB (core's
     /// `LampTranslationID`, the rename of the IDs ending in "s"), and a
-    /// translation still to be downloaded is the app's own default.
+    /// translation that certainly isn't here is the app's own default.
     var readerTranslation: String {
-        TranslationDatabase.shared.reading(readerTranslationId)
+        Self.readerTranslation(savedAs: readerTranslationId, in: .shared)
+    }
+
+    /// `readerTranslation` for a saved ID. One that can't be looked up yet
+    /// is read as it is.
+    static func readerTranslation(savedAs id: String, in database: TranslationDatabase) -> String {
+        let translation = database.reading(id)
+        do {
+            return try database.resolvedID(translation) ?? database.reading(Self().readerTranslationId)
+        } catch { return translation }
     }
 
     /// The installed translations the hidden list hides, read the same way.

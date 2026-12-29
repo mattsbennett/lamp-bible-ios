@@ -58,7 +58,7 @@ class PlanMetaData {
         self.description = planDay.getReadingsDescription()
         let readings = planDay.readings
 
-        let translationId = translations.reading(userSettings.readerTranslationId)
+        let translationId = UserSettings.readerTranslation(savedAs: userSettings.readerTranslationId, in: translations)
 
         for (index, reading) in readings.enumerated() {
             let sv = reading.sv
@@ -201,7 +201,7 @@ final class PlanMetaDataCache: @unchecked Sendable {
             planId: LampExactID(plan.id),
             dayNum: plan.getPlanDay(date: date),
             year: Calendar.iso8601.component(.year, from: date),
-            translationId: LampExactID(translations.reading(userSettings.readerTranslationId)),
+            translationId: LampExactID(UserSettings.readerTranslation(savedAs: userSettings.readerTranslationId, in: translations)),
             wpm: userSettings.planWpm
         )
 
