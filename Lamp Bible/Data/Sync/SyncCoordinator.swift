@@ -841,6 +841,7 @@ class SyncCoordinator: ObservableObject {
         database.personalWrites.commit()
         database.unrecordedDocumentSaves.forgetAll()
         manager.forgetConflicts()
+        NotesPane.forgetRecovered(of: database)
         NotificationCenter.default.post(name: .personalDataWiped, object: database)
         // What only lists them reads again.
         database.personalMarksDidChange()

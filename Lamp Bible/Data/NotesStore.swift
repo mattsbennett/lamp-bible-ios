@@ -509,7 +509,7 @@ struct NotesStore {
     @concurrent nonisolated func saveChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
         localDeletions: Int? = nil, since count: Int
-    ) async throws -> [Int] {
+    ) async throws -> (kept: [Int], joined: [Int]) {
         let write = try await enter(since: count)
         defer { write.end() }
         try await beforeWrite()
@@ -546,7 +546,7 @@ struct NotesStore {
                                 uniquingKeysWith: { first, second in first.holdsText ? first : second })
         let drafted = NoteSection.rowsHeld(by: sections, of: base, in: scope)
         var held = drafted
-        var kept: [Int] = []
+        var kept: [Int] = [], joined: [Int] = []
         for var note in changes.saved where drafts[note.verseId]?.holdsText == true {
             let current = stored[note.verseId]
             let section = drafts[note.verseId]?.stored
@@ -555,12 +555,13 @@ struct NotesStore {
             if let current, shown[note.verseId] == nil, let moved = drafts[note.verseId], !moved.movedFrom.isEmpty,
                // Not one moved before the last save, and typed in again here.
                !base.contains(where: { $0.identity == moved.identity && $0.verseStart == moved.verseStart }) {
-                kept.append(note.verseId)
                 let sources = moved.movedFrom.map(scope.verseId).filter { shown[$0] != nil && !drafted.contains($0) }
                 if sources.contains(where: { stored[$0]?.shown.saysTheWords(of: note.shown) == true }) {
                     held.formUnion(sources)
+                    kept.append(note.verseId)
                     continue
                 }
+                joined.append(note.verseId)
                 let both = current.joined(with: moved)
                 try copyPicturesAcrossClaim(both.mediaJson, moduleId: note.moduleId, verseId: note.verseId)
                 operations.append(.save(reference: note.verseId, edit: both.libraryEdit))
@@ -597,7 +598,7 @@ struct NotesStore {
         }
         try checkSource()
         try await applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
-        return kept
+        return (kept, joined)
     }
 
     struct Recovery {
@@ -986,7 +987,7 @@ private extension NoteEntry {
         var moved = moved
         if let title = moved.stored?.ownTitle { moved.content = "\(title)\n\n\(moved.content)" }
         let own = NoteSection.verse(verse, content: content, footnotes: footnotes, mediaJson: mediaJson)
-        let both = own.joined(with: moved)
+        let both = own.joined(with: moved, goesOn: false)
         let end = max(endVerse, moved.verseEnd ?? 0)
         return NoteEntry(
             id: id, moduleId: moduleId, verseId: verseId, title: titleForEditing, content: both.content,

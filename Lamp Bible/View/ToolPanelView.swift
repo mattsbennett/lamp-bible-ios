@@ -1881,12 +1881,15 @@ extension NoteSection {
 
     /// This note with another pane's words for its verse under its own, and
     /// that one's footnotes numbered on from its own. Where one of the two
-    /// only goes on from the other, it is the longer.
-    func joined(with other: NoteSection) -> NoteSection {
+    /// only goes on from the other, it is the longer. Two that aren't edits
+    /// of one note don't go on from each other (`goesOn`): a word one begins
+    /// with isn't the other.
+    func joined(with other: NoteSection, goesOn: Bool = true) -> NoteSection {
         func holds(_ note: NoteSection, _ words: NoteSection) -> Bool {
             let footnotes = [words, note].map { ($0.footnotes ?? []).map { [$0.id, $0.plainText] } }
             return (footnotes[0].isEmpty || footnotes[0] == footnotes[1])
-                && (note.content.hasPrefix(words.content) || note.content.hasSuffix("\n\n" + words.content))
+                && (note.content == words.content || note.content.hasPrefix(words.content + (goesOn ? "" : "\n\n"))
+                    || note.content.hasSuffix("\n\n" + words.content))
         }
         var note = self
         note.mediaJson = ModuleSyncManager.combinedMedia(mediaJson, other.mediaJson)
@@ -2317,9 +2320,10 @@ final class NotesPane {
         let verses = Set(gone.flatMap { [$0.verseStart ?? 0] + $0.movedFrom })
         let held = Set(noteFingerprint(kept))
         // One still here with newer words, at other verses, is another note.
+        // One deleted is open to an editor again.
         let rows = load.savedSections.filter {
             verses.contains($0.verseStart ?? 0) && !held.contains(noteFingerprint([$0])[0])
-        }.map { row in kept.contains { $0.identity == row.identity } ? row.renewed() : row }
+        }.map { row in deleted.contains(row.identity) || kept.contains { $0.identity == row.identity } ? row.renewed() : row }
         // With another note in a row's place, which is its first verse, saving
         // that one would take the row, and only the note asked about still has
         // the words of it.
@@ -2381,7 +2385,6 @@ final class NotesPane {
         questions = []
         elsewhere = []
         deleted = []
-        forgetRecovered()
         sections = []
         load.clear()
     }
@@ -2430,7 +2433,7 @@ final class NotesPane {
         load.apply(.success(chapter), for: scope)
         sections = load.displaySections
         deleted = []
-        forgetRecovered(in: scope)
+        Self.forgetRecovered(in: scope, of: database)
         return true
     }
 
@@ -2537,9 +2540,13 @@ final class NotesPane {
         }
     }
 
+    static func remembersRecovered(of database: ModuleDatabase) -> Bool {
+        recovered.contains { $0.database === database }
+    }
+
     /// Once its module is here again, or a wipe has taken it all.
-    private func forgetRecovered(in scope: NotesScope? = nil) {
-        Self.recovered.removeAll {
+    static func forgetRecovered(in scope: NotesScope? = nil, of database: ModuleDatabase?) {
+        recovered.removeAll {
             $0.database == nil || $0.database === database && (scope == nil || $0.scope == scope)
         }
     }
@@ -2898,16 +2905,16 @@ final class NotesPane {
             }
             var written = joined(draft, over: base, in: scope, load: number ?? load.number)
             do {
-                var kept: [Int] = []
+                var kept: [Int] = [], under: [Int] = []
                 do {
                     // The usual deleted-module decision. Recovery rethrows for
                     // one deleted here, whether or not another has its ID now.
                     if store.deletedHere(scope, since: localDeletions) {
                         throw ModuleSyncError.moduleNotEditable(scope.moduleId)
                     }
-                    kept = try await store.saveChapter(written, base: base, in: scope, localDeletions: localDeletions, since: since)
+                    (kept, under) = try await store.saveChapter(written, base: base, in: scope, localDeletions: localDeletions, since: since)
                     tellOthers(Self.asWritten(draft, over: base), over: base, in: scope, except: kept, store: store)
-                    forgetRecovered(in: scope)
+                    Self.forgetRecovered(in: scope, of: database)
                     if recovery != nil, scope == load.scope { recovery = nil }
                     if notReady != nil { notReady = nil }
                 } catch where error is PersonalWriteEnded || error is ModuleDatabase.KindNotReady {
@@ -2944,7 +2951,7 @@ final class NotesPane {
                 }
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
                     let saved = Self.saved(draft, over: base, in: scope)
-                    var isUnseen = !kept.isEmpty || noteFingerprint(written) != noteFingerprint(draft)
+                    var isUnseen = !(kept + under).isEmpty || noteFingerprint(written) != noteFingerprint(draft)
                     if lateEdit == nil {
                         load.savedSections = saved
                     } else if let index = load.savedSections.firstIndex(where: { Self.same($0, base[0]) }) {
@@ -3103,7 +3110,7 @@ final class NotesPane {
             guard load.scope != nil else { return false }
             sections = load.displaySections
             deleted = []
-            forgetRecovered(in: asked)
+            Self.forgetRecovered(in: asked, of: database)
             elsewhere.removeAll { $0.scope != asked && $0.scope != last }
             hasRead(asked, told: told)
             return true
