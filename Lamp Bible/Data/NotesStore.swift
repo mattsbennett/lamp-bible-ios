@@ -518,7 +518,7 @@ struct NotesStore {
         guard try await canEditInLibrary(scope.moduleId) else {
             throw ModuleSyncError.moduleNotEditable(scope.moduleId)
         }
-        let changes = ModuleDatabase.chapterChanges(entries, base: original, exactFootnoteIDs: true)
+        let changes = ModuleDatabase.chapterChanges(entries, base: original)
         // Use the live chapter to carry titles and skip notes already deleted.
         // Comparing the draft to it instead of its base would overwrite sync arrivals.
         let current = try await libraryChapter(scope)
@@ -654,8 +654,7 @@ struct NotesStore {
         guard deletions.completed == (source?.localDeletions ?? 0) else { throw error }
 
         let changes = ModuleDatabase.chapterChanges(
-            convertSectionsToEntries(sections, in: scope, base: base), base: convertSectionsToEntries(base, in: scope),
-            exactFootnoteIDs: true
+            convertSectionsToEntries(sections, in: scope, base: base), base: convertSectionsToEntries(base, in: scope)
         )
         guard !changes.saved.isEmpty else { return nil }
         let known = Dictionary(zip(held, convertSectionsToEntries(held, in: scope)).map { section, entry in

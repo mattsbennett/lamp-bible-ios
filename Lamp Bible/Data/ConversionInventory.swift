@@ -129,7 +129,7 @@ enum ConversionInventory {
         case .plan:
             guard let header = try Plan.fetchOne(db, key: id) else { throw LibraryConversion.Failure.changed }
             hash.update(data: try encoder.encode(header))
-            // Plan omits the attribution that copyCompiled also preserves.
+            // Plan omits the attribution an import also kept.
             guard let row = try Row.fetchOne(db, sql: "SELECT source, license, file_path FROM plans WHERE id = ?",
                                              arguments: [id]) else { throw LibraryConversion.Failure.changed }
             let fields: [String?] = [row["source"], row["license"], row["file_path"]]

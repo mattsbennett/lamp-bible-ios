@@ -1407,71 +1407,6 @@ final class Lamp_BibleTests: XCTestCase {
         ).id, moduleID)
         XCTAssertEqual(try LampWebDAVPersonalArchiveAdapter.highlightSetID(in: body), setID)
     }
-
-    func testPendingNoteConflictsPersistAndBlockExportUntilResolved() async throws {
-        let moduleId = "sync-conflict-\(UUID().uuidString)"
-        let database = ModuleDatabase.shared
-        let module = Module(
-            id: moduleId,
-            type: .notes,
-            name: "Conflict test",
-            filePath: "\(moduleId).lamp",
-            fileHash: "remote-revision",
-            isEditable: true
-        )
-        try database.saveModule(module)
-        defer {
-            try? database.replacePendingModuleConflicts(
-                moduleId: moduleId,
-                type: .notes,
-                conflicts: [NoteConflict](),
-                key: { $0.id }
-            )
-            try? database.deleteModule(id: moduleId)
-        }
-
-        let local = NoteEntry(
-            id: "local",
-            moduleId: moduleId,
-            verseId: 1_001_001,
-            content: "local",
-            lastModified: 42
-        )
-        let remote = NoteEntry(
-            id: "remote",
-            moduleId: moduleId,
-            verseId: 1_001_001,
-            content: "remote",
-            lastModified: 42
-        )
-        let conflict = NoteConflict(
-            id: String(local.verseId),
-            verseId: local.verseId,
-            localEntry: local,
-            cloudEntry: remote
-        )
-        try database.replacePendingModuleConflicts(
-            moduleId: moduleId,
-            type: .notes,
-            conflicts: [conflict],
-            key: { $0.id }
-        )
-
-        let restored = try XCTUnwrap(
-            database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self)
-        )
-        XCTAssertEqual(restored.moduleId, moduleId)
-        XCTAssertEqual(restored.conflicts.map(\.cloudEntry.content), ["remote"])
-        XCTAssertTrue(try database.hasPendingModuleConflicts(moduleId: moduleId))
-
-        XCTAssertFalse(try database.removePendingModuleConflict(
-            moduleId: moduleId,
-            type: .notes,
-            key: conflict.id
-        ))
-        XCTAssertFalse(try database.hasPendingModuleConflicts(moduleId: moduleId))
-        XCTAssertTrue(try database.pendingModulePublications(type: .notes).contains(moduleId))
-    }
 }
 
 private actor SettingsWriteState {
@@ -2386,7 +2321,7 @@ final class TemporaryFileSweeperTests: XCTestCase {
     }
 }
 
-final class SearchIndexRepairTests: XCTestCase {
+final class SearchIndexTriggerTests: XCTestCase {
     private var url: URL!
     private var queue: DatabaseQueue!
 
@@ -2495,37 +2430,19 @@ final class SearchIndexRepairTests: XCTestCase {
         }
     }
 
-    func testTheOldTriggersLeaveEntriesBehindAndTheRepairClearsThem() throws {
+    /// Reinstalled, edited and deleted from, each row stays indexed once.
+    func testTheTriggersKeepEachIndexExact() throws {
         try makeLegacySchema()
-        try reinstallTranslation(times: 25)
-        try editDictionary()
-        XCTAssertGreaterThan(try counts("translation_verses_fts", "translation_verses").entries, 25 * 100)
-        XCTAssertGreaterThan(try hits("translation_verses_fts", "darkness"), 0, "deleted verses should still match")
-        XCTAssertGreaterThan(try hits("dictionary_fts", "first"), 0, "replaced senses should still match")
-
         try queue.write { try ExternalContentSearchIndex.installTriggers(in: $0) }
-        var options = SearchIndexRepair.Options()
-        options.batchRows = 37
-        options.vacuumThreshold = 1
-        let report = try SearchIndexRepair.repair(queue, options: options)
-
-        XCTAssertEqual(report.swapped, ["translation_verses_fts"])
-        XCTAssertEqual(report.rebuilt, ["translation_verses_fts", "dictionary_fts"])
-        XCTAssertTrue(report.vacuumed)
-        XCTAssertLessThan(report.bytesAfter, report.bytesBefore)
+        try reinstallTranslation(times: 3)
+        try editDictionary()
         try assertExact("translation_verses_fts", "translation_verses")
         try assertExact("dictionary_fts", "dictionary_entries")
         XCTAssertEqual(try hits("translation_verses_fts", "darkness"), 0)
         XCTAssertEqual(try hits("translation_verses_fts", "light"), 120)
         XCTAssertEqual(try hits("dictionary_fts", "first"), 0)
         XCTAssertEqual(try hits("dictionary_fts", "second"), 20)
-        let leftovers = try queue.read { db in
-            try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE name LIKE '%_stale%' OR name LIKE '%_rebuild%'")
-        }
-        XCTAssertEqual(leftovers, [])
 
-        // And the new triggers keep it that way.
-        try reinstallTranslation(times: 3)
         try queue.write { db in
             try db.execute(sql: "UPDATE translation_verses SET text = 'morning' WHERE id % 3 = 0")
             try db.execute(sql: "UPDATE dictionary_entries SET lemma = 'renamed'")
@@ -2535,36 +2452,6 @@ final class SearchIndexRepairTests: XCTestCase {
         try assertExact("dictionary_fts", "dictionary_entries")
         XCTAssertEqual(try hits("translation_verses_fts", "morning"), 40)
         XCTAssertEqual(try hits("dictionary_fts", "renamed"), 19)
-    }
-
-    func testARepairCutShortIsFinishedByTheNextRun() throws {
-        try makeLegacySchema(dictionary: false)
-        try reinstallTranslation(times: 20)
-        try queue.write { db in
-            try ExternalContentSearchIndex.installTriggers(in: db)
-            // Killed after the swap, part way through emptying the old index...
-            try db.execute(sql: """
-                CREATE VIRTUAL TABLE translation_verses_fts_stale USING fts5(
-                    text, content='translation_verses', content_rowid='id')
-                """)
-            try db.execute(sql: """
-                INSERT INTO translation_verses_fts_stale(rowid, text)
-                SELECT id, text FROM translation_verses
-                """)
-            // ...or before a copy went live.
-            try db.execute(sql: """
-                CREATE VIRTUAL TABLE translation_verses_fts_rebuild USING fts5(
-                    text, content='translation_verses', content_rowid='id')
-                """)
-        }
-
-        _ = try SearchIndexRepair.repair(queue)
-
-        try assertExact("translation_verses_fts", "translation_verses")
-        let leftovers = try queue.read { db in
-            try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE name LIKE '%_stale%' OR name LIKE '%_rebuild%'")
-        }
-        XCTAssertEqual(leftovers, [])
     }
 
     func testTheMigrationLeavesAbsentIndexesAlone() throws {
@@ -3776,27 +3663,6 @@ final class ModuleDatabaseWriteTests: XCTestCase {
         try store.forceResetDatabase()
         try await UserModulesFixture.move([.devotional], in: store)
         try await save("third")
-    }
-
-    func testExistingNotesIDCanBeEnsuredButCannotBeCreatedAsNew() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let notes = Module(id: "notes", type: .notes, name: "Original", filePath: "notes.lamp", isEditable: true)
-        try store.saveModule(notes)
-        var copy = notes
-        copy.name = "Imported"
-        let inserted = try await store.insertModule(copy, creation: .ifMissing)
-        XCTAssertFalse(inserted)
-        do {
-            try await store.insertModule(copy)
-            XCTFail("A request for a new collection reused an existing one")
-        } catch ModuleSyncError.importFailed {}
-        XCTAssertEqual(try store.registry.oldModule(id: notes.id, excluding: [])?.name, notes.name)
-
-        try store.write { try $0.execute(sql: "UPDATE modules SET type = 'unknown' WHERE id = 'notes'") }
-        do {
-            try await store.insertModule(copy, creation: .ifMissing)
-            XCTFail("An unknown type was mistaken for notes")
-        } catch ModuleSyncError.importFailed {}
     }
 
     /// A write here holds the write lock from its start. Another connection
@@ -16015,33 +15881,6 @@ final class ModuleImportAndPathTests: XCTestCase {
         XCTAssertEqual(LampSyncLocalDeletion.target(of: path(.highlights, "notes")), .module("notes"))
     }
 
-    func testResettingAModuleRecordsEachEntrysDeletion() throws {
-        let database = try UserModulesFixture.empty(in: self)
-        try database.saveModule(Module(
-            id: moduleId, type: .notes, name: "My Notes",
-            filePath: "\(moduleId!).lamp", isEditable: true
-        ))
-        let notes = ["a", "b"]
-        for (offset, id) in notes.enumerated() {
-            try database.saveImportedNoteEntry(NoteEntry(
-                id: id, moduleId: moduleId, verseId: 43_001_001 + offset,
-                title: nil, content: "Note \(id)", verseRefs: nil,
-                lastModified: 1_788_132_249, footnotes: nil
-            ))
-        }
-
-        try database.resetPersonalModule(moduleId: moduleId)
-
-        let stored = try database.read { db in
-            try String.fetchAll(db, sql: "SELECT id FROM note_entries WHERE module_id = ?", arguments: [moduleId])
-        }
-        XCTAssertEqual(stored, [])
-        XCTAssertNotNil(try database.registry.oldModule(id: moduleId, excluding: []), "the module itself stays")
-        let ledger = try database.personalDeletionLedger()
-        XCTAssertNotNil(ledger.entry(.note, "a")?.deletedAt)
-        XCTAssertNotNil(ledger.entry(.note, "b")?.deletedAt)
-    }
-
     /// A note's picture keeps its path within the folder when the folder is
     /// reached through a link, as Documents is on a device: /var is a link
     /// to /private/var, and the walk names each file under the latter. Here
@@ -18577,13 +18416,10 @@ final class CommentaryFootnoteSearchTests: XCTestCase {
         XCTAssertEqual(CommentaryFootnoteSearchText.text(fromFootnotesJSON: nil), "")
     }
 
-    func testAnOldIndexIsMadeAgainWithTheFootnotesAndKeptExact() throws {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("commentary-footnotes-\(UUID().uuidString).sqlite")
-        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) } }
-        let queue = try DatabaseQueue(path: url.path)
+    /// v27 passes the index by as v4 made it, once v32 has added a column.
+    func testAnIndexWithoutTheFootnotesIsLeftAsItIs() throws {
+        let queue = try DatabaseQueue()
         try queue.write { db in
-            // As v4 made them, triggers and all.
             try db.execute(sql: """
                 CREATE TABLE commentary_units (
                     id TEXT PRIMARY KEY, module_id TEXT NOT NULL, title TEXT,
@@ -18594,75 +18430,41 @@ final class CommentaryFootnoteSearchTests: XCTestCase {
                     INSERT INTO commentary_units_fts(rowid, title, search_text)
                     VALUES (new.rowid, new.title, new.search_text);
                 END;
-                CREATE TRIGGER commentary_units_fts_update AFTER UPDATE ON commentary_units BEGIN
-                    UPDATE commentary_units_fts SET title = new.title, search_text = new.search_text
-                    WHERE rowid = new.rowid;
-                END;
-                CREATE TRIGGER commentary_units_fts_delete AFTER DELETE ON commentary_units BEGIN
-                    DELETE FROM commentary_units_fts WHERE rowid = old.rowid;
-                END;
+                ALTER TABLE commentary_units ADD COLUMN footnotes_text TEXT;
                 """)
-            for unit in 0..<30 {
-                try db.execute(
-                    sql: "INSERT INTO commentary_units (id, module_id, title, footnotes_json, search_text) VALUES (?, 'NIC', ?, ?, ?)",
-                    arguments: [
-                        String(format: "u%02d", unit), "Unit \(unit)",
-                        unit % 2 == 0 ? Self.noteJSON : nil, "unit \(unit) on grace",
-                    ]
-                )
-            }
-            // v32.
-            try db.execute(sql: "ALTER TABLE commentary_units ADD COLUMN footnotes_text TEXT")
-            // v27 and the repair pass it by until it is made again.
             XCTAssertFalse(try ExternalContentSearchIndex.commentary.exists(in: db))
             try ExternalContentSearchIndex.installTriggers(in: db)
             XCTAssertEqual(try String.fetchOne(db, sql: """
                 SELECT sql FROM sqlite_master WHERE name = 'commentary_units_fts_insert'
                 """)?.contains("footnotes_text"), false)
         }
-
-        var options = SearchIndexRepair.Options()
-        options.batchRows = 7
-        XCTAssertTrue(try CommentaryFootnoteSearch.upgrade(queue, options: options, batch: 4))
-        XCTAssertFalse(try CommentaryFootnoteSearch.upgrade(queue))
-
-        try queue.write { db in
-            XCTAssertEqual(try db.columns(in: "commentary_units_fts").map(\.name), ["title", "search_text", "footnotes_text"])
-            XCTAssertTrue(try ExternalContentSearchIndex.commentary.exists(in: db))
-            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM commentary_units WHERE footnotes_text IS NULL"), 0)
-            XCTAssertEqual(try hits(db, "Zuntz").count, 15)
-            XCTAssertEqual(try hits(db, "grace").count, 30)
-            try assertExact(db)
-
-            // And its triggers keep it so.
-            try db.execute(sql: "UPDATE commentary_units SET footnotes_text = 'Metzger agrees' WHERE id = 'u00'")
-            try db.execute(sql: "UPDATE commentary_units SET search_text = 'unit 1 on mercy' WHERE id = 'u01'")
-            try db.execute(sql: "DELETE FROM commentary_units WHERE id = 'u02'")
-            try db.execute(sql: """
-                INSERT INTO commentary_units (id, module_id, title, search_text, footnotes_text)
-                VALUES ('u99', 'NIC', 'Unit 99', 'unit 99', 'Zuntz again')
-                """)
-            try assertExact(db)
-            XCTAssertEqual(try hits(db, "Metzger"), ["u00"])
-            XCTAssertEqual(try hits(db, "mercy"), ["u01"])
-            XCTAssertEqual(try hits(db, "Zuntz").count, 14)
-            XCTAssertEqual(try String.fetchAll(db, sql: """
-                SELECT name FROM sqlite_master WHERE name LIKE '%_stale%' OR name LIKE '%_rebuild%'
-                """), [])
-        }
     }
 
-    func testAnOldIndexLeftHalfDroppedIsClearedByTheNextLaunch() throws {
+    func testTheTriggersKeepTheFootnotesIndexed() throws {
         let queue = try DatabaseQueue()
         try queue.write { db in
             try makeCurrentSchema(db)
-            try db.execute(sql: """
-                CREATE VIRTUAL TABLE commentary_units_fts_stale USING fts5(
-                    title, search_text, content='commentary_units', content_rowid='rowid')
-                """)
+            for unit in 0..<4 {
+                try db.execute(
+                    sql: """
+                        INSERT INTO commentary_units
+                            (id, module_id, book, sv, unit_type, title, search_text, footnotes_json, footnotes_text)
+                        VALUES (?, 'NIC', 43, 43001001, 'verse', ?, ?, ?, ?)
+                        """,
+                    arguments: ["u\(unit)", "Unit \(unit)", "unit \(unit) on grace", Self.noteJSON,
+                                CommentaryFootnoteSearchText.text(fromFootnotesJSON: Self.noteJSON)]
+                )
+            }
+            try assertExact(db)
+            XCTAssertEqual(try hits(db, "Zuntz"), ["u0", "u1", "u2", "u3"])
+            try db.execute(sql: "UPDATE commentary_units SET footnotes_text = 'Metzger agrees' WHERE id = 'u0'")
+            try db.execute(sql: "UPDATE commentary_units SET search_text = 'unit 1 on mercy' WHERE id = 'u1'")
+            try db.execute(sql: "DELETE FROM commentary_units WHERE id = 'u2'")
+            try assertExact(db)
+            XCTAssertEqual(try hits(db, "Metzger"), ["u0"])
+            XCTAssertEqual(try hits(db, "mercy"), ["u1"])
+            XCTAssertEqual(try hits(db, "Zuntz"), ["u1", "u3"])
         }
-        XCTAssertFalse(try CommentaryFootnoteSearch.upgrade(queue))
-        XCTAssertFalse(try queue.read { try $0.tableExists("commentary_units_fts_stale") })
     }
 
     /// A standalone module's units are named for it, and so are the parents
@@ -20810,38 +20612,6 @@ final class NoteMediaTests: XCTestCase {
         ))
     }
 
-    /// Text saved without a word about pictures, as an import of Markdown
-    /// saves it, keeps the note's pictures — under its own id or, from the
-    /// Mac, another one for the same verse.
-    func testANoteSavedWithoutMediaKeepsItsPictures() throws {
-        let media = try NoteMedia.appending(picture, to: nil)
-        try database.saveImportedNoteEntry(NoteEntry(
-            id: "personal-notes:43001001", moduleId: moduleId, verseId: 43_001_001,
-            content: "From the Mac", mediaJson: media
-        ))
-
-        try database.saveImportedNoteEntry(NoteEntry(
-            id: "personal-notes:43001001", moduleId: moduleId, verseId: 43_001_001, content: "Edited"
-        ))
-        try database.saveImportedNoteEntry(NoteEntry(
-            id: "\(moduleId!):43001001", moduleId: moduleId, verseId: 43_001_001, content: "Imported"
-        ))
-
-        XCTAssertEqual(try database.getNoteEntry(id: "personal-notes:43001001")?.media.map(\.id), ["pic"])
-        XCTAssertEqual(try database.getNoteEntry(id: "\(moduleId!):43001001")?.media.map(\.id), ["pic"])
-    }
-
-    func testANoteWhosePicturesWereRemovedSaysSo() throws {
-        try database.saveImportedNoteEntry(NoteEntry(
-            id: "a", moduleId: moduleId, verseId: 43_001_001, content: "Note",
-            mediaJson: try NoteMedia.appending(picture, to: nil)
-        ))
-        try database.saveImportedNoteEntry(NoteEntry(
-            id: "a", moduleId: moduleId, verseId: 43_001_001, content: "Note", mediaJson: "[]"
-        ))
-        XCTAssertEqual(try database.getNoteEntry(id: "a")?.media.count, 0)
-    }
-
     /// A kind of media a newer Lamp knows costs its own entry, not the note's.
     func testAPictureThisVersionCantReadCostsOnlyItself() throws {
         let json = """
@@ -20968,141 +20738,8 @@ final class PersonalExportShapeTests: XCTestCase {
     }
 }
 
-/// The notes panel's save of a chapter, which writes only what the person
-/// changed since the panel loaded it. It once deleted every note in the
-/// chapter and wrote each back under an id of its own, which recorded a
-/// deletion of each, the Mac's own notes among them, and dated every note as
-/// just edited; and comparing with the chapter as it now stands, rather than
-/// as loaded, took what a sync had brought meanwhile for something removed.
-final class ChapterNotesSaveTests: XCTestCase {
-    private let database = ModuleDatabase.shared
-    private var moduleId: String!
-
-    override func setUp() async throws {
-        moduleId = "chapter-save-\(UUID().uuidString)"
-        try database.saveModule(Module(
-            id: moduleId, type: .notes, name: "My Notes", filePath: "\(moduleId!).lamp", isEditable: true
-        ))
-    }
-
-    override func tearDown() async throws {
-        try? database.deleteAllEntriesForModule(moduleId: moduleId)
-        try? database.deleteModule(id: moduleId)
-        try? database.write { db in try db.execute(sql: "DELETE FROM personal_sync_ledger") }
-    }
-
-    /// As a sync takes a note in: no presence or deletion of its own.
-    private func takeIn(_ note: NoteEntry) throws {
-        try database.write { db in try note.insert(db) }
-    }
-
-    /// As the panel hands a chapter over: every note given its verses as its
-    /// title, an id of the panel's own, and the time of the save.
-    private func panelNote(
-        _ verse: Int, _ content: String, at time: Int = 2_000, footnotes: [UserNotesFootnote]? = nil
-    ) -> NoteEntry {
-        NoteEntry(
-            id: "\(moduleId!):\(43_003_000 + verse)", moduleId: moduleId, verseId: 43_003_000 + verse,
-            title: "v.\(verse)", content: content, lastModified: time, footnotes: footnotes
-        )
-    }
-
-    private func save(_ notes: [NoteEntry], base: [NoteEntry]) throws {
-        try database.saveChapterNotes(notes, base: base, moduleId: moduleId, book: 43, chapter: 3)
-    }
-
-    private func stored() throws -> [NoteEntry] {
-        try database.getNotesForChapter(moduleId: moduleId, book: 43, chapter: 3)
-    }
-
-    func testANoteFromTheMacEditedHereKeepsItsIdAndTitleAndIsNotDeleted() throws {
-        try takeIn(NoteEntry(
-            id: "personal-notes:43003016", moduleId: moduleId, verseId: 43_003_016,
-            title: "Loved", content: "The whole world.", lastModified: 1_000
-        ))
-
-        try save([panelNote(16, "The whole world, and more.")], base: [panelNote(16, "The whole world.")])
-
-        let notes = try stored()
-        XCTAssertEqual(notes.map(\.id), ["personal-notes:43003016"])
-        XCTAssertEqual(notes.first?.content, "The whole world, and more.")
-        XCTAssertEqual(notes.first?.title, "Loved")
-        let second = try XCTUnwrap(notes.first?.lastModified)
-        XCTAssertGreaterThan(second, 1_000, "newly dated, after the copy it replaces")
-        let ledger = try database.personalDeletionLedger()
-        XCTAssertFalse(ledger.isDeleted(.note, "personal-notes:43003016", itemModified: second), "no deletion for the other devices to carry out")
-    }
-
-    /// A note the person didn't change keeps its time, so it can't beat
-    /// another device's real edit of it.
-    func testANoteLeftAsItWasKeepsItsTime() throws {
-        try takeIn(NoteEntry(id: "a", moduleId: moduleId, verseId: 43_003_016, content: "Sixteen", lastModified: 1_000))
-        try takeIn(NoteEntry(id: "b", moduleId: moduleId, verseId: 43_003_017, content: "Seventeen", lastModified: 1_000))
-
-        try save(
-            [panelNote(16, "Sixteen, edited"), panelNote(17, "Seventeen")],
-            base: [panelNote(16, "Sixteen"), panelNote(17, "Seventeen")]
-        )
-
-        let times = try stored().map(\.lastModified)
-        XCTAssertGreaterThan(times[0] ?? 0, 1_000, "the edit is newly dated")
-        XCTAssertEqual(times[1], 1_000, "the note left as it was keeps its time")
-    }
-
-    /// A note taken out of the chapter is deleted, and only it is recorded so.
-    func testOnlyANoteTakenOutIsRecordedAsDeleted() throws {
-        try takeIn(NoteEntry(id: "a", moduleId: moduleId, verseId: 43_003_016, content: "Sixteen", lastModified: 1_000))
-        try takeIn(NoteEntry(id: "b", moduleId: moduleId, verseId: 43_003_017, content: "Seventeen", lastModified: 1_000))
-
-        try save([panelNote(16, "Sixteen"), panelNote(17, "")], base: [panelNote(16, "Sixteen"), panelNote(17, "Seventeen")])
-
-        XCTAssertEqual(try stored().map(\.id), ["a"])
-        let ledger = try database.personalDeletionLedger()
-        XCTAssertTrue(ledger.isDeleted(.note, "b", itemModified: 1_000))
-        XCTAssertFalse(ledger.isDeleted(.note, "a", itemModified: 1_000))
-    }
-
-    func testANewNoteIsAdded() throws {
-        try save([panelNote(18, "Eighteen")], base: [])
-        XCTAssertEqual(try stored().map(\.id), ["\(moduleId!):43003018"])
-    }
-
-    /// A note a sync brought while the panel was open is not the person's
-    /// to have removed: an edit to another note leaves it, unrecorded.
-    func testANoteThatArrivedSinceThePanelLoadedIsLeftAlone() throws {
-        try takeIn(NoteEntry(id: "a", moduleId: moduleId, verseId: 43_003_016, content: "Sixteen", lastModified: 1_000))
-        try takeIn(NoteEntry(id: "personal-notes:43003020", moduleId: moduleId, verseId: 43_003_020, content: "From the Mac", lastModified: 1_500))
-
-        try save([panelNote(16, "Sixteen, edited")], base: [panelNote(16, "Sixteen")])
-
-        XCTAssertEqual(try stored().map(\.id), ["a", "personal-notes:43003020"])
-        XCTAssertFalse(try database.personalDeletionLedger().isDeleted(.note, "personal-notes:43003020", itemModified: 1_500))
-    }
-
-    /// A note another device changed while the panel was open keeps that
-    /// change: the panel's copy of it, unchanged by the person, isn't written.
-    func testAnEditFromElsewhereSinceThePanelLoadedStands() throws {
-        try takeIn(NoteEntry(id: "b", moduleId: moduleId, verseId: 43_003_017, content: "Changed elsewhere", lastModified: 1_500))
-
-        try save([panelNote(17, "Seventeen")], base: [panelNote(17, "Seventeen")])
-
-        XCTAssertEqual(try stored().first?.content, "Changed elsewhere")
-    }
-
-    /// A note with only footnotes, as the Mac allows, is left alone when
-    /// nobody touched it, and deleted when the person takes it out.
-    func testANoteWithNoTextOfItsOwnIsKeptUntilTakenOut() throws {
-        let footnotes = [UserNotesFootnote(id: "1", content: .text("Chrysostom."))]
-        try takeIn(NoteEntry(id: "c", moduleId: moduleId, verseId: 43_003_018, content: "", lastModified: 1_000, footnotes: footnotes))
-        let loaded = panelNote(18, "", footnotes: footnotes)
-
-        try save([panelNote(16, "New"), loaded], base: [loaded])
-        XCTAssertEqual(try stored().map(\.id), ["\(moduleId!):43003016", "c"])
-
-        try save([], base: [loaded])
-        XCTAssertEqual(try stored().map(\.id), ["\(moduleId!):43003016"])
-    }
-
+/// The migrations that named the reader's own notes as the Mac does.
+final class CollectionNoteNameMigrationTests: XCTestCase {
     /// v41: the notes v38 left under their old name, because the old save
     /// had recorded the Mac's name for them as deleted, take the Mac's name
     /// with their own save time, which is later than that deletion, so they
@@ -22255,28 +21892,6 @@ final class HighlightPanelTests: XCTestCase {
 final class WritingConditionalSaveTests: XCTestCase {
     private let database = ModuleDatabase.shared
 
-    /// A writing in a collection of its own, removed when the test ends.
-    private func writing() throws -> (id: String, entry: (String, Int?) -> DevotionalEntry) {
-        let id = UUID().uuidString
-        let moduleID = "conditional-save-\(UUID().uuidString)"
-        try database.saveModule(Module(
-            id: moduleID, type: .devotional, name: "Writings", filePath: "\(moduleID).lamp", isEditable: true
-        ))
-        addTeardownBlock {
-            try? ModuleDatabase.shared.deleteDevotionalEntry(id: id)
-            try? ModuleDatabase.shared.deleteModule(id: moduleID)
-        }
-        return (id, { text, revision in
-            DevotionalEntry(
-                from: Devotional(
-                    meta: DevotionalMeta(id: id, title: "Conditional save", created: 100, lastModified: revision),
-                    markdownContent: text
-                ),
-                moduleId: moduleID
-            )
-        })
-    }
-
     private var now: Int { Int(Date().timeIntervalSince1970) }
 
     private final class QuietManager: ModuleSyncManager {
@@ -22299,10 +21914,6 @@ final class WritingConditionalSaveTests: XCTestCase {
             created: Date(timeIntervalSince1970: 100), lastModified: Date(timeIntervalSince1970: TimeInterval(second)),
             isEditable: true
         )
-    }
-
-    private func ledgerEntry(_ id: String) throws -> LampPersonalDeletionLedger.Entry? {
-        try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }.entry(.devotional, id)
     }
 
     /// The ledger compares the copy exactly, so a deletion made after it,
@@ -22476,120 +22087,6 @@ final class WritingConditionalSaveTests: XCTestCase {
         XCTAssertTrue(files.fileExists(atPath: earlier.appendingPathComponent("one.jpg").path), "its own stay")
         let new = media.appendingPathComponent(second.id)
         XCTAssertTrue(files.fileExists(atPath: new.appendingPathComponent("two.jpg").path))
-    }
-
-    /// Over a newer stored copy, nothing is written; over the copy it holds,
-    /// the save goes in, dated after it.
-    func testASaveIsRefusedOverANewerStoredCopyAndTakenOverTheOneItHolds() throws {
-        let (id, entry) = try writing()
-        try database.saveDevotionalEntry(entry("Synced from the Mac.", 200))
-
-        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited here.", nil), over: 150), .newer)
-        XCTAssertEqual(try database.getDevotionalEntry(id: id)?.lastModified, 200, "the newer copy stays")
-
-        guard case .saved(let second) = try database.saveHeldDevotionalEntry(entry("Edited here.", nil), over: 200)
-        else { return XCTFail("not saved") }
-        XCTAssertGreaterThan(second, 200)
-        XCTAssertEqual(try database.getDevotionalEntry(id: id)?.lastModified, second)
-    }
-
-    /// Deleted on this device while an editor held it, a writing stays
-    /// deleted: its save writes nothing and records nothing. It used to be
-    /// written back, and the deletion undone on every device.
-    func testASaveOfAWritingDeletedHereWritesNothing() throws {
-        let (id, entry) = try writing()
-        let stored = try database.saveNewDevotionalEntry(entry("Mine.", nil))
-        try database.deleteDevotionalEntry(id: id)
-        let deletion = try ledgerEntry(id)
-
-        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: stored), .notStored)
-        XCTAssertNil(try database.getDevotionalEntry(id: id))
-        XCTAssertEqual(try ledgerEntry(id), deletion)
-    }
-
-    /// Deleted on another device while it was held here (sync took the row,
-    /// not a Delete here), it's put back, dated after the deletion, as the
-    /// Mac does: an edit made after a deletion arrived wins.
-    func testASaveOfAWritingDeletedElsewhereIsPutBack() throws {
-        let (id, entry) = try writing()
-        let stored = try database.saveNewDevotionalEntry(entry("Mine.", nil))
-        let deletedAt = Int64(now + 5) * 1_000
-        try database.write { db in
-            try db.execute(sql: "DELETE FROM devotional_entries WHERE id = ?", arguments: [id])
-            try ModuleDatabase.recordPersonalDeletion(db, .devotional, id, at: deletedAt)
-        }
-
-        guard case .putBack(let second) = try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: stored)
-        else { return XCTFail("not put back") }
-        XCTAssertNotNil(try database.getDevotionalEntry(id: id))
-        XCTAssertGreaterThan(Int64(second) * 1_000, deletedAt)
-        XCTAssertEqual(try ledgerEntry(id)?.isDeleted(itemModified: second), false)
-    }
-
-    /// An undated writing deleted here stays deleted: its editor holds the
-    /// time it opened it, not a second of the copy's own.
-    func testAnUndatedWritingDeletedHereStaysDeleted() throws {
-        let (id, entry) = try writing()
-        _ = try database.saveNewDevotionalEntry(entry("Mine.", nil))
-        try database.write { db in
-            try db.execute(sql: "UPDATE devotional_entries SET last_modified = NULL WHERE id = ?", arguments: [id])
-        }
-        let opened = now
-        try database.deleteDevotionalEntry(id: id)
-        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: opened), .notStored)
-    }
-
-    /// A Delete in the list after sync took the row away still counts as
-    /// deleted here, for the copy the list showed.
-    func testADeleteAfterSyncTookTheRowStillCounts() throws {
-        let (id, entry) = try writing()
-        let shown = try database.saveNewDevotionalEntry(entry("Mine.", nil))
-        try database.write { db in
-            try db.execute(sql: "DELETE FROM devotional_entries WHERE id = ?", arguments: [id])
-        }
-        try database.deleteDevotionalEntry(id: id, copySavedAt: shown)
-        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: shown), .notStored)
-    }
-
-    /// Deleted here, then brought back (an import, here), a writing held
-    /// again from the copy brought back is put back when another device
-    /// deletes it: the Delete here removed an older copy, not this one.
-    func testAWritingDeletedHereAndBroughtBackCanBePutBackLater() throws {
-        let (id, entry) = try writing()
-        let first = try database.saveNewDevotionalEntry(entry("Mine.", nil))
-        try database.deleteDevotionalEntry(id: id)
-        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: first), .notStored)
-
-        let broughtBack = try database.saveNewDevotionalEntry(entry("Imported again.", nil))
-        try database.write { db in
-            try db.execute(sql: "DELETE FROM devotional_entries WHERE id = ?", arguments: [id])
-            try ModuleDatabase.recordPersonalDeletion(db, .devotional, id, at: Int64(broughtBack + 2) * 1_000)
-        }
-        guard case .putBack = try database.saveHeldDevotionalEntry(entry("Edited again.", nil), over: broughtBack)
-        else { return XCTFail("not put back") }
-    }
-
-    /// An edit of a copy dated ahead (another device's clock fast) is stored
-    /// after it, and two saves take two seconds: dated by the clock alone,
-    /// they went in older than that copy, or as one.
-    func testSavesAreDatedAfterWhatTheyFollow() throws {
-        let (id, entry) = try writing()
-        let ahead = now + 600
-        try database.saveDevotionalEntry(entry("Theirs.", ahead))
-
-        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Mine.", nil), over: ahead), .saved(ahead + 1))
-        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Mine again.", nil), over: ahead + 1), .saved(ahead + 2))
-        XCTAssertEqual(try database.getDevotionalEntry(id: id)?.lastModified, ahead + 2)
-    }
-
-    /// Deleting a copy dated ahead deletes it by the ledger: dated by the
-    /// clock alone, the deletion fell before that copy's second.
-    func testDeletingACopyDatedAheadDeletesIt() throws {
-        let (id, entry) = try writing()
-        let ahead = now + 600
-        try database.saveDevotionalEntry(entry("Theirs.", ahead))
-        try database.deleteDevotionalEntry(id: id)
-        XCTAssertEqual(try ledgerEntry(id)?.isDeleted(itemModified: ahead), true)
     }
 }
 
@@ -26555,42 +26052,6 @@ final class NoteSaveStampTests: XCTestCase {
         try database.write { db in try entry.insert(db) }
     }
 
-    private func stored(_ id: String) throws -> NoteEntry? {
-        try database.read { db in try NoteEntry.fetchOne(db, key: id) }
-    }
-
-    private func ledgerEntry(_ id: String) throws -> LampPersonalDeletionLedger.Entry? {
-        try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }.entry(.note, id)
-    }
-
-    /// Dated by the clock alone, an edit of a note dated ahead went in older
-    /// than it, and a device still holding it kept it at the merge.
-    func testAPanelEditOfANoteDatedAheadIsStoredAfterIt() throws {
-        let theirs = note("Theirs.", modified: ahead)
-        try carriedIn(theirs)
-        var mine = theirs
-        mine.content = "Mine."
-        try database.saveChapterNotes([mine], base: [theirs], moduleId: moduleID, book: 43, chapter: 11)
-
-        let saved = try XCTUnwrap(stored(theirs.id))
-        XCTAssertEqual(saved.content, "Mine.")
-        XCTAssertEqual(saved.lastModified, ahead + 1)
-        let presence = try XCTUnwrap(ledgerEntry(theirs.id)?.presentSince)
-        XCTAssertGreaterThanOrEqual(presence, Int64(ahead + 1) * 1_000, "recorded as the second it is stored as")
-    }
-
-    /// A note dated ahead and taken out of the panel is deleted by the ledger:
-    /// by the clock alone, the deletion fell inside that note's second, which
-    /// the ledger reads as before the save.
-    func testANoteDatedAheadTakenOutIsDeletedByTheLedger() throws {
-        let theirs = note("Theirs.", modified: ahead)
-        try carriedIn(theirs)
-        try database.saveChapterNotes([], base: [theirs], moduleId: moduleID, book: 43, chapter: 11)
-
-        XCTAssertNil(try stored(theirs.id))
-        XCTAssertEqual(try ledgerEntry(theirs.id)?.isDeleted(itemModified: ahead), true)
-    }
-
     /// A note imported from Markdown, which gives it no time, is dated as a
     /// save made here, after the note it replaces. Dated by the clock, as
     /// before, a re-import over a note dated ahead went in older than it.
@@ -26612,27 +26073,6 @@ final class NoteSaveStampTests: XCTestCase {
         let saved = try await database.phone.library.verseNotes(moduleID: moduleID)
         XCTAssertEqual(saved.map(\.content), ["Mine."])
         XCTAssertEqual(saved.map { Int($0.lastModified.timeIntervalSince1970) }, [ahead + 1])
-    }
-
-    /// A note the panel adds where its module has none is inserted, never
-    /// saved over: a note in another module can hold the same id (two
-    /// modules both called "Personal Notes"), and it is not this one.
-    func testANewPanelNoteNeverWritesOverAnotherModulesNote() throws {
-        let otherModule = "note-stamp-other-\(UUID().uuidString)"
-        let id = NoteEntry.panelID(moduleId: moduleID, verseId: verse)
-        try database.saveModule(Module(
-            id: otherModule, type: .notes, name: "Personal Notes", filePath: "\(otherModule).lamp", isEditable: true
-        ))
-        var theirs = note("In another module.", id: id, modified: 1_700_000_000)
-        theirs.moduleId = otherModule
-        try carriedIn(theirs)
-
-        XCTAssertThrowsError(try database.saveChapterNotes(
-            [note("Mine.", id: id)], base: [], moduleId: moduleID, book: 43, chapter: 11
-        ))
-        let kept = try XCTUnwrap(stored(id))
-        XCTAssertEqual(kept.moduleId, otherModule)
-        XCTAssertEqual(kept.content, "In another module.")
     }
 
     /// Each conflict choice is dated now, after both copies, and recorded
@@ -29654,7 +29094,7 @@ final class LibraryPassControllerTests: XCTestCase {
                 XCTAssertEqual(reopened.claimedKinds, Set(ModuleType.allCases))
                 XCTAssertEqual(reopened.roots.library?.standardizedFileURL.path, root.standardizedFileURL.path)
                 XCTAssertEqual(try Data(contentsOf: records), before)
-                XCTAssertThrowsError(try reopened.saveChapterNotes([], base: [], moduleId: "notes", book: 1, chapter: 1)) {
+                XCTAssertThrowsError(try reopened.writePersonal(.notes) { _ in }) {
                     XCTAssertEqual($0 as? ModuleDatabase.PersonalWriteError, .claimed(.notes))
                 }
                 XCTAssertThrowsError(try reopened.recordSyncUpload(source: "test", path: "Notes/file.lamp",

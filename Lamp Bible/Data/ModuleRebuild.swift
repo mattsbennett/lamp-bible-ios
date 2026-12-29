@@ -3,7 +3,7 @@ import GRDB
 import LampModuleKit
 import os
 
-/// Reconstruct one compiled module from the rows copyCompiled landed.
+/// Reconstruct one compiled module from the rows an import left of it.
 enum ModuleRebuild {
     enum Failure: Error {
         case unsupportedTable(ModuleType, String)

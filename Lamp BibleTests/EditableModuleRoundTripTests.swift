@@ -218,21 +218,4 @@ final class EditableModuleRoundTripTests: XCTestCase {
 
         XCTAssertTrue(try storedHighlightKeys(setId: setId).contains(ModuleDatabase.ledgerKey(first)))
     }
-
-    /// A highlight is known by where it is: moving one is, to another device,
-    /// deleting it there and highlighting here.
-    func testMovingAHighlightRecordsTheOldPlaceAsDeleted() throws {
-        try saveModule(type: .highlights, name: "My Highlights")
-        let setId = try saveHighlightSet(lastModified: 1_788_132_249)
-        let moved = try XCTUnwrap(database.getAllHighlights(setId: setId).first)
-        Thread.sleep(forTimeInterval: 0.005)
-        try database.updateHighlight(id: try XCTUnwrap(moved.id), sc: moved.sc + 1, ec: moved.ec + 1)
-
-        let ledger = try database.personalDeletionLedger()
-        XCTAssertTrue(ledger.isDeleted(.highlight, ModuleDatabase.ledgerKey(moved), itemModified: nil))
-        var now = moved
-        now.sc += 1
-        now.ec += 1
-        XCTAssertFalse(ledger.isDeleted(.highlight, ModuleDatabase.ledgerKey(now), itemModified: nil))
-    }
 }

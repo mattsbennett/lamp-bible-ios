@@ -395,21 +395,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("settleCollectionNoteNames", 6)
                 try allow("carryPresenceToCollectionNames", 2)
                 remaining -= try capture(#"content: "note_entries"|name: "note_fts""#, in: code).count
-                // Transactional ownership probe and guarded personal writes.
+                // The ownership probe, the wipe and the ledger's deletions.
                 try allow("requireUnclaimedModule")
-                try allow("carryMedia")
-                remaining -= try capture(#"static let noteSecondStatement = "SELECT last_modified FROM note_entries WHERE id = \?""#, in: code).count
-                try allow("resetPersonalModule", 2)
-                try allow("deleteNoteEntry")
-                try allow("saveChapterNotes")
-                try allow("deleteAllEntriesForModule")
                 try allow("wipeAllSyncableData")
                 try allow("wipeKeepsInstalledEntries", requiring: "if !claims.contains(.notes),")
                 try allow("applyPersonalDeletionLedger", requiring: "where !claims.contains(Self.owner(of: kind))")
-                // Legacy accessors. Calls to them are checked separately above.
-                for name in ["getNoteEntry", "getNotesForChapter", "getNotesForVerse", "getAllNotesForBook", "getBookNumbersWithNotes"] {
-                    try allow(name, 2) // Declaration and query.
-                }
             case "Lamp Bible/Data/ModuleModels.swift":
                 // File format detection and GRDB mapping only.
                 try allow("detected")
@@ -509,10 +499,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "LibraryConversion": ["form": 1],
             "LibraryRecordsMove": ["inventory": 1],
             "ModuleSearch": ["getAllDevotionalTags": 1, "devotionalResults": 1],
-            "ModuleDatabase": ["migrator": 5, "requireUnclaimedModule": 1, "resetPersonalModule": 2,
-                               "saveHeldDevotionalEntry": 1, "deleteDevotionalEntry": 1,
-                               "saveDevotionalEntry": 1, "writingSecondStatement": 1, "getDevotionalEntry": 1,
-                               "deleteDevotionalsForSubscription": 1, "deleteAllEntriesForModule": 1, "wipeAllSyncableData": 1,
+            "ModuleDatabase": ["migrator": 5, "requireUnclaimedModule": 1, "wipeAllSyncableData": 1,
                                "wipeKeepsInstalledEntries": 1],
             "ModuleSyncManager": ["exportDevotionalModuleToSQLite": 1],
             "PersonalConversionPreflight": ["writings": 1, "conflicts": 1],
@@ -1194,9 +1181,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             }
             if file.lastPathComponent == "ModuleDatabase.swift" {
                 // Explicit old inventory used by sync before a claim.
-                for name in ["getTranslation", "getAllTranslations"] {
-                    code = code.replacingOccurrences(of: "TranslationRows.\(name)(", with: "")
-                }
+                code = code.replacingOccurrences(of: "TranslationRows.getAllTranslations(", with: "")
             }
             // Preflight reads the old inventory before a claim.
             if file.lastPathComponent == "LibraryConversionPreflight.swift" {
@@ -1596,56 +1581,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
             remaining.removeAll { code.substring(with: $0) == "LampPersonalLedgerStore.entry(db, .note" }
         }
         if file == "ModuleDatabase.swift" {
-            // GRDB writes to other kinds, settings and the file manifest.
-            try allow("func saveCommentaryBook", ["book.save(db"])
-            try allow("func saveCommentaryUnit", ["unit.save(db"])
-            try allow("func saveCommentarySeries", ["series.save(db"])
-            try allow("func deleteCommentarySeries", ["CommentarySeries.deleteOne(db"])
-            try allow("func saveDictionaryEntry", ["entry.save(db"])
-            try allow("func importDictionaryEntries", ["entry.save(db"])
-            try allow("func importCommentaryBook", ["book.save(db"])
-            try allow("func importCommentaryUnits", ["unit.save(db"])
-            try allow("func saveTranslation", ["translation.save(db"])
-            try allow("func deleteTranslation", ["TranslationModule.deleteOne(db"])
-            try allow("func saveTranslationBook", ["book.save(db"])
-            try allow("func saveTranslationVerse", ["verse.save(db"])
-            try allow("func saveTranslationHeading", ["heading.save(db"])
-            try allow("func savePlan", ["plan.save(db"])
-            try allow("func savePlanDays", ["day.save(db"])
-            try allow("func deletePlan", ["Plan.deleteOne(db"])
-            try allow("func saveQuizModule", ["module.save(db"])
-            try allow("func deleteQuizModule", ["QuizModule.deleteOne(db"])
-            try allow("func importQuizQuestions", ["question.insert(db"])
+            // The file manifest's own rows.
             try allow("func clearPendingManifestChanges", ["DELETE FROM sync_pending_manifest_changes"])
-            try allow("func importPlan", ["plan.save(db", "day.save(db"])
             try allow("func recordSyncUpload", [").save(db", ").save(db"])
             try allow("func recordSyncLocalDeletion", ["SyncFileRecord.deleteOne(db", ").save(db"])
             try allow("func saveLibraryRecords", ["row.delete(db", "row.save(db"])
-            try allow("func importTranslation", [
-                "translation.insert(db", "book.insert(db", "verse.insert(db", "heading.insert(db"
-            ])
             try allow("static func carryPendingSyncToFormatFourPaths", [
                 "SyncPendingManifestChange.deleteOne(db", "carried.save(db"
             ])
-            try allow("private static func saveNote", [
-                "LampPersonalLedgerStore.saveHeld(\n            db, .note", "written.insert(db",
-                "written.save(db"
-            ], kind: ".notes")
-            try allow("private static func recordNoteDeletion", [
-                "LampPersonalLedgerStore.recordDeletion(\n            db, .note"
-            ], kind: ".notes")
-            try allow("private static func deleteRecordingHighlights", [
-                "entry.delete(db", "recordPersonalDeletion(db, .highlight"
-            ], kind: ".highlights")
-            try allow("static func saveNewDevotionalEntry", [
-                "LampPersonalLedgerStore.saveHeld(\n            db, .devotional", "dated.save(db"
-            ], after: "try requireUnclaimed(.devotional, in: db)", kind: ".devotional")
-            try allow("static func removePendingModuleConflict", [
-                "DELETE FROM sync_pending_module_conflicts"
-            ], after: "try requireUnclaimed(type, in: db)", kind: "type")
-            try allow("static func recordWritingDeletion", [
-                "LampPersonalLedgerStore.recordDeletion(\n            db, .devotional"
-            ], after: "try requireUnclaimed(.devotional, in: db)", kind: ".devotional")
             try allow("static func recordPersonalPresence", [
                 "LampPersonalLedgerStore.recordSave(db, kind"
             ], after: "try requireUnclaimed(owner(of: kind), in: db)")
@@ -1684,20 +1627,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try allow("static func moveHighlightLedgerKeys", [
                 "INSERT INTO personal_sync_ledger", "DELETE FROM personal_sync_ledger"
             ], after: "try requireUnclaimed(.highlights, in: db)")
-            try allow("private static func deleteModule", [
-                "DELETE FROM sync_pending_module_conflicts", "DELETE FROM sync_pending_module_publications",
-                "Module.deleteOne(db"
-            ], after: "try requireUnclaimedModule(id, in: db)")
-            try allow("static func deleteAllEntriesForModule", [
-                "DELETE FROM devotional_entries", "DELETE FROM note_entries", "DELETE FROM highlights",
-                "DELETE FROM highlight_sets"
-            ], after: "try requireUnclaimedModule(moduleId, in: db)")
-            try allow("func clearPendingModulePublication", [
-                "DELETE FROM sync_pending_module_publications"
-            ], after: "try Self.requireUnclaimedModule(moduleId, in: db)")
-            try allow("func resetPersonalModule", [
-                "recordNoteDeletion(db", "DELETE FROM note_entries", "DELETE FROM devotional_entries"
-            ], after: "try Self.requireUnclaimedModule(moduleId, in: db)")
             try allow("func wipeAllSyncableData", [
                 "DELETE FROM sync_pending_module_conflicts", "DELETE FROM sync_pending_module_publications",
                 "DELETE FROM note_entries", "DELETE FROM devotional_entries", "DELETE FROM highlights",
@@ -1713,19 +1642,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 "DELETE FROM highlight_sets", "entry.delete(db", "theme.delete(db",
                 "INSERT OR REPLACE INTO sync_pending_module_publications"
             ], after: "try Self.requireUnclaimed(kind, in: db)")
-            try allow("private static func markPendingModulePublication", [
-                "INSERT OR REPLACE INTO sync_pending_module_publications"
-            ], after: "try requireUnclaimedModule(moduleId, in: db)")
             // The dynamic targets here are search indexes.
             try allow("func installTriggers", [
                 "INSERT INTO \\(target)", "INSERT INTO \\(target)", "INSERT INTO \\(target)",
                 "INSERT INTO \\(target)"
             ])
-            try allow("static func repair", ["INSERT INTO \\(index.name)"])
-            try allow("private static func rebuildBySwapping", [
-                "INSERT INTO \\(fresh)", "INSERT INTO \\(fresh)"
-            ])
-            try allow("static func upgrade", ["INSERT INTO \\(index.name)", "INSERT INTO \\(index.name)"])
         }
         if file == "ModuleRebuild.swift" {
             // The destination here is an empty compiled file.
@@ -1733,10 +1654,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try allow("private static func insert", [
                 "INSERT INTO main.\\(shape.table.quotedDatabaseIdentifier)"
             ])
-        }
-        if file == "ModuleSyncManager.swift" {
-            XCTAssertTrue(source.contains("try ModuleDatabase.requireUnclaimed(kind, in: db)\n        try copyRows("))
-            try allow("private static func copyRows", ["INSERT INTO \\(destination)"])
         }
         return remaining.map { code.substring(with: $0) }
     }
@@ -1789,13 +1706,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     func testPersonalWriteGuardRejectsEqualCountSubstitution() throws {
         let original = """
-            func savePlan() {
-                try plan.save(db)
+            func saveLibraryRecords() {
+                try row.delete(db)
+                try row.save(db)
             }
             """
         XCTAssertEqual(try personalWriteBypasses(original, "ModuleDatabase.swift"), [])
-        let swapped = original.replacingOccurrences(of: "plan.save(db)", with: "entry.insert(db)")
-        XCTAssertEqual(try personalWriteBypasses(swapped, "ModuleDatabase.swift"), ["entry.insert(db"])
+        let swapped = original.replacingOccurrences(of: "row.save(db)", with: "entry.insert(db)")
+        XCTAssertEqual(try personalWriteBypasses(swapped, "ModuleDatabase.swift"), ["row.delete(db", "entry.insert(db"])
 
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/PersonalConversionDryRun.swift")
         let staging = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
@@ -1843,8 +1761,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 #".references("quiz_modules""#, #"on: "quiz_questions""#,
                 #"db.tableExists("quiz_modules")"#, #"db.columns(in: "quiz_modules")"#,
                 "questions_per_reading, age_groups_json\n            FROM quiz_modules", #"db.drop(table: "quiz_modules")"#,
-                #"to: "quiz_modules""#, "DELETE FROM quiz_questions", "DELETE FROM quiz_modules",
-                "QuizModule.deleteOne"
+                #"to: "quiz_modules""#
             ],
             "ModuleModels.swift": [
                 #"tables.contains("quiz_modules")"#, #"tables.contains("quiz_questions")"#,
@@ -1875,8 +1792,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             ],
             "ModuleDatabase.swift": [
                 #"("plans", .plan)"#, #"db.create(table: "plans""#, #"db.create(table: "plan_days""#,
-                #".references("plans""#, #"on: "plan_days""#, #"("plans", "source""#, #"("plans", "license""#,
-                "Plan.deleteOne"
+                #".references("plans""#, #"on: "plan_days""#, #"("plans", "source""#, #"("plans", "license""#
             ],
             "ModuleModels.swift": [
                 #"tables.contains("plans")"#, #"tables.contains("plan_days")"#,
@@ -2094,14 +2010,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     func testCommentaryReadsStayBehindClaim() throws {
         let exceptions: [String: [String]] = [
-            "ModuleDatabase.swift": [
-                "SELECT rowid, footnotes_json FROM commentary_units",
-                "DELETE FROM commentary_units", "DELETE FROM commentary_front_matter", "DELETE FROM commentary_books",
-                "CommentarySeries.deleteOne"
-            ],
-            "ModuleSyncManager.swift": [
-                "SELECT max(rowid) FROM commentary_units"
-            ],
+            "ModuleDatabase.swift": ["DELETE FROM commentary_units_fts"],
             "ModuleSearch.swift": [
                 "SELECT id, name FROM modules WHERE type = 'commentary' ORDER BY name"
             ],
@@ -2167,7 +2076,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 #"db.create(table: "book_modules""#, #"db.create(table: "book_sections""#,
                 #".references("book_modules""#, #".references("book_sections""#, #"on: "book_sections""#,
                 #"db.tableExists("book_modules")"#, #"db.columns(in: "book_modules")"#, "ALTER TABLE book_modules",
-                "content='book_sections'", "ON book_sections BEGIN", "DELETE FROM book_sections", "DELETE FROM book_modules",
+                "content='book_sections'", "ON book_sections BEGIN",
                 "CREATE VIRTUAL TABLE book_sections_fts", "INSERT INTO book_sections_fts(book_sections_fts",
                 "INSERT INTO book_sections_fts(rowid"
             ],
@@ -2218,11 +2127,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 #"db.columns(in: "dictionary_entries")"#, "ALTER TABLE dictionary_entries",
                 #"db.columns(in: "dictionary_articles")"#, "ALTER TABLE dictionary_articles",
                 #"db.tableExists("dictionary_articles")"#, "CREATE TABLE dictionary_articles",
-                "ON dictionary_articles(", "UPDATE dictionary_entries SET search_text",
-                "DELETE FROM dictionary_entries", "DELETE FROM dictionary_articles", "DELETE FROM dictionary_fts",
+                "ON dictionary_articles(", "DELETE FROM dictionary_fts",
                 #"content: "dictionary_entries""#, #"content: "dictionary_articles""#,
-                #"$0.content == "dictionary_entries""#, "$0.tableExists(\"dictionary_entries\")",
-                "SELECT rowid, senses_json FROM dictionary_entries"
+                #"$0.content == "dictionary_entries""#
             ],
             "ModuleModels.swift": [
                 #"tables.contains("dictionary_entries")"#, #"databaseTableName = "dictionary_entries""#,
@@ -2231,7 +2138,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 "DictionaryEntry\n            .filter(Column(\"module_id\") == moduleId)"
             ],
             "ModuleSyncManager.swift": [
-                "name = 'dictionary_articles'", #"copyCompiled("dictionary_articles""#,
                 #"(.dictionary, "dictionary_entries")"#, #"(.dictionary, "dictionary_articles")"#
             ],
             "LibraryConversionPreflight.swift": [

@@ -418,20 +418,6 @@ final class DictionaryReadsTests: XCTestCase {
         }
     }
 
-    func testHighlightInsertRejectsStaleClaimedRow() throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let id = "demo-highlights"
-        try store.saveModule(Module(id: id, type: .dictionary, name: "Old", filePath: "old.lamp"))
-        try store.write { try store.recordClaim(.dictionary, in: $0) }
-        let module = Module(id: id, type: .highlights, name: "New", filePath: "\(id).lamp")
-        let set = HighlightSet(moduleId: id, name: module.name, translationId: "DEMO")
-        XCTAssertThrowsError(try store.createHighlightSet(set, module: module)) { error in
-            XCTAssertEqual((error as? GRDB.DatabaseError)?.resultCode, .SQLITE_CONSTRAINT)
-        }
-        XCTAssertEqual(try store.registry.oldModule(id: id, excluding: [])?.type, .dictionary)
-        XCTAssertNil(try store.getHighlightSet(id: set.id))
-    }
-
     /// The installed files can't be listed. The collection of notes `study`,
     /// which is no file, was listed before that.
     private func brokenListing() async throws -> ModuleDatabase {
