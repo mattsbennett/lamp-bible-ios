@@ -154,7 +154,7 @@ struct DisplayModule: Identifiable {
     var heldItemsCaption: String?
 
     @concurrent static func heldWritingCaption(for module: Module, in database: ModuleDatabase) async -> String? {
-        guard module.type == .devotional, module.isEditable, database.isClaimed(.devotional),
+        guard module.type == .devotional, module.isEditable, (try? database.requireClaimed(.devotional)) != nil,
               !LampExactID.same(module.id, WritingCollection.id),
               let held = try? await database.phone.library.itemsHeldElsewhere(moduleID: module.id) else { return nil }
         let count = held.count { $0.kind == .devotional && LampExactID.same($0.holder.moduleID, LampPersonalModule.writing.id) }
@@ -163,7 +163,7 @@ struct DisplayModule: Identifiable {
     }
 
     @concurrent static func heldNotesCaption(for module: Module, in database: ModuleDatabase) async -> String? {
-        guard module.type == .notes, module.isEditable, database.isClaimed(.notes),
+        guard module.type == .notes, module.isEditable, (try? database.requireClaimed(.notes)) != nil,
               !LampExactID.same(module.id, LampSyncLocalDeletion.notesCollectionID),
               let held = try? await database.phone.library.itemsHeldElsewhere(moduleID: module.id),
               !held.isEmpty else { return nil }
@@ -683,8 +683,7 @@ struct ModuleDeletion: Sendable {
                 try await store.deleteModule(id: moduleID, source: source, since: since)
             }
             return
-        case .notes,
-             .devotional where database.isClaimed(.devotional):
+        case .notes, .devotional:
             let asked = database.isSyncClaimed
             queuedByCore = asked
             let stamp: Int64?
@@ -712,26 +711,11 @@ struct ModuleDeletion: Sendable {
             if type == .notes { await database.refreshNotesList() }
             else { await database.refreshWritingList() }
             return
-        case .commentary, .dictionary, .book, .devotional, .quiz:
-            if database.isClaimed(type) {
-                queuedByCore = database.isSyncClaimed
-                try await database.phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
-            } else if type == .quiz {
-                throw ModuleSyncError.moduleNotEditable(moduleID)
-            } else {
-                // Its entries clear the commentary book, units and front matter too.
-                try database.deleteModuleAndEntries(id: moduleID)
-                // An editor can outlive both this and the claim, which waits
-                // for `endEdit`. Only then does a save ask.
-                if type == .devotional { database.personalWrites.deleted(writingModule: moduleID) }
-            }
+        case .commentary, .dictionary, .book, .quiz:
+            queuedByCore = database.isSyncClaimed
+            try await database.phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
         }
-        guard !queuedByCore else { return }
-        if let write {
-            await database.recordRemoval(of: moduleID, type: type, source: source, in: write)
-        } else {
-            await removed(moduleID)
-        }
+        if !queuedByCore { await removed(moduleID) }
     }
 
     /// Core's stamp for the removal of an editable module. `committed` is
@@ -981,11 +965,9 @@ struct ModuleManagerView: View {
                     }
                 }
             }) {
-                let claimedWriting = database.isClaimed(.devotional)
                 ImportModuleSheet(
                     modules: library.modules
-                        .filter { !$0.isBundled && (($0.type == .devotional && (!claimedWriting || $0.isEditable)) ||
-                            ($0.type == .notes && $0.isEditable)) }
+                        .filter { !$0.isBundled && $0.isEditable && [.notes, .devotional].contains($0.type) }
                         .compactMap { $0.userModule },
                     onRequestLampImport: {
                         pendingLampImport = true
@@ -1505,7 +1487,7 @@ struct ModuleManagerView: View {
             module: displayModule,
             missing: displayModule.isBundled ? nil : missing(displayModule.type, ModuleInfo.moduleID(of: displayModule)),
             onEdit: (displayModule.isEditable && !displayModule.isBundled
-                && !(displayModule.isDefaultCollection && database.isClaimed(displayModule.type))) ? {
+                && !displayModule.isDefaultCollection) ? {
                 if let userModule = displayModule.userModule {
                     moduleToEdit = ModuleMetadataEdit(module: userModule, since: since)
                 }
@@ -1586,7 +1568,7 @@ struct ModuleManagerView: View {
         }
     }
 
-    private nonisolated static func readLibrary(database: ModuleDatabase) async -> ModuleLibrarySnapshot {
+    nonisolated static func readLibrary(database: ModuleDatabase) async -> ModuleLibrarySnapshot {
         var snapshot = ModuleLibrarySnapshot()
         var allModules: [DisplayModule] = []
 
@@ -1640,7 +1622,7 @@ struct ModuleManagerView: View {
         var userDictionariesBySeries: [String: [DisplayModule]] = [:]
 
         do {
-            if database.isClaimed(.notes), database.phone.editableNotes == nil {
+            if database.phone.editableNotes == nil {
                 await database.refreshNotesList()
             }
             let userModules = try database.registry.getAllModules(omittingUnloadedNotes: true, omittingUnloadedWriting: true)
@@ -1657,7 +1639,7 @@ struct ModuleManagerView: View {
 
                 guard !Task.isCancelled else { return snapshot }
                 var displayModule = DisplayModule(from: module)
-                if module.type == .notes, database.isClaimed(.notes) {
+                if module.type == .notes {
                     displayModule.heldItemsCaption = await DisplayModule.heldNotesCaption(for: module, in: database)
                 } else if module.type == .devotional {
                     displayModule.heldItemsCaption = await DisplayModule.heldWritingCaption(for: module, in: database)
@@ -3511,30 +3493,13 @@ struct CreateModuleView: View {
         let name: String
         let description: String
 
-        @MainActor func checkedModule(database: ModuleDatabase, current: () -> Draft) async throws -> Module {
-            let base = name.lowercased()
+        /// Core chooses the ID under its own lock, and is passed only the rest.
+        var module: Module {
+            let id = name.lowercased()
                 .replacingOccurrences(of: " ", with: "-")
                 .replacingOccurrences(of: "[^a-z0-9-]", with: "", options: .regularExpression)
-            // Core chooses the ID under its own lock. Only metadata from
-            // this draft is passed to createEditableModule.
-            let id = [.notes, .devotional].contains(type) && database.isClaimed(type)
-                ? base : try await database.registry.availableID(base: base)
-            try Task.checkCancellation()
-            let latest = current()
-            guard latest.type == type, LampExactID.same(latest.name, name),
-                  LampExactID.same(latest.description, description) else {
-                throw CreationError.detailsChanged
-            }
             return Module(id: id, type: type, name: name, description: description.isEmpty ? nil : description,
                           filePath: "\(id).json", isEditable: true)
-        }
-    }
-
-    enum CreationError: LocalizedError {
-        case detailsChanged
-
-        var errorDescription: String? {
-            "The module details changed. Tap Create again to use the new details."
         }
     }
 
@@ -3554,8 +3519,8 @@ struct CreateModuleView: View {
                 )
                 onCreateHighlightSet?(set)
             } else {
-                let module = try await request.checkedModule(database: .shared) { draft }
-                onCreate?(module, since)
+                try Task.checkCancellation()
+                onCreate?(request.module, since)
             }
             dismiss()
         } catch PersonalWriteEnded.wiped {
@@ -3741,8 +3706,10 @@ struct ImportModuleSheet: View {
     private func chooseMarkdown(for type: ModuleType) {
         importType = type
         guard !(type == .notes ? notesModules : devotionalModules).isEmpty else {
-            refusal = database.isClaimed(type) ? "Lamp couldn’t read your library. Close Lamp and open it again."
-                : ModuleDatabase.KindNotReady(kind: type).notice(holdingText: false)
+            do {
+                try database.requireClaimed(type)
+                refusal = "Lamp couldn’t read your library. Close Lamp and open it again."
+            } catch { refusal = error.localizedDescription }
             return
         }
         showingMarkdownImporter = true

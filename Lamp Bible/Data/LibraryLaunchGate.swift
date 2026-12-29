@@ -226,16 +226,13 @@ final class LibraryLaunchGate: ObservableObject {
         }
     }
 
-    /// Says what is still in the old store, and has it name what uses it from
-    /// here on. None of that code can go while anything does.
+    /// Says what is still in the old store.
     private func logOpening(of store: ModuleDatabase, milliseconds: Int64) {
         let write = log ?? { $0.write() }
         let left = Set(ModuleType.allCases).subtracting(store.claimedKinds).map(\.rawValue).sorted()
         write(.init(publicText: "LIBRARY MOVE gate wait ms=\(milliseconds) stopped=\(hasStopped)"
             + " unclaimed=\(left.isEmpty ? "none" : left.joined(separator: ","))"
             + " sync=\(store.isSyncClaimed ? "claimed" : "unclaimed")"))
-        guard store.isAppDatabase || log != nil else { return }
-        store.oldBranches.withLock { $0 = .init(log: write) }
     }
 
     private struct Due {

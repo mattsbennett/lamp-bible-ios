@@ -621,7 +621,7 @@ class ModuleSyncManager: ObservableObject {
         let fallbacks = unreadable.map { ($0, $0) }
         let imported = try reads.getAllTranslations()
         let bundled = try BundledModuleDatabase.shared.getAllTranslations()
-        let moduleIDs = try database.registry.allIDs()
+        let moduleIDs = try database.registry.allIDs(otherThan: .translation)
         let translations = bundled + imported
         return TranslationImportLibrary(
             replaceableTranslationIDs: Set(imported.map(\.id)).union(unreadable),
@@ -829,7 +829,8 @@ class ModuleSyncManager: ObservableObject {
             ? { Self.otherSpelling(of: $0) != nil } : { _ in false }
         switch type {
         case .book:
-            let otherModules = try database.moduleIDs(otherThan: .book, claims: claims)
+            var otherModules = try database.moduleIDs(otherThan: .book)
+            if conversionCache != nil { otherModules.formUnion(try database.oldModuleIDs(otherThan: .book)) }
             destination = { path in
                 guard let remotePath = try? LampSyncFolderLayout.bookMediaPath(moduleID: id, path: path) else { return nil }
                 return LampBookMediaFiles.installURL(

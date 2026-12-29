@@ -671,22 +671,17 @@ final class CommentaryReadsTests: XCTestCase {
         }
     }
 
-    func testSeriesIDReservedBeforeFirstListingAndOldRowProtected() async throws {
+    func testSeriesIDIsTakenBeforeFirstListingAndFreeOnceRemoved() async throws {
         let store = try UserModulesFixture.settled(in: self)
         await conversion(store).run(nil)
         let reopened = try ModuleDatabase(at: store.fileURL)
         XCTAssertNil(reopened.phone.installedModuleFiles)
-        let id = try await reopened.registry.availableID(base: "origins")
-        XCTAssertEqual(id, "origins-2")
+        XCTAssertTrue(try reopened.registry.contains(id: "origins"))
         try await reopened.phone.remove(moduleID: "origins", kind: .commentary)
         XCTAssertNil(try reopened.registry.getModule(id: "origins"))
-        XCTAssertTrue(try reopened.registry.contains(id: "origins"))
-        do {
-            try await reopened.insertModule(Module(id: "origins", type: .notes, name: "New", filePath: "origins.lamp"))
-            XCTFail("Overwrote the retained series registration")
-        } catch let error as GRDB.DatabaseError {
-            XCTAssertEqual(error.resultCode, .SQLITE_CONSTRAINT)
-        }
+        // The old row is still there, and holds nothing.
+        XCTAssertFalse(try reopened.registry.contains(id: "origins"))
+        XCTAssertFalse(try reopened.registry.allIDs().contains("origins"))
         XCTAssertEqual(try reopened.registry.oldModule(id: "origins", excluding: [])?.type, .commentary)
     }
 

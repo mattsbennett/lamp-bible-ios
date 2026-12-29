@@ -362,22 +362,17 @@ final class BookReadsTests: XCTestCase {
         XCTAssertFalse(listed.contains { $0.type == .book })
     }
 
-    func testBookIDReservedBeforeFirstListingAndStaleRowCannotBeReplaced() async throws {
+    func testBookIDIsTakenBeforeFirstListingAndFreeOnceRemoved() async throws {
         let store = try UserModulesFixture.settled(in: self, editableBook: false)
         await conversion(store).run(nil)
         let reopened = try ModuleDatabase(at: store.fileURL)
         XCTAssertNil(reopened.phone.installedModuleFiles)
-        let id = try await reopened.registry.availableID(base: "guide")
-        XCTAssertEqual(id, "guide-2")
+        XCTAssertTrue(try reopened.registry.contains(id: "guide"))
         try await reopened.phone.remove(moduleID: "guide", kind: .book)
         XCTAssertNil(try reopened.registry.getModule(id: "guide"))
-        XCTAssertTrue(try reopened.registry.contains(id: "guide"))
-        do {
-            try await reopened.insertModule(Module(id: "guide", type: .notes, name: "New", filePath: "guide.lamp"))
-            XCTFail("Overwrote the retained book registration")
-        } catch let error as GRDB.DatabaseError {
-            XCTAssertEqual(error.resultCode, .SQLITE_CONSTRAINT)
-        }
+        // The old row is still there, and holds nothing.
+        XCTAssertFalse(try reopened.registry.contains(id: "guide"))
+        XCTAssertFalse(try reopened.registry.allIDs().contains("guide"))
         XCTAssertEqual(try reopened.registry.oldModule(id: "guide", excluding: [])?.type, .book)
     }
 

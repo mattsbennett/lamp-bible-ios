@@ -17,10 +17,6 @@ struct ModuleRegistry {
     let database: ModuleDatabase
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "ModuleRegistry")
 
-    private func excluded(_ claims: Set<ModuleType>) -> Set<ModuleType> {
-        claims.intersection([.notes, .devotional, .highlights]).union([.dictionary, .book, .commentary])
-    }
-
     // My Notes has no editable_modules row. Its entries can be edited,
     // but the collection itself has no metadata to rename.
     // An unclaimed library contributes nothing. A claimed one with no
@@ -95,7 +91,6 @@ struct ModuleRegistry {
         if let note = notes?.first(where: { LampExactID.same($0.id, id) }) {
             return note
         }
-        if let other = try oldModule(id: id, excluding: excluded(claims)) { return other }
         if let dictionary = try database.dictionaries.getModule(id: id) { return dictionary }
         if let commentary = try database.commentaries.getModule(id: id) { return commentary }
         if let book = try database.books.getModule(id: id) { return book }
@@ -125,19 +120,15 @@ struct ModuleRegistry {
         if type == .dictionary { return try database.dictionaries.getAllModules() }
         let claims = database.claimedKinds
         if let type {
-            if type == .devotional, claims.contains(.devotional) { return try writingModules(in: claims) }
-            if type == .notes, claims.contains(.notes) {
-                guard let notes = notesModules(in: claims) else { throw PhoneLibrary.ReadError.notesNotLoaded }
-                return notes
-            }
-            guard !database.isRetired else { return [] }
-            if excluded(claims).contains(type) { return [] }
-            return try database.read { try Module.filter(Column("type") == type.rawValue).fetchAll($0) }
+            if type == .devotional { return try writingModules(in: claims) }
+            guard type == .notes else { return [] }
+            guard let notes = notesModules(in: claims) else { throw PhoneLibrary.ReadError.notesNotLoaded }
+            return notes
         }
         let books = database.books
         let dictionaries = database.dictionaries
         if claims.contains(.devotional) { try checkLookupThread(in: claims) }
-        var modules = try oldModules(excluding: excluded(claims))
+        var modules: [Module] = []
         do {
             modules += try writingModules(in: claims)
         } catch {
@@ -174,48 +165,27 @@ struct ModuleRegistry {
         return modules
     }
 
-    // A creation check needs IDs, even if an installed database is unreadable.
-    // Unlike the list for display, a failed inventory must stop the import.
-    func allIDs() throws -> [String] {
-        let dictionaries = database.dictionaries
-        let books = database.books
+    /// Every ID the library has a module under, but for the installed files of
+    /// `type`. A creation check needs them even if an installed database is
+    /// unreadable, or its kind is unclaimed. Unlike the list for display, a
+    /// failed inventory must stop the import.
+    func allIDs(otherThan type: ModuleType? = nil) throws -> [String] {
         let claims = database.claimedKinds
         try checkLookupThread(in: claims)
-        let notes = try notesForLookup(in: claims)
-        // Frozen registrations still occupy the primary key used by insertModule.
-        var others = try oldModules(excluding: excluded(claims).subtracting(claims)).map(\.id)
-        others += notes.map(\.id)
-        others += try writingModules(in: claims).map(\.id)
-        return try others + dictionaries.dictionaryIDs() + books.bookIDs() + database.commentaries.commentaryIDs()
+        let personal = try notesForLookup(in: claims) + writingModules(in: claims)
+        return try personal.map(\.id) + unclaimedPersonalIDs(in: claims)
+            + database.installedFiles().filter { $0.module.kind != type }.map(\.module.id)
+    }
+
+    private func unclaimedPersonalIDs(in claims: Set<ModuleType>) throws -> [String] {
+        let kinds = Set([ModuleType.notes, .devotional]).subtracting(claims)
+        guard !kinds.isEmpty else { return [] }
+        return try [LampSyncLocalDeletion.notesCollectionID, WritingCollection.id] + database.phone.editableIDs(of: kinds)
     }
 
     func contains(id: String) throws -> Bool {
         guard !id.utf8.contains(0) else { return false }
-        let claims = database.claimedKinds
-        try checkLookupThread(in: claims)
-        let notes = try notesForLookup(in: claims)
-        if try writingModules(in: claims).contains(where: { LampExactID.same($0.id, id) }) { return true }
-        if notes.contains(where: { LampExactID.same($0.id, id) }) { return true }
-        if try database.claimedModules(in: claims).contains(where: {
-            LampExactID.same($0.module.id, id)
-        }) { return true }
-        guard !database.isRetired else { return false }
-        return try database.read { db in
-            try Module.exists(db, key: id)
-        }
-    }
-
-    @concurrent func availableID(base: String) async throws -> String {
-        try Task.checkCancellation()
-        var id = base
-        var counter = 1
-        while try contains(id: id) {
-            try Task.checkCancellation()
-            counter += 1
-            id = "\(base)-\(counter)"
-        }
-        try Task.checkCancellation()
-        return id
+        return try allIDs().contains { LampExactID.same($0, id) }
     }
 
     // The pass gathers claimed files separately. Preflight must be able
@@ -700,14 +670,9 @@ class ModuleDatabase {
             userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
     }
 
-    /// A no once the app is open is an old branch still in use, and is logged
-    /// as one. The conversion asks what is left to move, so it reads
-    /// `claimedKinds`.
-    func isClaimed(_ kind: ModuleType, file: StaticString = #fileID, line: UInt = #line) -> Bool {
-        if ownership.withLock({ $0.claims.contains(kind) }) { return true }
-        noteOldBranch("kind=\(kind.rawValue) at=\(file):\(line)")
-        return false
-    }
+    /// For the move, and for what has nothing to do before it. A no never
+    /// means the old store: what a person asks for goes by `requireClaimed`.
+    func isClaimed(_ kind: ModuleType) -> Bool { claimedKinds.contains(kind) }
 
     /// A change to a kind the opening left unclaimed, which the next opening
     /// claims.
@@ -748,19 +713,6 @@ class ModuleDatabase {
     }
 
     func endEdit(_ kind: ModuleType) { conversionGate.endEdit(kind) }
-
-    struct OldBranches {
-        var seen = Set<String>()
-        let log: @Sendable (LibraryConversionPreflight.LogLine) -> Void
-    }
-    /// Nil until the app is open. Apart from `ownership`, which starts anew
-    /// with another file.
-    let oldBranches = OSAllocatedUnfairLock<OldBranches?>(initialState: nil)
-
-    private func noteOldBranch(_ branch: String) {
-        let log = oldBranches.withLock { $0?.seen.insert(branch).inserted == true ? $0?.log : nil }
-        log?(.init(publicText: "LIBRARY OLD BRANCH \(branch)"))
-    }
 
     enum PersonalWriteError: LocalizedError, Equatable {
         case claimed(ModuleType)
@@ -2973,8 +2925,11 @@ class ModuleDatabase {
     func claimedModules(in snapshot: Set<ModuleType>? = nil) throws -> [LampInstalledModuleFile] {
         let claims = snapshot ?? claimedKinds
         guard !claims.isEmpty else { return [] }
-        let files = try phone.installedModuleFiles ?? phone.installedModules()
-        return files.filter { claims.contains($0.module.kind) }
+        return try installedFiles().filter { claims.contains($0.module.kind) }
+    }
+
+    func installedFiles() throws -> [LampInstalledModuleFile] {
+        try phone.installedModuleFiles ?? phone.installedModules()
     }
 
     private static let separateRegistries: [(String, ModuleType)] = [
@@ -2983,9 +2938,16 @@ class ModuleDatabase {
     ]
 
     /// Other modules whose media folders a module of this type must avoid.
-    func moduleIDs(otherThan type: ModuleType, claims snapshot: Set<ModuleType>? = nil) throws -> Set<String> {
-        let claims = snapshot ?? claimedKinds
-        var ids: Set<String> = isRetired ? [] : try read { db in
+    func moduleIDs(otherThan type: ModuleType) throws -> Set<String> {
+        Set(try installedFiles().filter { $0.module.kind != type }.map(\.module.id))
+    }
+
+    /// Those still to move, for the conversion, which places pictures in the
+    /// old folders beside theirs.
+    func oldModuleIDs(otherThan type: ModuleType) throws -> Set<String> {
+        guard !isRetired else { return [] }
+        let claims = claimedKinds
+        return try read { db in
             var ids = Set<String>()
             for row in try Row.fetchAll(db, sql: "SELECT id, type FROM modules WHERE type != ?", arguments: [type.rawValue]) {
                 if let kind = ModuleType(rawValue: row["type"]), claims.contains(kind) { continue }
@@ -2997,8 +2959,6 @@ class ModuleDatabase {
             }
             return ids
         }
-        for file in try claimedModules(in: claims) where file.module.kind != type { ids.insert(file.module.id) }
-        return ids
     }
 
     /// The modules of a kind still to move. Read by ID alone, so that a row
@@ -3010,37 +2970,9 @@ class ModuleDatabase {
         }
     }
 
-    func holdsAnotherKindOfModule(id: String, than type: ModuleType, claims snapshot: Set<ModuleType>? = nil) -> Bool {
-        // A main-thread caller can see no snapshot yet. Never authorize
-        // replacement on the strength of an inventory we couldn't read.
-        (try? checkForAnotherKind(id: id, than: type, claims: snapshot ?? claimedKinds)) ?? true
-    }
-
+    /// Core refuses one an unclaimed kind holds, and says so itself.
     func checkForAnotherKind(id: String, than type: ModuleType, claims: Set<ModuleType>) throws -> Bool {
-        if try claimedModules(in: claims).contains(where: {
-            $0.module.kind != type && LampExactID.same($0.module.id, id)
-        }) { return true }
-        return oldStoreHoldsAnotherKind(id: id, than: type, claims: claims)
-    }
-
-    func oldStoreHoldsAnotherKind(id: String, than type: ModuleType, claims: Set<ModuleType>) -> Bool {
-        guard !isRetired else { return false }
-        return (try? read { db in
-            if let held = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [id]),
-               held != type.rawValue, ModuleType(rawValue: held).map(claims.contains) != true {
-                return true
-            }
-            for (table, kind) in Self.separateRegistries where kind != type && !claims.contains(kind) {
-                // Plans and translations have separate ID spaces in the
-                // old store. Only a library install needs those checks too.
-                if (kind == .translation || kind == .plan) && !claims.contains(type) { continue }
-                guard try db.tableExists(table) else { continue }
-                if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM \(table) WHERE id = ?)", arguments: [id]) == true {
-                    return true
-                }
-            }
-            return false
-        }) ?? false
+        try claimedModules(in: claims).contains { $0.module.kind != type && LampExactID.same($0.module.id, id) }
     }
 
     /// Whether the writing collection here is called `writing`, and nothing
@@ -5234,7 +5166,7 @@ extension ModuleDatabase {
     func forgetPersonalModuleRecords(
         _ path: String, queuingAt source: String? = nil, stamp: Int64? = nil, in db: Database
     ) throws {
-        guard let kind = LibrarySyncPass.moduleType(of: path), [.notes, .devotional].contains(kind), isClaimed(kind),
+        guard let kind = LibrarySyncPass.moduleType(of: path), [.notes, .devotional].contains(kind),
               LampSyncFolderLayout.kind(of: path) == .module(.init(kind)),
               LampSyncLocalDeletion.target(of: path).isAllowed else { return }
         if let source {

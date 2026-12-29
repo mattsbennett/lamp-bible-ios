@@ -531,7 +531,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
-    func testRegistryFiltersLegacyRowsByClaim() throws {
+    /// Only the move asks for the old store's own list of modules.
+    func testRegistryReadsTheLibrary() throws {
         var registry = ""
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let text = try String(contentsOf: file, encoding: .utf8)
@@ -541,27 +542,12 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 registry += block[0] + "\n"
             }
         }
-        func includes(_ fragment: String) -> Bool {
-            registry.filter { !$0.isWhitespace }.contains(fragment.filter { !$0.isWhitespace })
-        }
-        // Other kinds with their own registries don't use the modules table.
-        XCTAssertTrue(includes("claims.intersection([.notes, .devotional, .highlights]).union([.dictionary, .book, .commentary])"))
-        XCTAssertEqual(try capture(#"(?m)let claims = database\.claimedKinds[ \t]*$"#, in: registry).count, 4)
-        XCTAssertTrue(includes("Self.oldModule(id: id, excluding: claims, in: $0)"))
-        XCTAssertTrue(includes("if type == .devotional, claims.contains(.devotional) { return try writingModules(in: claims) }"))
-        XCTAssertEqual(try capture(#"\boldModules?\s*\("#, in: registry).count, 7)
-        XCTAssertEqual(try capture(#"oldModules?\(.*?excluding: excluded\(claims\)\)"#, in: registry).count, 2)
-        XCTAssertTrue(try capture(#"(?i:\b(?:FROM|JOIN)\s+modules\b)"#, in: registry).isEmpty)
-        XCTAssertTrue(includes("""
-            if excluded(claims).contains(type) { return [] }
-            return try database.read { try Module.filter(Column("type") == type.rawValue)
-            """))
-        // Display lookups exclude frozen rows. Creation still has to avoid their IDs.
-        XCTAssertTrue(includes("oldModules(excluding: excluded(claims).subtracting(claims))"))
-        XCTAssertTrue(includes("Module.exists(db, key: id)"))
-        XCTAssertEqual(try capture(#"!claims\.map\(\\\.rawValue\)\.contains\(Column\("type"\)\)"#, in: registry).count, 2)
-        XCTAssertEqual(try capture(#"\bModule\s*\.\s*\w+"#, in: registry).map { $0[0] },
-                       ["Module.filter", "Module.filter", "Module.exists", "Module.filter"])
+        let old = try capture(#"(?ms)^    (?:static )?func oldModules?\(.*?^    \}"#, in: registry).map { $0[0] }
+        XCTAssertEqual(old.count, 3)
+        let rest = old.reduce(registry) { $0.replacingOccurrences(of: $1, with: "") }
+        XCTAssertTrue(rest.contains("func getAllModules("))
+        let reads = #"\bold\w*\s*\(|\.\s*(?:read|frozenRead|userDatabase)\b|\bModule\s*\.\s*\w+|(?i:\b(?:FROM|JOIN)\s+\w+)"#
+        XCTAssertEqual(try capture(reads, in: rest).map { $0[0] }, [])
     }
 
     func testConflictScreensStayBehindTheStore() throws {
@@ -664,13 +650,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
         XCTAssertEqual(try asks("highlights"), ["LibraryRecordsMove.swift": 1])
         // Each of these does nothing, or shows nothing, until notes have moved.
-        XCTAssertEqual(try asks("notes"), [
-            "LibraryConversion.swift": 1, "ModuleManagerView.swift": 3, "ModuleSyncManager.swift": 1,
-            "NotesStore.swift": 2, "SplitReaderView.swift": 2,
-        ])
+        XCTAssertEqual(try asks("notes"), ["LibraryConversion.swift": 1, "ModuleSyncManager.swift": 1, "NotesStore.swift": 2])
         // Nor until writing has.
         XCTAssertEqual(try asks("devotional"), [
-            "LibraryConversion.swift": 1, "LibraryRecordsMove.swift": 1, "ModuleDatabase.swift": 1, "ModuleManagerView.swift": 3,
+            "LibraryConversion.swift": 1, "LibraryRecordsMove.swift": 1, "ModuleDatabase.swift": 1,
             "ModuleSyncManager.swift": 1, "NotesStore.swift": 1,
         ])
         for (name, ways) in [("HighlightStore", 1), ("HighlightWrites", 0), ("HighlightManager", 0), ("NotesStore", 1),
@@ -1947,18 +1930,58 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "ModuleDatabase.swift (at: fileURL, config)", "ModuleDatabase.swift (at: fileURL, config)",
             "ModuleDatabase.swift (at: url, Self.configuration)", "ModuleDatabase.swift (at: url, config)",
         ])
-        // The conversion places a commentary's or a dictionary's pictures
-        // before the kind has moved, and nothing else asks the old store for
-        // IDs of these kinds.
+        // The conversion places a module's pictures before the kind has
+        // moved, and nothing else asks the old store for its IDs.
         let asked = try uses(of: "oldModuleIDs")
-        XCTAssertEqual(asked.declared, ["ModuleDatabase.swift"])
-        XCTAssertEqual(asked.used, ["ModuleSyncManager.swift (of: .commentary)", "ModuleSyncManager.swift (of: .dictionary)"])
+        XCTAssertEqual(asked.declared, ["ModuleDatabase.swift", "ModuleDatabase.swift"])
+        XCTAssertEqual(asked.used, ["ModuleSyncManager.swift (of: .commentary)", "ModuleSyncManager.swift (of: .dictionary)",
+                                    "ModuleSyncManager.swift (otherThan: .book)"])
         // It checks the files of plans it has yet to move, too. Sharing names
         // no claims, which reads the library.
         let files = try uses(of: "installedPlanFiles")
         XCTAssertEqual(files.declared, ["ModuleSharing.swift", "ModuleSharing.swift", "PlanReads.swift"])
         XCTAssertEqual(files.used, ["LibraryConversionPreflight.swift (claims: claims)",
                                     "ModuleSharing.swift ()", "ModuleSharing.swift ()"])
+    }
+
+    /// Who still reaches the old store: the move, sync for what it had before
+    /// its own claim, a wipe, and the UI tests' claims. No screen does.
+    func testOnlyTheMoveAndSyncReachTheOldStore() throws {
+        let move: Set = ["LibraryConversion", "ConversionInventory", "PersonalConversionDryRun", "LibraryRecordsMove",
+                         "LibraryConversionPreflight", "PersonalConversionPreflight"]
+        var sources: [(name: String, code: String)] = []
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            sources.append((file.deletingPathExtension().lastPathComponent,
+                            try strippingTrivia(String(contentsOf: file, encoding: .utf8))))
+        }
+        func files(with pattern: String) throws -> Set<String> {
+            Set(try sources.filter { try !capture(pattern, in: $0.code).isEmpty }.map(\.name))
+        }
+        // Its connection is asked with a closure, unlike a server's files.
+        let asks = #"\b(?:database|store|live|moduleDatabase|userDb|ModuleDatabase\s*\.\s*shared)\s*[?!]?\s*\.\s*(?:read|write)\s*(?:\{|\(\s*(?:\{|counts\b))"#
+        XCTAssertEqual(try files(with: asks), move.union([
+            "ModuleDatabase", "ModuleSyncManager", "PlanReads", "LibraryPassController", "SyncCoordinator", "LampBibleApp"
+        ]))
+        // In an extension of the store, with nothing before it.
+        let own = try files(with: #"(?<![\w.])(?:self\s*\.\s*)?(?:read|write)\s*(?:\{|\(\s*\{)"#)
+        XCTAssertEqual(own.intersection(try files(with: #"\bextension\s+ModuleDatabase\b"#)), [
+            "ModuleDatabase", "NotesStore", "LibrarySyncPass"
+        ])
+        XCTAssertEqual(try files(with: #"\bisClaimed\b"#), move.subtracting(["ConversionInventory", "PersonalConversionPreflight"]).union([
+            "ModuleDatabase", "NotesStore", "ModuleSyncManager", "LibraryLaunchGate", "LampBibleApp"
+        ]))
+        for (member, users) in [
+            ("frozenRead", ["ModuleDatabase", "LibraryPassController", "WipeLeftovers"]),
+            ("copyRetiredRows", ["WipeLeftovers"]), ("writePersonal", ["ModuleDatabase"]),
+            ("writeWithoutTransaction", ["ConversionInventory", "LibraryConversion", "ModuleDatabase", "ModuleRebuild",
+                                         "UserDatabase", "UserSettingsSyncManager"]),
+            ("storeURL", ["LibraryConversion", "LibraryRecordsMove", "ModuleDatabase", "ModuleRebuild"]),
+            ("oldModule", ["ConversionInventory", "ModuleDatabase", "PersonalConversionDryRun"]),
+            ("oldModules", ["LibraryRecordsMove"]), ("oldModuleIDs", ["ModuleSyncManager"])
+        ] {
+            let used = try uses(of: member).used.map { String($0.prefix { $0 != "." }) }
+            XCTAssertEqual(Set(used), Set(users), member)
+        }
     }
 
     /// The files that declare a function, and every other mention of it in the

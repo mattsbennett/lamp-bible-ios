@@ -2388,7 +2388,7 @@ final class PersonalConversionTests: XCTestCase {
         XCTAssertEqual(record.uploadedDigest, LampSyncContentRevision.digest(for: bytes))
     }
 
-    @concurrent func testInterruptedNotesFlipShowsReadOnlyFileOnce() async throws {
+    @concurrent func testInterruptedNotesFlipShowsNoModuleUntilTheClaim() async throws {
         for stop in [Step.installed("class"), .beforeCommit] {
             let (store, _, remote) = try await agreedNotes()
             var conversion = job(store, .notes)
@@ -2404,8 +2404,7 @@ final class PersonalConversionTests: XCTestCase {
             try await store.phone.load()
             try await store.phone.refreshEditableNotes()
             XCTAssertEqual(try store.phone.installedModules().filter { $0.module.kind == .notes }.map(\.module.id), ["class"])
-            let modules = try store.registry.getAllModules().filter { $0.type == .notes && !$0.isEditable }
-            XCTAssertEqual(modules.map(\.id), ["class"])
+            XCTAssertEqual(try store.registry.getAllModules().filter { $0.type == .notes }.map(\.id), [])
             let hits = try await ModuleSearch(database: store).searchByKind(
                 query: "Opening", filter: .init(types: [.notes])
             ).results
@@ -2688,7 +2687,7 @@ final class PersonalConversionTests: XCTestCase {
         return (store, server, remote)
     }
 
-    @concurrent func testInterruptedWritingFlipShowsReadOnlyFileOnce() async throws {
+    @concurrent func testInterruptedWritingFlipShowsNoModuleUntilTheClaim() async throws {
         for stop in [Step.installed("daily"), .beforeCommit] {
             let (store, _, remote) = try await agreedWriting()
             var conversion = job(store, .devotional)
@@ -2700,8 +2699,7 @@ final class PersonalConversionTests: XCTestCase {
             try await store.phone.load()
             try await store.phone.refreshEditableWriting()
             XCTAssertEqual(try store.phone.installedWriting().map(\.module.id), ["daily"])
-            let modules = try store.registry.getAllModules().filter { $0.type == .devotional }
-            XCTAssertEqual(modules.map(\.id).sorted(), ["daily", "journal", "writing"])
+            XCTAssertEqual(try store.registry.getAllModules().filter { $0.type == .devotional }.map(\.id), [])
             let hits = try await ModuleSearch(database: store).searchByKind(
                 query: "Morning", filter: .init(types: [.devotional])
             ).results

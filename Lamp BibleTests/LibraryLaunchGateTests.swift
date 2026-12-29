@@ -76,8 +76,6 @@ final class LibraryLaunchGateTests: XCTestCase {
         var inBackground = false
         var settled = 0
         var sleeps = 0
-        /// Off, its gate is as the app's: told nothing of who asks.
-        var logs = true
         private let log = OSAllocatedUnfairLock(initialState: [String]())
         var lines: [String] { log.withLock { $0 } }
         private var watching: AnyCancellable?
@@ -90,7 +88,7 @@ final class LibraryLaunchGateTests: XCTestCase {
                 conversion: { [unowned self] in job }, manager: { [unowned self] in manager }, checks: { [unowned self] in checks },
                 settled: { [unowned self] in settled += 1 }, isInBackground: { [unowned self] in inBackground },
                 sleep: { [unowned self] _ in sleeps += 1; await Task.yield() }, schedule: {},
-                log: logs ? hears : nil
+                log: hears
             )
             watching = gate.$state.sink { [unowned self] in states.append($0) }
             return gate
@@ -359,44 +357,95 @@ final class LibraryLaunchGateTests: XCTestCase {
         }
     }
 
-    func testAnOldBranchIsNamedOnceForEachPlaceAfterTheOpening() async throws {
-        let device = await Device(try UserModulesFixture.empty(in: self)), store = device.store
-        // One kind is left behind.
-        device.job.hook = { if $0 == .beforeCommit, store.claimedKinds.count == 8 { throw POSIXError(.ENOSPC) } }
-        XCTAssertFalse(store.isClaimed(.quiz))
+    /// The old store is there until the next launch. What the screens list,
+    /// open, take in, remove and save goes by the library alone, though every
+    /// kind still has rows under other names.
+    func testNothingAPersonDoesReadsAMovedStore() async throws {
+        let device = await Device(try full())
         await device.gate.pass()
-        XCTAssertEqual(device.lines.count, 1, "What was asked before the opening isn't one: \(device.lines)")
-        let left = try XCTUnwrap(every.subtracting(store.claimedKinds).first)
-        XCTAssertEqual(try opening(device), "stopped=false unclaimed=\(left.rawValue) sync=unclaimed")
-
-        for _ in 0..<3 { XCTAssertFalse(store.isClaimed(left)) }; let first = #line
-        XCTAssertFalse(store.isClaimed(left)); let second = #line
-        for kind in every where kind != left { XCTAssertTrue(store.isClaimed(kind)) }
-        let named = [first, second].map { "LIBRARY OLD BRANCH kind=\(left.rawValue) at=Lamp_BibleTests/LibraryLaunchGateTests.swift:\($0)" }
-        XCTAssertEqual(Array(device.lines.dropFirst()), named)
-
-        // Another file in the store's place starts the claims anew, not this.
-        try await Task.detached { try store.forceResetDatabase() }.value
-        for kind in every { XCTAssertFalse(store.isClaimed(kind)) }; let third = #line
-        let asked = device.lines.dropFirst(3).filter { $0.contains("LibraryLaunchGateTests") }
-        XCTAssertEqual(asked.sorted(), every.map {
-            "LIBRARY OLD BRANCH kind=\($0.rawValue) at=Lamp_BibleTests/LibraryLaunchGateTests.swift:\(third)"
-        }.sorted())
-
-        // The conversion asks what is left to move, and uses nothing old.
-        let before = device.lines
-        device.job.hook = { _ in }
-        try await device.job.recoverClaims(source: nil, orEmpty: true)
+        let store = device.store, manager = device.manager
         XCTAssertEqual(store.claimedKinds, every)
-        XCTAssertEqual(device.lines, before)
+        XCTAssertTrue(store.isSyncClaimed)
+        XCTAssertFalse(store.isRetired)
+        let files = try moduleFiles()
+        let user = await Task.detached { store.userDatabase }.value
+        await store.refreshNotesList()
+        await store.refreshWritingList()
 
-        // A store that isn't the app's says nothing in the app's log.
-        let other = await Device(try UserModulesFixture.empty(in: self))
-        other.logs = false
-        other.job.hook = { if $0 == .beforeCommit { throw POSIXError(.ENOSPC) } }
-        await other.gate.pass()
-        XCTAssertFalse(other.store.isClaimed(.quiz))
-        XCTAssertNil(other.store.oldBranches.withLock { $0?.seen })
+        let said = OSAllocatedUnfairLock(initialState: [String]())
+        let names = try await Task.detached {
+            let names = try store.read { try String.fetchAll($0, sql: "SELECT name FROM sqlite_master WHERE type = 'table'") }
+            try store.writeWithoutTransaction { db in db.trace { event in said.withLock { $0.append("\(event)") } } }
+            return names
+        }.value
+        let old = names.filter { $0 != "library_claims" && !$0.hasPrefix("sync_") && !$0.hasPrefix("sqlite_") }
+        XCTAssertTrue(old.contains("modules") && old.contains("note_entries") && old.contains("highlight_sets"))
+        /// The statements since it was last asked that name one.
+        func reads() throws -> [String] {
+            let statements = said.withLock { said in defer { said = [] }; return said }
+            return try statements.filter { try $0.firstMatch(of: Regex("\\b(?:\(old.joined(separator: "|")))\\b")) != nil }
+        }
+
+        func look() async throws {
+            let modules = try await Task.detached {
+                let registry = store.registry
+                let modules = try registry.getAllModules()
+                _ = try ModuleType.allCases.map { try registry.getAllModules(type: $0) }
+                _ = try registry.allIDs()
+                for id in modules.map(\.id) + ["missing"] { _ = try (registry.contains(id: id), registry.getModule(id: id)) }
+                _ = try (store.plans.getAllPlans(), store.quizzes.getAllQuizModules(), store.books.getBookModules())
+                _ = try (store.commentaries.getAllCommentaryBooks(), TranslationDatabase(userDb: store).getAllTranslations())
+                _ = try (store.moduleIDs(otherThan: .book), manager.translationImportLibrary())
+                for module in modules { _ = ModuleInfo.read(DisplayModule(from: module), storage: nil, database: store) }
+                _ = ModuleSearch(database: store).getSearchableModules()
+                return modules
+            }.value
+            XCTAssertFalse(modules.isEmpty)
+            _ = await ModuleManagerView.readLibrary(database: store)
+            _ = await SettingsView.libraryModuleCount(database: store)
+            _ = try await HighlightStore(database: store).listing()
+            _ = try await WritingStore(database: store, manager: manager).modules()
+            _ = try await NotesStore(database: store, manager: manager).all(moduleId: "notes")
+            for id in modules.map(\.id) { _ = manager.existingModuleName(id: id) }
+            _ = try await ModuleSearch(database: store).searchByKind(query: "light")
+        }
+        try await look()
+        XCTAssertEqual(try reads(), [], "Listing")
+
+        for kind in LibraryConversion.order {
+            let (id, file) = try XCTUnwrap(files[kind])
+            try await manager.takeIn(file, id: id, type: kind)
+            XCTAssertEqual(try reads(), [], "Taking in \(kind)")
+            let landed = try await isInLibrary(id, kind, store)
+            XCTAssertTrue(landed, "\(kind)")
+            if kind == .plan {
+                // `ModuleDeletion` takes one from the app's own store.
+                try await ReadingPlanLibrary.delete(planId: id, database: store)
+            } else {
+                try await ModuleDeletion(type: kind, moduleID: id, name: id, since: store.personalWrites.count)
+                    .perform(in: store, settings: user, defaults: device.suite.defaults, removed: { _ in })
+            }
+            XCTAssertEqual(try reads(), [], "Removing \(kind)")
+        }
+
+        let notes = NotesStore(database: store, manager: manager), scope = NotesScope(moduleId: "notes", book: 1, chapter: 3)
+        _ = try await notes.saveChapter([.verse(3, content: "Saved")], base: [], in: scope)
+        _ = try await notes.chapter(scope)
+        let writing = WritingStore(database: store, manager: manager)
+        _ = try await writing.saveNew(Devotional(meta: DevotionalMeta(id: "walk", title: "A walk"), markdownContent: "Out early."),
+                                      moduleId: WritingCollection.id)
+        try await writing.delete(id: "walk", moduleId: WritingCollection.id)
+        let highlights = HighlightStore(database: store)
+        let set = try await highlights.makeSet(name: "Marks", description: nil, translationId: "DEMO")
+        try await highlights.writeLibrary(.add(HighlightEntry(setId: set.id, ref: 1_001_001, sc: 0, ec: 3)))
+        try await highlights.deleteSet(id: set.id)
+        XCTAssertEqual(try reads(), [], "Saving")
+        try await look()
+        XCTAssertEqual(try reads(), [], "Listing again")
+
+        // It would have been heard.
+        _ = try await Task.detached { try store.registry.oldModules(excluding: []) }.value
+        XCTAssertEqual(try reads().count, 1)
     }
 
     /// Nothing at launch opens the old store again, to write to its own

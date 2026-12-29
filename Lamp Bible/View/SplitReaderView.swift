@@ -242,7 +242,7 @@ struct SplitReaderView: View {
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
             let changed = LibraryModulesChange.types(in: notification)
             if changed.contains(.commentary) { commentarySeries = [] }
-            if changed.contains(.commentary) || (changed.contains(.notes) && ModuleDatabase.shared.isClaimed(.notes)) {
+            if changed.contains(.commentary) || changed.contains(.notes) {
                 toolRevision &+= 1
             }
         }
@@ -265,7 +265,7 @@ struct SplitReaderView: View {
         let revision = toolRevision
         let loaded = await Task.detached(priority: .userInitiated) {
             let user = ModuleDatabase.shared
-            if user.isClaimed(.notes), user.phone.editableNotes == nil {
+            if user.phone.editableNotes == nil {
                 await user.refreshNotesList()
             }
             let notes = (try? user.registry.getAllModules(type: .notes)) ?? []

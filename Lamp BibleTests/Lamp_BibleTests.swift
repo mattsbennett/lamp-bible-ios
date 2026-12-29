@@ -5643,8 +5643,6 @@ final class PersonalLibraryTests: XCTestCase {
         await launch.refreshNotesList()
         try await reload()
         XCTAssertEqual(saved, "study")
-        let available = try await launch.registry.availableID(base: "study")
-        XCTAssertEqual(available, "study-2")
         saved = "gone"
         try await reload()
         XCTAssertEqual(saved, LampSyncLocalDeletion.notesCollectionID)
@@ -10300,8 +10298,7 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertEqual(try registry.getModule(id: personal)?.name, "My Notes")
             XCTAssertEqual(try registry.getAllModules().filter { $0.type == .notes }.map(\.id), picker.map(\.id))
             XCTAssertTrue(try registry.contains(id: personal))
-            let next = try await registry.availableID(base: "group")
-            XCTAssertEqual(next, "group-2")
+            XCTAssertTrue(try registry.contains(id: "group"))
             let id = "caf\u{e9}"
             let twin = "cafe\u{301}"
             var module = Module(id: id, type: .notes, name: "First", description: "Details",
@@ -10329,22 +10326,18 @@ final class PersonalLibraryTests: XCTestCase {
         }.value
     }
 
-    @concurrent func testUnclaimedNotesRegistryStillUsesOnlyOldRows() async throws {
+    @concurrent func testUnclaimedNotesRegistryListsNeitherStore() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let id = "legacy"
         try store.saveModule(Module(id: id, type: .notes, name: "Original", filePath: "old.json", isEditable: false))
         try await store.phone.library.createEditableModule(kind: .notes, name: "Staged", id: "future")
         let registry = store.registry
         XCTAssertFalse(store.isClaimed(.notes))
-        XCTAssertEqual(try registry.getModule(id: id)?.filePath, "old.json")
-        XCTAssertEqual(try registry.getAllModules(type: .notes).map(\.name), ["Original"])
-        XCTAssertEqual(try registry.getAllModules().filter { $0.type == .notes }.map(\.id), [id])
-        XCTAssertEqual(try registry.allIDs(), [id])
-        XCTAssertTrue(try registry.contains(id: id))
-        XCTAssertFalse(try registry.contains(id: LampSyncLocalDeletion.notesCollectionID))
-        XCTAssertNil(try registry.getModule(id: "future"))
-        let available = try await registry.availableID(base: "future")
-        XCTAssertEqual(available, "future")
+        for held in [id, "future"] { XCTAssertNil(try registry.getModule(id: held), held) }
+        XCTAssertEqual(try registry.getAllModules(type: .notes).map(\.name), [])
+        XCTAssertEqual(try registry.getAllModules().map(\.id), [])
+        XCTAssertFalse(try registry.contains(id: id))
+        XCTAssertTrue(try registry.contains(id: "future"))
     }
 
     private func emptyClaimedNotes() async throws -> ModuleDatabase {
@@ -22133,18 +22126,15 @@ final class ModuleInfoTests: XCTestCase {
         XCTAssertEqual(info.about.first { $0.label == "Language" }?.value, "English")
     }
 
-    func testAPersonsModuleIsReadFromThePhonesOwnDatabase() throws {
-        let id = "module-info-test-\(UUID().uuidString)"
-        let database = ModuleDatabase.shared
-        try database.saveModule(Module(id: id, type: .devotional, name: "Info Test", description: "Kept here", author: "A. Reader", filePath: "\(id).lamp", isEditable: true))
-        defer { try? database.deleteModule(id: id) }
-        let module = DisplayModule(from: try XCTUnwrap(database.registry.getModule(id: id)))
-        let info = ModuleInfo.read(module, storage: nil)
-        XCTAssertTrue(info.details.contains { $0.label == "Library Database" && $0.value == "usermodules.db" })
-        XCTAssertTrue(info.details.contains { $0.isHeading && $0.label == "modules" })
-        XCTAssertEqual(info.details.first { $0.label == "file_path" }?.value, "\(id).lamp")
-        XCTAssertEqual(info.about.first { $0.label == "Author" }?.value, "A. Reader")
-        XCTAssertEqual(info.about.first { $0.label == "Description" }?.value, "Kept here")
+    func testAnUnclaimedKindsOldRowIsNoRecord() throws {
+        let database = try UserModulesFixture.empty(in: self)
+        for type in ModuleType.allCases {
+            let module = Module(id: "\(type)", type: type, name: "Frozen", author: "A. Reader", filePath: "\(type).lamp")
+            try database.saveModule(module)
+            let info = ModuleInfo.read(DisplayModule(from: module), storage: nil, database: database)
+            XCTAssertEqual(info.details.map(\.label), ["ID"], "\(type)")
+            XCTAssertNil(info.about.first { $0.label == "Author" }, "\(type)")
+        }
     }
 }
 

@@ -294,6 +294,25 @@ final class PhoneLibrary: Sendable {
         guard state.withLock({ loaded($0) }) else { throw missing }
     }
 
+    /// The IDs of `kinds`' editable modules, waited for as above. No list of
+    /// them is published: one from before the claim could outlast it.
+    func editableIDs(of kinds: Set<ModuleType>) throws -> [String] {
+        guard !isMainThread() else { throw ReadError.mainThread }
+        let answer = OSAllocatedUnfairLock<Result<[String], Error>?>(initialState: nil)
+        let done = DispatchGroup()
+        done.enter()
+        Task.detached(executorPreference: Loader.shared, priority: .userInitiated) { [library] in
+            let read: Result<[String], Error>
+            do {
+                read = .success(try await library.editableModules().filter { kinds.contains($0.kind) }.map(\.id))
+            } catch { read = .failure(error) }
+            answer.withLock { $0 = read }
+            done.leave()
+        }
+        done.wait()
+        return try answer.withLock { $0 }?.get() ?? []
+    }
+
     @discardableResult
     @concurrent func refreshEditableNotes() async throws -> Bool {
         try await refreshEditableNotes(load: loadNotes)

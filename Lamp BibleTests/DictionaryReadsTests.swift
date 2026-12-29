@@ -461,34 +461,6 @@ final class DictionaryReadsTests: XCTestCase {
         XCTAssertTrue(try sync.translationImportLibrary().otherModuleIDs.contains("study"))
     }
 
-    @MainActor func testCreateModuleReportsFailedCheckAndChangedDetails() async throws {
-        let draft = CreateModuleView.Draft(type: .notes, name: "Study", description: "Café")
-        let broken = try UserModulesFixture.empty(in: self)
-        try await broken.write { try broken.recordClaim(.dictionary, in: $0) }
-        let root = broken.phone.library.rootURL
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try Data().write(to: root.appendingPathComponent("Modules"))
-        do {
-            _ = try await draft.checkedModule(database: broken) { draft }
-            XCTFail("Created without checking installed IDs")
-        } catch {
-            XCTAssertFalse(error.localizedDescription.isEmpty)
-        }
-        let store = try UserModulesFixture.empty(in: self)
-        for changed in [
-            CreateModuleView.Draft(type: .devotional, name: draft.name, description: draft.description),
-            CreateModuleView.Draft(type: .notes, name: "Other", description: draft.description),
-            CreateModuleView.Draft(type: .notes, name: draft.name, description: "Cafe\u{301}")
-        ] {
-            do {
-                _ = try await draft.checkedModule(database: store) { changed }
-                XCTFail("Used an ID checked for different details")
-            } catch CreateModuleView.CreationError.detailsChanged {}
-        }
-        let module = try await draft.checkedModule(database: store) { draft }
-        XCTAssertEqual(module.id, "study")
-    }
-
     func testPaneLexiconExcludesHeadwordSensesFromLookupAndSearch() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try await convert(store)

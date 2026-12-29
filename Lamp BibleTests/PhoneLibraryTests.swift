@@ -185,30 +185,6 @@ final class PhoneLibraryTests: XCTestCase {
         return store
     }
 
-    @concurrent func testWritingSkipsFrozenNotesID() async throws {
-        let store = try registryStore([])
-        try store.saveModule(Module(id: "study", type: .notes, name: "Study", filePath: "study.lamp", isEditable: true))
-        try store.write { try store.recordClaim(.notes, in: $0) }
-        XCTAssertNil(try store.registry.getModule(id: "study"))
-        XCTAssertTrue(try store.registry.contains(id: "study"))
-        XCTAssertTrue(try store.registry.allIDs().contains("study"))
-        let draft = CreateModuleView.Draft(type: .devotional, name: "Study", description: "")
-        let module = try await draft.checkedModule(database: store) { draft }
-        XCTAssertEqual(module.id, "study-2")
-        try await store.insertModule(module)
-        XCTAssertEqual(try store.registry.getModule(id: "study-2")?.type, .devotional)
-    }
-
-    @concurrent func testWritingBeforeFirstNotesListing() async throws {
-        let store = try registryStore([.notes])
-        try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
-        let draft = CreateModuleView.Draft(type: .devotional, name: "Study", description: "")
-        let module = try await draft.checkedModule(database: store) { draft }
-        XCTAssertEqual(module.id, "study-2")
-        try await store.insertModule(module)
-        XCTAssertEqual(try store.registry.getModule(id: "study-2")?.type, .devotional)
-    }
-
     @concurrent func testHighlightSetBeforeFirstNotesListing() async throws {
         let store = try registryStore([.notes, .highlights])
         try await store.phone.library.createEditableModule(kind: .notes, name: "Demo Highlights")
@@ -233,9 +209,8 @@ final class PhoneLibraryTests: XCTestCase {
         let store = try registryStore([.notes])
         try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
         let draft = CreateModuleView.Draft(type: .notes, name: "Study", description: "")
-        let module = try await draft.checkedModule(database: store) { draft }
-        XCTAssertNil(store.phone.editableNotes)
-        let created = try await store.createNotesModule(module)
+        XCTAssertEqual(draft.module.id, "study")
+        let created = try await store.createNotesModule(draft.module)
         XCTAssertNotEqual(created, "study")
         XCTAssertEqual(try store.registry.getModule(id: created)?.name, "Study")
     }
@@ -258,15 +233,8 @@ final class PhoneLibraryTests: XCTestCase {
         let store = try registryStore([.notes])
         try await store.phone.refreshEditableNotes()
         _ = try store.phone.installedModules()
-        let statements = OSAllocatedUnfairLock(initialState: 0)
-        try store.writeWithoutTransaction { db in
-            db.trace { _ in statements.withLock { $0 += 1 } }
-        }
-        defer { try? store.writeWithoutTransaction { $0.trace() } }
         let registry = store.registry
         XCTAssertFalse(try registry.contains(id: "missing"))
-        XCTAssertGreaterThan(statements.withLock { $0 }, 0)
-        statements.withLock { $0 = 0 }
         try await MainActor.run {
             let check: (Error) -> Void = {
                 XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
@@ -275,7 +243,6 @@ final class PhoneLibraryTests: XCTestCase {
             XCTAssertThrowsError(try registry.contains(id: "missing")) { check($0) }
             XCTAssertThrowsError(try registry.allIDs()) { check($0) }
         }
-        XCTAssertEqual(statements.withLock { $0 }, 0)
     }
 
     private final class ListingStore: ModuleDatabase {
@@ -380,15 +347,52 @@ final class PhoneLibraryTests: XCTestCase {
         XCTAssertTrue(try store.registry.allIDs().contains(LampSyncLocalDeletion.notesCollectionID))
     }
 
-    @concurrent func testUnclaimedRegistryIgnoresLibraryNotes() async throws {
+    /// They are shown once notes have moved. Their IDs are taken already.
+    @concurrent func testUnclaimedRegistryShowsNoLibraryNotesButCountsTheirIDs() async throws {
         let store = try registryStore([])
+        let registry = store.registry
+        XCTAssertFalse(try registry.contains(id: "study"))
         try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
-        let id = try await store.registry.availableID(base: "study")
-        XCTAssertEqual(id, "study")
-        XCTAssertFalse(try store.registry.contains(id: id))
-        XCTAssertNil(try store.registry.getModule(id: id))
-        XCTAssertFalse(try store.registry.allIDs().contains(id))
+        try await store.phone.library.createEditableModule(kind: .devotional, name: "Journal")
+        for id in ["study", "journal", LampSyncLocalDeletion.notesCollectionID, WritingCollection.id] {
+            XCTAssertTrue(try registry.contains(id: id), id)
+            XCTAssertNil(try registry.getModule(id: id), id)
+        }
+        XCTAssertEqual(try registry.getAllModules().map(\.id), [])
+        for type in ModuleType.allCases { XCTAssertEqual(try registry.getAllModules(type: type).map(\.id), [], "\(type)") }
+        // A list from before the claim could hide what the claim brings.
         XCTAssertNil(store.phone.editableNotes)
+        XCTAssertNil(store.phone.editableWriting)
+        try await MainActor.run {
+            XCTAssertThrowsError(try registry.contains(id: "study")) { XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread) }
+        }
+    }
+
+    /// An ID that can't be looked for is never free.
+    @concurrent func testUnreadableUnclaimedNotesFreeNoID() async throws {
+        let store = try registryStore([])
+        let file = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try store.registry.contains(id: "study"))
+        XCTAssertThrowsError(try store.registry.allIDs())
+        try FileManager.default.removeItem(at: file)
+        XCTAssertFalse(try store.registry.contains(id: "study"))
+    }
+
+    /// Core puts one Bible over another by its ID, so a Bible's own is never
+    /// another module's to avoid.
+    @concurrent func testBibleImportAvoidsEveryOtherKindsFiles() async throws {
+        let store = try registryStore([.translation])
+        for (json, id) in [(UserModulesFixture.practice, "practice"), (UserModulesFixture.translation, "HEB1")] {
+            let url = store.phone.library.rootURL.deletingLastPathComponent().appendingPathComponent("\(id).lamp")
+            _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: url)
+            _ = try await store.phone.conversionLibrary.install(from: url)
+        }
+        try await store.phone.load()
+        let inventory = try ModuleSyncManager(database: store).translationImportLibrary()
+        XCTAssertTrue(inventory.otherModuleIDs.contains("practice"))
+        XCTAssertFalse(inventory.otherModuleIDs.contains("HEB1"))
+        XCTAssertTrue(inventory.replaceableTranslationIDs.contains("HEB1"))
     }
 
     func testOnlySuccessfulNotesRefreshSupersedesAnOlderLoad() async throws {

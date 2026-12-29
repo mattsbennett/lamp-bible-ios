@@ -531,7 +531,7 @@ extension ModuleDatabase {
             LibrarySyncPass.readingRecords?()
             #endif
             let recorded = try await recordingBeforeSyncClaim { db in
-                if [.notes, .devotional].contains(type), isClaimed(type) {
+                if [.notes, .devotional].contains(type) {
                     try forgetPersonalModuleRecords(path, queuingAt: source, stamp: stamp, in: db)
                 } else if let source {
                     try recordModuleRemoval(type: type, moduleId: moduleID, source: source, in: db)
