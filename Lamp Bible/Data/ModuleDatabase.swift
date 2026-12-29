@@ -292,7 +292,6 @@ class ModuleDatabase {
     // Conversion, the pass and hand edits must see the same inventory.
     // A fixture owns its own library, including across a simulated relaunch.
     let phone: PhoneLibrary
-    let legacyTranslations = LegacyTranslationCatalog()
 
     // Of notes modules: `personalWrites` counts writing's.
     // A pre-claim editor has no source and predates every local deletion.
@@ -505,7 +504,6 @@ class ModuleDatabase {
                 throw error
             }
             try openNew()
-            observeLegacyTranslationsIfNeeded()
         }
         if isAppDatabase { PlanMetaDataCache.shared.invalidate(translationID: nil) }
     }
@@ -868,11 +866,6 @@ class ModuleDatabase {
         self.repairDefaults = repairDefaults ?? (isAppDatabase ? .standard : nil)
         self.migrate = migrate
         try setupDatabase()
-        if migrate == nil { observeLegacyTranslationsIfNeeded() }
-    }
-
-    private func observeLegacyTranslationsIfNeeded() {
-        if !isClaimed(.translation), let opened { legacyTranslations.observe(opened) }
     }
 
     /// Diagnostics use the pass's queries on their own queue. Never create,
@@ -1268,7 +1261,6 @@ class ModuleDatabase {
             }
             setAsideFolder = nil
             try openNew()
-            observeLegacyTranslationsIfNeeded()
         }
         lastCorruptionError = nil
         // Its translations went with it: forget what they covered and were

@@ -653,15 +653,10 @@ class ModuleSyncManager: ObservableObject {
     func translationImportLibrary() throws -> TranslationImportLibrary {
         let reads = database.translations
         // A listed translation can be repaired even without a readable summary.
-        let unreadable: [String]
-        if let catalog = reads.catalog {
-            guard let unavailable = catalog.unavailable, BundledModuleDatabase.shared.isReady else {
-                throw PhoneLibrary.ReadError.unresolved
-            }
-            unreadable = unavailable.map(\.string)
-        } else {
-            unreadable = []
+        guard let unavailable = reads.catalog.unavailable, BundledModuleDatabase.shared.isReady else {
+            throw PhoneLibrary.ReadError.unresolved
         }
+        let unreadable = unavailable.map(\.string)
         let fallbacks = unreadable.map { ($0, $0) }
         let imported = try reads.getAllTranslations()
         let bundled = try BundledModuleDatabase.shared.getAllTranslations()

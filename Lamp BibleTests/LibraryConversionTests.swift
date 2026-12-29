@@ -261,6 +261,7 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     func testTranslationInterruptions() async throws {
+        let tables = ["translations", "translation_books", "translation_verses", "translation_headings"]
         for fetch in [true, false] {
             var stops: [Step] = [.preflight]
             if !fetch { stops.append(.staged("AUX1")) }
@@ -277,6 +278,7 @@ final class LibraryConversionTests: XCTestCase {
                     server = nil
                 }
                 let context = "\(fetch ? "fetch" : "rebuild") \(stop)"
+                let before = try oldRows(tables, in: store)
                 var job = conversion(store, kind: .translation)
                 var reached = false
                 job.hook = { step in
@@ -291,24 +293,35 @@ final class LibraryConversionTests: XCTestCase {
                 try await reopened.phone.load()
                 let reader = TranslationDatabase(userDb: reopened)
                 let ids = (fetch ? ["HEB1"] : ["AUX1", "HEB1"]).map(LampExactID.init)
-                func checkReads(claimed: Bool) throws {
-                    XCTAssertEqual(reopened.isClaimed(.translation), claimed, context)
+                func checkOldRows() throws {
+                    XCTAssertFalse(reopened.isClaimed(.translation), context)
+                    let kept = try oldRows(tables, in: reopened)
+                    XCTAssertEqual(kept, before, context)
+                    XCTAssertEqual(kept[0].map { LampExactID($0["id"]) }.sorted(), ids, context)
+                    XCTAssertEqual(kept[1].map { "\($0["translation_id"] as String) \($0["name"] as String)" }.sorted(),
+                                   fetch ? ["HEB1 בראשית"] : ["AUX1 Genesis", "HEB1 בראשית"], context)
+                    XCTAssertEqual(kept[2].map { "\($0["translation_id"] as String) \($0["ref"] as Int) \($0["text"] as String)" }.sorted(),
+                                   (fetch ? [] : ["AUX1 1001001 Beginning"]) + ["HEB1 1001001 בראשית ברא אלהים"], context)
+                    XCTAssertEqual(kept[3].map { "\($0["translation_id"] as String) \($0["text"] as String)" }.sorted(),
+                                   (fetch ? [] : ["AUX1 Opening"]) + ["HEB1 הבריאה"], context)
+                }
+                func checkReads() throws {
+                    XCTAssertTrue(reopened.isClaimed(.translation), context)
                     XCTAssertEqual(try reopened.translations.getAllTranslations().map { LampExactID($0.id) }.sorted(),
                                    ids, context)
                     for id in ids {
                         let hebrew = id == LampExactID("HEB1")
                         let source = try reader.verseSource(for: id.string)
-                        XCTAssertEqual(source is InstalledTranslationSource, claimed, context)
-                        XCTAssertEqual(source is ModuleDatabase, !claimed, context)
+                        XCTAssertTrue(source is InstalledTranslationSource, context)
                         let chapter = try reader.getChapter(translationId: id.string, book: 1, chapter: 1)
                         XCTAssertEqual(chapter.verses.map(\.ref), [1_001_001], context)
                         XCTAssertEqual(chapter.verses.map(\.text), [hebrew ? "בראשית ברא אלהים" : "Beginning"], context)
                         XCTAssertEqual(chapter.headings.map(\.text), [hebrew ? "הבריאה" : "Opening"], context)
                     }
                 }
-                try checkReads(claimed: committed)
+                if committed { try checkReads() } else { try checkOldRows() }
                 await conversion(reopened, kind: .translation).run(server)
-                try checkReads(claimed: true)
+                try checkReads()
                 let files = try reopened.phone.installedModules().filter { $0.module.kind == .translation }
                 XCTAssertEqual(files.map { LampExactID($0.module.id) }.sorted(), ids, context)
             }
@@ -340,7 +353,7 @@ final class LibraryConversionTests: XCTestCase {
             var job = conversion(store, kind: .translation)
             job.hook = { if $0 == .checked { throw Stop() } }
             await job.run(fetch ? evidence : nil)
-            // Both copies exist. Only the old store can speak for this translation.
+            // Both copies exist, and the claim hasn't moved to the staged one.
             XCTAssertFalse(store.isClaimed(.translation))
             XCTAssertTrue(try store.phone.library.installedDatabaseExists(moduleID: "HEB1"))
             store.conversionGate.clearRests()

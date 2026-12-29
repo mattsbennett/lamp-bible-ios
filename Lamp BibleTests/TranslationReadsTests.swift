@@ -37,8 +37,8 @@ final class TranslationReadsTests: XCTestCase {
     private func install(_ store: ModuleDatabase, rebuild: Bool = false) async throws {
         for module in ["SECOND", id] {
             let result = try compile(module, in: store)
-            try UserModulesFixture.copy(result, into: store)
             if rebuild {
+                try UserModulesFixture.copy(result, into: store)
                 try await ModuleRebuild.withDatabase(kind: .translation, moduleID: module, from: store.fileURL) { url in
                     _ = try await store.phone.conversionLibrary.installReporting(compiledDatabaseAt: url)
                 }
@@ -49,15 +49,7 @@ final class TranslationReadsTests: XCTestCase {
     }
 
     private func claim(_ store: ModuleDatabase) throws {
-        try store.write { db in
-            try store.recordClaim(.translation, in: db)
-            try db.execute(sql: """
-                DELETE FROM translation_headings;
-                DELETE FROM translation_verses;
-                DELETE FROM translation_books;
-                DELETE FROM translations;
-                """)
-        }
+        try store.write { try store.recordClaim(.translation, in: $0) }
     }
 
     /// What `compile` writes, as the app reads it: the content of each row,
@@ -148,7 +140,7 @@ final class TranslationReadsTests: XCTestCase {
         }
 
         let selected = Set(ids)
-        XCTAssertEqual(try reads.forSearch().claimed, reads.claimed)
+        XCTAssertEqual(try reads.forSearch().getAllTranslations().map(\.id).sorted(), ids)
         let one = try reads.searchVerses(query: "earth", translationIds: selected, bookRange: 1...1, limit: 2)
         XCTAssertTrue(one.unsearched.isEmpty)
         XCTAssertEqual(one.results.count, 4)
@@ -1531,87 +1523,14 @@ final class TranslationReadsTests: XCTestCase {
         let api = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self))
         XCTAssertThrowsError(try api.resolvedID("KJV"))
         XCTAssertTrue(api.mayHold(.kjv))
+        XCTAssertEqual(try api.getAllTranslations().map(\.id), ["ASV", "BSB"], "The bundle is listed all the same")
+        XCTAssertEqual(api.installedTranslationIDs(), ["ASV", "BSB"])
         for restored in [ReaderView.SceneTranslation(shown: "BSB", waiting: "KJV"), .init(shown: "KJV")] {
             XCTAssertEqual(ReaderView.sceneTranslation(restored: restored, preferred: "BSB", database: api), restored)
         }
     }
 
-    func testUnclaimedSceneRewritesAliasOnlyAfterDeletion() async throws {
-        let fixture = try UserModulesFixture.empty(in: self)
-        // Seed the opening snapshot with no books or verses whose deletion
-        // could mask a missing observation of the translation itself.
-        try fixture.saveTranslation(TranslationModule(id: "ASVs", name: "Test", abbreviation: "T", language: "en"))
-        let store = try ModuleDatabase(at: fixture.fileURL)
-        let api = TranslationDatabase(userDb: store)
-        await MainActor.run {
-            XCTAssertNil(ReaderView.sceneTranslationUpdate(restored: "ASVs", preferred: "BSB", database: api))
-        }
-        try store.deleteTranslation(id: "ASVs")
-        await MainActor.run {
-            XCTAssertEqual(ReaderView.sceneTranslationUpdate(restored: "ASVs", preferred: "BSB", database: api), "ASV")
-        }
-    }
-
-    func testClaimedReplacementSkipsLegacyObservationAfterReset() throws {
-        let fixture = try UserModulesFixture.empty(in: self)
-        let url = fixture.documentsURL.appendingPathComponent("reset.db")
-        weak var replacement: ModuleDatabase?
-        let store = try ModuleDatabase(at: url) { queue in
-            guard let replacement else { return }
-            // Opening a fresh file clears ownership. Claim it during migration,
-            // before the reset decides whether to observe the new queue.
-            try fixture.migrator.migrate(queue)
-            try queue.write { try replacement.recordClaim(.translation, in: $0) }
-        }
-        replacement = store
-        try store.forceResetDatabase()
-        XCTAssertTrue(store.isClaimed(.translation))
-        XCTAssertNil(store.legacyTranslations.snapshot)
-    }
-
     #if DEBUG
-    func testLegacyPublicationOnlyOnTranslationCommits() throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let catalog = store.legacyTranslations
-        XCTAssertEqual(catalog.publicationCount, 1, "open")
-        try store.write { try UserModulesFixture.addTranslation(id, in: $0) }
-        XCTAssertEqual(catalog.publicationCount, 2, "one commit across all tables")
-        for sql in [
-            "UPDATE translations SET name = 'Updated'",
-            "UPDATE translation_books SET name = 'Updated'",
-            "UPDATE translation_verses SET text = 'Updated'"
-        ] {
-            let before = catalog.publicationCount
-            try store.write { try $0.execute(sql: sql) }
-            XCTAssertEqual(catalog.publicationCount, before + 1, sql)
-        }
-
-        // Headings belong to the translation but aren't part of its summary.
-        let before = catalog.publicationCount
-        try store.write { db in
-            try db.execute(sql: "UPDATE translation_headings SET text = 'Updated'")
-            XCTAssertEqual(db.changesCount, 1)
-        }
-        XCTAssertEqual(catalog.publicationCount, before)
-    }
-
-    func testLegacyPublicationOncePerImportAndDelete() throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let catalog = store.legacyTranslations
-        let before = catalog.publicationCount
-        try store.importTranslation(
-            TranslationModule(id: id, name: "Test", abbreviation: "T", language: "en"),
-            books: [TranslationBook(translationId: id, bookNumber: 1, bookId: "Gen",
-                                    name: "Genesis", testament: "OT", chapterCount: 1)],
-            verses: [TranslationVerse(translationId: id, ref: ref, book: 1, chapter: 1, verse: 1, text: "Beginning")],
-            headings: []
-        )
-        XCTAssertEqual(catalog.publicationCount, before + 1, "import")
-        let imported = catalog.publicationCount
-        try store.deleteTranslation(id: id)
-        XCTAssertEqual(catalog.publicationCount, imported + 1, "delete")
-    }
-
     func testBundledSummariesReadOncePerProcess() throws {
         let bundle = BundledModuleDatabase.shared
         let modules = try bundle.getAllTranslations()
@@ -1644,65 +1563,6 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(reports, [2])
         XCTAssertEqual(load([modules[1]]).count, 1)
         XCTAssertEqual(reports, [2])
-    }
-
-    func testUnclaimedMainReadsFollowCommittedRows() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let api = TranslationDatabase(userDb: store)
-        try await MainActor.run { XCTAssertEqual(try api.resolvedID("ASVs"), "ASV") }
-        try store.write { try UserModulesFixture.addTranslation("ASVs", in: $0) }
-        try await MainActor.run {
-            XCTAssertEqual(try api.getTranslation(id: "ASVs")?.name, "Test")
-            XCTAssertEqual(try api.getVerseNumbers(translationId: "ASVs", book: 1, chapter: 1), [1])
-            XCTAssertTrue(try api.getAllTranslations().contains { $0.id == "ASVs" })
-        }
-        try store.write { try $0.execute(sql: "DELETE FROM translations WHERE id = 'ASVs'") }
-        try await MainActor.run { XCTAssertEqual(try api.resolvedID("ASVs"), "ASV") }
-    }
-
-    func testUnclaimedObservationRetriesAndListsBundleWhileWaiting() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let api = TranslationDatabase(userDb: store)
-        let queue = try DatabaseQueue(path: store.fileURL.path)
-        try await queue.write { db in
-            try UserModulesFixture.addTranslation("ASVs", in: db)
-            // Region setup fails even though the registry can still be read.
-            try db.execute(sql: "ALTER TABLE translation_books RENAME TO hidden_books")
-        }
-        let pending = OSAllocatedUnfairLock(initialState: Optional<@Sendable () -> Void>.none)
-        store.legacyTranslations.observe(queue) { retry in pending.withLock { $0 = retry } }
-        try await MainActor.run {
-            XCTAssertNil(store.legacyTranslations.snapshot)
-            XCTAssertNil(ReaderView.sceneTranslationUpdate(restored: "ASVs", preferred: "BSB", database: api))
-            XCTAssertEqual(api.held("ASVs"), "ASVs")
-            XCTAssertThrowsError(try api.getTranslation(id: "ASVs"))
-            XCTAssertTrue(try api.getAllTranslations().contains { $0.id == "BSB" })
-            XCTAssertTrue(api.installedTranslationIDs().contains("BSB"))
-        }
-        try await queue.write { try $0.execute(sql: "ALTER TABLE hidden_books RENAME TO translation_books") }
-        let retry = try XCTUnwrap(pending.withLock { $0 })
-        let recovered = expectation(forNotification: .translationsDidChange, object: store.legacyTranslations)
-        retry()
-        await fulfillment(of: [recovered], timeout: 5)
-        try await MainActor.run {
-            XCTAssertEqual(try api.getTranslation(id: "ASVs")?.name, "Test")
-            XCTAssertTrue(api.installedTranslationIDs().contains("ASVs"))
-        }
-        try await queue.write { try $0.execute(sql: "UPDATE translations SET name = 'Changed' WHERE id = 'ASVs'") }
-        try await MainActor.run { XCTAssertEqual(try api.getTranslation(id: "ASVs")?.name, "Changed") }
-    }
-
-    func testUnclaimedReadErrorStopsBeforeBundledAlias() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let api = TranslationDatabase(userDb: store)
-        try store.write { try $0.execute(sql: "ALTER TABLE translations RENAME TO inaccessible_translations") }
-        XCTAssertThrowsError(try api.getTranslation(id: "ASVs")) {
-            XCTAssertEqual($0 as? PhoneLibrary.ReadError, .unresolved)
-        }
-        XCTAssertEqual(api.held("ASVs"), "ASVs")
-        XCTAssertEqual(api.held(["ASVs", "other"]), ["ASVs", "other"])
-        XCTAssertEqual(try api.getTranslation(id: "ASV")?.id, "ASV")
-        XCTAssertNil(api.covers(1, translationId: "ASVs"))
     }
 
     func testDirectUserReadPropagatesMissingFile() async throws {
@@ -1743,6 +1603,9 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(try api.resolvedID("ASVs"), "ASVs")
         XCTAssertEqual(try api.getTranslation(id: "ASVs")?.name, "Parallel")
         XCTAssertEqual(api.held(saved), ["ASVs", "BSB"])
+        await MainActor.run {
+            XCTAssertNil(ReaderView.sceneTranslationUpdate(restored: "ASVs", preferred: "BSB", database: api))
+        }
         try await phone.remove(moduleID: "ASVs", kind: .translation)
         await MainActor.run {
             XCTAssertEqual(api.held("ASVs"), "ASV")
@@ -1812,7 +1675,7 @@ final class TranslationReadsTests: XCTestCase {
                 XCTAssertEqual(delay, .seconds(1))
             }
             XCTAssertFalse(finished)
-            XCTAssertNil(store.translations.catalog?.rows[LampExactID("FIRST")])
+            XCTAssertNil(store.translations.catalog.rows[LampExactID("FIRST")])
             resumed.fulfill()
         }
         await fulfillment(of: [resumed], timeout: 5)
@@ -1821,7 +1684,7 @@ final class TranslationReadsTests: XCTestCase {
         await wait.value
         XCTAssertEqual(phone.summary(moduleID: id, kind: .translation)?.module.name, "Parallel")
         XCTAssertEqual(try store.translations.getTranslation(id: id)?.id, id)
-        XCTAssertEqual(store.translations.catalog?.rows.count, 2)
+        XCTAssertEqual(store.translations.catalog.rows.count, 2)
     }
 
     func testUnknownCatalogJoinsLaunchAndPublishes() async throws {
@@ -1883,16 +1746,51 @@ final class TranslationReadsTests: XCTestCase {
         }
     }
 
-    func testUnclaimedLookupIgnoresUnloadedLibrary() throws {
+    /// A translation still in the old store, which hasn't moved, is no
+    /// translation to the reader, before the library is listed or after.
+    func testRowsLeftInTheOldStoreAreNeverRead() async throws {
         let store = try UserModulesFixture.empty(in: self)
-        try store.write { try UserModulesFixture.addTranslation(id, in: $0) }
-        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
-        XCTAssertEqual(try api.getTranslation(id: id)?.name, "Test")
-        XCTAssertNil(try api.getTranslation(id: "absent"))
-        XCTAssertEqual(try api.resolvedID(id), id)
-        #if DEBUG
-        XCTAssertEqual(store.phone.loadCount, 0)
-        #endif
+        func rows() throws -> [[Row]] {
+            try store.read { db in
+                try ["translations", "translation_books", "translation_verses", "translation_headings"].map {
+                    try Row.fetchAll(db, sql: "SELECT * FROM \($0) ORDER BY rowid")
+                }
+            }
+        }
+        try await store.write { db in
+            for name in ["FIRST", "ASVs"] { try UserModulesFixture.addTranslation(name, in: db) }
+        }
+        let before = try rows()
+        XCTAssertEqual(before.map(\.count), [2, 2, 2, 2])
+        let api = TranslationDatabase(
+            userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self), index: StrongsIndex(dbQueue: nil)
+        )
+        @Sendable func check(_ context: String) throws {
+            XCTAssertEqual(try api.getAllTranslations().map(\.id), ["ASV", "BSB"], context)
+            XCTAssertEqual(api.installedTranslationIDs(), ["ASV", "BSB"], context)
+            XCTAssertEqual(try store.translations.getAllTranslations().map(\.id), [], context)
+            XCTAssertNil(try api.resolvedID("FIRST"), context)
+            XCTAssertNil(try api.getTranslation(id: "FIRST"), context)
+            XCTAssertNil(try store.translations.getTranslation(id: "FIRST"), context)
+            XCTAssertEqual(try api.resolvedID("ASVs"), "ASV", context)
+            XCTAssertEqual(api.chapterCounts(translationId: "FIRST"), [:], context)
+        }
+        try check("Not listed")
+        try await store.phone.load()
+        XCTAssertFalse(store.isClaimed(.translation))
+        try check("Listed")
+        try await MainActor.run { try check("On main") }
+        XCTAssertNil(try api.getVerse(translationId: "FIRST", ref: ref))
+        XCTAssertEqual(try api.getVerse(translationId: "ASVs", ref: ref)?.translationId, "ASV")
+        XCTAssertFalse(try api.getVerseRangeStats(translationId: "FIRST", startRef: ref, endRef: ref).isResolved)
+        XCTAssertThrowsError(try api.verseSource(for: "FIRST")) {
+            XCTAssertEqual($0 as? LampLibraryError, .moduleNotFound("FIRST"))
+        }
+        XCTAssertThrowsError(try store.translations.getVerse(translationId: "FIRST", ref: ref))
+        let found = try api.searchAllTranslations(query: "beginning")
+        XCTAssertEqual(Set(found.results.map(\.translationId)), ["ASV", "BSB"])
+        XCTAssertEqual(found.unsearched, [])
+        XCTAssertEqual(try rows(), before)
     }
 
     func testFailedRefreshAfterInstallInvalidatesAbsence() async throws {
@@ -1988,7 +1886,7 @@ final class TranslationReadsTests: XCTestCase {
         #endif
         let pending = await MainActor.run { store.translations }
         XCTAssertThrowsError(try pending.getTranslation(id: id))
-        XCTAssertNil(pending.catalog?.rows[LampExactID(id)])
+        XCTAssertNil(pending.catalog.rows[LampExactID(id)])
         #if DEBUG
         XCTAssertEqual(store.phone.loadCount, 1)
         #endif

@@ -1004,12 +1004,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
             let text = try String(contentsOf: file, encoding: .utf8)
             if text.contains("TranslationDatabase") { members += try translationMembers(in: text) }
         }
-        // Only these cache fields, helpers and operations without an ID
+        // Only this field, these helpers and operations without an ID
         // are outside the matrix. Exempt one declaration per entry.
         let excluded = [
-            "index", "coverage", "coverageGeneration", "installed", "ownNames",
-            "resolve", "route", "shape", "counts", "cached", "allTranslations", "analyze", "share",
-            "forgetCoverage", "installedTranslationIDs", "installedTranslationIDs", "getAllTranslations",
+            "index", "resolve", "route", "shape", "counts", "allTranslations", "analyze", "share",
+            "forgetCoverage", "installedTranslationIDs", "getAllTranslations",
             "translationsForSearch", "unreadableTranslations"
         ]
         let tests = repositoryRoot.appendingPathComponent("Lamp BibleTests/TranslationReadsTests.swift")
@@ -1139,10 +1138,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(highlight.contains("@concurrent nonisolated func length(translation:"))
         let unified = try strippingTrivia(String(contentsOf: data.appendingPathComponent("BundledModuleDatabase.swift"), encoding: .utf8))
         XCTAssertEqual(try capture(#"request: \.text\b"#, in: unified).count, 13)
-        XCTAssertTrue(unified.contains("request == .text && reads.claimed && Thread.isMainThread"))
+        XCTAssertTrue(unified.contains("if request == .text && Thread.isMainThread {"))
         XCTAssertTrue(unified.contains("assertionFailure("))
         XCTAssertFalse(unified.contains("userDb.get"))
-        XCTAssertEqual(try capture(#"\buserDb\s*\.\s*read\s*[(\{]"#, in: unified).count, 1)
+        XCTAssertEqual(try capture(#"\b(?:userDb|store)\s*\.\s*read\s*[(\{]"#, in: unified).count, 0)
     }
 
     /// Pin local aliases by file and count. This is a tripwire, not proof
@@ -1165,18 +1164,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
             // PhoneCommentaries.prepare runs on the concurrent executor.
             "CommentariesView.swift": ["database.getAllTranslations", "database.getTranslation"],
             "StrongsAnalysisView.swift": Array(repeating: "database.getAllTranslations", count: 4),
-            // The two sides of the facade, and its old-store queries.
+            // The two sides of the facade.
             "StrongsIndex.swift": ["database.getAllTranslations", "database.getTranslation"],
             "RealmMigrator.swift": ["translations.getAllTranslations"],
             "ReaderView.swift": Array(repeating: "database.getTranslation", count: 4),
-            "BundledModuleDatabase.swift": ["reads.getTranslation", "reads.getAllTranslations",
-                                            "reads.getTranslationBooks", "reads.getTranslationBook"],
-            "TranslationReads.swift": ["TranslationRows.getAllTranslations", "TranslationRows.getTranslationsByLanguage",
-                                       "TranslationRows.getTranslationBook", "TranslationRows.getTranslationBooks"],
+            "BundledModuleDatabase.swift": ["reads.getAllTranslations"],
             "ModuleDatabase.swift": ["TranslationRows.getAllTranslations"],
-            // Preflight's unclaimed inventory and the claim-aware readers.
+            // Preflight's inventory of rows that have yet to move, and the import's.
             "LibraryConversionPreflight.swift": ["database.getAllTranslations"],
-            "ModuleSharing.swift": ["reads.getTranslation", "reads.getAllTranslations"],
             "ModuleSyncManager.swift": ["reads.getAllTranslations", "BundledModuleDatabase.shared.getAllTranslations"]
         ])
     }
@@ -1934,13 +1929,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// The kinds read only from the library: whether they have moved is
     /// asked nowhere, and their façades leave the old store alone.
     func testMovedKindsAreReadOnlyFromTheLibrary() throws {
-        let asks = #"\bisClaimed\(\s*\.(?:quiz|plan|dictionary|book|commentary)\s*\)"#
+        let asks = #"\bisClaimed\(\s*\.(?:quiz|plan|dictionary|book|commentary|translation)\s*\)"#
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             XCTAssertEqual(try capture(asks, in: source).map { $0[0] }, [], file.lastPathComponent)
         }
         for (name, reads) in [("QuizReads", 0), ("PlanReads", 1), ("DictionaryReads", 0), ("BookReads", 0),
-                              ("CommentaryReads", 0)] {
+                              ("CommentaryReads", 0), ("TranslationReads", 0)] {
             let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             XCTAssertEqual(try capture(#"\bstore\s*\.\s*read\b"#, in: source).count, reads, name)

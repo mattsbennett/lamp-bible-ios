@@ -1008,7 +1008,9 @@ final class UserModulesFixtureTests: XCTestCase {
         XCTAssertEqual(note.title, "The beginning")
         XCTAssertEqual(note.footnotes?.first?.plainText, "Compare John.")
         XCTAssertEqual(note.media.first?.filename, "map.png")
-        XCTAssertEqual(try store.translations.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "בראשית ברא אלהים")
+        XCTAssertEqual(try store.read {
+            try String.fetchAll($0, sql: "SELECT text FROM translation_verses WHERE translation_id = 'HEB1' AND ref = 1001001")
+        }, ["בראשית ברא אלהים"])
         let (review, asked) = try store.read { db in
             (try QuizModule.fetchOne(db, key: "review"),
              try QuizQuestion.filter(Column("quiz_module_id") == "review").order(Column("question_index")).fetchAll(db))

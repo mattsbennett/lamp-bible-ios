@@ -2,7 +2,6 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
-import os
 
 /// Give the phone its usual table names without changing what core sees
 /// in sqlite_master, or writing to the installed database.
@@ -121,111 +120,5 @@ struct TranslationSummary: Sendable {
             tagSources: LampTranslationSource.parsed(module.sourceTextsJson),
             refs: refs
         )
-    }
-}
-
-/// Before the claim the reader still needs the old store's actual rows,
-/// including their sync fields. Publish them on the writer's queue at open
-/// and after translation transactions, so resolving an alias on a frame
-/// never queues a query. Background operations still query the store.
-///
-/// Until the translation claim, each open and each commit touching
-/// translations, books or verses re-reads every user translation's refs
-/// on the writer queue. This keeps the snapshot in step with the rows.
-/// `LEGACY TRANSLATIONS … at=open` logs the cost; over 250 ms needs another
-/// design. Its clock starts once the store is open, so the store's own open
-/// isn't counted.
-final class LegacyTranslationCatalog {
-    private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "LegacyTranslationCatalog")
-
-    struct Snapshot {
-        var modules: [LampExactID: TranslationModule] = [:]
-        var summaries: [LampExactID: TranslationSummary] = [:]
-        var unavailable: Set<LampExactID> = []
-    }
-
-    // A reset replaces the queue. Retire its snapshot, observer and any
-    // scheduled retry together so an old queue can never publish over it.
-    private final class Observation {
-        let current = OSAllocatedUnfairLock(initialState: Snapshot?.none)
-        #if DEBUG
-        let publications = OSAllocatedUnfairLock(initialState: 0)
-        #endif
-        var token: AnyDatabaseCancellable?
-    }
-
-    private let active = OSAllocatedUnfairLock(initialState: Observation())
-    var snapshot: Snapshot? { active.withLock { $0 }.current.withLock { $0 } }
-
-    #if DEBUG
-    var publicationCount: Int { active.withLock { $0 }.publications.withLock { $0 } }
-    #endif
-
-    typealias ScheduleRetry = @Sendable (@escaping @Sendable () -> Void) -> Void
-
-    func observe(_ queue: DatabaseQueue, scheduleRetry: @escaping ScheduleRetry = {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60, execute: $0)
-    }) {
-        let observation = Observation()
-        active.withLock { $0 = observation }
-        start(observation, in: queue, scheduleRetry: scheduleRetry, retrying: false)
-    }
-
-    private func start(_ observation: Observation, in queue: DatabaseQueue,
-                       scheduleRetry: @escaping ScheduleRetry, retrying: Bool) {
-        // GRDB reports region setup errors synchronously on the writer.
-        // Leave it before retrying, and never publish an unobserved read.
-        var failed = false
-        observation.token = DatabaseRegionObservation(
-            tracking: TranslationModule.all(), TranslationBook.all(), TranslationVerse.all()
-        ).start(in: queue, onError: { _ in
-            failed = true
-        }, onChange: { [weak observation] db in
-            if let observation { Self.publish(db, to: observation, atOpen: false) }
-        })
-        if failed {
-            scheduleRetry { [weak self, weak queue, weak observation] in
-                guard let self, let queue, let observation else { return }
-                start(observation, in: queue, scheduleRetry: scheduleRetry, retrying: true)
-            }
-            return
-        }
-        do { try queue.read { Self.publish($0, to: observation, atOpen: true) } }
-        catch { observation.current.withLock { $0 = nil } }
-        if retrying {
-            DispatchQueue.main.async { [weak self, weak observation] in
-                guard let self, let observation, active.withLock({ $0 === observation }), snapshot != nil else { return }
-                NotificationCenter.default.post(name: .translationsDidChange, object: self)
-            }
-        }
-    }
-
-    private static func publish(_ db: Database, to observation: Observation, atOpen: Bool) {
-        let start = DispatchTime.now().uptimeNanoseconds
-        guard let ids = try? String.fetchAll(db, sql: "SELECT id FROM translations") else {
-            observation.current.withLock { $0 = nil }
-            return
-        }
-        var next = Snapshot()
-        for id in ids {
-            let key = LampExactID(id)
-            guard let module = try? TranslationRows.getTranslation(db, id: id) else {
-                next.unavailable.insert(key)
-                continue
-            }
-            next.modules[key] = module
-            next.summaries[key] = try? TranslationSummary.read(in: db, module: module)
-        }
-        observation.current.withLock { [next] in $0 = next }
-        #if DEBUG
-        observation.publications.withLock { $0 += 1 }
-        #endif
-        let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-        let refs = next.summaries.values.reduce(0) { $0 + $1.refs.count }
-        if atOpen {
-            logger.notice("LEGACY TRANSLATIONS count=\(ids.count, privacy: .public) refs=\(refs, privacy: .public) ms=\(ms, privacy: .public) at=open")
-        } else {
-            logger.notice("LEGACY TRANSLATIONS count=\(ids.count, privacy: .public) refs=\(refs, privacy: .public) ms=\(ms, privacy: .public) at=commit")
-        }
     }
 }

@@ -497,10 +497,8 @@ enum ModuleSharing {
 
 extension ModuleRegistry: ModuleSharing.InstalledFiles {
     func translationFilePath(id: String) throws -> String? {
-        let reads = database.translations
         // Library.path falls back to the claimed filename, <id>.lamp.
-        if reads.claimed { return try? reads.getTranslation(id: id)?.filePath }
-        return try reads.getAllTranslations().first { LampExactID.same($0.id, id) }?.filePath
+        try? database.translations.getTranslation(id: id)?.filePath
     }
 
     func installedPlanFiles() throws -> [(id: String, filePath: String, fileHash: String?)] {

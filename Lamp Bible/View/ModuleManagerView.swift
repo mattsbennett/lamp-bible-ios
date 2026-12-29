@@ -642,12 +642,8 @@ struct ModuleDeletion: Sendable {
             let settings = user.getSettings()
             let reads = reads ?? TranslationDatabase(userDb: database)
             let resetsDefault = self.resetsDefault(settings.readerTranslationId, in: reads)
-            if database.isClaimed(type) {
-                queuedByCore = database.isSyncClaimed
-                try await database.phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
-            } else {
-                try database.deleteTranslation(id: moduleID)
-            }
+            queuedByCore = database.isSyncClaimed
+            try await database.phone.remove(moduleID: moduleID, kind: type, queuingForSync: queuedByCore)
             // They know of it, so they aren't asked whether to download it.
             // While the app still has one of its own, or nobody can tell, the
             // question is left for when it has none.

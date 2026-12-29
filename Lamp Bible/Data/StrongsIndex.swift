@@ -45,19 +45,6 @@ extension BundledModuleDatabase: TranslationVerseSource {
     }
 }
 
-extension ModuleDatabase: TranslationVerseSource {
-    // A re-imported translation's verses are new rows, with new IDs.
-    var verseStamp: String { "user" }
-
-    func openIndexReader() throws -> DatabaseQueue {
-        guard let storeURL else { throw PhoneLibrary.ReadError.unresolved }
-        var config = Configuration()
-        config.readonly = true
-        config.busyMode = .timeout(10)
-        return try Self.openStore(at: storeURL, config)
-    }
-}
-
 /// Which verses of each translation tag each Strong's key, and what an
 /// analysis measures a key against, in core's `LampStrongsIndex`: a key's
 /// verses are a lookup rather than a reading of every verse's tags (G25 in
@@ -249,8 +236,7 @@ final class StrongsIndex: @unchecked Sendable {
     func prepare(readerTranslationId: String?) {
         buildQueue.async { [self] in
             guard let dbQueue else { return }
-            // As installed, across the rename of the IDs ending in "s"; read
-            // here, so the installed IDs are known before the main thread asks.
+            // As installed, across the rename of the IDs ending in "s".
             guard let tagged = try? Self.translationsToIndex(
                 in: .shared, readerTranslationId: readerTranslationId, cache: dbQueue
             ) else { return }

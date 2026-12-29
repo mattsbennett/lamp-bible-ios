@@ -1326,20 +1326,6 @@ class TranslationDatabase {
     private let suppliedIndex: StrongsIndex?
     private var index: StrongsIndex { suppliedIndex ?? .shared }
 
-    /// Each translation's books and their chapter counts, read once.
-    private var coverage: [LampExactID: [Int: Int]] = [:]
-    /// Bumped whenever coverage is forgotten, so a read that began before
-    /// a translation changed isn't kept.
-    private var coverageGeneration = 0
-    private let coverageLock = NSLock()
-    /// The installed translations' IDs, read once, forgotten with coverage.
-    private var installed: [String]?
-    /// Each translation's own book names, read once, forgotten with coverage.
-    /// The reader names the chapters either side of it, and its title, on
-    /// every redraw — every frame of the toolbars showing or going — so
-    /// these must not be a query each.
-    private var ownNames: [LampExactID: [Int: String]] = [:]
-
     init(userDb: ModuleDatabase = .shared, bundledDb: BundledModuleDatabase = .shared, index: StrongsIndex? = nil) {
         self.userDb = userDb
         self.bundledDb = bundledDb
@@ -1348,7 +1334,7 @@ class TranslationDatabase {
 
     private enum Resolution {
         case bundled(TranslationModule)
-        case readable(TranslationModule, TranslationSummary?)
+        case readable(TranslationSummary)
         case unreadable(String)
         case absent
         case unknown
@@ -1358,26 +1344,14 @@ class TranslationDatabase {
     /// different spelling take the place of the exact stored ID.
     private func resolve(_ id: String, reads: TranslationReads) -> Resolution {
         for candidate in [id] + LampTranslationID.equivalents(of: id).filter({ !LampExactID.same($0, id) }) {
-            let key = LampExactID(candidate)
             if let module = bundledDb.bundledTranslations?.first(where: { LampExactID.same($0.id, candidate) }) {
                 return .bundled(module)
             }
-            if let catalog = reads.catalog {
-                switch catalog.entry(key) {
-                case .readable(let row): return .readable(row.module, row)
-                case .unreadable: return .unreadable(candidate)
-                case .unknown: return .unknown
-                case .absent: guard bundledDb.bundledTranslations != nil else { return .unknown }
-                }
-            } else if Thread.isMainThread {
-                guard let legacy = reads.legacy, !legacy.unavailable.contains(key) else { return .unknown }
-                if let row = legacy.modules[key] { return .readable(row, legacy.summaries[key]) }
-                guard bundledDb.bundledTranslations != nil else { return .unknown }
-            } else {
-                do {
-                    if let row = try reads.getTranslation(id: candidate) { return .readable(row, nil) }
-                    guard bundledDb.bundledTranslations != nil else { return .unknown }
-                } catch { return .unknown }
+            switch reads.catalog.entry(LampExactID(candidate)) {
+            case .readable(let row): return .readable(row)
+            case .unreadable: return .unreadable(candidate)
+            case .unknown: return .unknown
+            case .absent: guard bundledDb.bundledTranslations != nil else { return .unknown }
             }
         }
         return .absent
@@ -1393,17 +1367,16 @@ class TranslationDatabase {
         let source: () throws -> TranslationVerseSource
     }
 
-    /// Resolve and read against one claim. Identity needs no summary.
+    /// Resolve and read against one catalog. Identity needs no summary.
     /// Text can still be read from a file whose summary failed.
     private func route<T>(
         _ id: String, reads: TranslationReads, request: Request = .metadata,
         absent: @autoclosure () throws -> T, _ body: (Target) throws -> T
     ) throws -> T {
         var result = resolve(id, reads: reads)
-        if case .unknown = result, request == .text, !Thread.isMainThread,
-           let catalog = reads.catalog, catalog.unavailable == nil {
-            catalog.waitForFirstListing()
-            result = resolve(id, reads: TranslationReads(store: userDb, claimed: true))
+        if case .unknown = result, request == .text, !Thread.isMainThread, reads.catalog.unavailable == nil {
+            reads.catalog.waitForFirstListing()
+            result = resolve(id, reads: userDb.translations)
         }
         let target: Target
         switch result {
@@ -1414,15 +1387,16 @@ class TranslationDatabase {
         case .bundled(let module):
             target = Target(id: module.id, module: module, summary: bundledDb.summaries[LampExactID(module.id)],
                             bundled: true, source: { [bundledDb] in bundledDb })
-        case .readable(let module, let summary):
-            target = Target(id: module.id, module: module, summary: summary, bundled: false,
-                            source: { try reads.verseSource(for: module.id) })
+        case .readable(let summary):
+            let id = summary.module.id
+            target = Target(id: id, module: summary.module, summary: summary, bundled: false,
+                            source: { try reads.verseSource(for: id) })
         case .unreadable(let exact):
             guard request != .metadata else { throw PhoneLibrary.ReadError.unresolved }
             target = Target(id: exact, module: nil, summary: nil, bundled: false,
                             source: { try reads.verseSource(for: exact) })
         }
-        if request == .text && reads.claimed && Thread.isMainThread {
+        if request == .text && Thread.isMainThread {
             Logger(subsystem: "com.neus.Lamp-Bible", category: "TranslationDatabase")
                 .error("TRANSLATION READ ON MAIN")
             assertionFailure("TRANSLATION READ ON MAIN")
@@ -1436,16 +1410,11 @@ class TranslationDatabase {
     }
 
     /// Bundled and installed summaries are immutable for this operation.
-    /// Only the unclaimed store needs its original queries and caches.
-    private func shape<T>(
-        _ id: String, absent: T, summary: (TranslationSummary) -> T,
-        legacy: (TranslationReads, String) throws -> T
-    ) throws -> T {
-        let reads = userDb.translations
-        return try route(id, reads: reads, absent: absent) { target in
-            if let row = target.summary { return summary(row) }
-            guard !target.bundled && !reads.claimed && !Thread.isMainThread else { throw PhoneLibrary.ReadError.unresolved }
-            return try legacy(reads, target.id)
+    /// They are already in memory, so a redraw can ask for one.
+    private func shape<T>(_ id: String, absent: T, summary: (TranslationSummary) -> T) throws -> T {
+        try route(id, reads: userDb.translations, absent: absent) { target in
+            guard let row = target.summary else { throw PhoneLibrary.ReadError.unresolved }
+            return summary(row)
         }
     }
 
@@ -1468,38 +1437,13 @@ class TranslationDatabase {
     }
 
     private func counts(_ id: String) throws -> [Int: Int] {
-        try shape(id, absent: [:], summary: { $0.chapterCounts }) { _, id in
-            try cached(id, in: \.coverage) { db in
-                let listed = try LampTranslationCoverage.chapterCounts(in: db, translationID: id)
-                let counts = listed.isEmpty ? try TranslationRows.coverage(db, id: id) : listed
-                return counts.filter { $0.value > 0 }
-            }
-        }
+        try shape(id, absent: [:], summary: { $0.chapterCounts })
     }
 
-    private func cached<T>(_ id: String, in cache: ReferenceWritableKeyPath<TranslationDatabase, [LampExactID: T]>,
-                           read: (Database) throws -> T) throws -> T {
-        let key = LampExactID(id)
-        let (known, generation) = coverageLock.withLock { (self[keyPath: cache][key], coverageGeneration) }
-        if let known { return known }
-        let value = try userDb.read(read)
-        coverageLock.withLock {
-            if generation == coverageGeneration { self[keyPath: cache][key] = value }
-        }
-        return value
-    }
-
-    /// Forget what each translation covers, when one is installed, replaced
-    /// or removed.
+    /// Forgets the commentary panel's reader numbering, when a translation
+    /// is installed, replaced or removed. What each covers and is called
+    /// comes with the listing.
     func forgetCoverage() {
-        coverageLock.lock()
-        coverage.removeAll()
-        installed = nil
-        ownNames.removeAll()
-        coverageGeneration &+= 1
-        coverageLock.unlock()
-        // Read with a translation's rows: the commentary panel's reader
-        // numbering is read again too.
         CommentaryReaderNumbering.forgetAll()
     }
 
@@ -1507,28 +1451,7 @@ class TranslationDatabase {
 
     /// The installed translations' IDs.
     func installedTranslationIDs() -> [String] {
-        installedTranslationIDs(userDb.translations)
-    }
-
-    private func installedTranslationIDs(_ reads: TranslationReads) -> [String] {
-        // A partial display list during recovery must never enter the cache.
-        if reads.claimed || (Thread.isMainThread && reads.legacy == nil) {
-            return (try? allTranslations(reads).map(\.id)) ?? []
-        }
-        coverageLock.lock()
-        if let installed {
-            coverageLock.unlock()
-            return installed
-        }
-        let generation = coverageGeneration
-        coverageLock.unlock()
-        // A failed read answers nothing and keeps nothing, so the next asks
-        // again rather than finding no translation installed.
-        guard let ids = try? allTranslations(reads).map(\.id) else { return [] }
-        coverageLock.lock()
-        if generation == coverageGeneration { installed = ids }
-        coverageLock.unlock()
-        return ids
+        (try? getAllTranslations().map(\.id)) ?? []
     }
 
     /// A nil identity proves absence. An unreadable file still owns its ID.
@@ -1672,8 +1595,7 @@ class TranslationDatabase {
     }
 
     func unreadableTranslations(_ snapshot: TranslationReads? = nil) -> [String] {
-        guard let catalog = (snapshot ?? userDb.translations).catalog else { return [] }
-        return catalog.unavailable?.sorted().map(\.string) ?? [TranslationSearchPage.library]
+        (snapshot ?? userDb.translations).catalog.unavailable?.sorted().map(\.string) ?? [TranslationSearchPage.library]
     }
 
     func searchAllTranslations(
@@ -1683,10 +1605,10 @@ class TranslationDatabase {
         limit: Int = 50
     ) throws -> TranslationSearchPage {
         var reads = userDb.translations
-        if reads.claimed && Thread.isMainThread { throw PhoneLibrary.ReadError.mainThread }
+        if Thread.isMainThread { throw PhoneLibrary.ReadError.mainThread }
         // An exact bundled selection needs no personal listing. Even if
         // enumeration stalls, those verses are already searchable.
-        if reads.claimed, reads.catalog?.unavailable == nil,
+        if reads.catalog.unavailable == nil,
            translationIds?.allSatisfy({ id in
                bundledDb.bundledTranslations?.contains { LampExactID.same($0.id, id) } == true
            }) != true {
@@ -1698,12 +1620,11 @@ class TranslationDatabase {
         for id in translationIds ?? [] {
             switch resolve(id, reads: reads) {
             case .bundled(let module): bundled.insert(module.id)
-            case .readable(let module, _): user.insert(module.id)
+            case .readable(let row): user.insert(row.module.id)
             case .absent: continue
             case .unreadable(let exact): missed.insert(LampExactID(exact))
             case .unknown:
-                guard reads.claimed else { throw PhoneLibrary.ReadError.unresolved }
-                missed.insert(LampExactID(reads.catalog?.unavailable == nil ? TranslationSearchPage.library : id))
+                missed.insert(LampExactID(reads.catalog.unavailable == nil ? TranslationSearchPage.library : id))
             }
         }
         var results: [TranslationSearchResult] = []
@@ -1712,7 +1633,7 @@ class TranslationDatabase {
                                                   bookRange: bookRange, limit: limit)
         }
         if translationIds == nil || !user.isEmpty {
-            if reads.claimed && reads.catalog?.unavailable == nil {
+            if reads.catalog.unavailable == nil {
                 missed.insert(LampExactID(TranslationSearchPage.library))
             } else {
                 let page = try reads.searchVerses(query: query, translationIds: translationIds == nil ? nil : user,
@@ -1762,57 +1683,39 @@ class TranslationDatabase {
     // MARK: - Book metadata and navigation
 
     func getTranslationBooks(translationId: String) throws -> [TranslationBook] {
-        try shape(translationId, absent: [], summary: { $0.books }) { reads, id in
-            try reads.getTranslationBooks(translationId: id)
-        }
+        try shape(translationId, absent: [], summary: { $0.books })
     }
 
     func getTranslationBook(translationId: String, bookNumber: Int) throws -> TranslationBook? {
-        try shape(translationId, absent: nil, summary: { row in row.books.first { $0.bookNumber == bookNumber } }) { reads, id in
-            try reads.getTranslationBook(translationId: id, bookNumber: bookNumber)
-        }
+        try shape(translationId, absent: nil, summary: { row in row.books.first { $0.bookNumber == bookNumber } })
     }
 
     func getChapterCount(translationId: String, book: Int) throws -> Int {
-        try shape(translationId, absent: 0, summary: { $0.lastChapter(book) }) { reads, id in
-            try reads.getChapterCount(translationId: id, book: book)
-        }
+        try shape(translationId, absent: 0, summary: { $0.lastChapter(book) })
     }
 
     func getVerseCount(translationId: String, book: Int, chapter: Int) throws -> Int {
-        try shape(translationId, absent: 0, summary: { $0.chapter(book, chapter).count }) { reads, id in
-            try reads.getVerseCount(translationId: id, book: book, chapter: chapter)
-        }
+        try shape(translationId, absent: 0, summary: { $0.chapter(book, chapter).count })
     }
 
     func getVerseNumbers(translationId: String, book: Int, chapter: Int) throws -> [Int] {
-        try shape(translationId, absent: [], summary: { $0.chapter(book, chapter).map { Int($0 % 1000) } }) { reads, id in
-            try reads.getVerseNumbers(translationId: id, book: book, chapter: chapter)
-        }
+        try shape(translationId, absent: [], summary: { $0.chapter(book, chapter).map { Int($0 % 1000) } })
     }
 
     func titleVerses(translationId: String) throws -> Set<Int> {
-        try shape(translationId, absent: [], summary: { $0.titles }) { reads, id in
-            try reads.titleVerses(translationId: id)
-        }
+        try shape(translationId, absent: [], summary: { $0.titles })
     }
 
     func verseExists(translationId: String, ref: Int) throws -> Bool {
-        try shape(translationId, absent: false, summary: { $0.contains(ref) }) { reads, id in
-            try reads.verseExists(translationId: id, ref: ref)
-        }
+        try shape(translationId, absent: false, summary: { $0.contains(ref) })
     }
 
     func getTotalVerseCount(translationId: String) throws -> Int {
-        try shape(translationId, absent: 0, summary: { $0.refs.count }) { reads, id in
-            try reads.getTotalVerseCount(translationId: id)
-        }
+        try shape(translationId, absent: 0, summary: { $0.refs.count })
     }
 
     func getLastVerseRef(translationId: String, book: Int, chapter: Int) throws -> Int {
-        try shape(translationId, absent: 0, summary: { $0.chapter(book, chapter).last.map(Int.init) ?? 0 }) { reads, id in
-            try reads.getLastVerseRef(translationId: id, book: book, chapter: chapter)
-        }
+        try shape(translationId, absent: 0, summary: { $0.chapter(book, chapter).last.map(Int.init) ?? 0 })
     }
 
     /// A book's name as the translation itself gives it ("Génesis" in the
@@ -1833,9 +1736,7 @@ class TranslationDatabase {
     }
 
     func ownBookNames(translationId: String) -> [Int: String] {
-        (try? shape(translationId, absent: [:], summary: { $0.bookNames }) { _, id in
-            try cached(id, in: \.ownNames) { try LampTranslationCoverage.bookNames(in: $0, translationID: id) }
-        }) ?? [:]
+        (try? shape(translationId, absent: [:], summary: { $0.bookNames })) ?? [:]
     }
 
     // MARK: - Strong's
@@ -1881,12 +1782,8 @@ class TranslationDatabase {
     }
 
     func verseSource(for translationId: String) throws -> TranslationVerseSource {
-        let reads = userDb.translations
-        func missing() throws -> TranslationVerseSource {
-            guard !reads.claimed else { throw LampLibraryError.moduleNotFound(translationId) }
-            return userDb
-        }
-        return try route(translationId, reads: reads, request: .text, absent: missing()) { try $0.source() }
+        func missing() throws -> TranslationVerseSource { throw LampLibraryError.moduleNotFound(translationId) }
+        return try route(translationId, reads: userDb.translations, request: .text, absent: missing()) { try $0.source() }
     }
 
     func countStrongsOccurrences(
@@ -1944,16 +1841,11 @@ class TranslationDatabase {
     }
 
     func versification(of translation: TranslationModule) -> LampVersification {
-        (try? shape(translation.id, absent: LampVersification.standard(.english), summary: { $0.versification }) {
-            reads, id in
-            try reads.store.read { try LampVersification.declared(in: $0, translationID: id) }
-        }) ?? .standard(.english)
+        (try? shape(translation.id, absent: .standard(.english), summary: { $0.versification })) ?? .standard(.english)
     }
 
     func tagSources(of translationId: String) -> [LampTranslationSource] {
-        (try? shape(translationId, absent: [], summary: { $0.tagSources }) { reads, id in
-            try reads.store.read { try LampTranslationSource.declared(in: $0, translationID: id) }
-        }) ?? []
+        (try? shape(translationId, absent: [], summary: { $0.tagSources })) ?? []
     }
 
     func getHeadingsForChapter(translationId: String, book: Int, chapter: Int) throws -> [TranslationHeading] {

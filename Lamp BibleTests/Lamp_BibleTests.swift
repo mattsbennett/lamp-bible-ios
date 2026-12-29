@@ -29810,9 +29810,6 @@ final class LibraryPassControllerTests: XCTestCase {
                 XCTAssertTrue(reopened.isRetired, "\(loss)")
                 XCTAssertEqual(FileManager.default.fileExists(atPath: store.fileURL.path), loss != .reset, "\(loss)")
                 XCTAssertEqual(reopened.claimedKinds, Set(ModuleType.allCases))
-                if loss == .setAside {
-                    XCTAssertNil(reopened.legacyTranslations.snapshot, "a claimed store never observes the old rows")
-                }
                 XCTAssertEqual(reopened.roots.library?.standardizedFileURL.path, root.standardizedFileURL.path)
                 XCTAssertEqual(try Data(contentsOf: records), before)
                 XCTAssertThrowsError(try reopened.saveChapterNotes([], base: [], moduleId: "notes", book: 1, chapter: 1)) {

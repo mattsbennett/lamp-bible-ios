@@ -18,7 +18,7 @@ extension Row {
 }
 
 extension ModuleDatabase {
-    var translations: TranslationReads { TranslationReads(store: self, claimed: isClaimed(.translation)) }
+    var translations: TranslationReads { TranslationReads(store: self) }
 }
 
 struct TranslationSearchPage {
@@ -27,23 +27,18 @@ struct TranslationSearchPage {
     var unsearched: [String] = []
 }
 
-/// Carry the claim and the published catalog together for one operation.
-/// Before the flip even a fully staged library is invisible.
+/// Installed translations are read from the library, and the bundle has its
+/// own reader. One operation keeps one published catalog throughout.
 struct TranslationReads {
     let store: ModuleDatabase
-    let claimed: Bool
-    let catalog: PhoneLibrary.TranslationCatalog?
-    let legacy: LegacyTranslationCatalog.Snapshot?
+    let catalog: PhoneLibrary.TranslationCatalog
 
-    init(store: ModuleDatabase, claimed: Bool) {
+    init(store: ModuleDatabase) {
         self.store = store
-        self.claimed = claimed
-        catalog = claimed ? store.phone.translationCatalog() : nil
-        legacy = !claimed && Thread.isMainThread ? store.legacyTranslations.snapshot : nil
+        catalog = store.phone.translationCatalog()
     }
 
     private func summary(_ id: String) throws -> TranslationSummary? {
-        guard let catalog else { return nil }
         switch catalog.entry(LampExactID(id)) {
         case .readable(let row): return row
         case .absent: return nil
@@ -53,46 +48,30 @@ struct TranslationReads {
 
     private func read<T>(_ id: String, missing: T, _ body: (Database) throws -> T) throws -> T {
         guard !id.utf8.contains(0) else { return missing }
-        guard claimed else { return try store.read(body) }
         return try store.phone.read(moduleID: id, kind: .translation, body)
     }
 
     func verseSource(for id: String) throws -> TranslationVerseSource {
-        if claimed { return try store.phone.translationSource(id) }
-        return store
+        try store.phone.translationSource(id)
     }
 
     func getTranslation(id: String) throws -> TranslationModule? {
-        if claimed { return try summary(id)?.module }
-        guard !id.utf8.contains(0) else { return nil }
-        return try store.read { try TranslationRows.getTranslation($0, id: id) }
+        try summary(id)?.module
     }
 
     func getAllTranslations() throws -> [TranslationModule] {
-        if let catalog {
-            return catalog.rows.values.map(\.module).sorted {
-                $0.name == $1.name ? LampExactID($0.id) < LampExactID($1.id) : $0.name < $1.name
-            }
+        catalog.rows.values.map(\.module).sorted {
+            $0.name == $1.name ? LampExactID($0.id) < LampExactID($1.id) : $0.name < $1.name
         }
-        if Thread.isMainThread {
-            guard let legacy else { return [] }
-            return legacy.modules.values.filter { !$0.isBundled }.sorted { $0.name < $1.name }
-        }
-        return try store.read { try TranslationRows.getAllTranslations($0, bundledOnly: false) }
     }
 
     func getTranslationsByLanguage(_ language: String) throws -> [TranslationModule] {
-        if claimed { return try getAllTranslations().filter { LampExactID.same($0.language, language) } }
-        return try store.read { try TranslationRows.getTranslationsByLanguage($0, language: language) }
+        try getAllTranslations().filter { LampExactID.same($0.language, language) }
     }
 
     func getVerses(translationIds: [String], ref: Int) throws -> [String: TranslationVerse] {
-        let ids = translationIds.filter { !$0.utf8.contains(0) }
-        guard claimed else {
-            return try store.read { try TranslationRows.getVerses($0, translationIds: ids, ref: ref) }
-        }
         var result: [String: TranslationVerse] = [:]
-        for id in ids {
+        for id in translationIds {
             if let verse = try getVerse(translationId: id, ref: ref) { result[id] = verse }
         }
         return result
@@ -107,12 +86,8 @@ struct TranslationReads {
     }
 
     func getVerseRangeStats(translationId: String, startRef: Int, endRef: Int) throws -> VerseRangeStats {
-        return try read(translationId, missing: .unresolved) { db in
-            let stats = try VerseRangeStats.fetch(db, translationId: translationId, startRef: startRef, endRef: endRef)
-            if !claimed && stats.verseCount == 0 {
-                return try TranslationRows.getTranslation(db, id: translationId) == nil ? .unresolved : stats
-            }
-            return stats
+        try read(translationId, missing: .unresolved) {
+            try VerseRangeStats.fetch($0, translationId: translationId, startRef: startRef, endRef: endRef)
         }
     }
 
@@ -120,12 +95,11 @@ struct TranslationReads {
     /// resolution, enumeration and the reads that follow.
     func forSearch() throws -> TranslationReads {
         try Task.checkCancellation()
-        guard let catalog else { return self }
         guard !Thread.isMainThread else { throw PhoneLibrary.ReadError.mainThread }
         guard catalog.unavailable == nil else { return self }
         catalog.waitForFirstListing()
         try Task.checkCancellation()
-        return TranslationReads(store: store, claimed: true)
+        return TranslationReads(store: store)
     }
 
     func searchVerses(
@@ -133,14 +107,7 @@ struct TranslationReads {
     ) throws -> TranslationSearchPage {
         let reads = try forSearch()
         let query = LampSearchQuery(query)
-        guard let catalog = reads.catalog else {
-            let results = try store.read {
-                try TranslationVerseSearch.results(in: $0, query: query, translationIds: translationIds,
-                                                   bookRange: bookRange, limit: limit)
-            }
-            try Task.checkCancellation()
-            return TranslationSearchPage(results: results)
-        }
+        let catalog = reads.catalog
         guard let unavailable = catalog.unavailable else {
             return TranslationSearchPage(unsearched: [TranslationSearchPage.library])
         }
@@ -178,13 +145,11 @@ struct TranslationReads {
     }
 
     func getTranslationBook(translationId: String, bookNumber: Int) throws -> TranslationBook? {
-        if claimed { return try summary(translationId)?.books.first { $0.bookNumber == bookNumber } }
-        return try store.read { try TranslationRows.getTranslationBook($0, translationId: translationId, bookNumber: bookNumber) }
+        try summary(translationId)?.books.first { $0.bookNumber == bookNumber }
     }
 
     func getTranslationBooks(translationId: String) throws -> [TranslationBook] {
-        if claimed { return try summary(translationId)?.books ?? [] }
-        return try store.read { try TranslationRows.getTranslationBooks($0, translationId: translationId) }
+        try summary(translationId)?.books ?? []
     }
 
     func getVerse(translationId: String, ref: Int) throws -> TranslationVerse? {
@@ -206,38 +171,31 @@ struct TranslationReads {
     }
 
     func getChapterCount(translationId: String, book: Int) throws -> Int {
-        if claimed { return try summary(translationId)?.lastChapter(book) ?? 0 }
-        return try store.read { try TranslationRows.getChapterCount($0, translationId: translationId, book: book) }
+        try summary(translationId)?.lastChapter(book) ?? 0
     }
 
     func getVerseCount(translationId: String, book: Int, chapter: Int) throws -> Int {
-        if claimed { return try summary(translationId)?.chapter(book, chapter).count ?? 0 }
-        return try store.read { try TranslationRows.getVerseCount($0, translationId: translationId, book: book, chapter: chapter) }
+        try summary(translationId)?.chapter(book, chapter).count ?? 0
     }
 
     func titleVerses(translationId: String) throws -> Set<Int> {
-        if claimed { return try summary(translationId)?.titles ?? [] }
-        return try store.read { try TranslationRows.titleVerses($0, translationId: translationId) }
+        try summary(translationId)?.titles ?? []
     }
 
     func getVerseNumbers(translationId: String, book: Int, chapter: Int) throws -> [Int] {
-        if claimed { return try summary(translationId)?.chapter(book, chapter).map { Int($0 % 1000) } ?? [] }
-        return try store.read { try TranslationRows.getVerseNumbers($0, translationId: translationId, book: book, chapter: chapter) }
+        try summary(translationId)?.chapter(book, chapter).map { Int($0 % 1000) } ?? []
     }
 
     func getTotalVerseCount(translationId: String) throws -> Int {
-        if claimed { return try summary(translationId)?.refs.count ?? 0 }
-        return try store.read { try TranslationRows.getTotalVerseCount($0, translationId: translationId) }
+        try summary(translationId)?.refs.count ?? 0
     }
 
     func getLastVerseRef(translationId: String, book: Int, chapter: Int) throws -> Int {
-        if claimed { return try summary(translationId)?.chapter(book, chapter).last.map(Int.init) ?? 0 }
-        return try store.read { try TranslationRows.getLastVerseRef($0, translationId: translationId, book: book, chapter: chapter) }
+        try summary(translationId)?.chapter(book, chapter).last.map(Int.init) ?? 0
     }
 
     func verseExists(translationId: String, ref: Int) throws -> Bool {
-        if claimed { return try summary(translationId)?.contains(ref) ?? false }
-        return try store.read { try TranslationRows.verseExists($0, translationId: translationId, ref: ref) }
+        try summary(translationId)?.contains(ref) ?? false
     }
 
     func getHeadingsForChapter(translationId: String, book: Int, chapter: Int) throws -> [TranslationHeading] {
