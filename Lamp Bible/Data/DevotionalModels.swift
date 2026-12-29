@@ -781,24 +781,47 @@ extension Devotional {
         markdownContent = text
     }
 
-    /// Drops the pictures and recordings nothing in the writing names. The
+    /// Drops the pictures and recordings nothing in the writing links to. The
     /// list keeps one whose link was taken out of the text, and whoever is
     /// sent the writing would have it still.
     mutating func leaveOutUnnamedMedia() {
         guard let listed = media else { return }
         media = nil
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-        func json(_ value: some Encodable) -> String? { (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } }
-        let words = json(self) ?? ""
-        let named = listed.filter { ref in
-            [ref.id, ref.filename].contains { name in
-                // As it stands inside the quotes of a string.
-                guard let quoted = json([name])?.dropFirst(2).dropLast(2), !quoted.isEmpty else { return true }
-                return words.contains(quoted) || words.removingPercentEncoding?.contains(quoted) == true
+        defer { if media?.isEmpty == true { media = nil } }
+        guard let data = try? JSONEncoder().encode(self), let words = try? JSONSerialization.jsonObject(with: data) else {
+            media = listed
+            return
+        }
+        var named = Set<String>()
+        Self.collectLinks(in: words, into: &named)
+        media = listed.filter { named.contains($0.id) || named.contains($0.filename) }
+    }
+
+    /// Every address linked to in the texts of `value`, whole and as the name
+    /// it ends in, and every block's own picture.
+    private static func collectLinks(in value: Any, into named: inout Set<String>) {
+        if let list = value as? [Any] { return list.forEach { collectLinks(in: $0, into: &named) } }
+        if let fields = value as? [String: Any] {
+            if let id = fields["mediaId"] as? String { named.insert(id) }
+            return fields.values.forEach { collectLinks(in: $0, into: &named) }
+        }
+        guard let text = value as? String else { return }
+        for opening in ["](", "]:", "=\""] {
+            for rest in text.components(separatedBy: opening).dropFirst() {
+                let line = rest.prefix { !$0.isNewline }
+                // A name can hold a bracket or a quote, so each that could end
+                // the address is taken to.
+                let ends = line.indices.filter { ")>\"'".contains(line[$0]) }.prefix(6) + [line.endIndex]
+                for end in ends {
+                    let address = line[..<end].trimmingCharacters(in: CharacterSet(charactersIn: "<").union(.whitespaces))
+                    for address in [address, address.removingPercentEncoding ?? address] {
+                        named.insert(address)
+                        if address.hasPrefix("media/") { named.insert(String(address.dropFirst("media/".count))) }
+                        if let name = address.split(separator: "/").last { named.insert(String(name)) }
+                    }
+                }
             }
         }
-        media = named.isEmpty ? nil : named
     }
 
     /// The text of a writing kept as blocks. Blocks hold no definitions, so

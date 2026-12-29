@@ -1639,10 +1639,9 @@ final class WritingStoreTests: XCTestCase {
                 _ = try await page.evaluateJavaScript("window.later = window.setTimeout; window.setTimeout = () => 1; true")
                 try await type(" Between us only.", insert: false, in: hosted, markdown: mode == "Markdown Edit")
                 _ = try await page.evaluateJavaScript("window.setTimeout = window.later; true")
-                if reading != .never {
-                    page.evaluateJavaScript(
-                        "(() => { const end = Date.now() + 1000; while (Date.now() < end) {} })()", completionHandler: nil)
-                }
+                // Both are asked of the page before it can answer either.
+                let stuck = reading == .never ? nil : StuckPage(page, upTo: .seconds(4))
+                try await hosted.eventually("the page stuck, \(name)") { stuck?.isHeld != false }
                 if reading == .before {
                     read.performWithSender(nil, target: nil)
                     try await Task.sleep(for: .milliseconds(150))
@@ -1651,7 +1650,9 @@ final class WritingStoreTests: XCTestCase {
                 if reading == .after {
                     try await Task.sleep(for: .milliseconds(150))
                     read.performWithSender(nil, target: nil)
+                    try await Task.sleep(for: .milliseconds(150))
                 }
+                stuck?.letGo()
                 try await hosted.eventually("the file, \(name)") { !given.isEmpty }
                 let url = try XCTUnwrap(given.first)
                 defer { try? FileManager.default.removeItem(at: url) }
@@ -1734,14 +1735,49 @@ final class WritingStoreTests: XCTestCase {
         try await startEditing(hosted, "Visual Edit")
         let share = try await hosted.modeChoice("Share Writing File")
         let page = try XCTUnwrap(hosted.find(WKWebView.self))
-        page.evaluateJavaScript("(() => { const end = Date.now() + 500; while (Date.now() < end) {} })()", completionHandler: nil)
+        let stuck = StuckPage(page, upTo: .seconds(4))
+        try await hosted.eventually("the page stuck") { stuck.isHeld }
         share.performWithSender(nil, target: nil)
         try await Task.sleep(for: .milliseconds(100))
         shown.isOpen = false
         try await hosted.eventually("the view to go") { line.putBack == nil }
-        try await Task.sleep(for: .seconds(1))
+        stuck.letGo()
+        // Answered after what the share asked.
+        _ = try await page.evaluateJavaScript("true")
+        try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(given.count, 0)
-        withExtendedLifetime(page) {}
+    }
+
+    /// Editing is over for the view before the page has been told, and the
+    /// page still holds words it hasn't reported.
+    @MainActor func testAWritingSharedBeforeThePageKnowsEditingIsOverHasItsWords() async throws {
+        DevotionalView.autosaveIsHeld = true
+        var given: [URL] = []
+        DevotionalSharingManager.sharesInstead = { given.append($0) }
+        defer {
+            DevotionalView.autosaveIsHeld = false
+            DevotionalSharingManager.sharesInstead = nil
+        }
+        let (hosted, _) = try await openHeld(try await claimedStore())
+        defer { hosted.close() }
+        try await startEditing(hosted, "Visual Edit")
+        let share = try await hosted.modeChoice("Share Writing File")
+        try await hosted.modeChoice("Read").performWithSender(nil, target: nil)
+        try await hosted.eventually("reading") { await hosted.pageTakesTyping() == false }
+        // As the page is before it's told.
+        let page = try XCTUnwrap(hosted.find(WKWebView.self))
+        let bridge = try XCTUnwrap(page.navigationDelegate as? TipTapEditorCoordinator)
+        bridge.setMode("edit")
+        _ = try await page.evaluateJavaScript("window.later = window.setTimeout; window.setTimeout = () => 1; true")
+        try await type(" Later.", in: hosted, markdown: false)
+        _ = try await page.evaluateJavaScript("window.setTimeout = window.later; true")
+        share.performWithSender(nil, target: nil)
+        try await Task.sleep(for: .milliseconds(500))
+        bridge.setMode("read")
+        try await hosted.eventually("the file") { !given.isEmpty }
+        let url = try XCTUnwrap(given.first)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("Text of Held Later."))
     }
 
     /// The list keeps a picture whose link was taken out of the text. What's
@@ -1751,15 +1787,20 @@ final class WritingStoreTests: XCTestCase {
             .init(id: id, type: .image, filename: file, mimeType: "image/png")
         }
         var writing = draft("Held")
-        writing.markdownContent = "![A](media/kept) ![B](media/by%20file.png) ![C](lamp-media://abc/a%20\"b\".png)"
-        writing.content = .blocks([])
+        writing.markdownContent = "50% ![A](media/kept) ![B](media/by%20file.png) ![C](lamp-media://abc/a%20\"b\".png)\n"
+            + "![E](media/roadmap.png \"map.png, title and all\") ![F](media/a (1).png)"
+        writing.content = .blocks([.audio(mediaId: "spoken")])
         writing.footnotesText = "[^1]: ![D](media/noted)"
         writing.media = [
             ref("kept", "1.png"), ref("x1", "by file.png"), ref("lamp-media://abc/a%20\"b\".png", "a \"b\".png"),
-            ref("noted", "2.png"), ref("gone", "gone.png"),
+            ref("noted", "2.png"), ref("x2", "roadmap.png"), ref("x3", "a (1).png"), ref("spoken", "3.m4a"),
+            ref("x4", "map.png"), ref("title", "gone.png"),
         ]
         writing.leaveOutUnnamedMedia()
-        XCTAssertEqual(writing.media?.map(\.filename), ["1.png", "by file.png", "a \"b\".png", "2.png"])
+        XCTAssertEqual(writing.media?.map(\.filename), [
+            "1.png", "by file.png", "a \"b\".png", "2.png", "roadmap.png", "a (1).png", "3.m4a",
+        ])
+        writing.content = .blocks([])
         writing.markdownContent = "Words."
         writing.footnotesText = nil
         writing.leaveOutUnnamedMedia()

@@ -2804,16 +2804,25 @@ struct DevotionalView: View {
     }
 
     /// The text as the page has it, or nil where the page doesn't say. It's
-    /// asked again if another text was loaded, or editing ended, meanwhile.
+    /// asked again if another text was loaded meanwhile.
     private func wordsOnPage() async -> String? {
-        for _ in 0..<3 {
+        let limit = ContinuousClock.now + .seconds(5)
+        repeat {
             guard let page = tiptapCoordinator else { return markdownContent }
-            let generation = documentGeneration, asked = mode
-            guard let live = await Self.readPage(page, within: 5) else { return nil }
-            guard generation == documentGeneration, page === tiptapCoordinator, asked == mode else { continue }
-            // Once editing has ended, its last report is in before this answer.
-            return mode == .edit && live != markdownContent && isTyped(live) ? saveLine.pageText(live) : markdownContent
-        }
+            let generation = documentGeneration
+            var live: String?
+            if mode == .edit {
+                live = await Self.readPage(page, within: 5)
+                guard live != nil else { return nil }
+            } else if await !page.hasReportedItsEdits(within: 5) {
+                // Not told yet that editing is over, or not answering.
+                try? await Task.sleep(for: .milliseconds(50))
+                continue
+            }
+            guard generation == documentGeneration, page === tiptapCoordinator else { continue }
+            guard let live, live != markdownContent, isTyped(live) else { return markdownContent }
+            return saveLine.pageText(live)
+        } while ContinuousClock.now < limit && !Task.isCancelled
         return nil
     }
 

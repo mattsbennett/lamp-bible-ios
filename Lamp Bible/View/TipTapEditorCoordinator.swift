@@ -292,9 +292,9 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// is over: it can still hold an edit it hasn't reported, or take another.
     /// Told, it reports what it holds, and its answers come in order. False
     /// too from a page that has gone, whose place another is taking.
-    func hasReportedItsEdits() async -> Bool {
+    func hasReportedItsEdits(within seconds: Double? = nil) async -> Bool {
         guard appliedViewMode != DevotionalViewMode.edit.rawValue else { return false }
-        return await answers()
+        return await answers(within: seconds)
     }
 
     /// Whether the page has its text and answers, in `seconds` if given.
