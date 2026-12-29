@@ -3572,6 +3572,7 @@ struct ImportModuleSheet: View {
     var onRequestBibleImport: (() -> Void)?
     var onImportMarkdown: ((String, ModuleType, String, _ since: Int) -> Void)?
     var onImportComplete: (() -> Void)?
+    var database = ModuleDatabase.shared
     /// What this device had ended as the sheet opened.
     @State private var since = ModuleDatabase.shared.personalWrites.count
 
@@ -3733,11 +3734,12 @@ struct ImportModuleSheet: View {
     }
 
     /// My Notes and My Writing are always among the modules once their kind is
-    /// set up, so with none to import to nothing is asked for.
+    /// set up and the library has been read. With neither, no file is asked for.
     private func chooseMarkdown(for type: ModuleType) {
         importType = type
         guard !(type == .notes ? notesModules : devotionalModules).isEmpty else {
-            refusal = ModuleDatabase.KindNotReady(kind: type).notice(holdingText: false)
+            refusal = database.isClaimed(type) ? "Lamp couldn’t read your library. Close Lamp and open it again."
+                : ModuleDatabase.KindNotReady(kind: type).notice(holdingText: false)
             return
         }
         showingMarkdownImporter = true

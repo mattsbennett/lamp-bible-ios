@@ -511,14 +511,97 @@ final class NotesStoreTests: XCTestCase {
             pane.sections[0].content = words
         }
         try await deletedElsewhere("class", leaving: ["Before"], in: store)
-        var kept: [String] = []
-        for (pane, words) in [(pane, "Mine"), (other, "Theirs"), (other, "Theirs still")] {
+        // The last two are an editor's reply, once its pane has gone on to
+        // other chapters, and the other pane's after that.
+        for (pane, words, expected) in [
+            (pane, "Mine", "Mine"), (other, "Theirs", "Theirs\n\nMine"),
+            (other, "Theirs still", "Theirs still\n\nMine"),
+            (pane, "Mine, finished", "Mine, finished\n\nTheirs still"),
+            (other, "Theirs at last", "Theirs at last\n\nMine, finished")
+        ] {
             pane.sections[0].content = words
             await pane.save(in: installedScope, store: store).value
-            kept = try await library.verseNotes(moduleID: LampPersonalModule.notes.id).map(\.content)
-            XCTAssertEqual(kept.count, 1)
-            XCTAssertTrue(kept[0].contains("Mine"), kept[0])
-            XCTAssertTrue(kept[0].hasSuffix(words), kept[0])
+            let kept = try await library.verseNotes(moduleID: LampPersonalModule.notes.id).map(\.content)
+            XCTAssertEqual(kept, [expected])
+        }
+    }
+
+    /// Words another pane had stored, put in My Notes with this one's, stay
+    /// when an editor hands back its last words after its pane has gone on.
+    @MainActor func testALateReplyKeepsTheOtherPanesWordsInWhatWasRecovered() async throws {
+        let store = try await claimedNotes(), library = store.database.phone.library
+        try await library.createEditableModule(kind: .notes, name: "Study", id: "class")
+        try await library.setPersonalVerseNote(reference: scope.verseId(1), moduleID: "class", title: nil, content: "Before")
+        let pane = NotesPane(), other = NotesPane()
+        for pane in [pane, other] {
+            let loaded = await pane.loadNote(installedScope, store: store)
+            XCTAssertTrue(loaded)
+        }
+        other.sections[0].content = "Theirs"
+        await other.save(in: installedScope, store: store).value
+        let editor = pane.editing(pane.sections[0], store: store)
+        pane.sections[0].content = "Mine"
+        try await deletedElsewhere("class", leaving: ["Theirs"], in: store)
+        await pane.save(in: installedScope, store: store).value
+        for chapter in [1, 2] {
+            let went = await pane.loadNote(NotesScope(moduleId: "notes", book: 1, chapter: chapter), store: store)
+            XCTAssertTrue(went)
+        }
+        editor.wrote("Mine, finished")
+        await pane.waitForSaves()
+        let kept = try await library.verseNotes(moduleID: LampPersonalModule.notes.id).map(\.content)
+        XCTAssertEqual(kept, ["Mine, finished\n\nTheirs"])
+    }
+
+    /// A range stored the old way, by its bare end, is still the note the
+    /// draft was made from, whether or not a save has written it out since.
+    @MainActor func testADraftOfAnOldRangeReplacesItselfWhenItIsRecoveredAgain() async throws {
+        for savesFirst in [false, true] {
+            let store = try await claimedNotes(), library = store.database.phone.library
+            try await library.createEditableModule(kind: .notes, name: "Study", id: "class")
+            try await library.setPersonalVerseNote(
+                reference: scope.verseId(3), moduleID: "class", title: "vv.3-5", content: "Before", verseReferences: [5]
+            )
+            let pane = NotesPane()
+            let loaded = await pane.loadNote(installedScope, store: store)
+            XCTAssertTrue(loaded)
+            if savesFirst {
+                pane.sections[0].content = "Saved"
+                await pane.save(in: installedScope, store: store).value
+            }
+            try await deletedElsewhere("class", leaving: [savesFirst ? "Saved" : "Before"], in: store)
+            for words in ["Draft", "Draft, and more", "Draft, finished"] {
+                pane.sections[0].content = words
+                await pane.save(in: installedScope, store: store).value
+                let kept = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
+                XCTAssertEqual(kept.map(\.content), [words], "saved first: \(savesFirst)")
+                XCTAssertEqual(kept.map(\.verseReferences), [[3, 4, 5].map(scope.verseId)], "saved first: \(savesFirst)")
+            }
+        }
+    }
+
+    /// Installed again and deleted again, the module leaves what it had then,
+    /// whichever pane is on it.
+    @MainActor func testAModuleThatCameBackIsRecoveredFromAfresh() async throws {
+        for isSamePane in [true, false] {
+            let store = try await claimedNotes(), library = store.database.phone.library
+            let first = NotesPane(), second = isSamePane ? first : NotesPane()
+            for (pane, stored, draft, left, expected) in [
+                (first, "Before", "Draft", ["Before"], ["Draft"]),
+                (second, "Again", "Second draft", ["Draft\n\n---\n\nAgain"], ["Draft\n\n---\n\nSecond draft"])
+            ] {
+                try await library.createEditableModule(kind: .notes, name: "Study", id: "class")
+                try await library.setPersonalVerseNote(
+                    reference: scope.verseId(1), moduleID: "class", title: nil, content: stored
+                )
+                let loaded = await pane.loadNote(installedScope, store: store)
+                XCTAssertTrue(loaded)
+                pane.sections[0].content = draft
+                try await deletedElsewhere("class", leaving: left, in: store)
+                await pane.save(in: installedScope, store: store).value
+                let kept = try await library.verseNotes(moduleID: LampPersonalModule.notes.id).map(\.content)
+                XCTAssertEqual(kept, expected, "same pane: \(isSamePane)")
+            }
         }
     }
 
@@ -537,6 +620,11 @@ final class NotesStoreTests: XCTestCase {
                 XCTAssertTrue(loaded)
                 if savesFirst {
                     pane.sections[0].content = "Saved"
+                    await pane.save(in: installedScope, store: store).value
+                    // And one that doesn't touch it.
+                    pane.sections.append(.verse(9, content: "Other"))
+                    await pane.save(in: installedScope, store: store).value
+                    pane.sections.removeLast()
                     await pane.save(in: installedScope, store: store).value
                 }
                 try await deletedElsewhere("class", leaving: [savesFirst ? "Saved" : "Before"], in: store)
@@ -789,6 +877,24 @@ final class NotesStoreTests: XCTestCase {
             let rows = try await store.all(moduleId: "notes")
             XCTAssertEqual(rows.map { "\($0.verse) \($0.content)" }, ["3 Second", "5 First, and more"])
         }
+    }
+
+    /// Nor, once their own note is deleted, to one put where it was.
+    @MainActor func testLateWordsOfADeletedNoteGoNowhere() async throws {
+        let store = try await claimedNotes()
+        try await store.saveChapter([.verse(3, content: "First")], base: [], in: scope)
+        let pane = try await pane(on: store)
+        let write = try await store.database.personalWrites.entry(since: store.database.personalWrites.count)
+        let editor = pane.editing(pane.sections[0], store: store)
+        XCTAssertTrue(pane.changeVerses(of: .init(scope: scope, sectionID: "v3"), to: 5, 5, store: store, in: write))
+        write.end()
+        XCTAssertTrue(pane.delete(.init(scope: scope, sectionID: "v5")))
+        XCTAssertEqual(pane.addSection(3, 3, in: scope), "v3")
+        pane.sections[try XCTUnwrap(pane.sections.firstIndex { $0.id == "v3" })].content = "Second"
+        editor.wrote("First, and more")
+        await save(pane, to: store)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertEqual(rows.map { "\($0.verse) \($0.content)" }, ["3 Second"])
     }
 
     @MainActor func testANoteOnAVerseIsItsOwnOrOneAddedInOrder() {
@@ -1341,24 +1447,33 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(pane.sections.map(\.content), ["Words", "Arrived"])
     }
 
-    /// The pane goes back to what is stored: words typed since go into a
-    /// question, and nothing is asked where there were none.
-    @MainActor func testWordsTypedBeforeARefusedMoveAreAskedAbout() async throws {
-        for (words, question) in [("Words", []), ("Words, and more", ["Words, and more"])] {
+    /// Where its row lacks words it has now, or a new note has taken its
+    /// verse, the note goes under the one that arrived.
+    @MainActor func testANoteMovedOntoAnArrivalLosesNoWords() async throws {
+        let moves: [(String, words: String, typed: String?, changed: String?, left: [String])] = [
+            ("as stored", "Words", nil, nil, ["3 Words", "5 Arrived"]),
+            ("typed since", "Words, and more", nil, nil, ["5 Arrived\n\nWords, and more"]),
+            ("its verse taken", "Words", "New", nil, ["3 New", "5 Arrived\n\nWords"]),
+            ("its row changed", "Words", nil, "Theirs", ["3 Theirs", "5 Arrived\n\nWords"]),
+            ("said there already", "Arrived", nil, nil, ["5 Arrived"])
+        ]
+        for (name, words, typed, changed, left) in moves {
             let store = try await claimedNotes(), library = store.database.phone.library
             try await store.saveChapter([.verse(3, content: "Words")], base: [], in: scope)
             let pane = await panel(on: store), asked = Asked(pane)
-            try await library.setPersonalVerseNote(reference: scope.verseId(5), content: "Arrived")
+            try await library.setPersonalVerseNote(reference: scope.verseId(5), title: "Title", content: "Arrived")
+            if let changed { try await library.setPersonalVerseNote(reference: scope.verseId(3), content: changed) }
             pane.sections[0].content = words
             pane.sections[0] = pane.sections[0].changingVerses(start: 5, end: 5)
-            await save(pane, to: store)
-            XCTAssertEqual(asked.texts, question)
+            if let typed { pane.sections.insert(.verse(3, content: typed), at: 0) }
+            for _ in 0..<2 { await save(pane, to: store) }
             try await reread(pane, from: store)
-            XCTAssertEqual(pane.sections.map(\.content), ["Words", "Arrived"])
-            for discard in asked.discard { discard() }
-            await pane.waitForSaves()
-            let rows = try await library.verseNotes()
-            XCTAssertEqual(rows.map(\.content), ["Words", "Arrived"])
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.map { "\($0.verse) \($0.content)" }, left, name)
+            XCTAssertEqual(rows.last?.title, "Title", name)
+            XCTAssertEqual(pane.sections.map { "\($0.verseStart ?? 0) \($0.content)" }, left, name)
+            XCTAssertFalse(pane.hasEditsNotYetStored, name)
+            XCTAssertEqual(asked.texts, [], name)
         }
     }
 
@@ -2832,9 +2947,43 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(asked.texts, ["Typed last"])
     }
 
+    /// The same while another chapter is on its way, whether or not it comes.
+    @MainActor func testWordsHandedBackWhileAStoppedPaneReadsAnotherChapterAreKept() async throws {
+        for reads in [true, false] {
+            let (fixture, why) = try await refusing(), gate = FirstWrite()
+            var store = fixture
+            let pane = await panel(on: store)
+            let error = ModuleDatabase.KindNotReady(kind: .notes)
+            let editor = pane.editing(pane.sections[0], store: store)
+            pane.refused(error, holdingText: false)
+            store.beforeWrite = { throw error }
+            store.beforeRead = {
+                await gate.hold()
+                if !reads { throw error }
+            }
+            let next = NotesScope(moduleId: "notes", book: 1, chapter: 2)
+            let loading = Task { await pane.loadNote(next, store: store) }
+            for await _ in gate.started.stream { break }
+            editor.wrote("Typed last")
+            await gate.release()
+            let moved = await loading.value
+            XCTAssertFalse(moved)
+            XCTAssertEqual(pane.load.scope, scope)
+            XCTAssertEqual(pane.textToCopy, "Typed last")
+            XCTAssertTrue(pane.hasUnsavedNotes)
+
+            why.withLock { $0 = nil }
+            let went = await pane.loadNote(next, store: fixture)
+            XCTAssertTrue(went)
+            XCTAssertFalse(pane.hasUnsavedNotes)
+            let rows = try await store.database.phone.library.verseNotes()
+            XCTAssertEqual(rows.map(\.content), ["Typed last"])
+        }
+    }
+
     /// With nowhere to import to, no file is asked for.
     @MainActor func testTheImportSheetSaysNotesAreNotSetUpBeforeAFileIsChosen() async throws {
-        let shown = Hosted(ImportModuleSheet(modules: []))
+        let shown = Hosted(ImportModuleSheet(modules: [], database: try await unmoved().database))
         defer { shown.close() }
         try await shown.tap("Import Notes from Markdown, Import verse-linked study notes")
         try await shown.eventually("why") { shown.alert?.message == notSetUp && shown.alert?.isBeingPresented == false }

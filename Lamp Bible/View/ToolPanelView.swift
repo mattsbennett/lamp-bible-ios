@@ -1976,9 +1976,19 @@ final class NotesPane {
         var load: Int?
     }
     @ObservationIgnored private var elsewhere: [Elsewhere] = []
-    /// What this pane last put in My Notes of a module that has gone, which
-    /// newer words of its own replace.
-    @ObservationIgnored private var recovered: [(scope: NotesScope, section: NoteSection)] = []
+    /// A note put in My Notes when its module went, by any pane: each one's
+    /// words in it, and the draft last written, which the next replaces.
+    private struct Recovered {
+        weak var database: ModuleDatabase?
+        let scope: NotesScope
+        let verse: Int
+        var words: [(pane: UUID, section: NoteSection)]
+        var written: LampVerseNote
+    }
+    private static var recovered: [Recovered] = []
+    /// Notes deleted since the load. An editor that still held one has
+    /// nothing to give back.
+    @ObservationIgnored private var deleted: Set<UUID> = []
     /// The note whose deletion is being confirmed.
     var deletionAsked: NoteDeletion?
     /// The note whose verses are being changed, in a sheet.
@@ -2306,9 +2316,10 @@ final class NotesPane {
         // A note given other verses left its row at the ones it had.
         let verses = Set(gone.flatMap { [$0.verseStart ?? 0] + $0.movedFrom })
         let held = Set(noteFingerprint(kept))
+        // One still here with newer words, at other verses, is another note.
         let rows = load.savedSections.filter {
             verses.contains($0.verseStart ?? 0) && !held.contains(noteFingerprint([$0])[0])
-        }
+        }.map { row in kept.contains { $0.identity == row.identity } ? row.renewed() : row }
         // With another note in a row's place, which is its first verse, saving
         // that one would take the row, and only the note asked about still has
         // the words of it.
@@ -2369,7 +2380,8 @@ final class NotesPane {
         pickerWaits = false
         questions = []
         elsewhere = []
-        recovered = []
+        deleted = []
+        forgetRecovered()
         sections = []
         load.clear()
     }
@@ -2417,6 +2429,8 @@ final class NotesPane {
         beforeReplacing()
         load.apply(.success(chapter), for: scope)
         sections = load.displaySections
+        deleted = []
+        forgetRecovered(in: scope)
         return true
     }
 
@@ -2454,59 +2468,89 @@ final class NotesPane {
         }
     }
 
+    /// What this pane is to add to its own words for a verse, changed over
+    /// `was`: what others have stored there that it hasn't read.
+    private func missed(
+        at verse: Int, over was: NoteSection?, in scope: NotesScope, load number: Int
+    ) -> [(pane: UUID, section: NoteSection)] {
+        elsewhere.filter {
+            $0.scope == scope && ($0.load ?? .max) > number && ($0.section.verseStart ?? 0) == verse
+        }.compactMap { other in
+            guard let was else { return (other.pane, other.section) }
+            // The base already has those words, so the draft was made from them.
+            if noteFingerprint([was]) == noteFingerprint([other.section]) { return nil }
+            // That pane can have read this one's last words, and gone on
+            // under them. The draft has them as they are now.
+            return (other.pane, other.section.without(was))
+        }
+    }
+
     /// The draft as it is stored: a note changed both here and in another
     /// pane, since the load `number` it was drawn from, has the words of both.
+    /// `recovered`: of one that is in My Notes by now, whoever has words there.
     private func joined(
-        _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, load number: Int
+        _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, load number: Int, recovered: Bool = false
     ) -> [NoteSection] {
-        let missed = elsewhere.filter { $0.scope == scope && ($0.load ?? .max) > number }
-        guard !missed.isEmpty else { return draft }
-        return draft.map { section in
+        draft.map { section in
             let was = base.first { $0.verseStart == section.verseStart }
             guard section.holdsText, was.map({ noteFingerprint([$0]) != noteFingerprint([section]) }) ?? true else {
                 return section
             }
-            return missed.filter { ($0.section.verseStart ?? 0) == (section.verseStart ?? 0) }.reduce(section) { note, other in
-                guard let was else { return note.joined(with: other.section) }
-                // The base already has those words, so the draft was made from them.
-                if noteFingerprint([was]) == noteFingerprint([other.section]) { return note }
-                // That pane can have read this one's last words, and gone on
-                // under them. The draft has them as they are now.
-                return note.joined(with: other.section.without(was))
-            }
+            let verse = section.verseStart ?? 0
+            let others = (recovered ? earlierRecovery(of: verse, in: scope).map { Self.recovered[$0].words } : nil)
+                ?? missed(at: verse, over: was, in: scope, load: number)
+            return others.filter { $0.pane != id }.reduce(section) { $0.joined(with: $1.section) }
         }
     }
 
-    /// Each verse's note as this pane last knew it to be stored: its own
-    /// recovery of it, another pane's words it was told of, or the base.
+    /// Each verse's note as this pane last knew its module to have it.
     private func held(over base: [NoteSection], in scope: NotesScope, load number: Int) -> [NoteSection] {
         let told = elsewhere.filter { $0.scope == scope && ($0.load ?? .max) > number }.map(\.section)
-        let known = base + told + recovered.filter { $0.scope == scope }.map(\.section)
-        return Array(Dictionary(known.map { ($0.verseStart ?? 0, $0) }, uniquingKeysWith: { $1 }).values)
+        return Array(Dictionary((base + told).map { ($0.verseStart ?? 0, $0) }, uniquingKeysWith: { $1 }).values)
     }
 
-    private func didRecover(_ verse: Int, of written: [NoteSection], over base: [NoteSection], in scope: NotesScope) {
-        guard var section = written.first(where: { ($0.verseStart ?? 0) == verse && $0.holdsText }) else { return }
-        // Written with the references of the note it was typed in place of.
-        section.stored = section.stored ?? base.first { $0.id == section.id }?.stored
-        section.stored?.wasWritten()
-        recovered.removeAll { $0.scope == scope && ($0.section.verseStart ?? 0) == verse }
-        recovered.append((scope, section))
+    private func earlierRecovery(of verse: Int, in scope: NotesScope) -> Int? {
+        Self.recovered.firstIndex { $0.database === database && $0.scope == scope && $0.verse == verse }
     }
 
-    /// Notes whose move was refused with words the store hasn't got: the
-    /// chapter read again shows both notes as stored.
-    private static func lost(
-        _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, kept: [Int]
-    ) -> [NoteSection] {
-        draft.filter { section in
-            guard section.holdsText, kept.contains(scope.verseId(section.verseStart ?? 0)) else { return false }
-            return !base.contains { stored in
-                stored.verseStart.map(section.movedFrom.contains) == true
-                    && LampExactID.same(stored.content, section.content)
-                    && (stored.footnotes ?? []).map { [$0.id, $0.plainText] }
-                        == (section.footnotes ?? []).map { [$0.id, $0.plainText] }
-            }
+    private func earlierRecoveries(in scope: NotesScope) -> [Int: LampVerseNote] {
+        Dictionary(uniqueKeysWithValues: Self.recovered.filter { $0.database === database && $0.scope == scope }
+            .map { (scope.verseId($0.verse), $0.written) })
+    }
+
+    private func didRecover(
+        _ note: LampVerseNote, of draft: [NoteSection], over base: [NoteSection], in scope: NotesScope, load number: Int
+    ) {
+        let verse = note.reference - scope.verseId(0)
+        guard let own = draft.first(where: { ($0.verseStart ?? 0) == verse && $0.holdsText }) else { return }
+        guard let index = earlierRecovery(of: verse, in: scope) else {
+            let others = missed(at: verse, over: base.first { ($0.verseStart ?? 0) == verse }, in: scope, load: number)
+            Self.recovered.append(.init(database: database, scope: scope, verse: verse,
+                                        words: others.filter { $0.pane != id } + [(id, own)], written: note))
+            return
+        }
+        Self.recovered[index].written = note
+        if let mine = Self.recovered[index].words.firstIndex(where: { $0.pane == id }) {
+            Self.recovered[index].words[mine].section = own
+        } else {
+            Self.recovered[index].words.append((id, own))
+        }
+    }
+
+    /// Once its module is here again, or a wipe has taken it all.
+    private func forgetRecovered(in scope: NotesScope? = nil) {
+        Self.recovered.removeAll {
+            $0.database == nil || $0.database === database && (scope == nil || $0.scope == scope)
+        }
+    }
+
+    /// The draft's notes as a save leaves the rows of those it changes.
+    private static func asWritten(_ draft: [NoteSection], over base: [NoteSection]) -> [NoteSection] {
+        draft.map { section in
+            guard !base.contains(where: { same($0, section) }) else { return section }
+            var section = section
+            section.stored?.wasWritten()
+            return section
         }
     }
 
@@ -2618,6 +2662,7 @@ final class NotesPane {
     /// chapter with none. A warm editor page can still hold a deleted note's
     /// text, and gives none back.
     func deleteSection(at index: Int) {
+        if !sections[index].isGeneral { deleted.insert(sections[index].identity) }
         if let scope = load.scope { TipTapPagePool.shared.discardDocument(scope.editorKey(sections[index].id)) }
         guard sections[index].isGeneral else {
             var kept = sections
@@ -2730,6 +2775,7 @@ final class NotesPane {
         didSave: @escaping @MainActor () -> Void = {}
     ) {
         guard let scope else { return }
+        guard !deleted.contains(section.identity) else { return }
         var written = section
         written.content = content
         guard !isDiscarded(written, in: Draft(
@@ -2850,8 +2896,7 @@ final class NotesPane {
                 // This draft also covers a failed write ahead of us.
                 hasUnsavedNotes = false
             }
-            let written = joined(draft, over: base, in: scope, load: number ?? load.number)
-            let held = held(over: base, in: scope, load: number ?? load.number)
+            var written = joined(draft, over: base, in: scope, load: number ?? load.number)
             do {
                 var kept: [Int] = []
                 do {
@@ -2861,17 +2906,22 @@ final class NotesPane {
                         throw ModuleSyncError.moduleNotEditable(scope.moduleId)
                     }
                     kept = try await store.saveChapter(written, base: base, in: scope, localDeletions: localDeletions, since: since)
-                    tellOthers(draft, over: base, in: scope, except: kept, store: store)
-                    recovered.removeAll { $0.scope == scope }
+                    tellOthers(Self.asWritten(draft, over: base), over: base, in: scope, except: kept, store: store)
+                    forgetRecovered(in: scope)
                     if recovery != nil, scope == load.scope { recovery = nil }
                     if notReady != nil { notReady = nil }
                 } catch where error is PersonalWriteEnded || error is ModuleDatabase.KindNotReady {
                     throw error
                 } catch {
+                    let from = number ?? load.number
+                    let recovering = joined(draft, over: base, in: scope, load: from, recovered: true)
+                    written = recovering
                     do {
                         if let result = try await store.recoverChapter(
-                            written, base: base, in: scope, source: source, held: held, after: error, since: since,
-                            recovered: { didRecover($0, of: written, over: base, in: scope) }
+                            recovering, base: base, in: scope, source: source,
+                            held: held(over: base, in: scope, load: from), earlier: earlierRecoveries(in: scope),
+                            after: error, since: since,
+                            recovered: { didRecover($0, of: draft, over: base, in: scope, load: from) }
                         ) {
                             let notice = RecoveryNotice(scope: scope, caption: result.caption(source?.name))
                             if let current = load.scope, current == scope || notice.belongs(to: current) {
@@ -2892,8 +2942,6 @@ final class NotesPane {
                 where questions[index].draft.scope == scope && questions[index].draft.localDeletions == localDeletions {
                     questions[index].notes.subtract(noteFingerprint(draft))
                 }
-                askAbout(Self.lost(draft, over: base, in: scope, kept: kept), over: [], in: scope, source: source,
-                         since: since, load: number ?? load.number, store: store)
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
                     let saved = Self.saved(draft, over: base, in: scope)
                     var isUnseen = !kept.isEmpty || noteFingerprint(written) != noteFingerprint(draft)
@@ -2905,6 +2953,10 @@ final class NotesPane {
                         isUnseen = true
                     }
                     if isUnseen { unseenNotes += 1 }
+                    let changed = Set(draft.filter { note in !base.contains { Self.same($0, note) } }.map(\.identity))
+                    for index in sections.indices where changed.contains(sections[index].identity) {
+                        sections[index].stored?.wasWritten()
+                    }
                 }
             } catch PersonalWriteEnded.wiped {
                 return
@@ -2955,15 +3007,14 @@ final class NotesPane {
     private static func saved(
         _ draft: [NoteSection], over base: [NoteSection], in scope: NotesScope
     ) -> [NoteSection] {
+        let draft = asWritten(draft, over: base)
         // A note typed where an empty one was moved from has taken its row.
         let typed = Set(draft.filter(\.holdsText).map { scope.verseId($0.verseStart ?? 0) })
         return draft.map { section in
-            let isWritten = !base.contains { same($0, section) }
             var section = section
             if section.holdsText {
                 let verseId = scope.verseId(section.verseStart ?? 0)
                 section.stored?.reference = verseId
-                if isWritten { section.stored?.wasWritten() }
             } else if let reference = section.stored?.reference, !typed.contains(reference),
                       let row = section.emptyRow(in: base) {
                 section.content = row.content
@@ -3029,9 +3080,12 @@ final class NotesPane {
                 flushNotes(store: store, didSave: didSave)
                 continue
             }
-            let before = revision, told = unseenNotes
+            let before = revision, told = unseenNotes, wasUnsaved = hasUnsavedNotes
             let result = await NotesLoad.read(asked, store: store)
             guard request == generation, before == revision else { continue }
+            // An editor closed by what stopped the pane gave its last words
+            // back meanwhile. They stay on screen, or are saved first.
+            if hasUnsavedNotes, !wasUnsaved { continue }
             let door = store.database.personalWrites
             // Read before a wipe that has since committed.
             if case .success(let chapter) = result, chapter.since != door.count { continue }
@@ -3048,6 +3102,8 @@ final class NotesPane {
             if let recovery, !recovery.belongs(to: asked) { self.recovery = nil }
             guard load.scope != nil else { return false }
             sections = load.displaySections
+            deleted = []
+            forgetRecovered(in: asked)
             elsewhere.removeAll { $0.scope != asked && $0.scope != last }
             hasRead(asked, told: told)
             return true

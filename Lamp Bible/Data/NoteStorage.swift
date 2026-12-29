@@ -134,6 +134,9 @@ extension NoteEntry {
         let title: LampExactID?
         let content: LampExactID
         let footnotes: [[LampExactID]]
+
+        /// Whatever their titles.
+        func saysTheWords(of other: Shown) -> Bool { content == other.content && footnotes == other.footnotes }
     }
 
     var shown: Shown {
@@ -182,10 +185,12 @@ struct NoteSection: Identifiable {
 
         var chapterReference: Int { reference / 1_000 * 1_000 }
 
-        /// A save keeps no title that only names its verses.
+        /// As a save leaves the row: with no title that only names its verses,
+        /// and with a range's verses all there.
         mutating func wasWritten() {
             title = ownTitle
             isLabel = false
+            references = NoteRange.rewritingBareEnd(reference: reference, references: references)
         }
     }
     var stored: Stored?
@@ -206,6 +211,13 @@ struct NoteSection: Identifiable {
         if section.id != id, let chapter = stored?.chapterReference {
             section.stored?.references = NoteRange.references(from: chapter + start, through: end)
         }
+        return section
+    }
+
+    /// The same words as another note.
+    func renewed() -> NoteSection {
+        var section = self
+        section.identity = UUID()
         return section
     }
 
