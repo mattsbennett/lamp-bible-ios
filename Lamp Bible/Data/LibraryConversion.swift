@@ -51,7 +51,6 @@ struct LibraryConversion {
             }
         }
         await live.runAtLaunch(manager: .shared, schedule: schedule)
-        LibraryRecordsMove.schedule()
         await ClaimedPassTally.atLaunch(live.database)
         await OldStoreRemoval(database: live.database, defaults: .standard).atLaunch(manager: .shared, schedule: schedule)
     }

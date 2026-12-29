@@ -399,13 +399,13 @@ final class LibraryLaunchGateTests: XCTestCase {
         XCTAssertNil(other.store.oldBranches.withLock { $0?.seen })
     }
 
-    /// Every search reads the library, so nothing at launch writes to the old
-    /// store's own indexes on a second connection. This process launched the
-    /// app, whose store no test opens. The preflight opens it only to read.
+    /// Nothing at launch opens the old store again, to write to its own
+    /// indexes or only to read. This process launched the app, whose store no
+    /// test opens.
     func testTheLaunchOpensTheOldStoreOnceToWrite() async throws {
         await until("the app is open") { LibraryOpening.isOpen }
         try await Task.sleep(for: .seconds(2))
-        XCTAssertEqual(ModuleDatabase.opens(of: ModuleDatabase.shared.fileURL).filter { !$0 }.count, 1)
+        XCTAssertEqual(ModuleDatabase.opens(of: ModuleDatabase.shared.fileURL), [false])
     }
 
     // MARK: A kind left unclaimed

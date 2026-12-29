@@ -12,23 +12,6 @@ import OSLog
 enum LibraryConversionPreflight {
     static let kinds: [ModuleType] = [.quiz, .plan, .dictionary, .book, .commentary, .translation]
 
-    // Each scene finishes its own splash. Only the first starts the scan,
-    // and none waits for it. Sync may already have settled some work.
-    static let launchTask: Void = DispatchQueue.global(qos: .utility).async {
-        guard let modules = ModuleDatabase.shared.storeURL else { return }
-        let settings = UserDatabase.shared.getSyncSettings() ?? .default
-        // The app has already started loading its inventory. Observe that
-        // snapshot without asking the diagnostic to open the library.
-        Task {
-            await PhoneLibrary.launchTask.value
-            DispatchQueue.global(qos: .utility).async {
-                if let run = atLaunch(modules: modules, settings: settings) {
-                    Task.detached(priority: .utility) { await run.run() }
-                }
-            }
-        }
-    }
-
     static func capacity(at url: URL) -> Int64? {
         // A URL can keep its first answer. The callers hold theirs until the app closes.
         try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])

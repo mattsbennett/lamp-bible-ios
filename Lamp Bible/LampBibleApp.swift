@@ -615,7 +615,6 @@ private struct ContentBootstrapView: View {
             Logger(subsystem: "com.neus.Lamp-Bible", category: "ContentBootstrapView")
                 .notice("LAUNCH personal ms=\(personalNS / 1_000_000, privacy: .public) bundled ms=\(bundledNS / 1_000_000, privacy: .public) waitedOnBundle ms=\(waitMS, privacy: .public) ready ms=\(readyMS, privacy: .public)")
             _ = PhoneLibrary.launchTask
-            _ = LibraryConversionPreflight.launchTask
             Task.detached(priority: .utility) { ICloudModuleStorage.noteIdentity() }
             Task(priority: .utility) { await PhoneLibrary.shared.removeTakenAlongNote() }
             if !LibraryConversion.enabledKinds.isEmpty { _ = LibraryConversion.launchTask }

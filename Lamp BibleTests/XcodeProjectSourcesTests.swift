@@ -1976,6 +1976,35 @@ final class XcodeProjectSourcesTests: XCTestCase {
         return (declared.sorted(), used.sorted())
     }
 
+    /// The checks of what a move would do are for tests now. Each opens the old
+    /// store again, and tests' own launch doesn't run the conversion's task.
+    func testTheLaunchStartsNoPreflight() throws {
+        let starting = #"\bLibraryConversionPreflight\s*\.\s*(?:atLaunch|launchTask)\b|\bLibraryRecordsMove\s*\.\s*(?:schedule|preflight)\b"#
+        let started = try swiftFiles(under: "Lamp Bible").flatMap { file in
+            try capture(starting, in: strippingTrivia(String(contentsOf: file, encoding: .utf8)))
+                .map { "\(file.lastPathComponent) \($0[0])" }
+        }
+        XCTAssertEqual(started, [])
+    }
+
+    /// Tests give the conversion a server. The app moves what is here without
+    /// one: no app code makes a `Server`, or has one to pass.
+    func testTheAppBuildsNoConversionServer() throws {
+        var named = Set<String>(), made: [String] = []
+        let making = #"\bServer\b`?\s*(?:\.\s*(?:init|self)\b|\()|\btypealias\s+\w+\s*=\s*[\w.]*\bServer\b"#
+            + #"|\.\s*init\s*\(\s*source\s*:[^()]*(?:\([^()]*\)[^()]*)*\bmanifest\s*:"#
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            if try !capture(#"\bServer\b"#, in: source).isEmpty { named.insert(file.lastPathComponent) }
+            made += try capture(making, in: source).map { "\(file.lastPathComponent) \($0[0])" }
+        }
+        XCTAssertEqual(made, [])
+        XCTAssertEqual(named, ["LibraryConversion.swift", "PersonalConversionDryRun.swift"])
+        XCTAssertEqual(try uses(of: "runAttempt").used, [
+            "LibraryConversion.swift (nil)", "LibraryConversion.swift (server)", "LibraryLaunchGate.swift (nil)",
+        ])
+    }
+
     /// Tests give `ReadingPlanLibrary` a store of their own. The app reads
     /// and deletes the plans of its own store.
     func testTheAppReadsItsOwnStoresPlans() throws {

@@ -835,17 +835,4 @@ final class PersonalConversionDryRunTests: XCTestCase {
         let end = try XCTUnwrap(source[start.upperBound...].range(of: "func toListDevotional()"))
         XCTAssertFalse(source[start.upperBound..<end.lowerBound].contains("print("))
     }
-
-    func testLaunchWiring() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        let source = try String(contentsOf: root.appendingPathComponent("Lamp Bible/Data/Sync/LibraryConversionPreflight.swift"),
-                                encoding: .utf8)
-        let app = try String(contentsOf: root.appendingPathComponent("Lamp Bible/LampBibleApp.swift"), encoding: .utf8)
-        let ready = try XCTUnwrap(app.range(of: "isReady = true"))
-        let launch = try XCTUnwrap(app.range(of: "LibraryConversionPreflight.launchTask"))
-        XCTAssertLessThan(ready.upperBound, launch.lowerBound)
-        let preflight = try XCTUnwrap(source.range(of: "if let run = atLaunch("))
-        let dryRun = try XCTUnwrap(source.range(of: "Task.detached(priority: .utility) { await run.run() }"))
-        XCTAssertLessThan(preflight.upperBound, dryRun.lowerBound)
-    }
 }

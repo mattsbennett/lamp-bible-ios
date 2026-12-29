@@ -27596,25 +27596,6 @@ final class LibraryConversionPreflightTests: XCTestCase {
         XCTAssertFalse(lines.contains { $0.publicText.contains("My") || $0.publicText.contains("Plans/") })
     }
 
-    func testLaunchStartsOnceAfterSplashWithoutWaiting() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        let app = try String(contentsOf: root.appendingPathComponent("Lamp Bible/LampBibleApp.swift"), encoding: .utf8)
-        let scan = try String(contentsOf: root.appendingPathComponent("Lamp Bible/Data/Sync/LibraryConversionPreflight.swift"),
-                              encoding: .utf8)
-        let ready = try XCTUnwrap(app.range(of: "isReady = true"))
-        XCTAssertFalse(app[..<ready.lowerBound].contains("LibraryConversionPreflight"))
-        XCTAssertEqual(app.components(separatedBy: "LibraryConversionPreflight").count, 2)
-        XCTAssertTrue(app[ready.upperBound...].split(separator: "\n").contains {
-            $0.trimmingCharacters(in: .whitespaces) == "_ = LibraryConversionPreflight.launchTask"
-        })
-        XCTAssertTrue(scan.contains("static let launchTask: Void = DispatchQueue.global(qos: .utility).async"))
-        let loaded = try XCTUnwrap(scan.range(of: "await PhoneLibrary.launchTask.value"))
-        let started = try XCTUnwrap(scan.range(of: "atLaunch(modules: modules, settings: settings)"))
-        XCTAssertLessThan(loaded.upperBound, started.lowerBound)
-        XCTAssertTrue(scan.contains("UserDatabase.shared.getSyncSettings()"))
-        XCTAssertFalse(scan.contains("DatabaseQueue("))
-    }
-
     func testUnsettledFixtureAndEditableBook() throws {
         let store = try UserModulesFixture.make(in: self)
         // The file's own flag survives a change to the registration.
