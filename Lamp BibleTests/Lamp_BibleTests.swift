@@ -18893,7 +18893,7 @@ final class CoreModuleSearchTests: XCTestCase {
     /// The user's dictionaries are searched by core, as the Mac's and the
     /// bundle's are: the entry keyed by what was typed first, a typed word
     /// where a word starts, `*` within one, Greek with its accents aside.
-    func testDictionariesAreSearchedByCoreInThePhonesDatabase() throws {
+    func testDictionariesAreSearchedByCoreInThePhonesDatabase() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { db in
             try db.execute(sql: """
@@ -18907,6 +18907,7 @@ final class CoreModuleSearchTests: XCTestCase {
                     ('other:1', 'other', 'love', 'love', NULL, NULL, '[{"definition":"affection"}]', 'affection');
                 """)
         }
+        try await UserModulesFixture.move([.dictionary], in: store)
         func search(_ text: String, _ modules: Set<String>? = nil) throws -> [String] {
             var filter = ModuleSearchFilter()
             filter.moduleIds = modules
@@ -18977,7 +18978,7 @@ final class CoreModuleSearchTests: XCTestCase {
         XCTAssertEqual(try SearchWordLists.refresh(queue), 1, "and listed again")
     }
 
-    func testBooksAreSearchedByCoreInThePhonesDatabase() throws {
+    func testBooksAreSearchedByCoreInThePhonesDatabase() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { db in
             try db.execute(sql: """
@@ -18992,6 +18993,7 @@ final class CoreModuleSearchTests: XCTestCase {
                     ('other:1', 'other', '1', 'chapter', 'One', NULL, 0, 0, '[]', NULL, 'Hope elsewhere.');
                 """)
         }
+        try await UserModulesFixture.move([.book], in: store)
         let search = ModuleSearch(database: store)
         let filter = ModuleSearchFilter(types: [.book], moduleIds: ["mere"])
         let hits = try search.search(query: "hope", filter: filter, limit: 10)
@@ -19136,7 +19138,7 @@ final class SearchAuditFixTests: XCTestCase {
         XCTAssertTrue(accentless.contains { $0.key == "G26" }, "Greek is matched with its accents set aside")
     }
 
-    func testTheBundledCommentariesAreSearched() throws {
+    func testTheBundledCommentariesAreSearched() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.commentary]
@@ -19149,18 +19151,18 @@ final class SearchAuditFixTests: XCTestCase {
         XCTAssertTrue(ModuleSearch.shared.getSearchableModules().contains { $0.id == "tske" && $0.type == .commentary })
     }
 
-    func testAPageIsSharedAmongTheKindsThatMatched() throws {
+    func testAPageIsSharedAmongTheKindsThatMatched() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.translation, .commentary]
-        let page = try ModuleSearch.shared.searchByKind(query: "love", filter: filter, limit: 4)
+        let page = try await ModuleSearch.shared.searchByKind(query: "love", filter: filter, limit: 4)
         XCTAssertEqual(page.results.count, 4)
         XCTAssertEqual(Set(page.results.map(\.moduleType)), [.translation, .commentary], "a common word's verses can't take every place")
         XCTAssertEqual(page.moreIn, [.translation, .commentary])
 
         // One type alone has the page to itself, and still says it has more.
         filter.types = [.commentary]
-        let alone = try ModuleSearch.shared.searchByKind(query: "love", filter: filter, limit: 4)
+        let alone = try await ModuleSearch.shared.searchByKind(query: "love", filter: filter, limit: 4)
         XCTAssertEqual(alone.results.count, 4)
         XCTAssertEqual(alone.moreIn, [.commentary])
     }
@@ -19168,12 +19170,12 @@ final class SearchAuditFixTests: XCTestCase {
     /// A search by key alone has no words to rank by: the translations take
     /// turns, each in its own order, as the Mac's do, rather than one's
     /// verses coming in a block before the next's.
-    func testTheTranslationsOfAKeySearchTakeTurns() throws {
+    func testTheTranslationsOfAKeySearchTakeTurns() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.translation]
         filter.strongsKey = "G26"
-        let page = try ModuleSearch.shared.searchByKind(query: "", filter: filter, limit: 30)
+        let page = try await ModuleSearch.shared.searchByKind(query: "", filter: filter, limit: 30)
         let translations = Set(page.results.map(\.moduleId))
         XCTAssertGreaterThan(translations.count, 1)
         XCTAssertEqual(
@@ -19201,16 +19203,16 @@ final class SearchAuditFixTests: XCTestCase {
 
     /// Translations the filter names are searched for words even where the
     /// modules chosen leave them out, as before core gathered the search.
-    func testNamedTranslationsAreSearchedAheadOfTheModulesChosen() throws {
+    func testNamedTranslationsAreSearchedAheadOfTheModulesChosen() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.translation]
         filter.translationIds = [bundledID("YLT"), bundledID("ASVs")]
         filter.moduleIds = [bundledID("YLT")]
-        let overlapping = try ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 50)
+        let overlapping = try await ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 50)
         XCTAssertEqual(Set(overlapping.results.map(\.moduleId)), [bundledID("YLT"), bundledID("ASVs")])
         filter.moduleIds = ["tske"]
-        let apart = try ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 50)
+        let apart = try await ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 50)
         XCTAssertEqual(Set(apart.results.map(\.moduleId)), [bundledID("YLT"), bundledID("ASVs")])
     }
 
@@ -19337,12 +19339,12 @@ final class ScriptureFallbackTests: XCTestCase {
         XCTAssertEqual(found.results.count, 5)
     }
 
-    func testThePageOfEveryKindTakesScriptureFromTheReadingTranslation() throws {
+    func testThePageOfEveryKindTakesScriptureFromTheReadingTranslation() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.translation, .commentary]
         filter.preferredTranslationId = bundledID("YLT")
-        let page = try ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 10)
+        let page = try await ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 10)
         let verses = page.results.filter { $0.moduleType == .translation }
         XCTAssertFalse(verses.isEmpty)
         XCTAssertTrue(verses.allSatisfy { $0.moduleId == bundledID("YLT") }, "each verse once, from the reading translation")
@@ -19352,7 +19354,7 @@ final class ScriptureFallbackTests: XCTestCase {
 
         // BSB has none: ASV's verses, and the heading says so.
         filter.preferredTranslationId = bundledID("BSBs")
-        let fallen = try ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 10)
+        let fallen = try await ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 10)
         let fallenVerses = fallen.results.filter { $0.moduleType == .translation }
         XCTAssertFalse(fallenVerses.isEmpty)
         XCTAssertTrue(fallenVerses.allSatisfy { $0.moduleId == bundledID("ASVs") })
@@ -19362,7 +19364,7 @@ final class ScriptureFallbackTests: XCTestCase {
         // Scripture's own page, from its More: every translation's verses.
         filter.types = [.translation]
         filter.preferredTranslationId = nil
-        let all = try ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 300)
+        let all = try await ModuleSearch.shared.searchByKind(query: "jehovah", filter: filter, limit: 300)
         XCTAssertNil(all.scripture)
         XCTAssertTrue(Set(all.results.map(\.moduleId)).isSuperset(of: [bundledID("ASVs"), bundledID("YLT")]))
     }
@@ -20151,7 +20153,7 @@ final class BundledLexiconTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(lexicons.first { $0.moduleId == "bdb" }).isKeyedByStrongs)
     }
 
-    func testReaderLexiconTitlesUseBundleNames() throws {
+    func testReaderLexiconTitlesUseBundleNames() async throws {
         for (number, key) in [("H3", "bdb"), ("G26", "tbesg"), ("G26", "strongs")] {
             let entry = try XCTUnwrap(LexiconLookup.allEntries(for: number).first { $0.lexiconKey == key })
             let source = try XCTUnwrap(BundledModuleDatabase.shared.lexicons().first {
@@ -20161,7 +20163,7 @@ final class BundledLexiconTests: XCTestCase {
         }
     }
 
-    func testDefinitionDictionaryMenuUsesFullTitles() throws {
+    func testDefinitionDictionaryMenuUsesFullTitles() async throws {
         for (number, key) in [("H3", "bdb"), ("G26", "tbesg"), ("G26", "strongs")] {
             let entries = LexiconLookup.allEntries(for: number)
             let entry = try XCTUnwrap(entries.first { $0.lexiconKey == key })
@@ -20184,12 +20186,12 @@ final class BundledLexiconTests: XCTestCase {
         }
     }
 
-    func testNumberedBDBLabelKeepsAbbreviation() throws {
+    func testNumberedBDBLabelKeepsAbbreviation() async throws {
         let entry = try XCTUnwrap(LexiconLookup.allEntries(for: "H3").first { $0.lexiconKey == "bdb" })
         XCTAssertEqual(entry.bdbId, "BDB-4", "Keep the abbreviated entry number")
     }
 
-    func testAWordHasAnEntryFromEveryBundledLexiconInItsLanguage() {
+    func testAWordHasAnEntryFromEveryBundledLexiconInItsLanguage() async throws {
         let greek = LexiconLookup.allEntries(for: "G26")
         XCTAssertEqual(Set(greek.map(\.lexiconKey)), ["strongs", "tbesg", "ubs_greek"])
         XCTAssertEqual(greek.first { $0.lexiconKey == "tbesg" }?.gloss, "love")
@@ -20204,8 +20206,8 @@ final class BundledLexiconTests: XCTestCase {
 
     /// Time fresh lookups and the same cached rows and link counts the sheet
     /// reads. The converter stores each verse once per sense.
-    func testOpeningLargeUBSGreekEntries() throws {
-        let database = try UserModulesFixture.empty(in: self)
+    func testOpeningLargeUBSGreekEntries() async throws {
+        let database = try await UserModulesFixture.claimed(in: self)
         let expected = [("G3588", 6978), ("G2532", 4886), ("G2316", 1167)]
         measure {
             for (key, count) in expected {
@@ -20222,8 +20224,8 @@ final class BundledLexiconTests: XCTestCase {
         }
     }
 
-    func testBundledLexiconsKeepPaddedGreekAndHebrewNumbersApart() throws {
-        let database = try UserModulesFixture.empty(in: self)
+    func testBundledLexiconsKeepPaddedGreekAndHebrewNumbersApart() async throws {
+        let database = try await UserModulesFixture.claimed(in: self)
         let greek = LexiconLookup.allEntries(for: "g0026", database: database)
         XCTAssertEqual(greek.map(\.strongsId), ["G26", "G26", "G26"])
         XCTAssertEqual(greek.first { $0.lexiconKey == "strongs" }?.lemma, "ἀγάπη")
@@ -20244,7 +20246,7 @@ final class BundledLexiconTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(loader.strongsHitCounts[entry.strongsId]), 0)
     }
 
-    func testAnExtendedNumberOnlyTBESGHasIsLookedUpAndAnalysed() {
+    func testAnExtendedNumberOnlyTBESGHasIsLookedUpAndAnalysed() async throws {
         XCTAssertEqual(LexiconLookup.allEntries(for: "G20001").map(\.lexiconKey), ["tbesg"])
         XCTAssertEqual(StrongsHeadword.lookUp("G20001").gloss, "be made desert")
     }
@@ -20261,7 +20263,7 @@ final class BundledLexiconTests: XCTestCase {
         XCTAssertEqual(StrongsHeadword.lookUp("H160").gloss, "affection (in a good or a bad sense)")
     }
 
-    func testAUserWhoNeverChoseGetsStrongsThenTBESG() {
+    func testAUserWhoNeverChoseGetsStrongsThenTBESG() async throws {
         // "strongs,dodson" is what every install held before TBESG.
         for order in ["strongs,dodson", LexiconLookup.defaultGreekOrder] {
             XCTAssertEqual(
@@ -20272,7 +20274,7 @@ final class BundledLexiconTests: XCTestCase {
         XCTAssertEqual(UserSettings().greekLexiconOrder, "strongs,tbesg")
     }
 
-    func testAChosenOrderStillWins() {
+    func testAChosenOrderStillWins() async throws {
         XCTAssertEqual(
             LexiconLookup.sortedEntries(for: "G26", orderString: "ubs_greek,strongs").map(\.lexiconKey),
             ["ubs_greek", "strongs", "tbesg"]
@@ -20285,7 +20287,7 @@ final class BundledLexiconTests: XCTestCase {
 
     /// Greek from a headword and Hebrew from Strong's respelling, as the Mac
     /// says them; a key no dictionary has says nothing, so shows no button.
-    func testAWordCanBeSaidFromItsEntries() {
+    func testAWordCanBeSaidFromItsEntries() async throws {
         XCTAssertNotNil(PronounceButton.ipa(forKey: "G26"))
         XCTAssertNotNil(PronounceButton.ipa(forKey: "H3722"))
         XCTAssertNil(PronounceButton.ipa(forKey: "G99999"))
@@ -20294,7 +20296,7 @@ final class BundledLexiconTests: XCTestCase {
     /// Modern Greek hands the Greek voice the word itself, the bare word
     /// rather than a lexicon's headword with its endings; Hebrew has the one
     /// reading whatever is chosen.
-    func testAGreekWordCanBeSaidTheModernWay() {
+    func testAGreekWordCanBeSaidTheModernWay() async throws {
         let modern = LampPronunciation.utterance(
             forKey: "G26", entries: PronounceButton.entries(forKey: "G26"), greekReading: .modern
         )
@@ -20314,7 +20316,7 @@ final class BundledLexiconTests: XCTestCase {
     /// passing: before core's `LampModuleSearch.glossNames`, BDB's וְ ("so,
     /// then, and") led "grace", as on the Mac. Only a Bible dictionary's
     /// article of that name comes before it.
-    func testADictionaryEntryGlossedWithTheWordLeads() throws {
+    func testADictionaryEntryGlossedWithTheWordLeads() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
@@ -20372,7 +20374,7 @@ final class BundledLexiconTests: XCTestCase {
 
     /// A transliteration typed into Search names its entry, as on the Mac
     /// (owner, Nov 2026): "charis" opens on χάρις.
-    func testATransliterationNamesItsEntry() throws {
+    func testATransliterationNamesItsEntry() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
@@ -20381,7 +20383,7 @@ final class BundledLexiconTests: XCTestCase {
         XCTAssertEqual(first.strongsKey, "G5485", "\(results.prefix(5).map { "\($0.title) \($0.transliteration ?? "-")" })")
     }
 
-    func testTBESGIsSearchedOnItsOwnAndListedForTheFilter() throws {
+    func testTBESGIsSearchedOnItsOwnAndListedForTheFilter() async throws {
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
         filter.moduleIds = ["tbesg"]
@@ -24422,18 +24424,13 @@ final class ReaderTaggedWordTests: XCTestCase {
         )))
     }
 
-    func testTappedKeysFindStoredDictionarySpellingsAndPreferNormalizedEntries() throws {
-        let database = try UserModulesFixture.empty(in: self)
-        let moduleID = "reader-lexicon"
-        try database.saveModule(Module(id: moduleID, type: .dictionary, name: "Reader", filePath: "reader.lamp"))
-        func insert(_ key: String, _ lemma: String) throws {
-            try database.write { db in
-                try DictionaryEntry(moduleId: moduleID, key: key, lemma: lemma).insert(db)
-            }
+    func testTappedKeysFindStoredDictionarySpellingsAndPreferNormalizedEntries() async throws {
+        func reader(_ entries: KeyValuePairs<String, String>) async throws -> ModuleDatabase {
+            try await UserModulesFixture.dictionaries([("reader-lexicon", nil, entries)], in: self)
         }
-        try insert("G0026", "love")
-        try insert("h1254", "create")
-        try insert("G0026A", "another sense")
+        let padded = try await reader(["G0026": "love", "h1254": "create", "G0026A": "another sense"])
+        let bare = try await reader(["G0026": "love", "h1254": "create", "G0026A": "another sense", "26": "bare"])
+        let preferred = try await reader(["G0026": "love", "G0026A": "another sense", "26": "bare", "G26": "preferred"])
         let verse = TranslationVerse(
             translationId: "test", ref: 1_001_001, book: 1, chapter: 1, verse: 1, text: "love charity create",
             annotations: [
@@ -24446,7 +24443,12 @@ final class ReaderTaggedWordTests: XCTestCase {
         let (window, host) = Self.host([verse]) { opened = $0 }
         defer { window.isHidden = true }
         let view = try XCTUnwrap(Self.findTextView(in: host.view))
-        func lookup(_ word: String, key: String) throws -> [String] {
+        func entries(_ keys: [String], in database: ModuleDatabase) async -> [String] {
+            await Task.detached {
+                keys.flatMap { LexiconLookup.userDictionaryEntries(for: $0, database: database) }.map(\.lemma)
+            }.value
+        }
+        func lookup(_ word: String, key: String, in database: ModuleDatabase) async throws -> [String] {
             opened = nil
             let range = (view.attributedText.string as NSString).range(of: word)
             guard range.location != NSNotFound else { return [] }
@@ -24454,17 +24456,17 @@ final class ReaderTaggedWordTests: XCTestCase {
             let tapped = try XCTUnwrap(opened)
             XCTAssertEqual(tapped.text, word)
             XCTAssertEqual(tapped.strongs, [key])
-            return tapped.strongs.flatMap { LexiconLookup.userDictionaryEntries(for: $0, database: database) }.map(\.lemma)
+            return await entries(tapped.strongs, in: database)
         }
-        XCTAssertEqual(try lookup("love", key: "G26"), ["love"])
-        XCTAssertEqual(try lookup("charity", key: "G26"), ["love"])
-        XCTAssertEqual(try lookup("create", key: "H1254"), ["create"])
-        XCTAssertTrue(LexiconLookup.userDictionaryEntries(for: "H26", database: database).isEmpty)
-        XCTAssertTrue(LexiconLookup.userDictionaryEntries(for: "G26B", database: database).isEmpty)
-        try insert("26", "bare")
-        XCTAssertEqual(try lookup("love", key: "G26"), ["love"])
-        try insert("G26", "preferred")
-        XCTAssertEqual(try lookup("charity", key: "G26"), ["preferred"])
+        for (word, key, database, lemma) in [
+            ("love", "G26", padded, "love"), ("charity", "G26", padded, "love"), ("create", "H1254", padded, "create"),
+            ("love", "G26", bare, "love"), ("charity", "G26", preferred, "preferred"),
+        ] {
+            let found = try await lookup(word, key: key, in: database)
+            XCTAssertEqual(found, [lemma])
+        }
+        let others = await entries(["H26", "G26B"], in: padded)
+        XCTAssertEqual(others, [])
     }
 
     typealias Drawn = (text: String, word: AnnotatedWord?, attributes: [NSAttributedString.Key: Any])
@@ -25079,21 +25081,16 @@ final class LexiconOutlineTests: XCTestCase {
         XCTAssertEqual(glosses, ["be", "exist"])
     }
 
-    func testBareNumbersNeedTheDictionaryToSupplyTheRightLanguage() throws {
-        let database = try UserModulesFixture.empty(in: self)
-        for (id, type) in [("greek", "strongs-greek"), ("unknown", "custom")] {
-            try database.saveModule(Module(id: id, type: .dictionary, name: id, filePath: "\(id).lamp", keyType: type))
-            try database.write { db in
-                try DictionaryEntry(moduleId: id, key: "26", lemma: id).insert(db)
-            }
-        }
+    func testBareNumbersNeedTheDictionaryToSupplyTheRightLanguage() async throws {
+        var database = try await UserModulesFixture.dictionaries([
+            ("greek", "strongs-greek", ["26": "greek"]), ("unknown", "custom", ["26": "unknown"])
+        ], in: self)
         XCTAssertTrue(LexiconLookup.userDictionaryEntries(for: "H26", database: database).isEmpty)
         XCTAssertEqual(LexiconLookup.userDictionaryEntries(for: "G26", database: database).map(\.lemma), ["greek"])
-        try database.write { db in
-            try DictionaryEntry(moduleId: "greek", key: "H26", lemma: "wrong language").insert(db)
-            try DictionaryEntry(moduleId: "greek", key: "G0026", lemma: "prefixed").insert(db)
-            try DictionaryEntry(moduleId: "greek", key: "G3588a", lemma: "the").insert(db)
-        }
+        database = try await UserModulesFixture.dictionaries([
+            ("greek", "strongs-greek", ["26": "greek", "H26": "wrong language", "G0026": "prefixed", "G3588a": "the"]),
+            ("unknown", "custom", ["26": "unknown"])
+        ], in: self)
         XCTAssertTrue(LexiconLookup.userDictionaryEntries(for: "H26", database: database).isEmpty)
         XCTAssertEqual(LexiconLookup.userDictionaryEntries(for: "G26", database: database).map(\.lemma), ["prefixed"])
         XCTAssertFalse(DictionaryKeyRule.answers("g0026", keyType: " StrongS-Hebrew "))
@@ -25102,13 +25099,9 @@ final class LexiconOutlineTests: XCTestCase {
 
     @MainActor
     func testLetteredStrongsLinksOpenDistinctEntriesBySuffixCase() async throws {
-        let database = try UserModulesFixture.empty(in: self)
-        try database.saveModule(Module(id: "people", type: .dictionary, name: "People",
-                                       filePath: "people.lamp", keyType: "strongs-hebrew"))
-        try database.write { db in
-            try DictionaryEntry(moduleId: "people", key: "H2148Z", lemma: "upper").insert(db)
-            try DictionaryEntry(moduleId: "people", key: "H2148z", lemma: "lower").insert(db)
-        }
+        let database = try await UserModulesFixture.dictionaries([
+            ("people", "strongs-hebrew", ["H2148Z": "upper", "H2148z": "lower"])
+        ], in: self)
 
         let loader = LexiconLoader()
         loader.load(strongs: [" H2148z ", "H2148Z"], restrictToLexicon: "user-people",
@@ -25119,13 +25112,11 @@ final class LexiconOutlineTests: XCTestCase {
         XCTAssertEqual(entries.map(\.lemma), ["lower", "upper"])
     }
 
-    func testHeadwordsAndOtherNonStrongsKeysKeepTheirSpelling() throws {
-        let database = try UserModulesFixture.empty(in: self)
-        try database.saveModule(Module(id: "words", type: .dictionary, name: "Words", filePath: "words.lamp", keyType: "headword"))
+    func testHeadwordsAndOtherNonStrongsKeysKeepTheirSpelling() async throws {
+        let database = try await UserModulesFixture.dictionaries([
+            ("words", "headword", ["λόγος": "λόγος", "love": "love", "G0026-extra": "G0026-extra"])
+        ], in: self)
         for key in ["λόγος", "love", "G0026-extra"] {
-            try database.write { db in
-                try DictionaryEntry(moduleId: "words", key: key, lemma: key).insert(db)
-            }
             let entries = LexiconLookup.allEntries(for: key, database: database)
             XCTAssertEqual(entries.map(\.strongsId), [key])
             XCTAssertEqual(entries.map(\.lemma), [key])

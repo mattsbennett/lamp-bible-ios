@@ -897,8 +897,9 @@ class ModuleSyncManager: ObservableObject {
                 )
             }
         case .dictionary:
-            let reads = DictionaryReads(store: database, claimed: (claims ?? database.claimedKinds).contains(.dictionary))
-            let dictionaries = try reads.dictionaryIDs()
+            // The conversion places pictures before the kind has moved.
+            let dictionaries = (claims ?? database.claimedKinds).contains(.dictionary)
+                ? try database.dictionaries.dictionaryIDs() : try database.oldModuleIDs(of: .dictionary)
             let ids = LampBookMediaFiles.DictionaryIDs(
                 dictionaries: dictionaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? dictionaries : dictionaries + [id],
                 remotePaths: libraryPaths

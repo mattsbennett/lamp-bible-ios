@@ -96,15 +96,12 @@ struct ModuleRegistry {
             return note
         }
         if let other = try oldModule(id: id, excluding: excluded(claims)) { return other }
-        let books = BookReads(store: database, claimed: claims.contains(.book))
-        let dictionaries = DictionaryReads(store: database, claimed: claims.contains(.dictionary))
         let commentaries = CommentaryReads(store: database, claimed: claims.contains(.commentary))
         // A missing library listing must not hide an old-store owner.
-        if !books.claimed, let book = try books.getModule(id: id) { return book }
         if !commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
-        if let dictionary = try dictionaries.getModule(id: id) { return dictionary }
+        if let dictionary = try database.dictionaries.getModule(id: id) { return dictionary }
         if commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
-        if books.claimed, let book = try books.getModule(id: id) { return book }
+        if let book = try database.books.getModule(id: id) { return book }
         if notes == nil, let note = try notesForLookup(in: claims).first(where: { LampExactID.same($0.id, id) }) {
             return note
         }
@@ -3005,6 +3002,15 @@ class ModuleDatabase {
         }
         for file in try claimedModules(in: claims) where file.module.kind != type { ids.insert(file.module.id) }
         return ids
+    }
+
+    /// The modules of a kind still to move. Read by ID alone, so that a row
+    /// too damaged to list still keeps its media folder.
+    func oldModuleIDs(of type: ModuleType) throws -> [String] {
+        guard !isRetired else { return [] }
+        return try read {
+            try String.fetchAll($0, sql: "SELECT id FROM modules WHERE type = ? ORDER BY id", arguments: [type.rawValue])
+        }
     }
 
     func holdsAnotherKindOfModule(id: String, than type: ModuleType, claims snapshot: Set<ModuleType>? = nil) -> Bool {

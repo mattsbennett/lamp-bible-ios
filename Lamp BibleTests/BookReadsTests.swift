@@ -48,6 +48,8 @@ final class BookReadsTests: XCTestCase {
         let keys = try reads.getBookSectionKeys(moduleId: "guide")
         XCTAssertEqual(keys, sections.map(BookSectionKey.init))
         XCTAssertEqual(keys.map(\.sectionId), ["first", "read"])
+        XCTAssertEqual(sections.map(\.title), ["Connections", "Read"])
+        XCTAssertEqual(book.title, "Study guide")
         XCTAssertEqual(sections.last?.parentId, "guide:first")
         let section = try reads.getBookSection(id: "guide:read")
         XCTAssertEqual(try encoder.encode(section), try encoder.encode(sections.last))
@@ -69,7 +71,7 @@ final class BookReadsTests: XCTestCase {
         XCTAssertEqual(fields.first { $0.name == "isbn" }?.value, .text("9780306406157"))
         let info = ModuleInfo.read(DisplayModule(from: module), storage: nil, database: store)
         XCTAssertEqual(info.about.first { $0.label == "Publisher" }?.value, "Study Press")
-        XCTAssertEqual(info.details.contains { $0.label == "Module File" }, reads.claimed)
+        XCTAssertTrue(info.details.contains { $0.label == "Module File" })
         // The compiled file carries no sync ledger or registry dates.
         module.createdAt = nil
         module.updatedAt = nil
@@ -108,13 +110,13 @@ final class BookReadsTests: XCTestCase {
     }
 
     func testEveryReadAfterFetchAndRebuild() async throws {
+        var found: [[Data]] = []
         for fetch in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(in: self, editableBook: false)
-            let before = try await answers(store)
             try await convert(store, fetching: fetch ? server : nil)
-            let after = try await answers(store)
-            XCTAssertEqual(after, before)
+            try await found.append(answers(store))
         }
+        XCTAssertEqual(found[0], found[1])
     }
 
     @MainActor func testBookModuleViewAndBookPlaceLinksReadOffMain() async throws {
@@ -159,7 +161,7 @@ final class BookReadsTests: XCTestCase {
             let filter = ModuleSearchFilter(types: [.book], moduleIds: ["guide", "alpha"])
             func check(_ expected: [String]) throws {
                 let sources = try store.books.searchDatabases(filter: filter)
-                XCTAssertEqual(sources.count, store.books.claimed ? expected.count : 1)
+                XCTAssertEqual(sources.count, expected.count)
                 var searched: [String] = []
                 for source in sources { try source.read { searched += try source.modules($0).map(\.id) } }
                 XCTAssertEqual(searched, expected)
@@ -179,7 +181,6 @@ final class BookReadsTests: XCTestCase {
                 XCTAssertEqual(page.results.first?.verseId, expected[0] == "guide" ? 1_001_001 : nil)
                 XCTAssertEqual(page.moreIn, expected.count == 1 ? [] : [.book])
             }
-            try check(["alpha", "guide"])
             try await convert(store)
             let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
             try await store.phone.load { files }
@@ -227,14 +228,12 @@ final class BookReadsTests: XCTestCase {
                 VALUES (?, ?, 'first', 'chapter', 'Other', 0, 0, '[]', 'Other');
                 """, arguments: [id, id, id, id])
         }
-        for claimed in [false, true] {
-            if claimed { try await convert(store) }
-            XCTAssertEqual(try store.books.getBookModule(id: id)?.title, "Other")
-            XCTAssertNil(try store.books.getBookModule(id: other))
-            XCTAssertNil(try store.books.getBookSection(id: other))
-            XCTAssertFalse(try store.registry.contains(id: other))
-            XCTAssertTrue(try store.books.searchDatabases(filter: .init(moduleIds: [other])).isEmpty)
-        }
+        try await convert(store)
+        XCTAssertEqual(try store.books.getBookModule(id: id)?.title, "Other")
+        XCTAssertNil(try store.books.getBookModule(id: other))
+        XCTAssertNil(try store.books.getBookSection(id: other))
+        XCTAssertFalse(try store.registry.contains(id: other))
+        XCTAssertTrue(try store.books.searchDatabases(filter: .init(moduleIds: [other])).isEmpty)
     }
 
     func testEditableBookIsSetAsideWhileOtherBooksConvert() async throws {
@@ -309,7 +308,9 @@ final class BookReadsTests: XCTestCase {
 
     func testListingFailureKeepsOtherKindsButStopsIDChecks() async throws {
         let store = try UserModulesFixture.settled(in: self, editableBook: false)
-        try store.write { try store.recordClaim(.book, in: $0) }
+        try store.write { db in
+            for kind in [ModuleType.book, .dictionary] { try store.recordClaim(kind, in: db) }
+        }
         let root = store.phone.library.rootURL
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try Data().write(to: root.appendingPathComponent("Modules"))
@@ -318,7 +319,8 @@ final class BookReadsTests: XCTestCase {
         XCTAssertThrowsError(try store.registry.contains(id: "new"))
         let modules = try store.registry.getAllModules()
         XCTAssertTrue(modules.contains { $0.type == .notes })
-        XCTAssertTrue(modules.contains { $0.type == .dictionary })
+        // One listing names every installed module.
+        XCTAssertFalse(modules.contains { $0.type == .dictionary })
         XCTAssertFalse(modules.contains { $0.type == .book })
     }
 

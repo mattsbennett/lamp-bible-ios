@@ -1913,8 +1913,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     /// The kinds read only from the library: whether they have moved is
     /// asked nowhere, and their façades leave the old store alone.
-    func testQuizzesAndPlansAreReadOnlyFromTheLibrary() throws {
-        let asks = #"\bisClaimed\(\s*\.(?:quiz|plan)\s*\)"#
+    func testMovedKindsAreReadOnlyFromTheLibrary() throws {
+        let asks = #"\bisClaimed\(\s*\.(?:quiz|plan|dictionary|book)\s*\)"#
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             XCTAssertEqual(try capture(asks, in: source).map { $0[0] }, [], file.lastPathComponent)
@@ -1922,16 +1922,25 @@ final class XcodeProjectSourcesTests: XCTestCase {
             XCTAssertEqual(try capture(#"\binstalledPlanFiles\(\s*claims:(?!\s*Set)"#, in: source).count,
                            file.lastPathComponent == "LibraryConversionPreflight.swift" ? 1 : 0, file.lastPathComponent)
         }
-        for (name, reads) in [("QuizReads", 0), ("PlanReads", 1)] {
+        for (name, reads) in [("QuizReads", 0), ("PlanReads", 1), ("DictionaryReads", 0), ("BookReads", 0)] {
             let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             XCTAssertEqual(try capture(#"\bstore\s*\.\s*read\b"#, in: source).count, reads, name)
             XCTAssertFalse(source.contains("claimedKinds"), name)
+            XCTAssertTrue(try capture(#"\bclaimed\b"#, in: source).isEmpty, name)
         }
         let plans = try strippingTrivia(String(
             contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/Data/PlanReads.swift"), encoding: .utf8
         )).filter { !$0.isWhitespace }
         XCTAssertTrue(plans.contains("ifletclaims,!claims.contains(.plan){returntrystore.read"))
+        // The conversion places a dictionary's pictures before the kind has
+        // moved, and nothing else asks the old store for IDs of these kinds.
+        var asked: [String] = []
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            asked += try capture(#"\.\s*oldModuleIDs\(\s*of:\s*([^)]*)\)"#, in: source).map { "\(file.lastPathComponent) \($0[1])" }
+        }
+        XCTAssertEqual(asked, ["ModuleSyncManager.swift .dictionary"])
     }
 
     /// Tests give `ReadingPlanLibrary` a store of their own. The app reads

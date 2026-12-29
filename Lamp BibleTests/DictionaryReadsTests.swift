@@ -87,6 +87,7 @@ final class DictionaryReadsTests: XCTestCase {
         var modules = try reads.getAllModules()
         XCTAssertEqual(modules.map(\.id), ids)
         XCTAssertEqual(modules.map(\.keyType), ["strongs-hebrew", "headword"])
+        XCTAssertEqual(modules.map(\.name), ["Hebrew roots", "Themes"])
         XCTAssertEqual(try store.registry.getAllModules(type: .dictionary).map(\.id), ids)
         XCTAssertEqual(try store.registry.getAllModules().filter { $0.type == .dictionary }.map(\.id), ids)
         for index in modules.indices {
@@ -115,6 +116,7 @@ final class DictionaryReadsTests: XCTestCase {
         let keys = ["light", "creation", "missing"]
         let entries = try reads.getDictionaryEntries(moduleId: "terms", keys: keys)
         XCTAssertEqual(entries.map(\.key), ["creation", "light"])
+        XCTAssertEqual(entries.map(\.lemma), ["Creation", "Light"])
         let strongs = try reads.strongsEntries(for: "H1254", displayKey: "H1254")
         XCTAssertEqual(strongs.map { $0.0.id }, ["roots"])
         XCTAssertEqual(try encoder.encode(strongs.first?.1), exact)
@@ -173,36 +175,35 @@ final class DictionaryReadsTests: XCTestCase {
         return values
     }
 
-    func testCatalogInSharedAndClaimedLayouts() async throws {
+    func testCatalogListsAndOpensEverySource() async throws {
         let store = try UserModulesFixture.settled(in: self)
-        for claimed in [false, true] {
-            if claimed { try await convert(store) }
-            let catalog = try await PhoneDictionaryCatalog.load(user: store)
-            XCTAssertTrue(catalog.unreadable.isEmpty)
-            XCTAssertEqual(catalog.shelf.dictionaries.filter { !$0.isBundled }.map(\.moduleID), ["terms"])
-            XCTAssertFalse(try XCTUnwrap(catalog.shelf.dictionaries.first { $0.moduleID == "terms" }).listsEntries)
-            XCTAssertEqual(catalog.shelf.lexicons.filter { !$0.isBundled }.map(\.moduleID), ["roots"])
-            let bundled = try XCTUnwrap(catalog.shelf.lexicons.first { $0.moduleID == "strongs_greek" })
-            XCTAssertTrue(bundled.isBundled)
-            let target = DictionaryArticlePlace(moduleID: bundled.moduleID, key: "G26")
-            let available = try await DictionaryArticlePages.contains(target, user: store)
-            XCTAssertTrue(available)
-            let terms = PhoneDictionaryCatalog.Scope.source(LampExactID("terms"))
-            guard case .dictionaries(let index) = try await catalog.listing(terms, user: store),
-                  case .lexicon(let list) = try await catalog.listing(.source(LampExactID("roots")), user: store)
-            else { return XCTFail("Wrong source kind") }
-            XCTAssertEqual(index.sections.flatMap(\.entries).map(\.title), ["Creation", "Light"])
-            XCTAssertEqual(list.sections.flatMap(\.entries).map(\.key), ["H1254"])
-            let hits = try await catalog.search("first", in: terms, user: store)
-            XCTAssertEqual(hits.map(\.id.key.string), ["light"])
-            let page = try await DictionaryArticlePages.read(.init(moduleID: "roots", key: "H1254"), fontSize: 16, user: store)
-            XCTAssertEqual(page?.lexicon?.lexiconKey, "user-roots")
-            XCTAssertEqual(page?.senses.first?.definitionText, "to create")
-        }
+        try await convert(store)
+        let catalog = try await PhoneDictionaryCatalog.load(user: store)
+        XCTAssertTrue(catalog.unreadable.isEmpty)
+        XCTAssertEqual(catalog.shelf.dictionaries.filter { !$0.isBundled }.map(\.moduleID), ["terms"])
+        XCTAssertFalse(try XCTUnwrap(catalog.shelf.dictionaries.first { $0.moduleID == "terms" }).listsEntries)
+        XCTAssertEqual(catalog.shelf.lexicons.filter { !$0.isBundled }.map(\.moduleID), ["roots"])
+        let bundled = try XCTUnwrap(catalog.shelf.lexicons.first { $0.moduleID == "strongs_greek" })
+        XCTAssertTrue(bundled.isBundled)
+        let target = DictionaryArticlePlace(moduleID: bundled.moduleID, key: "G26")
+        let available = try await DictionaryArticlePages.contains(target, user: store)
+        XCTAssertTrue(available)
+        let terms = PhoneDictionaryCatalog.Scope.source(LampExactID("terms"))
+        guard case .dictionaries(let index) = try await catalog.listing(terms, user: store),
+              case .lexicon(let list) = try await catalog.listing(.source(LampExactID("roots")), user: store)
+        else { return XCTFail("Wrong source kind") }
+        XCTAssertEqual(index.sections.flatMap(\.entries).map(\.title), ["Creation", "Light"])
+        XCTAssertEqual(list.sections.flatMap(\.entries).map(\.key), ["H1254"])
+        let hits = try await catalog.search("first", in: terms, user: store)
+        XCTAssertEqual(hits.map(\.id.key.string), ["light"])
+        let page = try await DictionaryArticlePages.read(.init(moduleID: "roots", key: "H1254"), fontSize: 16, user: store)
+        XCTAssertEqual(page?.lexicon?.lexiconKey, "user-roots")
+        XCTAssertEqual(page?.senses.first?.definitionText, "to create")
     }
 
     func testSourceMenuUsesFullNamesAndRealBundleIDs() async throws {
         let store = try UserModulesFixture.settled(in: self)
+        try await convert(store)
         let catalog = try await PhoneDictionaryCatalog.load(user: store)
         let choices = catalog.choices
         XCTAssertEqual(choices.map(\.title), [
@@ -233,18 +234,16 @@ final class DictionaryReadsTests: XCTestCase {
 
     func testCapsuleAbbreviationsStayWithTheirSources() async throws {
         let store = try UserModulesFixture.settled(in: self)
-        for claimed in [false, true] {
-            if claimed { try await convert(store) }
-            let catalog = try await PhoneDictionaryCatalog.load(user: store)
-            let choices = catalog.choices
-            XCTAssertEqual(choices.first { $0.id.stored == "bdb" }?.abbreviation, "BDB")
-            XCTAssertEqual(choices.first { $0.id.stored == "tbesg" }?.abbreviation, "TBESG")
-            XCTAssertEqual(choices.first { $0.id.stored == "roots" }?.abbreviation, "WS", "Use the installed abbreviation in the capsule")
-            XCTAssertNil(choices.first { $0.id.stored == "terms" }?.abbreviation)
-            let scope = PhoneDictionaryCatalog.Scope.source(LampExactID("roots"))
-            let hits = try await catalog.search("create", in: scope, user: store)
-            XCTAssertEqual(hits.map(\.source), ["Hebrew roots"])
-        }
+        try await convert(store)
+        let catalog = try await PhoneDictionaryCatalog.load(user: store)
+        let choices = catalog.choices
+        XCTAssertEqual(choices.first { $0.id.stored == "bdb" }?.abbreviation, "BDB")
+        XCTAssertEqual(choices.first { $0.id.stored == "tbesg" }?.abbreviation, "TBESG")
+        XCTAssertEqual(choices.first { $0.id.stored == "roots" }?.abbreviation, "WS", "Use the installed abbreviation in the capsule")
+        XCTAssertNil(choices.first { $0.id.stored == "terms" }?.abbreviation)
+        let scope = PhoneDictionaryCatalog.Scope.source(LampExactID("roots"))
+        let hits = try await catalog.search("create", in: scope, user: store)
+        XCTAssertEqual(hits.map(\.source), ["Hebrew roots"])
     }
 
     func testCatalogReportsDamagedFileAndKeepsOtherSources() async throws {
@@ -260,13 +259,13 @@ final class DictionaryReadsTests: XCTestCase {
     }
 
     func testEveryReadAfterFetchAndRebuild() async throws {
+        var found: [[Data]] = []
         for fetch in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(in: self)
-            let before = try await answers(store)
             try await convert(store, fetching: fetch ? server : nil)
-            let after = try await answers(store)
-            XCTAssertEqual(after, before)
+            try await found.append(answers(store))
         }
+        XCTAssertEqual(found[0], found[1])
     }
 
     func testTiesVanishedAndDamagedFilesInListsAndSearch() async throws {
@@ -296,7 +295,6 @@ final class DictionaryReadsTests: XCTestCase {
                 XCTAssertEqual(page.results.map(\.moduleId), [expected[0]])
                 XCTAssertEqual(page.moreIn, expected.count == 1 ? [] : [.dictionary])
             }
-            try check(["alpha", "terms"])
             try await convert(store)
             let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
             try await store.phone.load { files }

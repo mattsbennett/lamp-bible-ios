@@ -4,20 +4,18 @@ import LampCore
 import LampModuleKit
 
 extension ModuleDatabase {
-    var dictionaries: DictionaryReads { DictionaryReads(store: self, claimed: isClaimed(.dictionary)) }
+    var dictionaries: DictionaryReads { DictionaryReads(store: self) }
 }
 
-/// One ownership snapshot for a lookup, including its metadata, or both
-/// halves of a search. The bundled lexicons always have their own reader.
+/// Installed dictionaries are read from the library. The bundled lexicons
+/// have their own reader.
 struct DictionaryReads {
     let store: ModuleDatabase
-    let claimed: Bool
     var bundle = BundledModuleDatabase.shared
 
     private func read<T>(
         _ id: String, missing: T, listing: Bool = false, _ body: (Database) throws -> T
     ) throws -> T {
-        guard claimed else { return try store.read(body) }
         if listing {
             return try store.phone.readForListing(moduleID: id, kind: .dictionary, body) { missing }
         }
@@ -29,18 +27,12 @@ struct DictionaryReads {
     }
 
     func dictionaryIDs() throws -> [String] {
-        if !claimed {
-            return try store.read { try String.fetchAll($0, sql: "SELECT id FROM modules WHERE type = 'dictionary' ORDER BY id") }
-        }
         // Include every owner when checking for media folder collisions.
         return try store.phone.installedModules().filter { $0.module.kind == .dictionary }
             .map(\.module.id).sorted { LampExactID($0) < LampExactID($1) }
     }
 
     private func header(_ id: String, in db: Database) throws -> Module? {
-        if !claimed {
-            return try Module.filter(Column("id") == id && Column("type") == "dictionary").fetchOne(db)
-        }
         // Match what the old import kept, including legacy headers.
         struct Header: Decodable, FetchableRecord {
             let name: String
@@ -61,11 +53,6 @@ struct DictionaryReads {
     }
 
     func getAllModules() throws -> [Module] {
-        if !claimed {
-            return try store.read {
-                try Module.filter(Column("type") == "dictionary").order(Column("name"), Column("id")).fetchAll($0)
-            }
-        }
         var modules: [Module] = []
         for id in try dictionaryIDs() {
             let module: Module? = try read(id, missing: nil, listing: true) { try header(id, in: $0) }
@@ -77,10 +64,7 @@ struct DictionaryReads {
     }
 
     func recordTables(id: String) throws -> [LampModuleRecord.Table] {
-        try read(id, missing: []) { db in
-            try claimed ? LampModuleRecord.tables(moduleDatabase: db)
-                : LampModuleRecord.tables(sharedLayoutIn: db, kind: .dictionary, id: id)
-        }
+        try read(id, missing: []) { try LampModuleRecord.tables(moduleDatabase: $0) }
     }
 
     func getDictionaryEntry(moduleId: String, key: String) throws -> DictionaryEntry? {
@@ -95,7 +79,6 @@ struct DictionaryReads {
 
     func getDictionaryEntry(id: String) throws -> DictionaryEntry? {
         // Legacy entry IDs need not encode a module ID.
-        if !claimed { return try store.read { try DictionaryEntry.fetchOne($0, key: id) } }
         for module in try dictionaryIDs() {
             let entry: DictionaryEntry? = try read(module, missing: nil, listing: true) {
                 try DictionaryEntry.filter(Column("module_id") == module && Column("id") == id).fetchOne($0)
@@ -223,8 +206,8 @@ struct DictionaryReads {
         return headwords.filter { !owned.contains(LampExactID($0.moduleId)) }
     }
 
-    /// Ask in name and ID order in both layouts, then the bundle. Each source
-    /// keeps the original module with its hits when core reopens it for snippets.
+    /// Ask in name and ID order, then the bundle. Each source keeps the
+    /// original module with its hits when core reopens it for snippets.
     func searchDatabases(filter: ModuleSearchFilter) throws -> [LampModuleSearchDatabase] {
         let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
         let inBundle = filter.includeBundledDictionaries
@@ -237,7 +220,6 @@ struct DictionaryReads {
             return LampModuleSearchDatabase(id: "dictionary:\(id)", modules: { db in
                 try db.tableExists("dictionary_entries") ? [searched] : []
             }) { body in
-                guard claimed else { return try store.read(body) }
                 // Skip a file that can no longer be opened. Core's gather
                 // and one-result-per-hit checks must still throw to the caller.
                 let result = try store.phone.readForListing(moduleID: id, kind: .dictionary) { db in

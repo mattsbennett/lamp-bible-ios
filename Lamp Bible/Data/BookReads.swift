@@ -4,21 +4,18 @@ import LampCore
 import LampModuleKit
 
 extension ModuleDatabase {
-    var books: BookReads { BookReads(store: self, claimed: isClaimed(.book)) }
+    var books: BookReads { BookReads(store: self) }
 }
 
-/// Capture ownership once for the header and sections, or for both phases
-/// of a search. The bundle has its own reader and never participates in a flip.
+/// Installed books are read from the library. The bundle has its own reader.
 struct BookReads {
     let store: ModuleDatabase
-    let claimed: Bool
 
     private func read<T>(
         _ id: String, missing: T, listing: Bool = false, _ body: (Database) throws -> T
     ) throws -> T {
         try Task.checkCancellation()
         guard !id.utf8.contains(0) else { return missing }
-        guard claimed else { return try store.read(body) }
         if listing {
             return try store.phone.readForListing(moduleID: id, kind: .book, body) { missing }
         }
@@ -33,23 +30,14 @@ struct BookReads {
     /// display list, which can omit individual unreadable files.
     func bookIDs() throws -> [String] {
         try Task.checkCancellation()
-        if !claimed {
-            return try store.read { try String.fetchAll($0, sql: "SELECT id FROM modules WHERE type = 'book' ORDER BY id") }
-        }
         return try store.phone.installedModules().filter { $0.module.kind == .book }
             .map(\.module.id).sorted { LampExactID($0) < LampExactID($1) }
     }
 
     func getBookModules() throws -> [BookModule] {
-        let books: [BookModule]
-        if claimed {
-            books = try bookIDs().compactMap { id in
-                try read(id, missing: nil, listing: true) { try BookModule.fetchOne($0, key: id) }
-            }
-        } else {
-            books = try store.read { try BookModule.fetchAll($0) }
-        }
-        return books.sorted {
+        try bookIDs().compactMap { id in
+            try read(id, missing: nil, listing: true) { try BookModule.fetchOne($0, key: id) }
+        }.sorted {
             let order = $0.title.localizedCaseInsensitiveCompare($1.title)
             return order == .orderedSame ? LampExactID($0.id) < LampExactID($1.id) : order == .orderedAscending
         }
@@ -90,7 +78,6 @@ struct BookReads {
 
     func getBookSection(id: String) throws -> BookSection? {
         guard !id.utf8.contains(0) else { return nil }
-        if !claimed { return try store.read { try BookSection.fetchOne($0, key: id) } }
         for module in try bookIDs() {
             let section: BookSection? = try read(module, missing: nil, listing: true) {
                 try BookSection.filter(Column("module_id") == module && Column("id") == id).fetchOne($0)
@@ -106,26 +93,17 @@ struct BookReads {
     }
 
     func getModule(id: String) throws -> Module? {
-        if claimed { return try getBookModule(id: id).map(header) }
-        return try store.read { try Module.filter(Column("type") == "book" && Column("id") == id).fetchOne($0) }
+        try getBookModule(id: id).map(header)
     }
 
     func getAllModules() throws -> [Module] {
-        if !claimed {
-            return try store.read {
-                try Module.filter(Column("type") == "book").order(Column("name"), Column("id")).fetchAll($0)
-            }
-        }
-        return try getBookModules().map(header).sorted {
+        try getBookModules().map(header).sorted {
             (LampExactID($0.name), LampExactID($0.id)) < (LampExactID($1.name), LampExactID($1.id))
         }
     }
 
     func recordTables(id: String) throws -> [LampModuleRecord.Table] {
-        try read(id, missing: []) { db in
-            try claimed ? LampModuleRecord.tables(moduleDatabase: db)
-                : LampModuleRecord.tables(sharedLayoutIn: db, kind: .book, id: id)
-        }
+        try read(id, missing: []) { try LampModuleRecord.tables(moduleDatabase: $0) }
     }
 
     static func searchedModules(in db: Database, filter: ModuleSearchFilter) throws -> [LampSearchedModule] {
@@ -136,15 +114,9 @@ struct BookReads {
             .filter { chosen?.contains(LampExactID($0.id)) != false }
     }
 
-    /// Search the shared index once. Only a claimed book has an index of
-    /// its own, reopened for snippets from that same file.
+    /// Each book has an index of its own, reopened for snippets from that
+    /// same file.
     func searchDatabases(filter: ModuleSearchFilter) throws -> [LampModuleSearchDatabase] {
-        guard claimed else {
-            let modules = try store.read { try Self.searchedModules(in: $0, filter: filter) }
-            guard !modules.isEmpty else { return [] }
-            return [LampModuleSearchDatabase(id: "user", modules: modules) { try store.read($0) }]
-        }
-
         let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
         var modules: [LampSearchedModule] = []
         for id in try bookIDs() where chosen?.contains(LampExactID(id)) != false {

@@ -574,7 +574,6 @@ class ModuleSearch {
                           missedHighlight: { missedHighlights.insert(LampExactID($0)) })
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
         var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
-        try orderSharedHits(.book, in: &page, from: found)
         try orderSharedHits(.commentary, in: &page, from: found)
         page.unsearched = missed.union(missedHighlights).sorted().map(\.string)
         let searched = preferred.flatMap { id in
@@ -863,11 +862,7 @@ class ModuleSearch {
             if source == "user" { result.unsnipped = (hit, false) }
             return result
         }
-        case .book: hits.map { hit in
-            var result = bookResult(hit)
-            if source == "user" { result.unsnipped = (hit, false) }
-            return result
-        }
+        case .book: hits.map { bookResult($0) }
         case .notes: hits.map { noteResult($0) }
         case .devotional: try devotionalResults(from: hits, in: db, library: source != "user")
         case .quiz where source.hasPrefix("quiz:"):

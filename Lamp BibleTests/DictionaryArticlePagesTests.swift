@@ -6,9 +6,11 @@ import XCTest
 @testable import Lamp_Bible
 
 final class DictionaryArticlePagesTests: XCTestCase {
-    private func database() throws -> ModuleDatabase {
+    /// A library of these two dictionaries and what `adding` writes beside
+    /// them.
+    private func database(_ adding: @escaping @Sendable (Database) throws -> Void = { _ in }) async throws -> ModuleDatabase {
         let database = try UserModulesFixture.empty(in: self)
-        try database.write { db in
+        try await database.write { db in
             try db.execute(sql: """
                 INSERT INTO modules (id, type, name, key_type, file_path) VALUES
                     ('sample', 'dictionary', 'Sample', 'headword', 'sample.lamp'),
@@ -16,11 +18,13 @@ final class DictionaryArticlePagesTests: XCTestCase {
                 INSERT INTO dictionary_entries (id, module_id, key, lemma, senses_json) VALUES
                     ('old', 'older', 'alpha', 'Alpha', '[{"id":"1","gloss":"first"}]');
                 """)
+            try adding(db)
         }
+        try await UserModulesFixture.move([.dictionary], in: database)
         return database
     }
 
-    private func insert(
+    private static func insert(
         _ db: Database, key: String, title: String = "Sample", division: String? = nil, order: Int = 0
     ) throws {
         let blocks = #"""
@@ -43,7 +47,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
     }
 
     func testBundledGreekLinkOpensTheNamedLexicon() async throws {
-        let user = try database()
+        let user = try await database()
         let url = try XCTUnwrap(URL(string: "lampbible://dictionary?module=strongs_greek&entry=G26"))
         let target = try XCTUnwrap(DictionaryArticlePlace(XCTUnwrap(LampApplicationLink(url: url))))
         let available = try await DictionaryArticlePages.contains(target, user: user)
@@ -58,8 +62,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
 
     @MainActor
     func testPinnedLinkResolvesKindAndTitleBeforeFollowing() async throws {
-        let user = try database()
-        try user.write { try insert($0, key: "alpha", title: "Alpha") }
+        let user = try await database { try Self.insert($0, key: "alpha", title: "Alpha") }
         let opener = ModulePlaceOpener()
         let target = try place("alpha", anchor: "part")
         var pin: LampPinnedItem?
@@ -72,7 +75,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
     }
 
     func testCatalogListsSensesWithoutArticles() async throws {
-        let user = try database()
+        let user = try await database()
         let catalog = try await PhoneDictionaryCatalog.load(user: user)
         let older = try XCTUnwrap(catalog.shelf.dictionaries.first { $0.moduleID == "older" })
         XCTAssertTrue(older.listsEntries)
@@ -83,8 +86,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
 
     @MainActor
     func testDictionaryTapPrefersHostAndFallsBackToLocalSheet() async throws {
-        let user = try database()
-        try user.write { try insert($0, key: "alpha") }
+        let user = try await database { try Self.insert($0, key: "alpha") }
         let places = ModulePlaceOpener()
         let target = try place("alpha", anchor: "part")
         let url = try XCTUnwrap(target.link.placeURL)
@@ -106,8 +108,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
 
     @MainActor
     func testCancelDictionarySuppressesHostLocalAndWeb() async throws {
-        let user = try database()
-        try user.write { try insert($0, key: "alpha") }
+        let user = try await database { try Self.insert($0, key: "alpha") }
         let places = ModulePlaceOpener()
         let present = try place("alpha")
         let missing = try place("missing")
@@ -128,8 +129,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
 
     @MainActor
     func testSecondDictionaryTapCancelsFirst() async throws {
-        let user = try database()
-        try user.write { try insert($0, key: "alpha") }
+        let user = try await database { try Self.insert($0, key: "alpha") }
         let places = ModulePlaceOpener()
         let first = try place("alpha")
         let second = try place("alpha", anchor: "part")
@@ -149,8 +149,8 @@ final class DictionaryArticlePagesTests: XCTestCase {
     }
 
     @MainActor
-    func testDictionaryTapCancelsPendingCommentaryAndBookReads() throws {
-        let user = try database()
+    func testDictionaryTapCancelsPendingCommentaryAndBookReads() async throws {
+        let user = try await database()
         let places = ModulePlaceOpener()
         let target = try place("alpha")
         let url = try XCTUnwrap(target.link.placeURL)
@@ -171,11 +171,11 @@ final class DictionaryArticlePagesTests: XCTestCase {
 
     @MainActor
     func testDictionaryTargetUsesWebOnlyWhenModuleOrEntryIsMissing() async throws {
-        let user = try database()
+        let without = try await database()
         let places = ModulePlaceOpener()
         let address = try XCTUnwrap(URL(string: "https://example.org/read?q=a%26b&lang=en#part"))
         let target = try place("ALPHA", anchor: "part")
-        func tap(in kind: String, module: String, web: URL?) async throws -> [ModuleTextLink] {
+        func tap(in kind: String, module: String, web: URL?, user: ModuleDatabase) async throws -> [ModuleTextLink] {
             let entry = LampLinkTarget(kind: "dictionary", module: module, anchor: "part", entry: "ALPHA")
             let content = BookAnnotatedText(text: "See", annotations: [
                 LampBookAnnotation(type: "link", start: 0, end: 3, data: .init(url: web?.absoluteString, target: entry))
@@ -195,16 +195,16 @@ final class DictionaryArticlePagesTests: XCTestCase {
             return opened
         }
         for kind in ["book", "commentary"] {
-            let absent = try await tap(in: kind, module: "absent", web: address)
+            let absent = try await tap(in: kind, module: "absent", web: address, user: without)
             XCTAssertEqual(absent, [.web(address)])
-            let alone = try await tap(in: kind, module: "absent", web: nil)
+            let alone = try await tap(in: kind, module: "absent", web: nil, user: without)
             XCTAssertTrue(alone.isEmpty)
-            let missing = try await tap(in: kind, module: "sample", web: address)
+            let missing = try await tap(in: kind, module: "sample", web: address, user: without)
             XCTAssertEqual(missing, [.web(address)])
         }
-        try user.write { try insert($0, key: "alpha") }
+        let with = try await database { try Self.insert($0, key: "alpha") }
         for kind in ["book", "commentary"] {
-            let installed = try await tap(in: kind, module: "sample", web: address)
+            let installed = try await tap(in: kind, module: "sample", web: address, user: with)
             XCTAssertEqual(installed, [.dictionaryPlace(target.link)])
         }
     }
@@ -218,8 +218,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
     }
 
     func testResolveFindsStoredCaseBlockChildAndMissingAnchor() async throws {
-        let user = try database()
-        try user.write { try insert($0, key: "alpha") }
+        let user = try await database { try Self.insert($0, key: "alpha") }
         func read(_ anchor: String) async throws -> DictionaryArticlePage {
             let result = try await DictionaryArticlePages.read(place("ALPHA", anchor: anchor), fontSize: 19, user: user)
             return try XCTUnwrap(result)
@@ -239,14 +238,13 @@ final class DictionaryArticlePagesTests: XCTestCase {
     }
 
     func testFigureUsesOnlyItsDictionaryFolderAndKeepsItsCaption() async throws {
-        let user = try database()
         let id = "article-\(UUID().uuidString)"
         let blocks = #"[{"type":"figure","caption":"A spindle.","children":[{"type":"image","mediaId":"K"}]}]"#
         let media = #"""
             [{"id":"K","type":"image","filename":"wrong.png","mimeType":"image/png"},
              {"id":"K","type":"image","filename":"plate.png","mimeType":"image/png"}]
             """#
-        try user.write { db in
+        let user = try await database { db in
             try db.execute(sql: """
                 INSERT INTO modules (id, type, name, key_type, file_path) VALUES (?, 'dictionary', 'Sample', 'headword', ?);
                 INSERT INTO dictionary_entries (id, module_id, key, lemma) VALUES ('one', ?, 'one', 'One');
@@ -271,11 +269,17 @@ final class DictionaryArticlePagesTests: XCTestCase {
         let file = folder.appendingPathComponent("plate.png")
         try Data("plate".utf8).write(to: file)
         XCTAssertEqual(page.mediaLookup.url(for: image, moduleId: id)?.standardizedFileURL, file.standardizedFileURL)
-        try user.write { db in
-            try db.execute(sql: """
-                INSERT INTO modules (id, type, name, file_path) VALUES (?, 'dictionary', 'Other', 'other.lamp')
-                """, arguments: [id.uppercased()])
-        }
+        let other = id.uppercased()
+        let twin = """
+            {"meta":{"schemaVersion":"3.1","id":"\(other)","type":"dictionary","name":"Other",
+                     "keyType":"headword","language":"english"},
+             "entries":[{"key":"one","lemma":"One","senses":[{"id":"1","gloss":"one"}]}]}
+            """
+        let compiled = try LampModuleCompiler().compile(
+            data: Data(twin.utf8), sourceFilename: "\(other).json", destinationURL: documents.appendingPathComponent("\(other).lamp")
+        )
+        _ = try await user.phone.conversionLibrary.install(from: compiled.outputURL)
+        try await user.phone.load()
         let collision = try await DictionaryArticlePages.read(target, fontSize: 17, user: user)
         XCTAssertNil(try XCTUnwrap(collision).mediaLookup.url(for: image, moduleId: id))
     }
@@ -286,8 +290,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
     }
 
     func testHeadwordRejectsStrongsAndOlderEntryHasNoArticle() async throws {
-        let user = try database()
-        try user.write { try insert($0, key: "G42") }
+        let user = try await database { try Self.insert($0, key: "G42") }
         let excluded = try await DictionaryArticlePages.read(place("G42"), fontSize: 17, user: user)
         XCTAssertNil(excluded)
         let older = try await DictionaryArticlePages.read(place("alpha", module: "older"), fontSize: 17, user: user)
@@ -298,12 +301,11 @@ final class DictionaryArticlePagesTests: XCTestCase {
     }
 
     func testBrowseFollowsEmptyPageAndKeepsDivisionAndPrintOrder() async throws {
-        let user = try database()
-        try user.write { db in
-            for n in 1...200 { try insert(db, key: "G\(n)", order: n) }
-            try insert(db, key: "preface", order: 201)
-            for n in (1...201).reversed() { try insert(db, key: "item-\(n)", division: "A", order: n) }
-            try insert(db, key: "last", division: "B")
+        let user = try await database { db in
+            for n in 1...200 { try Self.insert(db, key: "G\(n)", order: n) }
+            try Self.insert(db, key: "preface", order: 201)
+            for n in (1...201).reversed() { try Self.insert(db, key: "item-\(n)", division: "A", order: n) }
+            try Self.insert(db, key: "last", division: "B")
         }
         let first = try await DictionaryArticlePages.browse(moduleID: "sample", after: nil, user: user)
         let page = try XCTUnwrap(first)
@@ -322,11 +324,10 @@ final class DictionaryArticlePagesTests: XCTestCase {
         XCTAssertFalse(list.hasMore)
     }
 
-    func testSearchPreservesPlaceAndSnippetAndReplacesTheEntry() throws {
-        let user = try database()
-        try user.write { db in
-            try insert(db, key: "wheel", title: "Wheel")
-            try insert(db, key: "G42", title: "Hidden")
+    func testSearchPreservesPlaceAndSnippetAndReplacesTheEntry() async throws {
+        let user = try await database { db in
+            try Self.insert(db, key: "wheel", title: "Wheel")
+            try Self.insert(db, key: "G42", title: "Hidden")
         }
         let search = ModuleSearch(database: user)
         var filter = ModuleSearchFilter()
@@ -388,8 +389,8 @@ final class DictionaryArticlePagesTests: XCTestCase {
         return BundledModuleDatabase(database: queue)
     }
 
-    func testBundledDictionariesAreSearchedAndOpenAsArticles() throws {
-        let user = try UserModulesFixture.empty(in: self)
+    func testBundledDictionariesAreSearchedAndOpenAsArticles() async throws {
+        let user = try await UserModulesFixture.claimed(in: self)
         let bundle = try bundle()
         let search = ModuleSearch(database: user, bundle: bundle)
         var filter = ModuleSearchFilter(types: [.dictionary])
@@ -414,7 +415,8 @@ final class DictionaryArticlePagesTests: XCTestCase {
 
         // Its entry has the same name, and gives way to the article.
         XCTAssertEqual(try search.search(query: "Loom", filter: filter).map(\.articlePlace), [try place("loom", module: "crafts")])
-        XCTAssertEqual(try search.searchByKind(query: "Loom", filter: filter, limit: 5).results.count, 1)
+        let looms = try await search.searchByKind(query: "Loom", filter: filter, limit: 5)
+        XCTAssertEqual(looms.results.count, 1)
 
         filter.moduleIds = ["sample"]
         XCTAssertEqual(try search.search(query: "spindle", filter: filter).map(\.moduleId), ["sample", "sample"])
@@ -425,9 +427,8 @@ final class DictionaryArticlePagesTests: XCTestCase {
         XCTAssertEqual(try search.search(query: "", filter: key).map(\.moduleId), ["strongs-greek"])
     }
 
-    func testAnInstalledDictionaryReplacesTheBundledCopyInSearch() throws {
-        let user = try database()
-        try user.write { try insert($0, key: "wheel", title: "Wheel") }
+    func testAnInstalledDictionaryReplacesTheBundledCopyInSearch() async throws {
+        let user = try await database { try Self.insert($0, key: "wheel", title: "Wheel") }
         let search = ModuleSearch(database: user, bundle: try bundle())
         // The bundled copy's Hub, which the installed one lacks, stays hidden.
         for chosen in [nil, Set(["sample"])] {
@@ -447,9 +448,8 @@ final class DictionaryArticlePagesTests: XCTestCase {
         XCTAssertEqual(listed.first { $0.id == "strongs-greek" }?.seriesAbbrev, "Greek")
     }
 
-    func testDeferredSnippetKeepsTheArticlePlace() throws {
-        let user = try database()
-        try user.write { try insert($0, key: "wheel") }
+    func testDeferredSnippetKeepsTheArticlePlace() async throws {
+        let user = try await database { try Self.insert($0, key: "wheel") }
         let sources = try user.dictionaries.searchDatabases(filter: .init(moduleIds: ["sample"]))
         let source = try XCTUnwrap(sources.first)
         try source.read { db in
@@ -465,14 +465,13 @@ final class DictionaryArticlePagesTests: XCTestCase {
 
     @MainActor
     func testEntryFilterAndSensesStayInTheExactDictionary() async throws {
-        let user = try database()
         let ids = ["é", "e\u{301}"]
-        for (index, id) in ids.enumerated() {
-            try user.write { db in
+        let user = try await database { db in
+            for (index, id) in ids.enumerated() {
                 try db.execute(sql: """
                     INSERT INTO modules (id, type, name, key_type, file_path)
-                    VALUES (?, 'dictionary', ?, 'headword', 'fixture.lamp')
-                    """, arguments: [id, "Volume \(index)"])
+                    VALUES (?, 'dictionary', ?, 'headword', ?)
+                    """, arguments: [id, "Volume \(index)", "\(id).lamp"])
                 try db.execute(sql: """
                     INSERT INTO dictionary_entries (id, module_id, key, lemma, senses_json)
                     VALUES (?, ?, 'cogwheel', ?, '[{"id":"1","gloss":"gear"}]')
@@ -483,7 +482,8 @@ final class DictionaryArticlePagesTests: XCTestCase {
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
         filter.includeBundledDictionaries = false
-        let all = try search.search(query: "cogwheel", filter: filter)
+        let unfiltered = filter
+        let all = try await Task.detached { try search.search(query: "cogwheel", filter: unfiltered) }.value
         XCTAssertEqual(Set(all.map(\.moduleName)), ["Volume 0", "Volume 1"])
         let both = LexiconLoader()
         both.load(strongs: ["cogwheel"], restrictToLexicon: nil,
@@ -495,7 +495,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
         }
         for (index, id) in ids.enumerated() {
             filter.moduleIds = [id]
-            let hits = try search.search(query: "cogwheel", filter: filter)
+            let hits = try await Task.detached { [filter] in try search.search(query: "cogwheel", filter: filter) }.value
             XCTAssertEqual(hits.map { LampExactID($0.moduleId) }, [LampExactID(id)])
             let loader = LexiconLoader()
             let lexicon = "user-\(id)"

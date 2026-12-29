@@ -237,9 +237,9 @@ struct ModuleInfo {
         }
         let claimed = database.isClaimed(module.type)
         let tables = switch module.type {
-        case .book: try BookReads(store: database, claimed: claimed).recordTables(id: id)
+        case .book: try database.books.recordTables(id: id)
         case .commentary: try CommentaryReads(store: database, claimed: claimed).recordTables(id: id)
-        case .dictionary: try DictionaryReads(store: database, claimed: claimed).recordTables(id: id)
+        case .dictionary: try database.dictionaries.recordTables(id: id)
         // Only an installed module is a file here. A collection of the
         // person's own has no record but its name.
         case _ where claimed: try database.phone.read(moduleID: id, kind: module.type) {

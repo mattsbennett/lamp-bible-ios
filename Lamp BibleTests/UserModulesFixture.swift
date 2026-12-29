@@ -47,6 +47,40 @@ enum UserModulesFixture {
         return store
     }
 
+    /// Moves `kinds` out of the old store, whose rows a test wrote, as the
+    /// app does. All of them must arrive: a module the conversion set aside
+    /// would leave the test reading nothing.
+    @concurrent static func move(_ kinds: [ModuleType], in store: ModuleDatabase) async throws {
+        let held = try await store.read { db in
+            try kinds.flatMap {
+                try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [$0.rawValue])
+            }
+        }
+        let exceptions = TemporaryDefaults()
+        await LibraryConversion(
+            database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
+            kinds: kinds, exceptionDefaults: exceptions.defaults, availableBytes: { _ in .max }
+        ).run(nil)
+        XCTAssertTrue(store.claimedKinds.isSuperset(of: kinds))
+        let moved = try store.phone.installedModules().filter { kinds.contains($0.module.kind) }
+        XCTAssertEqual(Set(moved.map { LampExactID($0.module.id) }), Set(held.map { LampExactID($0) }))
+    }
+
+    /// A library of dictionaries, each with an entry for every key.
+    static func dictionaries(
+        _ dictionaries: [(id: String, keyType: String?, entries: KeyValuePairs<String, String>)], in test: XCTestCase
+    ) async throws -> ModuleDatabase {
+        let store = try empty(in: test)
+        for (id, keyType, entries) in dictionaries {
+            try store.saveModule(Module(id: id, type: .dictionary, name: id, filePath: "\(id).lamp", keyType: keyType))
+            try await store.write { db in
+                for (key, lemma) in entries { try DictionaryEntry(moduleId: id, key: key, lemma: lemma).insert(db) }
+            }
+        }
+        try await move([.dictionary], in: store)
+        return store
+    }
+
     /// A sync manager reads its conflicts in the background as it's made, and
     /// a test can end first. macOS answers a file that appears during a
     /// folder's removal with "not permitted", so try again until the read ends.
