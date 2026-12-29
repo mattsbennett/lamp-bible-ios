@@ -1918,9 +1918,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             XCTAssertEqual(try capture(asks, in: source).map { $0[0] }, [], file.lastPathComponent)
-            // The conversion checks the files of plans it has yet to move.
-            XCTAssertEqual(try capture(#"\binstalledPlanFiles\(\s*claims:(?!\s*Set)"#, in: source).count,
-                           file.lastPathComponent == "LibraryConversionPreflight.swift" ? 1 : 0, file.lastPathComponent)
         }
         for (name, reads) in [("QuizReads", 0), ("PlanReads", 1), ("DictionaryReads", 0), ("BookReads", 0)] {
             let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
@@ -1935,12 +1932,30 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(plans.contains("ifletclaims,!claims.contains(.plan){returntrystore.read"))
         // The conversion places a dictionary's pictures before the kind has
         // moved, and nothing else asks the old store for IDs of these kinds.
-        var asked: [String] = []
+        let asked = try uses(of: "oldModuleIDs")
+        XCTAssertEqual(asked.declared, ["ModuleDatabase.swift"])
+        XCTAssertEqual(asked.used, ["ModuleSyncManager.swift (of: .dictionary)"])
+        // It checks the files of plans it has yet to move, too. Sharing names
+        // no claims, which reads the library.
+        let files = try uses(of: "installedPlanFiles")
+        XCTAssertEqual(files.declared, ["ModuleSharing.swift", "ModuleSharing.swift", "PlanReads.swift"])
+        XCTAssertEqual(files.used, ["LibraryConversionPreflight.swift (claims: claims)",
+                                    "ModuleSharing.swift ()", "ModuleSharing.swift ()"])
+    }
+
+    /// The files that declare a function, and every other mention of it in the
+    /// app with what it is given, however it is reached.
+    private func uses(of function: String) throws -> (declared: [String], used: [String]) {
+        let declaration = #"\bfunc\s+`?\#(function)\b"#
+        var declared: [String] = [], used: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let name = file.lastPathComponent
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-            asked += try capture(#"\.\s*oldModuleIDs\(\s*of:\s*([^)]*)\)"#, in: source).map { "\(file.lastPathComponent) \($0[1])" }
+            declared += try capture(declaration, in: source).map { _ in name }
+            let calls = source.replacingOccurrences(of: declaration, with: "", options: .regularExpression)
+            used += try capture(#"\b\#(function)\b`?\s*(\([^)]*\)?)?"#, in: calls).map { "\(name) \($0[1])" }
         }
-        XCTAssertEqual(asked, ["ModuleSyncManager.swift .dictionary"])
+        return (declared.sorted(), used.sorted())
     }
 
     /// Tests give `ReadingPlanLibrary` a store of their own. The app reads

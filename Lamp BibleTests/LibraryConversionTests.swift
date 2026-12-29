@@ -20,6 +20,14 @@ final class LibraryConversionTests: XCTestCase {
         try store.read { try QuizModule.fetchOne($0, key: id) }
     }
 
+    /// The old store's own rows, table by table. A façade answers from the
+    /// library, so before a claim it shows the staged files instead.
+    private func oldRows(_ tables: [String], in store: ModuleDatabase) throws -> [[Row]] {
+        try store.read { db in
+            try tables.map { try Row.fetchAll(db, sql: "SELECT * FROM \($0) ORDER BY rowid") }
+        }
+    }
+
     private func conversion(_ store: ModuleDatabase, kind: ModuleType = .quiz) -> LibraryConversion {
         let support = store.documentsURL.appendingPathComponent("Support")
         return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [kind],
@@ -654,6 +662,8 @@ final class LibraryConversionTests: XCTestCase {
     func testDictionaryRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
             let (store, server, evidence) = try await agreed(only: .dictionary)
+            let tables = ["modules", "dictionary_entries", "dictionary_articles"]
+            let before = try oldRows(tables, in: store)
             var job = conversion(store, kind: .dictionary)
             var reached = false
             job.hook = { step in
@@ -664,6 +674,16 @@ final class LibraryConversionTests: XCTestCase {
             let reopened = try ModuleDatabase(at: store.fileURL)
             try await reopened.phone.load()
             XCTAssertFalse(reopened.isClaimed(.dictionary))
+            let kept = try oldRows(tables, in: reopened)
+            XCTAssertEqual(kept, before)
+            XCTAssertEqual(kept[0].filter { $0["type"] == "dictionary" }.map { $0["id"] as String }.sorted(), ["roots", "terms"])
+            XCTAssertEqual(kept[1].map { "\($0["module_id"] as String) \($0["key"] as String) \($0["lemma"] as String)" }.sorted(),
+                           ["roots H1254 ברא", "terms creation Creation", "terms light Light"])
+            XCTAssertEqual(kept[2].map { "\($0["module_id"] as String) \($0["key"] as String)" }.sorted(),
+                           ["terms creation", "terms light"])
+            for (row, text) in zip(kept[2], ["Making the world.", "The first light."]) {
+                XCTAssertTrue((row["blocks_json"] as String).contains(text), text)
+            }
             XCTAssertEqual(try reopened.dictionaries.getAllModules().map(\.id), ["roots", "terms"])
             await conversion(reopened, kind: .dictionary).run(fetch ? evidence : nil)
             XCTAssertEqual(reopened.claimedKinds, [.dictionary])
@@ -809,6 +829,8 @@ final class LibraryConversionTests: XCTestCase {
     func testBookRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
             let (store, server, evidence) = try await agreed(only: .book)
+            let tables = ["modules", "book_modules", "book_sections"]
+            let before = try oldRows(tables, in: store)
             var job = conversion(store, kind: .book)
             var reached = false
             job.hook = { step in
@@ -819,6 +841,13 @@ final class LibraryConversionTests: XCTestCase {
             let reopened = try ModuleDatabase(at: store.fileURL)
             try await reopened.phone.load()
             XCTAssertFalse(reopened.isClaimed(.book))
+            let kept = try oldRows(tables, in: reopened)
+            XCTAssertEqual(kept, before)
+            XCTAssertEqual(kept[0].filter { $0["type"] == "book" }.map { $0["id"] as String }, ["guide"])
+            XCTAssertEqual(kept[1].map { "\($0["id"] as String) \($0["title"] as String)" }, ["guide Study guide"])
+            XCTAssertEqual(kept[2].map { "\($0["id"] as String) \($0["title"] as String)" },
+                           ["guide:first Connections", "guide:read Read"])
+            XCTAssertTrue((try XCTUnwrap(kept[2].last)["content_json"] as String).contains("קראו את בראשית"))
             XCTAssertEqual(try reopened.books.getAllModules().map(\.id), ["guide"])
             await conversion(reopened, kind: .book).run(fetch ? evidence : nil)
             XCTAssertEqual(reopened.claimedKinds, [.book])
@@ -854,6 +883,8 @@ final class LibraryConversionTests: XCTestCase {
     func testPlanRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
             let (store, server, evidence) = try await agreed(only: .plan)
+            let tables = ["plans", "plan_days"]
+            let before = try oldRows(tables, in: store)
             var job = conversion(store, kind: .plan)
             var reached = false
             job.hook = { step in
@@ -864,6 +895,12 @@ final class LibraryConversionTests: XCTestCase {
             let reopened = try ModuleDatabase(at: store.fileURL)
             try await reopened.phone.load()
             XCTAssertFalse(reopened.isClaimed(.plan))
+            let kept = try oldRows(tables, in: reopened)
+            XCTAssertEqual(kept, before)
+            XCTAssertEqual(kept[0].map { "\($0["id"] as String) \($0["name"] as String)" }, ["start Beginnings"])
+            let days = try reopened.read { try PlanDay.fetchAll($0) }
+            XCTAssertEqual(days.map(\.day), [1])
+            XCTAssertEqual(days.first?.readings.map(\.sv), [1_001_001])
             XCTAssertEqual(try reopened.plans.getPlan(id: "start")?.name, "Beginnings")
             let next = conversion(reopened, kind: .plan)
             await next.run(fetch ? evidence : nil)

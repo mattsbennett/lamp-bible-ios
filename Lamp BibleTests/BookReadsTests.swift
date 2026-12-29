@@ -65,7 +65,14 @@ final class BookReadsTests: XCTestCase {
         XCTAssertEqual(try store.registry.getAllModules().filter { $0.type == .book }.map(\.id), ids)
         XCTAssertTrue(try store.registry.contains(id: "guide"))
         XCTAssertTrue(try store.registry.allIDs().contains("guide"))
+        XCTAssertEqual(module.id, "guide")
+        XCTAssertEqual(module.type, .book)
+        XCTAssertEqual(module.name, "Study guide")
+        XCTAssertEqual(module.description, "Reading Genesis")
+        XCTAssertEqual(module.author, "J. Smith")
+        XCTAssertEqual(module.version, "1.0")
         XCTAssertEqual(module.filePath, "guide.lamp")
+        XCTAssertFalse(module.isEditable)
         let tables = try reads.recordTables(id: "guide")
         let fields = try XCTUnwrap(tables.first { $0.name == "book_modules" }?.rows.first)
         XCTAssertEqual(fields.first { $0.name == "isbn" }?.value, .text("9780306406157"))
@@ -129,6 +136,50 @@ final class BookReadsTests: XCTestCase {
         let linked = try await BookPlaces.readPlaceBook(moduleID: "guide", user: store)
         XCTAssertEqual(linked?.sections.map(\.id), ["guide:first", "guide:read"])
         XCTAssertEqual(linked?.title, "Study guide")
+    }
+
+    func testAnInstalledEditableBookIsListedAsEditable() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let file = try LampModuleCompiler().compile(
+            data: Data(UserModulesFixture.book.utf8), sourceFilename: "guide.json",
+            destinationURL: store.documentsURL.appendingPathComponent("guide.lamp")
+        ).outputURL
+        _ = try await store.phone.conversionLibrary.install(from: file)
+        try await store.phone.load()
+        XCTAssertEqual(try store.books.getModule(id: "guide")?.isEditable, true)
+        XCTAssertEqual(try store.books.getAllModules().map(\.isEditable), [true])
+    }
+
+    /// Each book has its own file, so two can give a section the same ID.
+    func testSearchKeepsEachBooksSnippetWhereSectionsShareIDs() async throws {
+        let store = try await UserModulesFixture.claimed(in: self)
+        for (id, words) in [("alpha", "Connections in Luke"), ("beta", "Connections in John")] {
+            let source = try UserModulesFixture.empty(in: self)
+            try await source.write { db in
+                try db.execute(sql: """
+                    INSERT INTO modules(id, type, name, file_path) VALUES (:id, 'book', :id, :id || '.lamp');
+                    INSERT INTO book_modules(id, title, language, schema_version) VALUES (:id, :id, 'en', '1.0');
+                    INSERT INTO book_sections(id, module_id, section_id, section_type, title, depth,
+                                              order_index, content_json, search_text)
+                    VALUES ('first', :id, 'first', 'chapter', 'Opening', 0, 0, '[]', :words),
+                           ('second', :id, 'second', 'chapter', 'Closing', 0, 1, '[]', 'More ' || lower(:words));
+                    """, arguments: ["id": id, "words": words])
+            }
+            try await ModuleRebuild.withDatabase(kind: .book, moduleID: id, from: source.fileURL) {
+                _ = try await store.phone.library.installReporting(compiledDatabaseAt: $0)
+            }
+        }
+        try await store.phone.load()
+        for id in ["alpha", "beta"] {
+            XCTAssertEqual(try store.books.getBookSections(moduleId: id).map(\.id), ["first", "second"])
+        }
+        let hits = try ModuleSearch(database: store).search(
+            query: "connections", filter: ModuleSearchFilter(types: [.book], moduleIds: ["alpha", "beta"])
+        )
+        XCTAssertEqual(hits.map { "\($0.moduleId) \($0.id): \($0.snippet)" }.sorted(), [
+            "alpha first: <mark>Connections</mark> in Luke", "alpha second: More <mark>connections</mark> in luke",
+            "beta first: <mark>Connections</mark> in John", "beta second: More <mark>connections</mark> in john"
+        ])
     }
 
     func testRepeatedSectionIDsKeepEachBooksSnippet() throws {

@@ -88,6 +88,13 @@ final class DictionaryReadsTests: XCTestCase {
         XCTAssertEqual(modules.map(\.id), ids)
         XCTAssertEqual(modules.map(\.keyType), ["strongs-hebrew", "headword"])
         XCTAssertEqual(modules.map(\.name), ["Hebrew roots", "Themes"])
+        XCTAssertEqual(modules.map(\.type), [.dictionary, .dictionary])
+        XCTAssertEqual(modules.map(\.description), ["A short lexicon", nil])
+        XCTAssertEqual(modules.map(\.author), ["J. Smith", nil])
+        XCTAssertEqual(modules.map(\.version), ["1.0", nil])
+        XCTAssertEqual(modules.map(\.filePath), ["roots.lamp", "terms.lamp"])
+        XCTAssertEqual(modules.map(\.seriesFull), ["Word studies", nil])
+        XCTAssertEqual(modules.map(\.seriesAbbrev), ["WS", nil])
         XCTAssertEqual(try store.registry.getAllModules(type: .dictionary).map(\.id), ids)
         XCTAssertEqual(try store.registry.getAllModules().filter { $0.type == .dictionary }.map(\.id), ids)
         for index in modules.indices {
@@ -553,6 +560,66 @@ final class DictionaryReadsTests: XCTestCase {
         let request = LampModuleSearchRequest(query: "light", kinds: [.dictionary], includesDictionaryArticles: true)
         XCTAssertThrowsError(try LampModuleSearch.gather(request, perKind: 2, from: sources)) {
             XCTAssertTrue($0 is LampModuleSearch.ResultsNotOneForEachHit)
+        }
+    }
+
+    /// Two IDs that differ only in case share a folder on some disks, so
+    /// neither gets one. Which others count follows where the kind is read.
+    func testCarriedPicturesAvoidDictionariesWhereTheKindIsRead() async throws {
+        enum Twin { case none, oldStore, library }
+        let refused = LampModuleMediaReport.Outcome.leftAlone(.noPlaceHere)
+        for (twin, claimed, outcome) in [
+            (.none, false, .placed), (.oldStore, false, refused), (.oldStore, true, .placed), (.library, true, refused)
+        ] as [(Twin, Bool, LampModuleMediaReport.Outcome)] {
+            let label = "\(twin) claimed=\(claimed)"
+            let store = try UserModulesFixture.empty(in: self)
+            let documents = store.documentsURL
+            func compile(_ id: String) throws -> URL {
+                let folder = documents.appendingPathComponent(UUID().uuidString)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                return try LampModuleCompiler().compile(
+                    data: Data(UserModulesFixture.terms.replacingOccurrences(of: #""id":"terms""#, with: #""id":"\#(id)""#).utf8),
+                    sourceFilename: "\(id).json", destinationURL: folder.appendingPathComponent("\(id).lamp")
+                ).outputURL
+            }
+            switch twin {
+            case .none: break
+            case .oldStore:
+                try store.saveModule(Module(id: "WORDS", type: .dictionary, name: "Other", filePath: "WORDS.lamp"))
+            case .library: _ = try await store.phone.conversionLibrary.install(from: compile("WORDS"))
+            }
+            if claimed { try store.write { try store.recordClaim(.dictionary, in: $0) } }
+            try await store.phone.load()
+
+            let database = documents.appendingPathComponent("carrying.sqlite")
+            try LampZlib.decompress(fileAt: compile("words"), to: database)
+            let picture = Data("dawn".utf8)
+            let queue = try DatabaseQueue(path: database.path)
+            try await queue.write { db in
+                try db.execute(sql: """
+                    CREATE TABLE module_media (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL,
+                        sha256 TEXT NOT NULL, bytes BLOB NOT NULL);
+                    INSERT INTO module_media VALUES ('dawn.png', ?, ?, ?)
+                    """, arguments: [picture.count, LibrarySyncPass.digest(picture), picture])
+            }
+            try queue.close()
+            let prepared = try LampModuleMedia.prepare(
+                databaseAt: database, moduleID: "words", kind: .dictionary,
+                stagingFolder: documents.appendingPathComponent("media")
+            )
+            var placed: [LampModuleMedia.Placed] = []
+            let report = try ModuleSyncManager.forPass(in: store).placeCarriedMedia(
+                prepared, of: "words", type: .dictionary, libraryPaths: [],
+                conversionCache: ModuleMediaStorage(documentsURL: documents),
+                stagingFolder: documents.appendingPathComponent("placing"), placed: &placed
+            )
+            XCTAssertEqual(report.files.map(\.outcome), [outcome], label)
+            let cache = documents.appendingPathComponent("DictionaryMediaCache")
+            let folders = (try? FileManager.default.contentsOfDirectory(atPath: cache.path)) ?? []
+            XCTAssertEqual(folders, outcome == .placed ? ["words"] : [], label)
+            if outcome == .placed {
+                XCTAssertEqual(try Data(contentsOf: cache.appendingPathComponent("words/dawn.png")), picture, label)
+            }
         }
     }
 
