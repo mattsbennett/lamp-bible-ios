@@ -1040,15 +1040,15 @@ enum CommentaryPictureFixture {
 }
 
 /// The panel beside a reader numbered otherwise than English reads the
-/// English chapters its chapter covers (core-97), from a series installed
-/// here and a translation written straight to the database.
+/// English chapters its chapter covers (core-97), from a series and a
+/// translation installed here.
 final class CommentaryPanelCoveringTests: XCTestCase {
     private var manager: ModuleSyncManager!
     private var store: ModuleDatabase { manager.database }
     private var translations: TranslationDatabase!
 
     override func setUp() async throws {
-        manager = ModuleSyncManager(database: try await UserModulesFixture.claimed(in: self, except: [.translation]))
+        manager = ModuleSyncManager(database: try await UserModulesFixture.claimed(in: self))
         translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
     }
 
@@ -1058,20 +1058,15 @@ final class CommentaryPanelCoveringTests: XCTestCase {
         super.tearDown()
     }
 
-    /// A translation numbered by `versification`, with one row; written
-    /// straight to the database, not imported, as `ReaderPlacesTests` does.
-    private func installTranslation(_ name: String, versification: String, id given: String? = nil) throws -> String {
+    /// A translation numbered by `versification`, with one verse and
+    /// whatever `titles` it keeps as verse 0. Replaces one of the same `id`.
+    private func installTranslation(
+        _ name: String, versification: String, id given: String? = nil, titles: [Int] = []
+    ) async throws -> String {
         let id = given ?? "covering-\(name)-\(UUID().uuidString.prefix(8).lowercased())"
-        try store.write { db in
-            try db.execute(
-                sql: "INSERT INTO translations (id, name, abbreviation, language, versification) VALUES (?, ?, ?, 'en', ?)",
-                arguments: [id, name, name.prefix(4).uppercased(), versification]
-            )
-            try db.execute(
-                sql: "INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text) VALUES (?, 1001001, 1, 1, 1, 'In the beginning')",
-                arguments: [id]
-            )
-        }
+        var verses = [1_001_001: "In the beginning"]
+        for ref in titles { verses[ref] = "For the end" }
+        try await UserModulesFixture.installTranslation(id, name: name, versification: versification, verses: verses, in: store)
         return id
     }
 
@@ -1166,7 +1161,7 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     /// Psalm 151, which no English psalm holds, the empty page.
     func testASeptuagintReaderSeesTheEnglishPsalmsItsPsalmCovers() async throws {
         let series = try await installSeries()
-        let lxx = try installTranslation("lxx", versification: "lxx")
+        let lxx = try await installTranslation("lxx", versification: "lxx")
 
         let psalm50 = request(series: series, translation: lxx, book: 19, chapters: 50...50)
         XCTAssertEqual(psalm50.chapters, .covering([CommentaryChapter(book: 19, chapter: 51)]))
@@ -1186,7 +1181,7 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     /// The original's Malachi 3 shows the English 3 and 4.
     func testAHebrewReaderSeesBothEnglishChaptersOfMalachi3() async throws {
         let series = try await installSeries()
-        let hebrew = try installTranslation("hebrew", versification: "org")
+        let hebrew = try await installTranslation("hebrew", versification: "org")
         let malachi = request(series: series, translation: hebrew, book: 39, chapters: 3...3)
         XCTAssertEqual(try notes(malachi), ["Mal 3:1", "Mal 4:1"])
     }
@@ -1197,7 +1192,7 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     /// books' volumes, in order.
     func testAChapterCoveringAnotherBookReadsThatBooksVolume() async throws {
         let series = try await installSeries()
-        let lxx = try installTranslation("lxx", versification: "lxx")
+        let lxx = try await installTranslation("lxx", versification: "lxx")
         let ezra13 = request(series: series, translation: lxx, book: 15, chapters: 13...13)
         XCTAssertEqual(ezra13.book, 16)
         XCTAssertEqual(try notes(ezra13), ["Neh 3:1", "Neh 4:1"])
@@ -1211,7 +1206,7 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     /// that runs into 16 is on the page of 16; one of 15 alone is not.
     func testANoteBetweenTwoCoveredChaptersIsShown() async throws {
         let series = try await installSeries()
-        let russian = try installTranslation("russian", versification: "rso")
+        let russian = try await installTranslation("russian", versification: "rso")
         let romans = request(series: series, translation: russian, book: 45, chapters: 14...14)
         XCTAssertEqual(romans.chapters, .covering([CommentaryChapter(book: 45, chapter: 14), CommentaryChapter(book: 45, chapter: 16)]))
         XCTAssertEqual(try notes(romans), ["Rom 14:1", "Rom 15:30-16:2", "Rom 16:25"])
@@ -1221,12 +1216,12 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     /// and forgotten when translations change: one installed after the
     /// setting naming it arrived, as on a first sync, is read in its own
     /// numbering, not kept as English (found by Codex).
-    func testTheReadersNumberingIsReadAgainWhenTranslationsChange() throws {
+    func testTheReadersNumberingIsReadAgainWhenTranslationsChange() async throws {
         let id = "covering-late-\(UUID().uuidString.prefix(8).lowercased())"
         XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id, database: translations).place(book: 19, chapters: 50...50).shown,
                        [CommentaryChapter(book: 19, chapter: 50)])
         XCTAssertNil(CommentaryReaderNumbering.known(id), "a translation not yet installed was kept as English")
-        _ = try installTranslation("late", versification: "lxx", id: id)
+        _ = try await installTranslation("late", versification: "lxx", id: id)
         XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id, database: translations).place(book: 19, chapters: 50...50).shown,
                        [CommentaryChapter(book: 19, chapter: 51)])
         XCTAssertNotNil(CommentaryReaderNumbering.known(id))
@@ -1243,15 +1238,10 @@ final class CommentaryPanelCoveringTests: XCTestCase {
 
     /// The numbering is read with the titles the translation keeps as
     /// verse rows, which `readerVerse` asks of a title as `holds`.
-    func testTheReadersNumberingKnowsTheTitlesItKeepsAsVerses() throws {
-        let id = try installTranslation("titles", versification: "lxx")
+    func testTheReadersNumberingKnowsTheTitlesItKeepsAsVerses() async throws {
+        let id = try await installTranslation("titles", versification: "lxx")
         XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id, database: translations).titleVerses, [])
-        try store.write { db in
-            try db.execute(
-                sql: "INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text) VALUES (?, 19050000, 19, 50, 0, 'For the end')",
-                arguments: [id]
-            )
-        }
+        _ = try await installTranslation("titles", versification: "lxx", id: id, titles: [19_050_000])
         translations.forgetCoverage()
         let numbering = CommentaryReaderNumbering.read(translationID: id, database: translations)
         XCTAssertEqual(numbering.titleVerses, [19_050_000])
@@ -1264,7 +1254,7 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     /// a chapter whose verses are all English ones.
     func testAnEnglishReaderReadsAsBefore() async throws {
         let series = try await installSeries()
-        let english = try installTranslation("english", versification: "standard")
+        let english = try await installTranslation("english", versification: "standard")
         let psalm50 = request(series: series, translation: english, book: 19, chapters: 50...50)
         XCTAssertEqual(psalm50, CommentaryPanelRequest(series: series, book: 19, chapters: .numbered(50...50), fontSize: 17))
         XCTAssertEqual(try notes(psalm50), ["Ps 50:1"])
@@ -1274,7 +1264,8 @@ final class CommentaryPanelCoveringTests: XCTestCase {
             request(series: series, translation: english, book: 39, chapters: 3...4).chapters, .numbered(3...4)
         )
 
-        let hebrew = CommentaryReaderNumbering.read(translationID: try installTranslation("hebrew", versification: "org"), database: translations)
+        let hebrewID = try await installTranslation("hebrew", versification: "org")
+        let hebrew = CommentaryReaderNumbering.read(translationID: hebrewID, database: translations)
         XCTAssertEqual(
             CommentaryPanelRequest.shown(series: series, reader: hebrew.place(book: 1, chapters: 1...1), away: nil, fontSize: 17).chapters,
             .numbered(1...1)

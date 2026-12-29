@@ -221,8 +221,10 @@ final class PhoneLibraryTests: XCTestCase {
     }
 
     @concurrent func testTranslationImportBeforeFirstNotesListing() async throws {
-        let store = try registryStore([.notes])
+        let store = try registryStore([.notes, .translation])
         try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        try await store.phone.load()
+        XCTAssertNil(store.phone.editableNotes)
         let inventory = try ModuleSyncManager(database: store).translationImportLibrary()
         XCTAssertTrue(inventory.otherModuleIDs.contains("study"))
     }

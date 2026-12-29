@@ -60,14 +60,27 @@ final class TranslationReadsTests: XCTestCase {
         }
     }
 
-    // Compare content bytes, excluding only local dates, hash and row numbers.
-    private func answers(_ store: ModuleDatabase) throws -> [Data] {
+    /// What `compile` writes, as the app reads it: the content of each row,
+    /// without local dates, hash and row numbers.
+    private static let expected: [String] = {
+        let book = #"{"book_id":"Gen","book_number":1,"chapter_count":3,"id":"FIRST:1","name":"Beginnings","testament":"OT","translation_id":"FIRST"}"#
+        let verse = #"{"annotations_json":"[{\"data\":{\"strongs\":\"H1254\"},\"end\":4,\"start\":0,\"type\":\"strongs\"}]","book":1,"chapter":1,"cross_references_json":"[{\"offset\":4,\"refs\":[{\"sv\":43001001}]}]","paragraph":true,"ref":1001001,"text":"Made earth","translation_id":"FIRST","verse":1}"#
+        let headings = #"[{"before_verse":1,"book":1,"chapter":1,"kind":"division","level":2,"text":"Opening","translation_id":"FIRST"},{"before_verse":1,"book":1,"chapter":1,"level":1,"text":"Names","translation_id":"FIRST"}]"#
+        let later = #"{"book":1,"chapter":1,"paragraph":false,"ref":1001003,"text":"Made earth again","translation_id":"FIRST","verse":3},{"book":1,"chapter":3,"paragraph":false,"ref":1003002,"text":"Water","translation_id":"FIRST","verse":2}"#
+        return [
+            #"{"abbreviation":"FIRST","features_json":"{\"strongs\":true}","file_path":"FIRST.lamp","id":"FIRST","is_bundled":false,"language":"en","name":"Parallel","source_texts_json":"{\"annotations\":[{\"part\":\"strongs\",\"source\":\"Test\"}]}","text_direction":"ltr","versification":"org"}"#,
+            "[\(book)]", book, verse, headings, headings, headings, "[\(verse),\(later)]",
+            #"["<mark>Made<\/mark> earth"]"#, "[1001001,1001003]"
+        ]
+    }()
+
+    private func answers(_ store: ModuleDatabase) throws -> (rows: [String], fingerprint: String) {
         let reads = store.translations
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        var result: [Data] = []
-        func save<T: Encodable>(_ value: T) throws { result.append(try encoder.encode(value)) }
+        var result: [String] = []
+        func save<T: Encodable>(_ value: T) throws { result.append(String(decoding: try encoder.encode(value), as: UTF8.self)) }
         let ids = [id, "SECOND"]
         XCTAssertEqual(try reads.getAllTranslations().map(\.id).sorted(), ids)
         let language = "en", missing = "de"
@@ -119,7 +132,7 @@ final class TranslationReadsTests: XCTestCase {
         let key = "H1254"
         let source = try reads.verseSource(for: id)
         let index = try StrongsIndex.inMemory()
-        try save(index.fingerprint(of: id, source: source))
+        let fingerprint = try index.fingerprint(of: id, source: source)
         XCTAssertEqual(try index.buildAndWait(id, from: source), 1)
         XCTAssertEqual(index.refs(translationId: id, key: key, source: source), [ref])
         XCTAssertEqual(try reads.countStrongsOccurrences(translationId: id, strongsNum: key, bookRange: nil), 1)
@@ -145,21 +158,21 @@ final class TranslationReadsTests: XCTestCase {
         let split = try api.searchAllTranslations(query: "earth", translationIds: selected, limit: 2)
         XCTAssertEqual(split.results.map(\.translationId), ids)
         XCTAssertTrue(try api.searchAllTranslations(query: "earth", translationIds: selected, bookRange: 2...3).results.isEmpty)
-        return result
+        return (result, fingerprint)
     }
 
     func testEveryReadOnOriginalArchiveAndRebuild() async throws {
+        var fingerprints: [String] = []
         for rebuild in [false, true] {
             let store = try UserModulesFixture.empty(in: self)
             try await install(store, rebuild: rebuild)
             try await store.phone.load()
-            let old = store.translations
-            let expected = try answers(store)
             try claim(store)
-            XCTAssertFalse(old.claimed)
-            XCTAssertNil(try old.getVerse(translationId: id, ref: ref))
-            XCTAssertEqual(try answers(store), expected)
+            let found = try answers(store)
+            XCTAssertEqual(found.rows, Self.expected, "Rebuilt: \(rebuild)")
+            fingerprints.append(found.fingerprint)
         }
+        XCTAssertEqual(fingerprints.first, fingerprints.last)
     }
 
     private enum MinimalLayout {
@@ -465,7 +478,7 @@ final class TranslationReadsTests: XCTestCase {
     func testPickerRecognizesNehemiahWithinEzra() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try UserModulesFixture.copy(compile(id, in: store), into: store)
-        try store.write { db in
+        try await store.write { [id] db in
             for book in 2...66 where book != 16 {
                 try db.execute(sql: """
                     INSERT INTO translation_books(id, translation_id, book_number, book_id, name, testament, chapter_count)
@@ -474,17 +487,15 @@ final class TranslationReadsTests: XCTestCase {
                                      book < 40 ? "OT" : "NT", book == 15 ? 23 : 1])
             }
         }
+        try await UserModulesFixture.move([.translation], in: store)
         let database = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
         XCTAssertTrue(database.holdsWholeBible(translationId: id))
     }
 
-    func testMainThreadMatrixAndRemovalBypassOldCaches() async throws {
+    func testMainThreadMatrixAndRemoval() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try await install(store)
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
-        XCTAssertTrue(api.installedTranslationIDs().contains(id))
-        XCTAssertEqual(api.chapterCounts(translationId: id), [1: 3])
-        XCTAssertEqual(api.ownBookNames(translationId: id), [1: "Beginnings"])
         try await store.phone.load()
         try claim(store)
         try await MainActor.run {
@@ -2194,7 +2205,7 @@ final class TranslationReadsTests: XCTestCase {
         try await search.value
     }
 
-    func testSearchStillThrowsOnMainCancellationAndLegacyFailure() async throws {
+    func testSearchStillThrowsOnMainAndCancellation() async throws {
         let (store, api) = try await searchFixture()
         try await MainActor.run {
             for ids: Set<String>? in [[self.id], ["BSB"], nil] {
@@ -2211,36 +2222,28 @@ final class TranslationReadsTests: XCTestCase {
             _ = try await cancelled.value
             XCTFail("Expected cancellation")
         } catch is CancellationError {}
-        let legacy = try UserModulesFixture.empty(in: self)
-        try legacy.write { try $0.execute(sql: "ALTER TABLE translations RENAME TO inaccessible_translations") }
-        XCTAssertThrowsError(try TranslationDatabase(userDb: legacy).searchAllTranslations(query: "earth", translationIds: [id]))
     }
 
-    func testBibleSearchFallsBackForDeletedSubjectBeforeAndAfterClaim() async throws {
+    func testBibleSearchFallsBackForDeletedSubject() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let result = try compile("SECOND", in: store, key: "H9999", word: "earthprobe")
-        try UserModulesFixture.copy(result, into: store)
         _ = try await store.phone.conversionLibrary.install(from: result.outputURL)
-        for claimed in [false, true] {
-            if claimed {
-                try claim(store)
-                try await store.phone.load()
-            }
-            let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
-            XCTAssertNil(try api.resolvedID("DELETED"))
-            for strongs in [false, true] {
-                let context = "claimed = \(claimed), strongs = \(strongs)"
-                do {
-                    let page = try BibleSearch.run(query: strongs ? "H9999" : "earthprobe", strongs: strongs,
-                                                   translationId: "DELETED", bookRange: 1...1, shown: 5, database: api)
-                    XCTAssertEqual(page.scripture?.note(shortName: { $0 }), "None in DELETED", context)
-                    XCTAssertEqual(page.scripture?.choice.translationID, "SECOND", context)
-                    XCTAssertEqual(page.total, strongs ? 1 : 2, context)
-                    XCTAssertEqual(page.results.map(\.id).sorted(), strongs ? [ref] : [ref, ref + 2], context)
-                    XCTAssertEqual(page.unsearched, [], context)
-                } catch {
-                    XCTFail("\(context) threw \(error)")
-                }
+        try claim(store)
+        try await store.phone.load()
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        XCTAssertNil(try api.resolvedID("DELETED"))
+        for strongs in [false, true] {
+            let context = "strongs = \(strongs)"
+            do {
+                let page = try BibleSearch.run(query: strongs ? "H9999" : "earthprobe", strongs: strongs,
+                                               translationId: "DELETED", bookRange: 1...1, shown: 5, database: api)
+                XCTAssertEqual(page.scripture?.note(shortName: { $0 }), "None in DELETED", context)
+                XCTAssertEqual(page.scripture?.choice.translationID, "SECOND", context)
+                XCTAssertEqual(page.total, strongs ? 1 : 2, context)
+                XCTAssertEqual(page.results.map(\.id).sorted(), strongs ? [ref] : [ref, ref + 2], context)
+                XCTAssertEqual(page.unsearched, [], context)
+            } catch {
+                XCTFail("\(context) threw \(error)")
             }
         }
     }

@@ -600,8 +600,10 @@ final class TranslationCatalogTests: XCTestCase {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             XCTAssertEqual(try encoder.encode(summary.module), try encoder.encode(expected))
-            XCTAssertEqual(try encoder.encode(summary.books), try encoder.encode(store.translations.getTranslationBooks(translationId: id)))
-            let numbering = try store.versification(of: expected)
+            XCTAssertEqual(try encoder.encode(summary.books), try encoder.encode(store.read {
+                try TranslationRows.getTranslationBooks($0, translationId: id)
+            }))
+            let numbering = try store.read { try LampVersification.declared(in: $0, translationID: id) }
             XCTAssertEqual(summary.versification.scheme, numbering.scheme)
             XCTAssertEqual(summary.versification.verseCounts, numbering.verseCounts)
             try store.read { db in

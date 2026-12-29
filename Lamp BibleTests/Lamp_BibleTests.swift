@@ -5120,9 +5120,10 @@ final class ModuleSettingsTests: XCTestCase {
         var settings = UserSettings()
         for installed in [["ESV"], ["ESVs"], ["ESV", "ESVs"]] {
             let store = try UserModulesFixture.empty(in: self)
-            try store.write { db in
+            try await store.write { db in
                 for id in installed { try UserModulesFixture.addTranslation(id, in: db) }
             }
+            try await UserModulesFixture.move([.translation], in: store)
             let aliases = ModuleSettingsView.translationAliases(in: TranslationDatabase(userDb: store))
             settings.hiddenTranslations = "ESVs,ESV,other"
             ModuleSettingsView.VisibilityEdit(field: \.hiddenTranslations, installed: installed,
@@ -19349,7 +19350,7 @@ final class SearchFeatureTests: XCTestCase {
 /// where it has none, by core's `LampScriptureChoice`. "Jehovah" is the
 /// bundled ASV's (5,821 verses) and YLT's (5,787), not BSB's.
 final class ScriptureFallbackTests: XCTestCase {
-    func testTheBibleSearchFallsBackToTheTranslationWithTheMostMatches() throws {
+    @concurrent func testTheBibleSearchFallsBackToTheTranslationWithTheMostMatches() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         let found = try BibleSearch.run(query: "JEHOVAH", strongs: false, translationId: bundledID("BSBs"), bookRange: nil, shown: 10)
         let scripture = try XCTUnwrap(found.scripture)
@@ -19372,7 +19373,7 @@ final class ScriptureFallbackTests: XCTestCase {
         XCTAssertEqual(none.total, 0)
     }
 
-    func testAKeySearchFallsBackAmongTheTaggedTranslations() throws {
+    @concurrent func testAKeySearchFallsBackAmongTheTaggedTranslations() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         // The Hebrew Old Testament has no G26: a tagged translation's verses.
         let found = try BibleSearch.run(query: "G26", strongs: true, translationId: "TAHOT", bookRange: nil, shown: 5)
@@ -19562,14 +19563,14 @@ final class StrongsIndexTests: XCTestCase {
         XCTAssertEqual(index.refs(translationId: "T", key: "G26", source: source), [40_001_001, 40_001_002])
     }
 
-    func testTheAppsIndexIsBuiltAtLaunchAndMakesASearchALookup() throws {
+    @concurrent func testTheAppsIndexIsBuiltAtLaunchAndMakesASearchALookup() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         let source = BundledModuleDatabase.shared
         // The launch queued every tagged translation; wait for the BSB.
         StrongsIndex.shared.prepare(readerTranslationId: bundledID("BSBs"))
         let deadline = Date().addingTimeInterval(180)
         while StrongsIndex.shared.refs(translationId: bundledID("BSBs"), key: "G25", source: source) == nil, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.5)
+            try await Task.sleep(for: .seconds(0.5))
         }
         let started = Date()
         let total = try TranslationDatabase.shared.countStrongsOccurrences(translationId: bundledID("BSBs"), strongsNum: "G25")
@@ -19596,7 +19597,7 @@ final class StrongsIndexTests: XCTestCase {
         XCTAssertNotEqual(try afresh.fingerprint(of: "T", source: source), before)
     }
 
-    func testTheIndexOfTheBSBCountsAsTheScanDoes() throws {
+    @concurrent func testTheIndexOfTheBSBCountsAsTheScanDoes() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         let source = BundledModuleDatabase.shared
         let index = try StrongsIndex.inMemory()
@@ -20080,7 +20081,7 @@ final class DictionaryStylingTests: XCTestCase {
 final class TranslationIDRenameTests: XCTestCase {
     /// Against the bundle as it is, before the switch or after: the
     /// spelling it doesn't carry reaches the one it does.
-    func testEitherSpellingReachesTheInstalledTranslation() throws {
+    @concurrent func testEitherSpellingReachesTheInstalledTranslation() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         let database = TranslationDatabase.shared
         let installed = database.installedTranslationIDs()
@@ -20108,32 +20109,39 @@ final class TranslationIDRenameTests: XCTestCase {
 
     /// The hidden list under each state of the rename: only the old ID
     /// installed, only the new, and both, which stay apart.
-    func testTheHiddenListHidesByEitherSpellingButKeepsBothApart() throws {
-        func hidden(_ list: String, _ installed: [String]) throws -> Set<String> {
+    func testTheHiddenListHidesByEitherSpellingButKeepsBothApart() async throws {
+        func hidden(_ list: String, _ installed: [String]) async throws -> Set<String> {
             let store = try UserModulesFixture.empty(in: self)
-            try store.write { db in
+            try await store.write { db in
                 for id in installed { try UserModulesFixture.addTranslation(id, in: db) }
             }
+            try await UserModulesFixture.move([.translation], in: store)
             return TranslationDatabase(userDb: store).hiddenTranslationIDs(in: list)
         }
         // Neither spelling of ESV is bundled. Exercise each on its own and together.
-        XCTAssertEqual(try hidden("ESVs", ["ESVs"]), ["ESVs"])
-        XCTAssertEqual(try hidden("ESVs", ["ESV"]), ["ESV"])
-        XCTAssertEqual(try hidden("ESV", ["ESVs"]), ["ESVs"])
-        XCTAssertEqual(try hidden("ESVs", ["ESVs", "ESV"]), ["ESVs"])
-        XCTAssertEqual(try hidden("ESV,Gone", ["ESVs", "ESV"]), ["ESV"])
-        XCTAssertEqual(try hidden("", []), [])
+        for (list, installed, expected) in [
+            ("ESVs", ["ESVs"], ["ESVs"]),
+            ("ESVs", ["ESV"], ["ESV"]),
+            ("ESV", ["ESVs"], ["ESVs"]),
+            ("ESVs", ["ESVs", "ESV"], ["ESVs"]),
+            ("ESV,Gone", ["ESVs", "ESV"], ["ESV"]),
+            ("", [], []),
+        ] as [(String, [String], Set<String>)] {
+            let ids = try await hidden(list, installed)
+            XCTAssertEqual(ids, expected, "\(list) with \(installed)")
+        }
     }
 
-    func testALegacySelectionSurvivesTheRename() throws {
+    func testALegacySelectionSurvivesTheRename() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let api = TranslationDatabase(userDb: store)
         XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("BSBs", in: api), "BSB")
         XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("ASVs", in: api), "ASV")
         XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("BBE", in: api), "BSB")
-        try store.write { db in
+        try await store.write { db in
             for id in ["BSBs", "ESVs", "ESV"] { try UserModulesFixture.addTranslation(id, in: db) }
         }
+        try await UserModulesFixture.move([.translation], in: store)
         XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("BBE", in: api), "BSBs")
         XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("ESVs", in: api), "ESVs")
     }
@@ -24387,9 +24395,12 @@ final class TranslationVerseOffsetTests: XCTestCase {
     /// From the bundle: TAHOT's Genesis 1:1, whose seven tags the reader
     /// set on the wrong words, and past the verse's end, counted by
     /// Character.
-    func testTheBundledHebrewTagsFallOnTheirWords() throws {
+    func testTheBundledHebrewTagsFallOnTheirWords() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
-        let verse = try XCTUnwrap(TranslationDatabase.shared.getVerse(translationId: "TAHOT", ref: 1_001_001))
+        let bundled = try await Task.detached {
+            try TranslationDatabase.shared.getVerse(translationId: "TAHOT", ref: 1_001_001)
+        }.value
+        let verse = try XCTUnwrap(bundled)
         let annotations = try XCTUnwrap(verse.annotations)
         let runs = ReaderTaggedWordTests.drawn(verse.text, annotations: annotations)
         XCTAssertEqual(runs.map(\.text).joined(), verse.text)
@@ -24818,7 +24829,10 @@ final class ReaderPoetryLinesTests: XCTestCase {
     /// Strong's tag and a highlight still on its own words.
     func testTagsAndHighlightsLandOnTheirWordsInAHebrewPoetryVerse() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
-        var verse = try XCTUnwrap(TranslationDatabase.shared.getVerse(translationId: "TAHOT", ref: 19_001_001))
+        let bundled = try await Task.detached {
+            try TranslationDatabase.shared.getVerse(translationId: "TAHOT", ref: 19_001_001)
+        }.value
+        var verse = try XCTUnwrap(bundled)
         let offsets = LampVerseOffsets(verse.text)
         XCTAssertNotEqual(offsets.scalarCount, offsets.characterCount, "pointed: its counts differ")
         // A line after the second and the fourth spaces

@@ -356,12 +356,14 @@ class DeepLinkManager: ObservableObject {
     /// only when cancelled.
     @concurrent nonisolated static func commentaryRoute(
         _ link: LampApplicationLink, readerTranslationID: String, fontSize: Double,
-        store: @Sendable () -> ModuleDatabase = { .shared }
+        store: @Sendable () -> ModuleDatabase = { .shared },
+        translations: @Sendable () -> TranslationDatabase = { .shared }
     ) async throws -> CommentaryRoute {
         let opening = try await CommentaryLinkOpener.read(link, fontSize: fontSize, user: store())
         guard case .passage(let reference, let endReference) = opening else { return .opening(opening) }
         try Task.checkCancellation()
-        guard let start = ReaderPlaces.opens(reference, through: endReference, in: readerTranslationID)?.start else {
+        let place = ReaderPlaces.opens(reference, through: endReference, in: readerTranslationID, database: translations())
+        guard let start = place?.start else {
             return .nowhere
         }
         return .reader(verse: start, translationID: readerTranslationID)

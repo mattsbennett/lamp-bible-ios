@@ -527,16 +527,18 @@ final class RealmMigrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
-    func testRetiredLegacyTranslationSelectionFallsBackToBSB() throws {
+    func testRetiredLegacyTranslationSelectionFallsBackToBSB() async throws {
         let store = try UserModulesFixture.empty(in: self)
-        try store.write { try UserModulesFixture.addTranslation("BSBs", in: $0) }
+        try await store.write { try UserModulesFixture.addTranslation("BSBs", in: $0) }
+        try await UserModulesFixture.move([.translation], in: store)
         let resolved = try RealmMigrator.resolveMigratedTranslationId("BBE", in: TranslationDatabase(userDb: store))
         XCTAssertEqual(resolved, "BSBs")
     }
 
-    func testAvailableLegacyTranslationSelectionIsPreserved() throws {
+    func testAvailableLegacyTranslationSelectionIsPreserved() async throws {
         let store = try UserModulesFixture.empty(in: self)
-        try store.write { try UserModulesFixture.addTranslation("BSBs", in: $0) }
+        try await store.write { try UserModulesFixture.addTranslation("BSBs", in: $0) }
+        try await UserModulesFixture.move([.translation], in: store)
         let resolved = try RealmMigrator.resolveMigratedTranslationId("YLT", in: TranslationDatabase(userDb: store))
         XCTAssertEqual(resolved, "YLT")
     }

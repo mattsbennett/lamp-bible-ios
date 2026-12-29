@@ -8,53 +8,31 @@ import LampModuleKit
 /// translation: core's `readerOpens`, asked of the translation's own
 /// numbering and rows.
 final class ReaderPlacesTests: XCTestCase {
-    private let database = ModuleDatabase.shared
-    private var installed: [String] = []
+    private var store: ModuleDatabase!
+    private var translations: TranslationDatabase!
+
+    override func setUp() async throws {
+        store = try await UserModulesFixture.claimed(in: self)
+        translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+    }
 
     override func tearDown() {
-        for id in installed { remove(id) }
-        installed = []
+        store = nil
+        translations = nil
         super.tearDown()
     }
 
     /// A translation holding a row for each of `verses`, numbered by
-    /// `versification` with `departures`; removed when the test ends. Its
-    /// rows are written straight to the database, not imported: an import
-    /// would publish it to a synced library, if the test host has one.
+    /// `versification` with `departures`.
     private func installTranslation(
         _ name: String, versification: String? = nil, departures: [String]? = nil, verses: [Int]
-    ) throws -> String {
+    ) async throws -> String {
         let id = "places-\(name)-\(UUID().uuidString.prefix(8).lowercased())"
-        installed.append(id)
-        let mappings = try departures.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
-        try database.write { db in
-            try db.execute(
-                sql: """
-                    INSERT INTO translations (id, name, abbreviation, language, versification, versification_mappings)
-                    VALUES (?, ?, ?, 'en', ?, ?)
-                    """,
-                arguments: [id, name, name.prefix(4).uppercased(), versification ?? "standard", mappings]
-            )
-            for ref in verses {
-                try db.execute(
-                    sql: """
-                        INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                    arguments: [id, ref, ref / 1_000_000, ref / 1_000 % 1_000, ref % 1_000, "Verse \(ref)"]
-                )
-            }
-        }
+        try await UserModulesFixture.installTranslation(
+            id, name: name, versification: versification, departures: departures,
+            verses: Dictionary(uniqueKeysWithValues: verses.map { ($0, "Verse \($0)") }), in: store
+        )
         return id
-    }
-
-    private func remove(_ id: String) {
-        try? database.write { db in
-            for table in ["translation_headings", "translation_verses", "translation_books"] {
-                try db.execute(sql: "DELETE FROM \(table) WHERE translation_id = ?", arguments: [id])
-            }
-            try db.execute(sql: "DELETE FROM translations WHERE id = ?", arguments: [id])
-        }
     }
 
     private static func psalm3(withTitleRow: Bool) -> [Int] {
@@ -63,76 +41,76 @@ final class ReaderPlacesTests: XCTestCase {
 
     /// A translation's departures from its scheme move the passage: its
     /// Romans 14 holds the doxology the English scheme numbers 16:25–27.
-    func testATranslationsDeparturesMoveThePassage() throws {
-        let id = try installTranslation(
+    func testATranslationsDeparturesMoveThePassage() async throws {
+        let id = try await installTranslation(
             "departures", departures: ["ROM 14:24-26 = ROM 16:25-27"],
             verses: [45_014_010, 45_014_024, 45_014_025, 45_014_026]
         )
         XCTAssertEqual(
-            ReaderPlaces.opens(45_016_025, through: 45_016_027, in: id),
+            ReaderPlaces.opens(45_016_025, through: 45_016_027, in: id, database: translations),
             LampVersification.ReaderPlace(start: 45_014_024, end: 45_014_026)
         )
         // A verse the departures don't touch opens where it is.
-        XCTAssertEqual(ReaderPlaces.opens(45_014_010, in: id), LampVersification.ReaderPlace(start: 45_014_010, end: nil))
+        XCTAssertEqual(ReaderPlaces.opens(45_014_010, in: id, database: translations), LampVersification.ReaderPlace(start: 45_014_010, end: nil))
     }
 
     /// A psalm's title, verse 0, is the verse where the translation keeps a
     /// row for it, and opens at verse 1 below it where it keeps none.
-    func testAPsalmsTitleOpensAtItsRowOrAtVerseOne() throws {
-        let withRow = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
-        let without = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
-        XCTAssertEqual(ReaderPlaces.opens(19_003_000, in: withRow)?.start, 19_003_000)
-        XCTAssertEqual(ReaderPlaces.opens(19_003_000, in: without)?.start, 19_003_001)
+    func testAPsalmsTitleOpensAtItsRowOrAtVerseOne() async throws {
+        let withRow = try await installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let without = try await installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        XCTAssertEqual(ReaderPlaces.opens(19_003_000, in: withRow, database: translations)?.start, 19_003_000)
+        XCTAssertEqual(ReaderPlaces.opens(19_003_000, in: without, database: translations)?.start, 19_003_001)
 
         // What a preview reads: mapped only for a passage Lamp names; one in
         // the translation's own numbering is read as it is.
         XCTAssertEqual(
-            ReaderPlaces.shown(19_003_000, through: nil, in: without, namedByLamp: true)?.start, 19_003_001
+            ReaderPlaces.shown(19_003_000, through: nil, in: without, namedByLamp: true, database: translations)?.start, 19_003_001
         )
         XCTAssertEqual(
-            ReaderPlaces.shown(19_003_000, through: nil, in: without, namedByLamp: false),
+            ReaderPlaces.shown(19_003_000, through: nil, in: without, namedByLamp: false, database: translations),
             LampVersification.ReaderPlace(start: 19_003_000, end: nil)
         )
     }
 
     /// A link to a whole chapter ends on 999, the chapter's end: it opens the
     /// chapter, not its first verse alone.
-    func testAWholeChapterKeepsItsEnd() throws {
-        let id = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+    func testAWholeChapterKeepsItsEnd() async throws {
+        let id = try await installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
         XCTAssertEqual(
-            ReaderPlaces.opens(19_003_001, through: 19_003_999, in: id),
+            ReaderPlaces.opens(19_003_001, through: 19_003_999, in: id, database: translations),
             LampVersification.ReaderPlace(start: 19_003_001, end: 19_003_008)
         )
     }
 
     /// A verse the translation's numbering has but its rows don't, as a
     /// psalm in a translation of one chapter, has nowhere to open.
-    func testAVerseWithNoRowOpensNothing() throws {
-        let id = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
-        XCTAssertNotNil(ReaderPlaces.opens(19_003_001, in: id))
-        XCTAssertNil(ReaderPlaces.opens(19_004_001, in: id))
+    func testAVerseWithNoRowOpensNothing() async throws {
+        let id = try await installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        XCTAssertNotNil(ReaderPlaces.opens(19_003_001, in: id, database: translations))
+        XCTAssertNil(ReaderPlaces.opens(19_004_001, in: id, database: translations))
     }
 
     /// A translation numbered by another scheme opens the English verse at
     /// its own, and a verse it doesn't have opens nothing.
-    func testAnotherSchemeOpensItsOwnVerse() throws {
-        let id = try installTranslation("septuagint", versification: "lxx", verses: [19_050_003])
-        XCTAssertEqual(ReaderPlaces.opens(19_051_001, in: id)?.start, 19_050_003)
-        XCTAssertNil(ReaderPlaces.opens(2_036_009, in: id))
+    func testAnotherSchemeOpensItsOwnVerse() async throws {
+        let id = try await installTranslation("septuagint", versification: "lxx", verses: [19_050_003])
+        XCTAssertEqual(ReaderPlaces.opens(19_051_001, in: id, database: translations)?.start, 19_050_003)
+        XCTAssertNil(ReaderPlaces.opens(2_036_009, in: id, database: translations))
     }
 
     /// A verse one translation shows opens in another where core says: from
     /// a Bible keeping a psalm's title as verse 0 to one keeping it as a
     /// heading, verse 1; from the Hebrew's own numbering, its counterpart.
-    func testAVerseInOneTranslationOpensWhereAnotherShowsIt() throws {
-        let titled = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
-        let untitled = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
-        let hebrew = try installTranslation("hebrew", versification: "org", verses: [19_051_003])
-        let english = try installTranslation("english", verses: [19_051_001])
-        XCTAssertEqual(ReaderPlaces.opens(19_003_000, from: titled, in: untitled)?.start, 19_003_001)
-        XCTAssertEqual(ReaderPlaces.opens(19_003_000, from: titled, in: titled)?.start, 19_003_000)
-        XCTAssertEqual(ReaderPlaces.opens(19_051_003, from: hebrew, in: english)?.start, 19_051_001)
-        XCTAssertNil(ReaderPlaces.opens(19_051_003, from: "not-installed", in: english))
+    func testAVerseInOneTranslationOpensWhereAnotherShowsIt() async throws {
+        let titled = try await installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let untitled = try await installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let hebrew = try await installTranslation("hebrew", versification: "org", verses: [19_051_003])
+        let english = try await installTranslation("english", verses: [19_051_001])
+        XCTAssertEqual(ReaderPlaces.opens(19_003_000, from: titled, in: untitled, database: translations)?.start, 19_003_001)
+        XCTAssertEqual(ReaderPlaces.opens(19_003_000, from: titled, in: titled, database: translations)?.start, 19_003_000)
+        XCTAssertEqual(ReaderPlaces.opens(19_051_003, from: hebrew, in: english, database: translations)?.start, 19_051_001)
+        XCTAssertNil(ReaderPlaces.opens(19_051_003, from: "not-installed", in: english, database: translations))
         // A whole chapter named in the Hebrew's numbering ends at its last
         // verse there, Psalm 3:9, which is the English 3:8.
         XCTAssertEqual(ReaderPlaces.chapterEnd(19_003_999, in: .standard(.original)), 19_003_009)
@@ -141,7 +119,7 @@ final class ReaderPlacesTests: XCTestCase {
 
     /// A translation that isn't installed has nowhere to open anything.
     func testATranslationNotInstalledOpensNothing() {
-        XCTAssertNil(ReaderPlaces.opens(43_003_016, in: "places-not-installed-\(UUID().uuidString)"))
+        XCTAssertNil(ReaderPlaces.opens(43_003_016, in: "places-not-installed-\(UUID().uuidString)", database: translations))
     }
 
     /// A preview maps only a verse Lamp names: in a host whose references
@@ -164,21 +142,24 @@ final class ReaderPlacesTests: XCTestCase {
     /// it: a preview's arrow sends one already resolved.
     @MainActor
     func testALinkFromOutsideOpensItsPassageWhereTheReadersTranslationShowsIt() async throws {
-        let titled = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
-        let untitled = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let titled = try await installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let untitled = try await installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let store = try XCTUnwrap(store), translations = try XCTUnwrap(translations)
         let module = "places-absent-\(UUID().uuidString.prefix(8).lowercased())"
         let url = try XCTUnwrap(URL(string: "lampbible://commentary?module=\(module)&sv=19003000"))
         let link = try XCTUnwrap(DeepLinkManager.commentaryLink(in: url))
         for (translation, verse) in [(titled, 19_003_000), (untitled, 19_003_001)] {
             guard case .reader(let start, let shown) = try await DeepLinkManager.commentaryRoute(
-                link, readerTranslationID: translation, fontSize: 17
+                link, readerTranslationID: translation, fontSize: 17, store: { store }, translations: { translations }
             ) else { return XCTFail(translation) }
             XCTAssertEqual(start, verse, translation)
             XCTAssertEqual(shown, translation)
         }
         // Nowhere in a translation without the psalm: nothing opens.
-        let gospel = try installTranslation("gospel", verses: [43_003_016])
-        guard case .nowhere = try await DeepLinkManager.commentaryRoute(link, readerTranslationID: gospel, fontSize: 17) else {
+        let gospel = try await installTranslation("gospel", verses: [43_003_016])
+        guard case .nowhere = try await DeepLinkManager.commentaryRoute(
+            link, readerTranslationID: gospel, fontSize: 17, store: { store }, translations: { translations }
+        ) else {
             return XCTFail("a passage the reader can't show opened")
         }
 
@@ -193,14 +174,14 @@ final class ReaderPlacesTests: XCTestCase {
     /// verse 1 in a reader keeping it as a heading. In the same translation
     /// it opens where it is, even numbered otherwise than English.
     func testAnAnalysisVerseOpensWhereTheHostsReaderShowsIt() async throws {
-        let titled = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
-        let untitled = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
-        let hebrew = try installTranslation("hebrew", versification: "org", verses: [19_051_003])
+        let titled = try await installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let untitled = try await installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let hebrew = try await installTranslation("hebrew", versification: "org", verses: [19_051_003])
         let source = ReaderSource(reference: 19_003_000, translationID: titled)
-        let toUntitled = await ReaderDestination.start(of: source, in: untitled)
-        let toTitled = await ReaderDestination.start(of: source, in: titled)
+        let toUntitled = await ReaderDestination.start(of: source, in: untitled, database: translations)
+        let toTitled = await ReaderDestination.start(of: source, in: titled, database: translations)
         let hebrewInItself = await ReaderDestination.start(
-            of: ReaderSource(reference: 19_051_003, translationID: hebrew), in: hebrew
+            of: ReaderSource(reference: 19_051_003, translationID: hebrew), in: hebrew, database: translations
         )
         XCTAssertEqual(toUntitled, 19_003_001)
         XCTAssertEqual(toTitled, 19_003_000)
@@ -213,16 +194,16 @@ final class ReaderPlacesTests: XCTestCase {
     /// numbered as the Hebrew, the row lands on the title at 3:1; mapped
     /// again from the preview, it would land on 3:2 (found by Codex).
     func testASeptuagintRowOpensFromItsHebrewReference() async throws {
-        let untitled = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
-        let hebrew = try installTranslation("hebrew", versification: "org", verses: [19_003_001, 19_003_002])
+        let untitled = try await installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let hebrew = try await installTranslation("hebrew", versification: "org", verses: [19_003_001, 19_003_002])
         let row = SeptuagintLoader.Verse(
             reference: 19_003_001, opensAt: 19_003_001, isTitle: true, hebrewTranslationID: hebrew
         )
         let source = row.readerSource(shownIn: untitled)
         XCTAssertEqual(source, ReaderSource(reference: 19_003_001, translationID: hebrew))
-        let fromRow = await ReaderDestination.start(of: source, in: hebrew)
+        let fromRow = await ReaderDestination.start(of: source, in: hebrew, database: translations)
         let fromPreview = await ReaderDestination.start(
-            of: ReaderSource(reference: row.shownReference, translationID: untitled), in: hebrew
+            of: ReaderSource(reference: row.shownReference, translationID: untitled), in: hebrew, database: translations
         )
         XCTAssertEqual(fromRow, 19_003_001)
         XCTAssertEqual(fromPreview, 19_003_002, "the case the Hebrew reference avoids")
@@ -268,9 +249,9 @@ final class ReaderPlacesTests: XCTestCase {
     /// is, though its declared scheme doesn't number it, as the bundled
     /// Septuagint holds Proverbs 24:35 (found by Codex).
     func testAVerseOpensInItsOwnTranslationWhereItsSchemeLacksIt() async throws {
-        let id = try installTranslation("extra", verses: [20_024_034, 20_024_035])
-        XCTAssertNil(ReaderPlaces.opens(20_024_035, from: id, in: id), "the scheme numbers Proverbs 24:35 after all")
-        let start = await ReaderDestination.start(of: ReaderSource(reference: 20_024_035, translationID: id), in: id)
+        let id = try await installTranslation("extra", verses: [20_024_034, 20_024_035])
+        XCTAssertNil(ReaderPlaces.opens(20_024_035, from: id, in: id, database: translations), "the scheme numbers Proverbs 24:35 after all")
+        let start = await ReaderDestination.start(of: ReaderSource(reference: 20_024_035, translationID: id), in: id, database: translations)
         XCTAssertEqual(start, 20_024_035)
     }
 
@@ -279,12 +260,12 @@ final class ReaderPlacesTests: XCTestCase {
     /// to show it (an Old Testament verse in a New Testament alone), so the
     /// preview stays open to read.
     func testOpenInReaderIsHiddenWhereThereIsNowhereToGo() async throws {
-        let titled = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
-        let gospel = try installTranslation("gospel", verses: [43_003_016])
+        let titled = try await installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let gospel = try await installTranslation("gospel", verses: [43_003_016])
         let key = VersePreviewSheet.StartKey(
             source: ReaderSource(reference: 19_003_001, translationID: titled), readerTranslationID: gospel
         )
-        let nowhere = await ReaderDestination.start(of: key.source, in: gospel)
+        let nowhere = await ReaderDestination.start(of: key.source, in: gospel, database: translations)
         XCTAssertNil(nowhere)
         XCTAssertNil(VersePreviewSheet.openStart(nil, for: key), "offered before it was read")
         XCTAssertNil(VersePreviewSheet.openStart((key, nowhere), for: key), "offered with nowhere to go")
@@ -292,7 +273,7 @@ final class ReaderPlacesTests: XCTestCase {
         let there = VersePreviewSheet.StartKey(
             source: ReaderSource(reference: 19_003_001, translationID: titled), readerTranslationID: titled
         )
-        let start = await ReaderDestination.start(of: there.source, in: titled)
+        let start = await ReaderDestination.start(of: there.source, in: titled, database: translations)
         XCTAssertEqual(VersePreviewSheet.openStart((there, start), for: there), 19_003_001)
         // Read for another verse or reader: not this one's.
         XCTAssertNil(VersePreviewSheet.openStart((there, start), for: key))

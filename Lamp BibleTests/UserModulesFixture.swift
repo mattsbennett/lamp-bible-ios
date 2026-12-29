@@ -69,6 +69,34 @@ enum UserModulesFixture {
         XCTAssertEqual(Set(moved.map { LampExactID($0.module.id) }), Set(held.map { LampExactID($0) }))
     }
 
+    /// Installs a translation of just these verses, or none. The store must
+    /// have moved its translations already.
+    @concurrent static func installTranslation(
+        _ id: String, name: String = "Test", versification: String? = nil, departures: [String]? = nil,
+        verses: [Int: String], in store: ModuleDatabase
+    ) async throws {
+        XCTAssertTrue(store.isClaimed(.translation))
+        var meta: [String: Any] = ["schemaVersion": "1.0", "type": "translation", "id": id, "name": name,
+                                   "abbreviation": String(name.prefix(4)).uppercased(), "language": "en"]
+        meta["versification"] = versification
+        meta["versificationMappings"] = departures
+        let books = Dictionary(grouping: verses.keys) { $0 / 1_000_000 }.sorted { $0.key < $1.key }.map { number, refs in
+            let chapters = Dictionary(grouping: refs) { $0 / 1_000 % 1_000 }.sorted { $0.key < $1.key }.map { chapter, refs in
+                ["chapter": chapter, "verses": refs.sorted().map { ["v": $0 % 1_000, "content": verses[$0]!] }] as [String: Any]
+            }
+            return ["number": number, "id": "B\(number)", "name": LampBibleReferenceFormatter.bookName(number),
+                    "testament": number < 40 ? "OT" : "NT", "chapters": chapters] as [String: Any]
+        }
+        let folder = store.documentsURL.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let result = try LampModuleCompiler().compile(
+            data: JSONSerialization.data(withJSONObject: ["meta": meta, "books": books]),
+            sourceFilename: "\(id).json", destinationURL: folder.appendingPathComponent("\(id).lamp")
+        )
+        _ = try await store.phone.conversionLibrary.install(from: result.outputURL)
+        try await store.phone.load()
+    }
+
     /// Changes an installed module's own file, to hold what no import here
     /// would leave in it.
     static func alter(

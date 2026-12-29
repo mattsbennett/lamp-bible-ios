@@ -2010,6 +2010,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         )).filter { !$0.isWhitespace }
         XCTAssertEqual(try capture(#"\bstore:(?:@escaping)?@Sendable\(\)->ModuleDatabase(=\{[^}]*\})?"#, in: app).map { $0[1] },
                        ["={.shared}", "={.shared}"])
+        // The translation a link opens in, too: only a test names another.
+        XCTAssertEqual(try capture(#"\btranslations:([^,)]*\)->TranslationDatabase=\{[^}]*\})"#, in: app).map { $0[1] },
+                       ["@Sendable()->TranslationDatabase={.shared}"])
+        XCTAssertEqual(try capture(#"\btranslations:"#, in: app).count, 1)
         let panel = try strippingTrivia(viewSource("ToolPanelView"))
         XCTAssertEqual(try capture(#"\b(?:var|let)\s+moduleDatabase\b([^\n]*)"#, in: panel).map { $0[1] }, [" = ModuleDatabase.shared"])
 

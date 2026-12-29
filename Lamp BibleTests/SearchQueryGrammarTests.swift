@@ -4,61 +4,63 @@ import XCTest
 /// Verifies the separate iOS notes and translation adapters using their real
 /// databases and the public search path. Grammar edge cases belong in core.
 final class SearchQueryGrammarTests: XCTestCase {
-    private let notesID = "search-notes-\(UUID().uuidString)"
-    private let translationID = "search-translation-\(UUID().uuidString)"
+    private let notesID = "search-notes"
+    private let translationID = "search-translation"
+    private var store: ModuleDatabase!
 
-    override func setUpWithError() throws {
-        let database = ModuleDatabase.shared
-        try database.saveModule(Module(id: notesID, type: .notes,
+    override func setUp() async throws {
+        store = try await UserModulesFixture.claimed(in: self, except: [.notes])
+        try store.saveModule(Module(id: notesID, type: .notes,
             name: "Search fixture", filePath: "fixture.lamp", isEditable: true))
-        try database.saveTranslation(TranslationModule(id: translationID,
-            name: "Search fixture", abbreviation: "TEST", language: "en"))
+        var verses: [Int: String] = [:]
         for (index, text) in [
             "faith without works is dead", "faith works through love", "self-control and patience",
         ].enumerated() {
             let reference = 43_001_001 + index
-            try database.saveImportedNoteEntry(NoteEntry(id: "\(notesID):\(index)", moduleId: notesID,
+            try store.saveImportedNoteEntry(NoteEntry(id: "\(notesID):\(index)", moduleId: notesID,
                 verseId: reference, title: "Fixture", content: text))
-            try database.saveTranslationVerse(TranslationVerse(translationId: translationID,
-                ref: reference, book: 43, chapter: 1, verse: index + 1, text: text))
+            verses[reference] = text
         }
+        try await UserModulesFixture.installTranslation(translationID, name: "Search fixture", verses: verses, in: store)
     }
 
-    override func tearDownWithError() throws {
-        let database = ModuleDatabase.shared
-        try database.deleteAllEntriesForModule(moduleId: notesID)
-        try database.deleteModule(id: notesID)
-        try database.deleteTranslation(id: translationID)
+    override func tearDown() {
+        store = nil
+        super.tearDown()
     }
 
-    private func search(_ query: String) throws -> [ModuleSearchResult] {
+    @concurrent private func search(_ query: String) async throws -> [ModuleSearchResult] {
         var filter = ModuleSearchFilter()
         filter.types = [.notes, .translation]
         filter.moduleIds = [notesID, translationID]
         filter.translationIds = [translationID]
         filter.includeBundledDictionaries = false
-        return try ModuleSearch.shared.search(query: query, filter: filter)
+        let translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        return try ModuleSearch(database: store, translationDb: translations).search(query: query, filter: filter)
     }
 
-    func testNotesAndVersesAgreeOnWordsAndQuotedPhrases() throws {
+    func testNotesAndVersesAgreeOnWordsAndQuotedPhrases() async throws {
+        let words = try await search("faith works"), phrase = try await search("\"faith works\"")
         for type in [ModuleType.notes, .translation] {
-            XCTAssertEqual(Set(try search("faith works").filter { $0.moduleType == type }.compactMap(\.verseId)),
+            XCTAssertEqual(Set(words.filter { $0.moduleType == type }.compactMap(\.verseId)),
                 [43_001_001, 43_001_002])
-            XCTAssertEqual(try search("\"faith works\"").filter { $0.moduleType == type }.compactMap(\.verseId),
+            XCTAssertEqual(phrase.filter { $0.moduleType == type }.compactMap(\.verseId),
                 [43_001_002])
         }
     }
 
-    func testHyphenatedSearchReachesBothContentAdapters() throws {
-        let results = try search("self-control")
+    func testHyphenatedSearchReachesBothContentAdapters() async throws {
+        let results = try await search("self-control")
         XCTAssertEqual(Set(results.map(\.moduleType)), [.notes, .translation])
         XCTAssertEqual(results.compactMap(\.verseId), [43_001_003, 43_001_003])
     }
 
-    func testTypedOperatorCharactersDoNotSilentlyLoseResults() throws {
+    func testTypedOperatorCharactersDoNotSilentlyLoseResults() async throws {
         for typed in ["faith*", "faith^", "faith:", "(faith)"] {
-            XCTAssertEqual(try search(typed).count, 4, typed)
+            let found = try await search(typed)
+            XCTAssertEqual(found.count, 4, typed)
         }
-        XCTAssertTrue(try search("***").isEmpty)
+        let none = try await search("***")
+        XCTAssertTrue(none.isEmpty)
     }
 }

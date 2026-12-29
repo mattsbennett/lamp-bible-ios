@@ -4,33 +4,35 @@ import XCTest
 /// Uses actual database reads and plan builds to distinguish an empty reading
 /// from unavailable data and to verify the cache's retry and reuse behavior.
 final class PlanMetaDataResolutionTests: XCTestCase {
-    private let translationID = "plan-stats-\(UUID().uuidString)"
+    private let translationID = "plan-stats"
+    private let cache = PlanMetaDataCache()
+    private var translations: TranslationDatabase!
 
-    override func setUpWithError() throws {
-        try ModuleDatabase.shared.saveTranslation(TranslationModule(
-            id: translationID, name: "Empty fixture", abbreviation: "TEST", language: "en"
-        ))
+    override func setUp() async throws {
+        let store = try await UserModulesFixture.claimed(in: self)
+        try await UserModulesFixture.installTranslation(translationID, name: "Empty fixture", verses: [:], in: store)
+        translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
     }
 
-    override func tearDownWithError() throws {
-        try ModuleDatabase.shared.deleteTranslation(id: translationID)
+    override func tearDown() {
+        translations = nil
+        super.tearDown()
     }
 
-    func testAnEmptyInstalledTranslationIsResolvedWhileAMissingOneIsNot() throws {
-        let database = TranslationDatabase.shared
-        let empty = try database.getVerseRangeStats(
+    @concurrent func testAnEmptyInstalledTranslationIsResolvedWhileAMissingOneIsNot() async throws {
+        let empty = try translations.getVerseRangeStats(
             translationId: translationID, startRef: 43_001_001, endRef: 43_001_051
         )
         XCTAssertTrue(empty.isResolved)
         XCTAssertEqual(empty.wordCount, 0)
         XCTAssertEqual(empty.verseCount, 0)
-        let missing = try database.getVerseRangeStats(
+        let missing = try translations.getVerseRangeStats(
             translationId: translationID + "-missing", startRef: 43_001_001, endRef: 43_001_051
         )
         XCTAssertFalse(missing.isResolved)
     }
 
-    func testTheMetaDataCacheRetriesUnresolvedBuildsAndReusesResolvedOnes() throws {
+    @concurrent func testTheMetaDataCacheRetriesUnresolvedBuildsAndReusesResolvedOnes() async throws {
         let plan = try XCTUnwrap(PlanReads.bundled.getAllPlans().first)
         let date = try XCTUnwrap(Calendar.iso8601.date(from:
             DateComponents(year: 2026, month: 1, day: 1)))
@@ -41,22 +43,22 @@ final class PlanMetaDataResolutionTests: XCTestCase {
         let store = try UserModulesFixture.empty(in: self, probe: { _ in true })
         try store.write { try store.recordClaim(.translation, in: $0) }
         let unlisted = TranslationDatabase(userDb: store)
-        let first = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings, translations: unlisted)
+        let first = cache.metaData(for: plan, date: date, userSettings: settings, translations: unlisted)
         XCTAssertFalse(first.readingMetaData.isEmpty, "The bundled plan must contain a reading on day one")
         XCTAssertFalse(first.isFullyResolved)
         XCTAssertTrue(first.readingMetaData.allSatisfy { !$0.isResolved })
-        let retry = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings, translations: unlisted)
+        let retry = cache.metaData(for: plan, date: date, userSettings: settings, translations: unlisted)
         XCTAssertFalse(first === retry, "Unavailable data must be retried")
 
         settings.readerTranslationId = translationID
-        let resolved = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings)
+        let resolved = cache.metaData(for: plan, date: date, userSettings: settings, translations: translations)
         XCTAssertTrue(resolved.isFullyResolved)
         XCTAssertTrue(resolved.readingMetaData.allSatisfy(\.isResolved))
-        let reused = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings)
+        let reused = cache.metaData(for: plan, date: date, userSettings: settings, translations: translations)
         XCTAssertTrue(resolved === reused, "Resolved metadata should be cached, including genuinely empty readings")
     }
 
-    func testACachedCardKeepsTheDayItsReadingsWereChosenFor() throws {
+    @concurrent func testACachedCardKeepsTheDayItsReadingsWereChosenFor() async throws {
         let before = NSTimeZone.default
         defer { NSTimeZone.default = before }
         NSTimeZone.default = try XCTUnwrap(TimeZone(identifier: "Asia/Tokyo"))
@@ -65,7 +67,7 @@ final class PlanMetaDataResolutionTests: XCTestCase {
             DateComponents(year: 2026, month: 3, day: 10, hour: 0, minute: 30)))
         var settings = UserSettings()
         settings.readerTranslationId = translationID
-        let card = PlanMetaDataCache.shared.metaData(for: plan, date: date, userSettings: settings)
+        let card = cache.metaData(for: plan, date: date, userSettings: settings, translations: translations)
         XCTAssertTrue(card.isFullyResolved)
         XCTAssertEqual(card.displayDay, 69)
 

@@ -1162,7 +1162,12 @@ final class ReaderApparatusDecodingTests: XCTestCase {
                 INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text, footnotes_json)
                 VALUES ('NOTED', ?, 19, 34, 1, 'I will bless the Lord', '[{"id":"1","type":"translation","content":"Or praise"}]')
                 """, arguments: [ref])
+            try db.execute(sql: """
+                INSERT INTO translation_books (id, translation_id, book_number, book_id, name, testament, chapter_count)
+                VALUES ('NOTED:19', 'NOTED', 19, 'Psa', 'Psalms', 'OT', 150)
+                """)
         }
+        try await UserModulesFixture.move([.translation], in: store)
         let range = try await ReaderView.VerseFetch.range(translationId: "NOTED", startRef: ref, endRef: ref)
             .run(database: TranslationDatabase(userDb: store))
         XCTAssertEqual(range.markers[ref], [

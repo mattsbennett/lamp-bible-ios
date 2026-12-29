@@ -635,7 +635,7 @@ final class LibraryNavigationTests: XCTestCase {
         try body()
     }
 
-    func testPlanDaysAreGregorianWhateverTheDevicesCalendar() throws {
+    @concurrent func testPlanDaysAreGregorianWhateverTheDevicesCalendar() async throws {
         let plan = Plan(id: "p", name: "Plan", duration: 366)
         try withDeviceCalendar("hebrew") {
             XCTAssertEqual(Calendar.current.identifier, .hebrew, "the test's own way of setting the calendar")
@@ -656,7 +656,7 @@ final class LibraryNavigationTests: XCTestCase {
         }
     }
 
-    func testContinueShowsCalendarDayWhileReadingsKeepTheLeapDaySlot() throws {
+    @concurrent func testContinueShowsCalendarDayWhileReadingsKeepTheLeapDaySlot() async throws {
         let plan = Plan(id: "p", name: "Plan", duration: 366)
         for (year, day) in [(2025, 60), (2024, 61)] {
             let date = try XCTUnwrap(Calendar.iso8601.date(from: DateComponents(year: year, month: 3, day: 1)))
