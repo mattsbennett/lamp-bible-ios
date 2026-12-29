@@ -1980,6 +1980,31 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(given, ["database ?? .shared"])
     }
 
+    /// Tests give the panel, and the manager of links from outside, a store
+    /// of their own. The app's read the commentaries of its own store.
+    func testTheAppReadsItsOwnStoresCommentaries() throws {
+        let app = try strippingTrivia(String(
+            contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/LampBibleApp.swift"), encoding: .utf8
+        )).filter { !$0.isWhitespace }
+        XCTAssertEqual(try capture(#"\bstore:(?:@escaping)?@Sendable\(\)->ModuleDatabase(=\{[^}]*\})?"#, in: app).map { $0[1] },
+                       ["={.shared}", "={.shared}"])
+        let panel = try strippingTrivia(viewSource("ToolPanelView"))
+        XCTAssertEqual(try capture(#"\b(?:var|let)\s+moduleDatabase\b([^\n]*)"#, in: panel).map { $0[1] }, [" = ModuleDatabase.shared"])
+
+        var managers: [String] = [], panels: [String] = []
+        for file in try swiftFiles(under: "Lamp Bible") {
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            managers += try capture(#"\bDeepLinkManager\s*(?:\.\s*init\s*)?\(([^)]*)\)"#, in: source).map { "\(file.lastPathComponent) \($0[1])" }
+            // The panel's own file shows it only in a preview.
+            guard file.lastPathComponent != "ToolPanelView.swift",
+                  try !capture(#"\bToolPanelView\s*(?:\.\s*init\s*)?\("#, in: source).isEmpty else { continue }
+            panels.append(file.lastPathComponent)
+            XCTAssertEqual(try capture(#"\bmoduleDatabase\s*:"#, in: source).count, 0, file.lastPathComponent)
+        }
+        XCTAssertEqual(managers, ["LampBibleApp.swift "])
+        XCTAssertEqual(panels, ["SplitReaderView.swift"])
+    }
+
     func testEveryCommentaryAccessorHasAParityCall() throws {
         try checkParityCalls("CommentaryReads")
     }

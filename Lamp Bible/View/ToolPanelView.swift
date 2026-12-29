@@ -3529,7 +3529,7 @@ struct ToolPanelView: View {
     @State private var chapterHighlights: [ChapterHighlightRow] = []
 
     // Module storage
-    private let moduleDatabase = ModuleDatabase.shared
+    var moduleDatabase = ModuleDatabase.shared
     var notesStore = NotesStore.shared
     @ObservedObject private var moduleSyncManager = ModuleSyncManager.shared
     @NotesSelection private var notesModuleId

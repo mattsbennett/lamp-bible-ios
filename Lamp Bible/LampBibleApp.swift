@@ -106,11 +106,18 @@ class DeepLinkManager: ObservableObject {
     }
 
     private let endedNow: () -> Int
+    private let store: @Sendable () -> ModuleDatabase
 
-    /// `endedNow`: what this device has ended (`PersonalWriteDoor.count`),
-    /// which opens the database.
-    init(endedNow: @escaping () -> Int = { ModuleDatabase.shared.personalWrites.count }) {
+    /// `endedNow`: what this device has ended (`PersonalWriteDoor.count`).
+    /// `store`: where a commentary link looks for installed commentaries.
+    /// Asking either opens the database, so neither is asked before a link
+    /// or a file needs it.
+    init(
+        endedNow: @escaping () -> Int = { ModuleDatabase.shared.personalWrites.count },
+        store: @escaping @Sendable () -> ModuleDatabase = { .shared }
+    ) {
         self.endedNow = endedNow
+        self.store = store
     }
 
     /// One that no window has taken yet gives way.
@@ -320,9 +327,10 @@ class DeepLinkManager: ObservableObject {
         let request = commentaryRequest
         commentaryTask?.cancel()
         let fontSize = Double(LampToolText.current.size)
-        commentaryTask = Task { [weak self] in
-            guard let route = try? await Self.commentaryRoute(link, readerTranslationID: readerTranslationID, fontSize: fontSize),
-                  let self, !Task.isCancelled, request == self.commentaryRequest else { return }
+        commentaryTask = Task { [weak self, store] in
+            guard let route = try? await Self.commentaryRoute(
+                      link, readerTranslationID: readerTranslationID, fontSize: fontSize, store: store
+                  ), let self, !Task.isCancelled, request == self.commentaryRequest else { return }
             self.commentaryTask = nil
             switch route {
             case .opening(let opening):
@@ -344,12 +352,13 @@ class DeepLinkManager: ObservableObject {
     /// opener reads (`CommentaryLinkOpener.read`); for a passage, the verse
     /// where `ReaderPlaces` opens it in the reader's translation, a psalm's
     /// title at its verse 0 where that translation holds one, at verse 1
-    /// where it doesn't. Reads, off the main actor; throws only when
-    /// cancelled.
+    /// where it doesn't. Reads, and opens `store`, off the main actor; throws
+    /// only when cancelled.
     @concurrent nonisolated static func commentaryRoute(
-        _ link: LampApplicationLink, readerTranslationID: String, fontSize: Double
+        _ link: LampApplicationLink, readerTranslationID: String, fontSize: Double,
+        store: @Sendable () -> ModuleDatabase = { .shared }
     ) async throws -> CommentaryRoute {
-        let opening = try await CommentaryLinkOpener.read(link, fontSize: fontSize)
+        let opening = try await CommentaryLinkOpener.read(link, fontSize: fontSize, user: store())
         guard case .passage(let reference, let endReference) = opening else { return .opening(opening) }
         try Task.checkCancellation()
         guard let start = ReaderPlaces.opens(reference, through: endReference, in: readerTranslationID)?.start else {
