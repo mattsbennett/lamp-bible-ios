@@ -519,10 +519,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
             let compact = code.filter { !$0.isWhitespace }
             switch name {
             case "ModuleSearch":
-                XCTAssertTrue(compact.contains("guarddatabase.isClaimed(.devotional)else{return(try?database.read(tags)"))
-                XCTAssertTrue(compact.contains("guard!needsLibraryWriting(request)else{throwPhoneLibrary.ReadError.writingNotLoaded}"))
-                XCTAssertTrue(compact.contains("ifneedsLibraryWriting(request){files[.devotional]=tryawaitsearchFiles(.devotional,"))
-                XCTAssertTrue(compact.contains("ifletfiles=personal[kind]{returnfiles}"))
+                XCTAssertTrue(compact.contains("guardisReady(.devotional)else{return[]}"))
+                XCTAssertTrue(compact.contains("request.wants(.devotional){files[.devotional]=tryawaitsearchFiles(.devotional,"))
+                XCTAssertTrue(compact.contains("guardisReady(kind)else{return[]}"))
+                XCTAssertTrue(compact.contains("default:returnpersonal[kind]??[]}"))
             case "WritingStore":
                 XCTAssertTrue(compact.contains("else{entry=trydatabase.getDevotionalEntry(id:id)"))
                 XCTAssertTrue(compact.contains("WRITINGLISTstore="))
@@ -699,8 +699,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try asks("highlights"), ["LibraryRecordsMove.swift": 1])
         // Each of these does nothing, or shows nothing, until notes have moved.
         XCTAssertEqual(try asks("notes"), [
-            "LibraryConversion.swift": 1, "ModuleManagerView.swift": 3, "ModuleSearch.swift": 1,
-            "ModuleSyncManager.swift": 1, "NotesStore.swift": 2, "SplitReaderView.swift": 2,
+            "LibraryConversion.swift": 1, "ModuleManagerView.swift": 3, "ModuleSyncManager.swift": 1,
+            "NotesStore.swift": 2, "SplitReaderView.swift": 2,
         ])
         for (name, ways) in [("HighlightStore", 1), ("HighlightWrites", 0), ("HighlightManager", 0), ("NotesStore", 1)] {
             let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
@@ -781,7 +781,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let pass = try code("Data/Sync/LibraryPassController.swift")
         let run = try XCTUnwrap(capture(#"staticfuncrunIfMigrated\(storage:(.*?)privatestaticvargateWaiters"#,
                                         in: pass).first?[1])
-        XCTAssertTrue(run.contains("atActiveEndpoint(storage,modules:.shared,checks:.shared,waiting:waiting,ready:{awaitSearchIndexMaintenance.waitUntilFinished()}"))
+        XCTAssertTrue(run.contains("atActiveEndpoint(storage,modules:.shared,checks:.shared,waiting:waiting,schedule:"))
         XCTAssertTrue(run.contains("{begin()letpass="))
         XCTAssertTrue(run.contains("letarchiveRevision=storageisWebDAVModuleStorage&&!isInUse(at:storage)?knownArchiveRevision():nil"))
         XCTAssertTrue(run.contains("pass.runIfMigrated(conversion:.live,knownArchiveRevision:archiveRevision)"))
@@ -861,17 +861,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ))
         let app = try compact("LampBibleApp.swift")
         XCTAssertTrue(app.contains("Task(priority:.utility){awaitPhoneLibrary.shared.removeTakenAlongNote()}"))
-        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitgate.pass()awaitSelf.realmMigration.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()SearchIndexMaintenance.start()ModuleSyncManager.shared.startReadingConflicts()"))
-        // The search upkeep starts nowhere else, and the gate doesn't wait for it.
-        XCTAssertEqual(app.components(separatedBy: "SearchIndexMaintenance").count, 2)
-        XCTAssertFalse(try compact("Data/LibraryLaunchGate.swift").contains("SearchIndexMaintenance"))
+        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitgate.pass()awaitSelf.realmMigration.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()ModuleSyncManager.shared.startReadingConflicts()"))
         // Which nothing else starts for the app's own store.
         XCTAssertTrue(try compact("Data/ModuleSyncManager.swift").contains("staticletshared=ModuleSyncManager(database:.shared,readsConflicts:false)"))
         // Nothing but the person's confirmed tap goes past what can't move.
         XCTAssertTrue(app.contains(",action:openWithout)"))
         XCTAssertEqual(app.components(separatedBy: "openWithout").count, 5)
         let conversion = try compact("Data/LibraryConversion.swift")
-        XCTAssertTrue(conversion.contains("awaitPhoneLibrary.launchTask.valueawaitSearchIndexMaintenance.waitUntilFinished()"))
+        XCTAssertTrue(conversion.contains("awaitPhoneLibrary.launchTask.value@MainActorfuncschedule()"))
         XCTAssertTrue(conversion.contains("guard!database.isSyncClaimed,database.claimedKinds.isSuperset"))
         XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))
         let database = try compact("Data/ModuleDatabase.swift")
@@ -1960,10 +1957,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
             XCTAssertEqual(try capture(asks, in: source).map { $0[0] }, [], file.lastPathComponent)
         }
         for (name, reads) in [("QuizReads", 0), ("PlanReads", 1), ("DictionaryReads", 0), ("BookReads", 0),
-                              ("CommentaryReads", 0), ("TranslationReads", 0)] {
+                              ("CommentaryReads", 0), ("TranslationReads", 0), ("ModuleSearch", 0)] {
             let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-            XCTAssertEqual(try capture(#"\bstore\s*\.\s*read\b"#, in: source).count, reads, name)
+            XCTAssertEqual(try capture(#"\b(?:store|database)\s*\.\s*read\b"#, in: source).count, reads, name)
             XCTAssertFalse(source.contains("claimedKinds"), name)
             XCTAssertTrue(try capture(#"\bclaimed\b"#, in: source).isEmpty, name)
         }
@@ -1971,6 +1968,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
             contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/Data/PlanReads.swift"), encoding: .utf8
         )).filter { !$0.isWhitespace }
         XCTAssertTrue(plans.contains("ifletclaims,!claims.contains(.plan){returntrystore.read"))
+        // Nothing opens the old store's file but the store itself.
+        let opens = try uses(of: "openStore")
+        XCTAssertEqual(opens.declared, ["ModuleDatabase.swift"])
+        XCTAssertEqual(opens.used, [
+            "ModuleDatabase.swift (at: fileURL, config)", "ModuleDatabase.swift (at: fileURL, config)",
+            "ModuleDatabase.swift (at: url, Self.configuration)", "ModuleDatabase.swift (at: url, config)",
+        ])
         // The conversion places a commentary's or a dictionary's pictures
         // before the kind has moved, and nothing else asks the old store for
         // IDs of these kinds.
@@ -2075,9 +2079,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 "SELECT max(rowid) FROM commentary_units"
             ],
             "ModuleSearch.swift": [
-                "SELECT id, name FROM modules WHERE type = 'commentary' ORDER BY name",
-                "LampModuleSearch.commentarySnippets(for: hits, in: db, query: query)",
-                "LampModuleSearch.commentary(in: db, modules: modules, query: query, limit: limit, snippets: snippets)"
+                "SELECT id, name FROM modules WHERE type = 'commentary' ORDER BY name"
             ],
             "CommentaryPanelPages.swift": [
                 "LampCommentaryReader.page(", "LampCommentaryReader.media(",
@@ -2096,7 +2098,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         for file in files where !owners.contains(file.lastPathComponent) {
             let source = try String(contentsOf: file, encoding: .utf8)
             guard source.localizedCaseInsensitiveContains("commentar") || source.contains("series_meta") else { continue }
-            var code = removingOtherKinds(in: try strippingTrivia(source, keepingStrings: true))
+            var code = try strippingTrivia(source, keepingStrings: true)
             for allowed in exceptions[file.lastPathComponent] ?? [] {
                 code = code.replacingOccurrences(of: allowed, with: "")
             }
@@ -2155,9 +2157,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "LibraryConversionPreflight.swift": [
                 "FROM modules m LEFT JOIN book_modules b ON b.id = m.id",
                 #"size("book_sections", "module_id", ["content_json", "search_text"])"#
-            ],
-            "ModuleSearch.swift": [
-                "LampModuleSearch.bookSnippets(for: hits, in: db, query: query)"
             ]
         ]
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
@@ -2169,7 +2168,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             for allowed in exceptions[file.lastPathComponent] ?? [] {
                 source = source.replacingOccurrences(of: allowed, with: "")
             }
-            source = removingOtherKinds(in: source)
             let reads = [
                 #"\bdatabase\s*\(\s*"user"\s*,\s*of\s*:"#,
                 #"(?i:\bbook_(?:modules|sections(?:_fts)?)\b)"#,
@@ -2216,8 +2214,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 #"size("dictionary_entries", "module_id", ["lemma", "senses_json", "metadata_json"])"#,
                 #"size("dictionary_articles", "module_id", ["blocks_json", "search_text"])"#
             ],
-            "LexiconView.swift": ["bundledDb.read({ db in\n                    try DictionaryEntry.strongsEntry"],
-            "ModuleSearch.swift": ["case .dictionary: try LampModuleSearch.dictionaryArticleSnippets(for: hits, in: db, query: query)"]
+            "LexiconView.swift": ["bundledDb.read({ db in\n                    try DictionaryEntry.strongsEntry"]
         ]
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
         let owners = ["DictionaryReads.swift", "ModuleRebuild.swift", "ConversionInventory.swift", "BundledModuleDatabase.swift"]
@@ -2269,17 +2266,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             """).isEmpty)
     }
 
-    // Each converted kind must select its own sources before the default.
-    private func removingOtherKinds(in source: String) -> String {
-        let otherKinds = #"\bswitch\s+kind\s*\{\s*case\s+\.book:\s*databases\s*=\s*try\s+books\.searchDatabases\(filter: filter\)"#
-            + #"\s*case\s+\.commentary:\s*databases\s*=\s*try\s+commentaries\.searchDatabases\(filter: filter\)"#
-            + #"\s*case\s+\.quiz:\s*databases\s*=\s*try\s+self\.userQuizDatabases\(filter: filter\)"#
-            + #"\s*default:\s*databases\s*=\s*\[database\("user", of: kind\)\]\s*\}"#
-        return source.replacingOccurrences(of: otherKinds, with: "", options: .regularExpression)
-    }
-
     private func quizBypasses(in source: String) throws -> [String] {
-        let code = removingOtherKinds(in: source)
         let reads = [
             #"(?i:\bquiz_(?:modules|questions)\b)"#,
             #"\bQuiz(?:Module|Question)\s*\."#,
@@ -2287,7 +2274,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             #"\bdatabase\s*\(\s*"user"\s*,\s*of\s*:"#,
             #":\s*(?:\[\s*Quiz(?:Module|Question)\s*\]|Quiz(?:Module|Question)\s*\?)\s*=\s*[^;}]*?\bfetch(?:All|One)\s*\("#
         ]
-        return try capture(reads.joined(separator: "|"), in: code).map { $0[0] }
+        return try capture(reads.joined(separator: "|"), in: source).map { $0[0] }
     }
 
     func testQuizGuardCatchesOldSourcesAndInferredFetches() throws {

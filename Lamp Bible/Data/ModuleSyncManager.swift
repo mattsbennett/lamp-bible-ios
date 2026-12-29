@@ -1505,7 +1505,6 @@ class ModuleSyncManager: ObservableObject {
         }
 
         print("[ModuleSyncManager] Imported module from file: \(document.id)")
-        await SearchIndexMaintenance.refreshWordLists()
         return report
     }
 

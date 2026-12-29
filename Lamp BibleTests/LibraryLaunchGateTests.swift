@@ -399,25 +399,13 @@ final class LibraryLaunchGateTests: XCTestCase {
         XCTAssertNil(other.store.oldBranches.withLock { $0?.seen })
     }
 
-    /// Every kind's search reads its own files once all are claimed. The lists
-    /// kept for a search of the old store's have no reader then.
-    func testAClaimedStoreKeepsNoWordLists() async throws {
-        func unlisted(_ store: ModuleDatabase) throws -> [String] {
-            try store.read { db in try LampSearchWords.indexes(in: db).filter { try !LampSearchWords.isCurrent(index: $0, in: db) } }
-        }
-        let old = try full()
-        XCTAssertFalse(try unlisted(old).isEmpty)
-        await SearchIndexMaintenance.refreshWordLists(in: old).value
-        XCTAssertEqual(try unlisted(old), [])
-
-        let device = await Device(try full())
-        await device.gate.pass()
-        XCTAssertTrue(device.store.isSyncClaimed)
-        let before = try unlisted(device.store), opens = ModuleDatabase.opens(of: device.store.fileURL).count
-        XCTAssertFalse(before.isEmpty)
-        await SearchIndexMaintenance.refreshWordLists(in: device.store).value
-        XCTAssertEqual(try unlisted(device.store), before)
-        XCTAssertEqual(ModuleDatabase.opens(of: device.store.fileURL).count, opens)
+    /// Every search reads the library, so nothing at launch writes to the old
+    /// store's own indexes on a second connection. This process launched the
+    /// app, whose store no test opens. The preflight opens it only to read.
+    func testTheLaunchOpensTheOldStoreOnceToWrite() async throws {
+        await until("the app is open") { LibraryOpening.isOpen }
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(ModuleDatabase.opens(of: ModuleDatabase.shared.fileURL).filter { !$0 }.count, 1)
     }
 
     // MARK: A kind left unclaimed
@@ -1517,8 +1505,6 @@ final class LibraryLaunchGateTests: XCTestCase {
                 }
             }
         }.value
-        await SearchIndexMaintenance.maintain(next.store, defaults: next.suite.defaults).value
-        XCTAssertEqual(try waiting(next.store), before)
     }
 
     /// The tap always ends at an open app, even with no claim to be had.

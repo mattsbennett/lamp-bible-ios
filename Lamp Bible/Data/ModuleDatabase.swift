@@ -1070,13 +1070,12 @@ class ModuleDatabase {
 
     private static var configuration: Configuration {
         var config = Configuration()
-        // `SearchIndexRepair` writes on a second connection, in short
-        // transactions. Wait one out rather than failing a write outright.
+        // Wait out a write on another connection rather than failing one
+        // outright.
         config.busyMode = .timeout(5)
         // And take the write lock as a write begins. A write that reads
-        // first, then finds the other connection has written since, fails
-        // at once however long it would wait (SQLITE_BUSY_SNAPSHOT); an
-        // import's word lists, refreshed as it ends, set that up.
+        // first, then finds another connection has written since, fails
+        // at once however long it would wait (SQLITE_BUSY_SNAPSHOT).
         config.defaultTransactionKind = .immediate
         return config
     }
@@ -2475,9 +2474,9 @@ class ModuleDatabase {
 
         // The search indexes' delete and update triggers removed rows in a way
         // an external-content index cannot act on, so every row ever replaced
-        // stayed indexed. Triggers only: the indexes themselves are rebuilt by
-        // `SearchIndexRepair`, off the launch path, because one of them had
-        // grown to gigabytes.
+        // stayed indexed. Triggers only: one of the indexes had grown to
+        // gigabytes, too long to rebuild while the app launches, and nothing
+        // searches them now.
         migrator.registerMigration("v27_search_index_delete_triggers") { db in
             try ExternalContentSearchIndex.installTriggers(in: db)
         }
@@ -2538,8 +2537,8 @@ class ModuleDatabase {
         // v31: A user dictionary is searched by its definitions as plain text,
         // as the bundled ones are, not by the JSON they are stored in, whose
         // field names matched every entry. Rebuilt here on lemmas alone, which
-        // is quick; the text is filled in off the launch path
-        // (`SearchIndexMaintenance`), each row's index entry following it.
+        // is quick. The text of a row already here stays empty: `ModuleRebuild`
+        // works it out for the file it makes.
         migrator.registerMigration("v31_dictionary_search_text") { db in
             guard try db.tableExists("dictionary_entries") else { return }
             if try !db.columns(in: "dictionary_entries").contains(where: { $0.name == "search_text" }) {
@@ -2555,9 +2554,8 @@ class ModuleDatabase {
             try index.installTriggers(in: db)
         }
 
-        // A commentary's footnotes join its search. The column only: the index
-        // is made again with it by `CommentaryFootnoteSearch`, off the launch
-        // path, because a commentary's index can run to hundreds of megabytes.
+        // A commentary's footnotes join its search. The column only: its index
+        // can run to hundreds of megabytes, and nothing searches it here now.
         migrator.registerMigration("v32_commentary_footnotes_text") { db in
             guard try db.tableExists("commentary_units"),
                   try !db.columns(in: "commentary_units").contains(where: { $0.name == "footnotes_text" })
@@ -5926,90 +5924,6 @@ enum SearchIndexRepair {
             let size = try Int64.fetchOne(db, sql: "PRAGMA page_size") ?? 4096
             return pages * size
         }
-    }
-}
-
-/// Runs `SearchIndexRepair` once per install, fills in any user dictionary
-/// entry's search text not yet written, and brings footnotes into the
-/// commentary index, in the background, and lets sync wait for it: sync is
-/// what writes the content these indexes read. Then, and after each sync or
-/// import, makes the word lists of the indexes written since (`SearchWordLists`).
-/// Started once the app is open. The move before that doesn't need it:
-/// `ModuleRebuild` fills in the same text in the files it makes.
-@MainActor
-enum SearchIndexMaintenance {
-    private static let completedKey = "SearchIndexRepair.completed.v1"
-    private static var task: Task<Void, Never>?
-    private static var wordListTask: Task<Void, Never>?
-
-    /// The word lists of the indexes written since they were made, after any
-    /// maintenance running or refresh asked for before, one at a time.
-    @discardableResult
-    static func refreshWordLists(in database: ModuleDatabase? = nil) -> Task<Void, Never> {
-        let previous = wordListTask ?? task
-        let task = Task.detached(priority: .utility) {
-            await previous?.value
-            let database = database ?? .shared
-            // As in `maintain`.
-            guard !database.isSyncClaimed, let url = database.storeURL else { return }
-            do {
-                var config = Configuration()
-                config.busyMode = .timeout(10)
-                let queue = try ModuleDatabase.openStore(at: url, config)
-                defer { try? queue.close() }
-                let started = Date()
-                let kept = try SearchWordLists.refresh(queue)
-                if kept > 0 { print("[SearchIndex] listed the words of \(kept) indexes in \(Int(Date().timeIntervalSince(started) * 1000)) ms") }
-            } catch {
-                print("[SearchIndex] word lists stopped: \(error)")
-            }
-        }
-        wordListTask = task
-        return task
-    }
-
-    static func start(defaults: UserDefaults = .standard) {
-        guard task == nil else { return }
-        task = maintain(defaults: defaults)
-    }
-
-    /// Apart from `start`, so a test can run it on a store of its own.
-    static func maintain(_ database: ModuleDatabase? = nil, defaults: UserDefaults) -> Task<Void, Never> {
-        let needsRepair = !defaults.bool(forKey: completedKey)
-        return Task.detached(priority: .utility) {
-            let database = database ?? .shared
-            // Once everything has moved, no search reads the old store.
-            guard !database.isSyncClaimed, let url = database.storeURL else { return }
-            do {
-                var config = Configuration()
-                config.busyMode = .timeout(10)
-                let queue = try ModuleDatabase.openStore(at: url, config)
-                defer { try? queue.close() }
-                if needsRepair {
-                    let started = Date()
-                    let report = try SearchIndexRepair.repair(queue)
-                    print("[SearchIndex] repaired \(report.rebuilt) (swapped \(report.swapped)) in \(Int(Date().timeIntervalSince(started)))s: \(report.bytesBefore / 1_000_000) MB -> \(report.bytesAfter / 1_000_000) MB\(report.vacuumed ? ", compacted" : "")")
-                    defaults.set(true, forKey: completedKey)
-                }
-                // Nothing to do, and one quick query, once every entry has it.
-                let filled = try DictionarySearchText.fillMissing(in: queue)
-                if filled > 0 { print("[SearchIndex] wrote search text for \(filled) dictionary entries") }
-                let started = Date()
-                if try CommentaryFootnoteSearch.upgrade(queue) {
-                    print("[SearchIndex] added footnotes to the commentary index in \(Int(Date().timeIntervalSince(started)))s")
-                }
-                let listing = Date()
-                let kept = try SearchWordLists.refresh(queue)
-                if kept > 0 { print("[SearchIndex] listed the words of \(kept) indexes in \(Int(Date().timeIntervalSince(listing) * 1000)) ms") }
-            } catch {
-                // Not marked done: the next launch picks up where this stopped.
-                print("[SearchIndex] maintenance stopped: \(error)")
-            }
-        }
-    }
-
-    static func waitUntilFinished() async {
-        await task?.value
     }
 }
 

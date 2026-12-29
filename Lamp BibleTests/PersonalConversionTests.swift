@@ -2409,7 +2409,8 @@ final class PersonalConversionTests: XCTestCase {
             let hits = try await ModuleSearch(database: store).searchByKind(
                 query: "Opening", filter: .init(types: [.notes])
             ).results
-            XCTAssertEqual(hits.filter { $0.moduleId == "class" }.map(\.verseId), [UserModulesFixture.verse])
+            // Neither the old rows nor the staged file's, until the kind has moved.
+            XCTAssertEqual(hits.map(\.id), [])
         }
     }
 
@@ -2704,7 +2705,8 @@ final class PersonalConversionTests: XCTestCase {
             let hits = try await ModuleSearch(database: store).searchByKind(
                 query: "Morning", filter: .init(types: [.devotional])
             ).results
-            XCTAssertEqual(hits.filter { $0.moduleId == "daily" }.map(\.id), ["morning"])
+            // Neither the old rows nor the staged file's, until the kind has moved.
+            XCTAssertEqual(hits.map(\.id), [])
         }
     }
 

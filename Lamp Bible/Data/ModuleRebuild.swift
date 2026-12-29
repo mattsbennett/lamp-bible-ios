@@ -136,8 +136,8 @@ enum ModuleRebuild {
     }
 
     // The search text of a row from before its column, which the old store may
-    // not have yet (`SearchIndexMaintenance`). Read one row at a time as the
-    // rows are copied, and written only to the file.
+    // not have. Read one row at a time as the rows are copied, and written
+    // only to the file.
     private static let footnotesText = searchText("lampFootnotesText", CommentaryFootnoteSearchText.text(fromFootnotesJSON:))
     private static let sensesText = searchText("lampSensesText", DictionarySearchText.text(fromSensesJSON:))
 

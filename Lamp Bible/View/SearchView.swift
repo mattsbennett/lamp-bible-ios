@@ -228,6 +228,22 @@ class SearchStateManager: ObservableObject {
         moduleResultsVisible = false
         moduleScrollToId = nil
     }
+
+    /// Takes a highlight found away, then its result. One that can't be
+    /// removed throws, and its result stays. Whether the result was still
+    /// shown.
+    @MainActor func removeHighlight(_ result: ModuleSearchResult, through writes: HighlightWrites) async throws -> Bool {
+        guard let entry = result.highlight, try await writes.removeSearchHit(entry, setId: result.moduleId) else {
+            throw HighlightError.highlightNotFound
+        }
+        // A refresh can have given the same mark another row number.
+        guard let index = moduleSearchResults.firstIndex(where: { $0.highlight?.key == entry.key }) else { return false }
+        withAnimation {
+            moduleSearchResults.remove(at: index)
+            if moduleTotalResultCount > 0 { moduleTotalResultCount -= 1 }
+        }
+        return true
+    }
 }
 
 /// A module search as the phone kept it before core's history, read once to
@@ -595,6 +611,9 @@ struct SearchView: View {
     @State private var selectedPlan: ModuleSearchResult? = nil
     @State private var selectedQuiz: ModuleSearchResult? = nil
     @State private var selectedHighlight: ModuleSearchResult? = nil
+    /// Why a highlight wasn't removed. Not the highlights' own notice, which
+    /// the reader beneath shows.
+    @State private var removalFailure: String?
     @State private var selectedTranslation: ModuleSearchResult? = nil
 
     private var moduleSearchPlaceholder: String {
@@ -1012,6 +1031,14 @@ struct SearchView: View {
             selectedDevotional = nil
             // One under way may have read what went.
             if searchScope == .modules, stateManager.moduleResultsVisible { submitSearch() }
+        }
+        .alert("Couldn’t Remove the Highlight", isPresented: Binding(
+            get: { removalFailure != nil },
+            set: { if !$0 { removalFailure = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(removalFailure ?? "")
         }
         .onDisappear {
             searchTask?.cancel()
@@ -1807,26 +1834,17 @@ struct SearchView: View {
         }
     }
 
-    /// A hit can outlive a claim. Remove one copy by its stored key,
-    /// even if a refresh has since given that mark another row number.
     private func deleteHighlight(_ result: ModuleSearchResult) {
-        guard let entry = result.highlight else { return }
         Task {
             do {
-                guard try await HighlightWrites.shared.removeSearchHit(entry, setId: result.moduleId),
-                      let index = moduleSearchResults.firstIndex(where: { $0.highlight?.key == entry.key }) else { return }
-                withAnimation {
-                    moduleSearchResults.remove(at: index)
-                    if totalResultCount > 0 { totalResultCount -= 1 }
-                }
                 // More were found than shown: the page is read again, so those
                 // not shown yet stay within reach.
-                if moduleMoreIn.contains(.highlights) {
+                if try await stateManager.removeHighlight(result, through: .shared), moduleMoreIn.contains(.highlights) {
                     searchTask?.cancel()
                     searchTask = Task { await performSearchAsync(showLoadingState: false) }
                 }
             } catch {
-                print("[Search] Could not remove highlight: \(error)")
+                removalFailure = error.localizedDescription
             }
         }
     }

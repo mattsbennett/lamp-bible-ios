@@ -2287,10 +2287,10 @@ final class WritingStoreTests: XCTestCase {
         let search = ModuleSearch(database: store.database)
         let sources = search.sources(
             query: "", request: ModuleSearch.request(query: "", filter: .default), filter: .default,
-            personal: [:], highlights: nil, translations: { [] }, unsearched: { _ in }, missedHighlight: { _ in }
+            personal: [:], highlights: .init(), translations: { [] }, unsearched: { _ in }, missedHighlight: { _ in }
         )
         XCTAssertTrue(try sources.databases(.devotional).isEmpty)
-        XCTAssertFalse(try sources.databases(.notes).isEmpty)
+        XCTAssertTrue(try sources.databases(.notes).isEmpty)
     }
 
     @concurrent func testWritingSearchDetailsBelongToTheHitModule() async throws {
@@ -2304,7 +2304,7 @@ final class WritingStoreTests: XCTestCase {
                 LampModuleSearchResult(id: "devotional:\($0):abc", kind: .devotional, moduleID: $0,
                                        moduleName: $0, title: "Reading", snippet: "")
             }
-            let results = try ModuleSearch.devotionalResults(from: hits, in: db, library: true)
+            let results = try ModuleSearch.devotionalResults(from: hits, in: db)
             XCTAssertEqual(results.map(\.title), ["Reading: Second", "Reading: First"])
             XCTAssertEqual(results.map(\.tags), [["west"], ["east"]])
             XCTAssertEqual(results.map(\.monthDay), ["02-02", "01-01"])
@@ -5332,7 +5332,7 @@ final class WritingStoreTests: XCTestCase {
         _ = try await store.database.phone.library.install(from: url)
     }
 
-    @concurrent func testFailedWritingListingKeepsOtherSearchModulesAndSettingsCount() async throws {
+    @concurrent func testFailedWritingListingKeepsTheSettingsCount() async throws {
         let database = try UserModulesFixture.empty(in: self)
         try database.write { try database.recordClaim(.devotional, in: $0) }
         let root = database.phone.library.rootURL
@@ -5342,10 +5342,22 @@ final class WritingStoreTests: XCTestCase {
         let before = await SettingsView.libraryModuleCount(database: database)
         try database.saveModule(Module(id: "study", type: .notes, name: "Study",
                                        filePath: "study.lamp", isEditable: true))
-        let modules = ModuleSearch(database: database).getSearchableModules()
-        XCTAssertTrue(modules.contains { $0.id == "study" })
         let after = await SettingsView.libraryModuleCount(database: database)
         XCTAssertEqual(after, before + 1)
+    }
+
+    @concurrent func testFailedWritingListingKeepsOtherSearchModules() async throws {
+        let moved = try await UserModulesFixture.dictionaries([("terms", nil, ["light": "Light"])], in: self)
+        try await moved.write { try moved.recordClaim(.devotional, in: $0) }
+        let data = moved.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+        for suffix in ["", "-wal", "-shm"] where FileManager.default.fileExists(atPath: data.path + suffix) {
+            try FileManager.default.removeItem(atPath: data.path + suffix)
+        }
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: false)
+        let store = try ModuleDatabase(at: moved.fileURL)
+        XCTAssertThrowsError(try store.registry.getAllModules(type: .devotional))
+        let mine = ModuleSearch(database: store).getSearchableModules().filter { !$0.isBundled && $0.type != .translation }
+        XCTAssertEqual(mine.map(\.id), ["terms"])
     }
 
     func testWritingListingRetriesAnIncompleteInventory() async throws {

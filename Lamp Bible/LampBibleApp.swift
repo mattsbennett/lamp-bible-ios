@@ -596,9 +596,6 @@ private struct ContentBootstrapView: View {
             await Self.realmMigration.value
             await LibraryRecordsMove.atLaunch()
             LibraryOpening.open()
-            // After the move, which needs nothing of it, and at once, so that
-            // what was held finds it to wait for.
-            SearchIndexMaintenance.start()
             ModuleSyncManager.shared.startReadingConflicts()
 
             let bundledNS = await bundled.value

@@ -1976,6 +1976,70 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(b.getHighlights(for: 1002001).map(\.ec), [2], "The other's are its own")
     }
 
+    /// Search's results are its own. A highlight that couldn't be removed is
+    /// still among them, and why is the error's own sentence.
+    func testAHighlightSearchCantRemoveStaysInItsResults() async throws {
+        struct Full: LocalizedError { var errorDescription: String? { "The disk is full." } }
+        func shown(_ entry: HighlightEntry, id: String = "hit") -> ModuleSearchResult {
+            ModuleSearchResult(id: id, moduleId: entry.setId, moduleName: entry.setId, moduleType: .highlights,
+                               title: "Genesis 1:1", snippet: "", verseId: entry.ref, rank: 0, highlight: entry)
+        }
+        let unready = try unmoved()
+        let mark = HighlightEntry(setId: "a", ref: 1001001, sc: 2, ec: 4, color: .yellow)
+        for (what, sentence) in [
+            ("not set up", Self.notReady), ("a failed write", "The disk is full."),
+            ("a wipe left unfinished", "Lamp hasn’t finished clearing this device, so nothing new can be saved."),
+            ("gone already", "Highlight not found."), ("no highlight", "Highlight not found."),
+        ] {
+            let database = what == "not set up" ? unready : try await oneSet([(2, 4)])
+            let writes = HighlightWrites(database: database), search = SearchStateManager()
+            var hit = shown(mark)
+            switch what {
+            case "a failed write": writes.beforeLibraryWrite = { throw Full() }
+            case "a wipe left unfinished": database.personalWrites.leaveUnfinished()
+            case "gone already": hit = shown(HighlightEntry(setId: "a", ref: 1001001, sc: 1, ec: 4, color: .yellow))
+            case "no highlight": hit.highlight = nil
+            default: break
+            }
+            search.moduleSearchResults = [hit]
+            search.moduleTotalResultCount = 1
+            do {
+                _ = try await search.removeHighlight(hit, through: writes)
+                XCTFail("Removed with \(what)")
+            } catch { XCTAssertEqual(error.localizedDescription, sentence, what) }
+            XCTAssertEqual(search.moduleSearchResults.map(\.id), ["hit"], what)
+            XCTAssertEqual(search.moduleTotalResultCount, 1, what)
+            // The reader beneath has nothing to say of it.
+            XCTAssertNil(writes.writeFailure, what)
+        }
+
+        let database = try await oneSet([(2, 4), (6, 8)])
+        let writes = HighlightWrites(database: database), search = SearchStateManager()
+        let found = try await writes.store.marks(setId: "a", refs: [1001001])[1001001] ?? []
+        XCTAssertEqual(found.map(\.sc), [2, 6])
+        search.moduleSearchResults = found.map { shown($0, id: "\($0.sc)") }
+        search.moduleTotalResultCount = 2
+        let removed = try await search.removeHighlight(search.moduleSearchResults[0], through: writes)
+        XCTAssertTrue(removed)
+        XCTAssertEqual(search.moduleSearchResults.map(\.id), ["6"])
+        XCTAssertEqual(search.moduleTotalResultCount, 1)
+        let left = try await writes.store.marks(setId: "a", refs: [1001001])
+        XCTAssertEqual(left[1001001]?.map(\.sc), [6])
+    }
+
+    /// A search given no highlights reads them itself, and says where it can't.
+    func testASearchThatCantReadHighlightsSaysSo() async throws {
+        let database = try UserModulesFixture.empty(in: self)
+        try claimCollections(database)
+        try FileManager.default.createDirectory(at: database.phone.library.rootURL.appendingPathComponent("UserData.sqlite"),
+                                                withIntermediateDirectories: true)
+        let page = try await ModuleSearch(database: database).searchByKind(
+            query: "", filter: ModuleSearchFilter(types: [.highlights], listsHighlights: true)
+        )
+        XCTAssertEqual(page.results.count, 0)
+        XCTAssertEqual(page.unsearched, [TranslationSearchPage.library])
+    }
+
     func testAnEditDrawsInEveryReaderInTheSameTurn() async throws {
         let (database, _) = try UserModulesFixture.personal(in: self)
         await flip(database)
@@ -2473,8 +2537,6 @@ final class HighlightStoreTests: XCTestCase {
             XCTAssertFalse(source.failed)
             XCTAssertTrue(source.sets.isEmpty && source.marks.isEmpty && source.themes.isEmpty && source.colors.isEmpty)
         }
-        XCTAssertFalse(store.unpreparedSource.failed)
-        XCTAssertTrue(store.unpreparedSource.sets.isEmpty)
         let search = ModuleSearch(database: database, translationDb: Verses(userDb: database, index: StrongsIndex(dbQueue: nil)))
         func found() async throws -> ([Int], [String]) {
             var filter = ModuleSearchFilter()
@@ -2521,8 +2583,8 @@ final class HighlightStoreTests: XCTestCase {
             XCTAssertEqual(references, expected)
         }
         let late = try await found()
-        XCTAssertEqual(late.0, [])
-        XCTAssertEqual(late.1, [TranslationSearchPage.library], "This search can't wait for the library")
+        XCTAssertEqual(late.0, [1001001])
+        XCTAssertEqual(late.1, [])
         let after = try await store.listing()
         XCTAssertEqual(after.map(\.count), [0, 1])
         XCTAssertEqual(try Self.frozen(database), before)

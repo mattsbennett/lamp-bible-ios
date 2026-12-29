@@ -45,8 +45,6 @@ struct LibraryConversion {
     @MainActor static let launchTask = Task {
         guard !enabledKinds.isEmpty else { return }
         await PhoneLibrary.launchTask.value
-        // The old store may be removed below, and its upkeep may be running.
-        await SearchIndexMaintenance.waitUntilFinished()
         @MainActor func schedule() {
             if let storage = libraryEndpoint(for: ModuleSyncManager.shared.getStorage()) {
                 LibrarySyncPass.schedule(on: storage, after: 0)

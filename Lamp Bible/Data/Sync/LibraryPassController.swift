@@ -649,13 +649,8 @@ extension LibrarySyncPass {
     @discardableResult
     static func runIfMigrated(storage: any LibraryEndpoint, waiting: Bool = false,
                               begin: @escaping @MainActor () -> Void = {}) async throws -> Outcome {
-        try await atActiveEndpoint(storage, modules: .shared, checks: .shared, waiting: waiting, ready: {
-            // A one-time search index rebuild may be running on its own
-            // connection, and this pass writes the content it indexes. The
-            // search text it fills in is also part of what a conversion
-            // checks is unchanged.
-            await SearchIndexMaintenance.waitUntilFinished()
-        }, schedule: { schedule(on: storage, after: 0) }) {
+        try await atActiveEndpoint(storage, modules: .shared, checks: .shared, waiting: waiting,
+                                   schedule: { schedule(on: storage, after: 0) }) {
             begin()
             let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
             // Only WebDAV ever held the archive; a folder library has none.
@@ -666,12 +661,12 @@ extension LibrarySyncPass {
     }
 
     /// Runs a pass inside the gate, at a library still in use. Waiting for
-    /// the search index or the gate can outlast a whole switch, and a pass
-    /// at the library just left would bring back what a wipe erased. It ends
-    /// where a change of server has begun that ends one running (`endPass`).
+    /// `ready` or the gate can outlast a whole switch, and a pass at the
+    /// library just left would bring back what a wipe erased. It ends where a
+    /// change of server has begun that ends one running (`endPass`).
     static func atActiveEndpoint<Result>(
         _ storage: any LibraryEndpoint, modules: ModuleSyncManager, checks: SyncCoordinator, waiting: Bool = false,
-        ready: () async -> Void, schedule: () -> Void, run: @escaping @MainActor () async throws -> Result
+        ready: () async -> Void = {}, schedule: () -> Void, run: @escaping @MainActor () async throws -> Result
     ) async throws -> Result {
         await ready()
         return try await withPassGate(modules, waiting: waiting, schedule: schedule) {
@@ -789,8 +784,6 @@ extension LibrarySyncPass {
             }
             throw error
         }
-        // What it installed or changed is in the indexes, not yet their lists.
-        if database.isAppDatabase { SearchIndexMaintenance.refreshWordLists() }
         switch outcome {
         case .synced(let revision, _):
             await pass.claimedAttempt?.finish(pass)

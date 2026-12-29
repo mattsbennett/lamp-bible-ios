@@ -120,13 +120,6 @@ struct HighlightStore {
         var failed = false
     }
 
-    /// For a search given no source, which can't wait for the library: of a
-    /// kind that isn't ready there is nothing to miss, and otherwise it says
-    /// it left highlights out.
-    var unpreparedSource: SearchSource {
-        SearchSource(failed: (try? database.requireClaimed(.highlights)) != nil)
-    }
-
     @concurrent func searchSource(includeMarks: Bool = true) async throws -> SearchSource {
         try await orNothing(SearchSource()) {
             let sets = try await Self.ordered(library.highlightSets())

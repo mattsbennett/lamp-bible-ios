@@ -18981,21 +18981,66 @@ final class CoreModuleSearchTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(together.first).snippet.contains("<mark>"))
     }
 
-    @concurrent func testUnclaimedNotesSearchUsesLegacyRowsAndFilter() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        for id in ["mine", "other"] {
-            try store.saveModule(Module(id: id, type: .notes, name: "Study \(id)", filePath: "\(id).lamp", isEditable: true))
-            try store.saveNoteEntry(NoteEntry(id: "\(id)-1", moduleId: id, verseId: 43_003_016,
-                                             title: "Reflection", content: "Zuntz on John."))
+    /// Old rows of a kind yet to move, and whatever an unfinished move left of
+    /// it in the library, aren't there to find. Nothing has failed either, and
+    /// the old store isn't asked.
+    @concurrent func testNotesAndWritingYetToMoveAreSearchedAsNothing() async throws {
+        let store = try UserModulesFixture.empty(in: self), library = store.phone.library
+        try store.saveModule(Module(id: "study", type: .notes, name: "Study", filePath: "study.lamp", isEditable: true))
+        try store.saveNoteEntry(NoteEntry(id: "study-1", moduleId: "study", verseId: 43_003_016,
+                                         title: "Reflection", content: "Zuntz on John."))
+        try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal", filePath: "journal.lamp", isEditable: true))
+        try await store.write { db in
+            try DevotionalEntry(id: "old", moduleId: "journal", monthDay: nil, tags: ["frozen"], title: "Old",
+                                content: "Zuntz in the morning.").insert(db)
         }
+        try await library.setPersonalVerseNote(reference: 43_003_017, content: "Zuntz half moved.")
+        var writing = Devotional(meta: DevotionalMeta(id: "half", title: "Half", created: 1, lastModified: 1),
+                                 markdownContent: "Zuntz half moved.")
+        writing.meta.tags = ["moving"]
+        try await library.savePersonalDevotional(
+            WritingStore.libraryWriting(writing, moduleId: WritingCollection.id, moduleName: "My Writing")
+        )
+
+        let asked = OSAllocatedUnfairLock(initialState: [String]())
+        try await store.write { db in
+            db.trace { event in
+                let sql = "\(event)"
+                asked.withLock { $0.append(sql) }
+            }
+        }
+        asked.withLock { $0 = [] }
         let search = ModuleSearch(database: store)
-        let filter = ModuleSearchFilter(types: [.notes], moduleIds: ["mine"])
-        let hits = try await search.searchByKind(query: "zuntz", filter: filter).results
-        XCTAssertEqual(hits.map(\.id), ["mine-1"])
-        XCTAssertEqual(hits.first?.moduleId, "mine")
-        XCTAssertEqual(hits.first?.moduleName, "Study mine")
-        XCTAssertEqual(hits.first?.verseId, 43_003_016)
-        XCTAssertTrue(hits.first?.snippet.contains("<mark>Zuntz</mark>") == true)
+        func found(_ query: String, tags: Set<String>? = nil) async throws -> [String] {
+            let page = try await search.searchByKind(
+                query: query, filter: ModuleSearchFilter(types: [.notes, .devotional], tags: tags)
+            )
+            XCTAssertEqual(page.unsearched, [])
+            return page.results.map(\.id).sorted()
+        }
+        func offered() -> [String] {
+            search.getSearchableModules().filter { [.notes, .devotional].contains($0.type) }.map(\.id).sorted()
+        }
+        for (query, tag) in [("zuntz", nil), ("", "frozen"), ("", "moving")] {
+            let ids = try await found(query, tags: tag.map { [$0] })
+            XCTAssertEqual(ids, [], query)
+        }
+        let none = await search.getAllDevotionalTags()
+        XCTAssertEqual(none, [])
+        XCTAssertEqual(offered(), [])
+        XCTAssertEqual(asked.withLock { $0 }, [])
+
+        // Moved, they are searched where they went.
+        try await store.write { db in for kind in [ModuleType.notes, .devotional] { try store.recordClaim(kind, in: db) } }
+        try await store.phone.refreshEditableNotes()
+        asked.withLock { $0 = [] }
+        let words = try await found("zuntz"), tagged = try await found("", tags: ["moving"])
+        XCTAssertEqual(words, ["half", "personal-notes:43003017"])
+        XCTAssertEqual(tagged, ["half"])
+        let tags = await search.getAllDevotionalTags()
+        XCTAssertEqual(tags, ["moving"])
+        XCTAssertEqual(offered(), ["notes", "writing"])
+        XCTAssertEqual(asked.withLock { $0 }, [])
     }
 
     func testQuizzesAreSearchedByCoreInThePhonesDatabase() throws {
@@ -28648,8 +28693,6 @@ final class LibraryPassControllerTests: XCTestCase {
             await ClaimedPassTally.atLaunch(store, defaults: f.suite.defaults, log: { lines.append($0.publicText) })
             XCTAssertEqual(lines.first, "LIBRARY PREFLIGHT sync retired")
             XCTAssertTrue(try XCTUnwrap(lines.last).hasSuffix(" tables=retired flags=none"), "\(lines)")
-            await SearchIndexMaintenance.maintain(store, defaults: f.suite.defaults).value
-            await SearchIndexMaintenance.refreshWordLists(in: store).value
             XCTAssertEqual(ModuleDatabase.opens(of: file), [])
             try await f.run()
             let asked = kept ? [true] : []
