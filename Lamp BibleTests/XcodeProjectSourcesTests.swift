@@ -668,10 +668,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "LibraryConversion.swift": 1, "ModuleManagerView.swift": 3, "ModuleSyncManager.swift": 1,
             "NotesStore.swift": 2, "SplitReaderView.swift": 2,
         ])
-        // Nor until writing has. `ModuleSearch` still looks in the old store.
+        // Nor until writing has.
         XCTAssertEqual(try asks("devotional"), [
             "LibraryConversion.swift": 1, "LibraryRecordsMove.swift": 1, "ModuleDatabase.swift": 1, "ModuleManagerView.swift": 3,
-            "ModuleSearch.swift": 3, "ModuleSyncManager.swift": 1, "NotesStore.swift": 1,
+            "ModuleSyncManager.swift": 1, "NotesStore.swift": 1,
         ])
         for (name, ways) in [("HighlightStore", 1), ("HighlightWrites", 0), ("HighlightManager", 0), ("NotesStore", 1),
                              ("WritingStore", 1), ("WritingImporter", 0)] {
