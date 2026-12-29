@@ -1787,20 +1787,22 @@ final class WritingStoreTests: XCTestCase {
             .init(id: id, type: type, filename: file, mimeType: type == .image ? "image/png" : "audio/mp4")
         }
         let text = """
-            50% done ![A](media/kept) ![B](media/by%20file.png) ![C](lamp-media://abc/a'b'c'd'e'f'g.png)
-            ![D](media/roadmap.png "map.png, title and all") ![E](<media/e e.png>) [Talk](media/spoken)
-            ![F](lamp-media://abc/caf\u{65}\u{301}.png) [Source](https://example.org/gone.png) media/prose gone.png
+            50% done ![A](media/kept) ![B](media/by%20file) ![C](lamp-media://abc/a'b'c'd'e'f'g.png)
+            ![D](media/roadmap.png "map.png, title and all") ![E](<media/e e>) [Talk](media/spoken)
             ![H](lamp-media://abc/plan.png 'public'.png) ![I](media/lamp-media://abc/block.png "Shown")
+            ![J](lamp-media://abc/quoted.png 'Its title') [Source](https://example.org/gone) media/prose gone.png
             """
         let linked = [
-            ref("kept", "1.png"), ref("x1", "by file.png"), ref("lamp-media://abc/a'b'c'd'e'f'g.png", "a'b'c'd'e'f'g.png"),
-            ref("x2", "roadmap.png"), ref("x3", "e e.png"), ref("spoken", "3.m4a", .audio),
-            ref("lamp-media://abc/caf\u{E9}.png", "caf\u{E9}.png"), ref("noted", "2.png"),
-            ref("lamp-media://abc/plan.png 'public'.png", "plan.png 'public'.png"), ref("lamp-media://abc/block.png", "block.png"),
+            ref("kept", "1.png"), ref("by file", "2.png"), ref("lamp-media://abc/a'b'c'd'e'f'g.png", "a'b'c'd'e'f'g.png"),
+            ref("roadmap.png", "3.png"), ref("e e", "4.png"), ref("spoken", "5.m4a", .audio),
+            ref("lamp-media://abc/plan.png 'public'.png", "plan.png 'public'.png"),
+            ref("lamp-media://abc/block.png", "block.png"), ref("lamp-media://abc/quoted.png", "quoted.png"), ref("noted", "6.png"),
         ]
         let others = [
-            ref("x4", "map.png"), ref("title", "x.png"), ref("x5", "gone.png"), ref("prose", "4.png"), ref("kep", "5.png"),
-            ref("heard", "6.m4a", .audio), ref("lamp-media://abc/plan.png", "plan.png"),
+            // The page goes by the ID, and not by the file's name.
+            ref("private", "kept"), ref("map.png", "7.png"), ref(#"roadmap.png "map.png, title and all""#, "8.png"),
+            ref("title", "9.png"), ref("gone", "gone.png"), ref("prose", "10.png"), ref("kep", "11.png"),
+            ref("heard", "12.m4a", .audio), ref("lamp-media://abc/plan.png", "plan.png"),
         ]
         var writing = draft("Held")
         writing.footnotesText = "[^1]: ![G](media/noted)"
