@@ -39,10 +39,11 @@ enum WritingImporter {
     /// each collection that changed.
     @discardableResult
     static func apply(
-        _ pending: PendingWritingImport, selecting itemIDs: Set<String>, into moduleID: String
+        _ pending: PendingWritingImport, selecting itemIDs: Set<String>, into moduleID: String,
+        in writings: WritingStore = .shared
     ) async throws -> LampWritingImportResult {
         let plan = pending.plan
-        let store = try await WritingStore.shared.importStore(
+        let store = try await writings.importStore(
             newWritingsInto: moduleID, planned: pending.planned, since: pending.since
         )
         let outcome: Result<LampWritingImportResult, Error> = await Task.detached(priority: .userInitiated) {
@@ -58,7 +59,7 @@ enum WritingImporter {
         withExtendedLifetime(pending.access) {}
         // Core gives a file it couldn't write a reason of its own. A wipe
         // isn't one: what went in before it went with the rest.
-        try WritingStore.shared.database.personalWrites.check(since: pending.since)
+        try writings.database.personalWrites.check(since: pending.since)
         // Each writing is saved as it goes, so what went in before a later
         // file failed is published too.
         await store.publishChanges()

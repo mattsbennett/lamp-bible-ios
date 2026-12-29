@@ -795,14 +795,7 @@ extension View {
             }
             Button("Discard") { unstored.remove(edit) }
         } message: { edit in
-            let title = edit.writing.meta.title
-            if unstored.isFailure(edit) {
-                Text("Your last changes to “\(title)” couldn’t be saved. You can still copy your text.")
-            } else if ModuleDatabase.shared.personalWrites.isUnfinished {
-                Text("Lamp hasn’t finished clearing this device, so your changes to “\(title)” can’t be saved. You can still copy your text.")
-            } else {
-                Text("“\(title)” can no longer be edited in this module. You can still copy your text.")
-            }
+            Text(unstored.notice(for: edit, unfinished: ModuleDatabase.shared.personalWrites.isUnfinished))
         }
     }
 }

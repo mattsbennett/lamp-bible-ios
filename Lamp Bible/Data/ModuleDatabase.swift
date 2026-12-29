@@ -724,6 +724,11 @@ class ModuleDatabase {
         }
     }
 
+    /// What to say of `error` over words typed that it kept from being saved.
+    static func notice(of error: Error) -> String {
+        (error as? KindNotReady)?.notice(holdingText: true) ?? error.localizedDescription
+    }
+
     /// A kind left unclaimed takes nothing until its claim is made. The old
     /// store isn't to be added to once the app is open, and the next try at
     /// the move may erase what the library has of a kind it hasn't claimed.

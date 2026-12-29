@@ -132,6 +132,7 @@ final class WritingSaveLine {
             let ref: DevotionalMediaReference
             do { ref = try await save(UUID().uuidString, write) } catch {
                 print("[DevotionalView] Error saving media: \(error)")
+                self.stopIfNotReady(error)
                 return finished(.refused)
             }
             media.wrappedValue = (media.wrappedValue ?? []) + [ref]
@@ -178,12 +179,22 @@ final class WritingSaveLine {
     /// beside, or put back.
     @discardableResult
     func refused(_ error: Error) -> DevotionalView.WriteOutcome {
+        if stopIfNotReady(error) { return .failed }
         guard let why = error as? PersonalWriteEnded else { return .failed }
         switch why {
         case .wiped: access.end()
         case .unfinished: access.stopUnfinished(holdingText: true)
         }
         return .ended
+    }
+
+    /// Stops the editor where writing isn't set up to be saved, which trying
+    /// again soon won't change. What was typed is still unsaved.
+    @discardableResult
+    func stopIfNotReady(_ error: Error) -> Bool {
+        guard let why = error as? ModuleDatabase.KindNotReady else { return false }
+        access.stop(why)
+        return true
     }
 
     /// Puts the writing back from the text its open view holds. Set while the
@@ -432,7 +443,24 @@ final class WritingSaveLine {
         }
         private var failed: [Failed] = []
 
+        /// Those whose writing wasn't set up to be saved.
+        private var notReady: [(edit: Edit, why: ModuleDatabase.KindNotReady)] = []
+
         func isFailure(_ edit: Edit) -> Bool { failed.contains { $0.edit.matches(edit) } }
+
+        func notice(for edit: Edit, unfinished: Bool) -> String {
+            let title = edit.writing.meta.title
+            if let why = notReady.first(where: { $0.edit.matches(edit) })?.why {
+                return "Your last changes to “\(title)” couldn’t be saved. \(why.notice(holdingText: true))"
+            }
+            if isFailure(edit) {
+                return "Your last changes to “\(title)” couldn’t be saved. You can still copy your text."
+            }
+            if unfinished {
+                return "Lamp hasn’t finished clearing this device, so your changes to “\(title)” can’t be saved. You can still copy your text."
+            }
+            return "“\(title)” can no longer be edited in this module. You can still copy your text."
+        }
 
         var next: Edit? {
             edits.first { edit in
@@ -444,18 +472,21 @@ final class WritingSaveLine {
         func remove(_ edit: Edit) {
             edits.removeAll { $0.matches(edit) }
             failed.removeAll { $0.edit.matches(edit) }
+            notReady.removeAll { $0.edit.matches(edit) }
         }
 
         /// A wipe took what they were edits of.
         func forget() {
             edits = []
             failed = []
+            notReady = []
         }
 
-        private func retain(_ edit: Edit, failed: Failed? = nil) {
+        private func retain(_ edit: Edit, failed: Failed? = nil, notReady: ModuleDatabase.KindNotReady? = nil) {
             guard failed?.isSavedSince != true, !edits.contains(where: { $0.matches(edit) }) else { return }
             edits.append(edit)
             if let failed { self.failed.append(failed) }
+            if let notReady { self.notReady.append((edit, notReady)) }
         }
 
         /// `closing` is the save made as the view went, whose failure leaves
@@ -467,7 +498,7 @@ final class WritingSaveLine {
         ) -> Task<Void, Never>? {
             guard !line.access.isOver else { return nil }
             if line.access.stopped != nil {
-                if dirty { retain(departure.edit) }
+                if dirty { retain(departure.edit, notReady: line.access.notReady) }
                 return nil
             }
             guard line.isBusy || closing != nil else { return nil }
@@ -479,7 +510,7 @@ final class WritingSaveLine {
                 await line.drained()
                 guard !line.access.isOver else { return }
                 if line.access.stopped != nil {
-                    retain(departure.edit)
+                    retain(departure.edit, notReady: line.access.notReady)
                 } else if failed {
                     retain(edit, failed: .init(edit: edit, line: line, snapshot: snapshot))
                 }
@@ -490,12 +521,20 @@ final class WritingSaveLine {
     @MainActor @Observable final class Access {
         private(set) var editable: Bool?
         private(set) var failure: String?
-        private(set) var stopped: String?
+        private var reason: String?
+        /// Writing isn't set up. Apart from the other reasons to stop, since a
+        /// later check can find that it is.
+        private(set) var notReady: ModuleDatabase.KindNotReady?
+        /// Why nothing typed can be saved, said over words that are only here.
+        var stopped: String? { reason ?? notReady?.notice(holdingText: true) }
         /// A wipe took the writing: nothing to save, and nothing to say.
         private(set) var isOver = false
         var isStopped: Bool { stopped != nil || isOver }
         var canType: Bool { !isStopped && editable != false }
         var canEdit: Bool { !isStopped && editable == true }
+        /// Whether asking again could find that the writing can be edited.
+        var canAskAgain: Bool { reason == nil && !isOver && (failure != nil || notReady != nil) }
+
         var message: String? {
             stopped ?? failure ?? (editable == false ? "This writing is read-only." : nil)
         }
@@ -506,7 +545,11 @@ final class WritingSaveLine {
                 guard !Task.isCancelled else { return nil }
                 editable = result.editable
                 failure = nil
+                notReady = nil
                 return result.name
+            } catch let why as ModuleDatabase.KindNotReady {
+                if !Task.isCancelled { stop(why) }
+                return nil
             } catch {
                 guard !Task.isCancelled else { return nil }
                 failure = "Couldn’t check whether this writing can be edited."
@@ -524,7 +567,13 @@ final class WritingSaveLine {
             case .moduleDeleted: "This module was deleted here."
             case .writingDeleted: "This writing was deleted on \(LibrarySyncPass.here)."
             }
-            stopped = Self.notice(reason)
+            self.reason = Self.notice(reason)
+        }
+
+        func stop(_ why: ModuleDatabase.KindNotReady) {
+            guard !isOver else { return }
+            notReady = why
+            failure = nil
         }
 
         /// Said over words that are only on screen.
@@ -534,13 +583,14 @@ final class WritingSaveLine {
 
         func stopUnfinished(holdingText: Bool) {
             // Known to hold text already, whatever is asked later.
-            guard stopped == nil || holdingText else { return }
-            stopped = PersonalWriteEnded.notice(holdingText: holdingText)
+            guard reason == nil || holdingText else { return }
+            reason = PersonalWriteEnded.notice(holdingText: holdingText)
         }
 
         func end() {
             isOver = true
-            stopped = nil
+            reason = nil
+            notReady = nil
             failure = nil
         }
     }
@@ -1170,6 +1220,9 @@ struct DevotionalView: View {
         if saysNotSaved { return "Your last changes aren’t saved yet." }
         guard store.usesLibrary || saveLine.access.failure != nil || saveLine.access.stopped != nil
         else { return nil }
+        if let why = saveLine.access.notReady, saveLine.access.canAskAgain {
+            return why.notice(holdingText: hasUnsavedChanges)
+        }
         return saveLine.access.message
     }
 
@@ -1181,7 +1234,11 @@ struct DevotionalView: View {
                 if saysNotSaved {
                     Button("Try Again") { Task { await saveNow() } }
                         .fixedSize()
-                } else if saveLine.access.failure != nil && saveLine.access.stopped == nil {
+                } else if saveLine.access.canAskAgain {
+                    if hasUnsavedChanges, saveLine.access.notReady != nil {
+                        Button("Copy Text") { UIPasteboard.general.string = markdownContent }
+                            .fixedSize()
+                    }
                     Button("Retry") { accessAttempt += 1 }
                         .fixedSize()
                 }
@@ -1197,9 +1254,12 @@ struct DevotionalView: View {
         if store.database.personalWrites.isUnfinished {
             saveLine.access.stopUnfinished(holdingText: false)
         }
+        let wasNotReady = saveLine.access.notReady != nil
         if let name = await saveLine.access.check({
             try await store.editorAccess(moduleId: moduleId)
         }) { saveLine.moduleName = name }
+        // What was typed before it could be saved.
+        if wasNotReady, hasUnsavedChanges, !saveLine.access.isStopped { await saveNow() }
     }
 
     private var linkedPage: some View {
@@ -3024,6 +3084,11 @@ struct DevotionalView: View {
             return .saved(committed)
         } catch {
             print("[DevotionalView] Failed to save: \(error)")
+            if error is ModuleDatabase.KindNotReady {
+                await readMarkdownBeforeStop()
+                saveState = .idle
+                return saveLine.refused(error)
+            }
             saveState = .error
             // Don't crash - just log the error
             // User can try again or the next auto-save will retry
@@ -3320,7 +3385,10 @@ struct DevotionalView: View {
                 } catch {
                     carry?.reservation.giveUp()
                     print("[DevotionalView] Failed to save on disappear: \(error)")
-                    await MainActor.run { failed() }
+                    await MainActor.run {
+                        failed()
+                        line.stopIfNotReady(error)
+                    }
                     return .failed
                 }
             }

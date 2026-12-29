@@ -1394,7 +1394,7 @@ struct DevotionalEditorSheet: View {
                 case .readOnly: "“\(moduleName)” is read-only now, so it can’t take a new writing."
                 case .moduleDeleted: "“\(moduleName)” was deleted here, so it can’t take a new writing."
                 case .writingDeleted: "This writing was deleted on \(LibrarySyncPass.here)."
-                case nil: error.localizedDescription
+                case nil: ModuleDatabase.notice(of: error)
                 }
             }
         }

@@ -182,7 +182,7 @@ class DevotionalImportExportManager {
     }
 
     func exportDevotional(
-        _ devotional: Devotional, moduleId: String, to exportDir: URL
+        _ devotional: Devotional, moduleId: String, to exportDir: URL, store: WritingStore = .shared
     ) throws -> URL {
         // Create export directory if needed
         if !fileManager.fileExists(atPath: exportDir.path) {
@@ -191,7 +191,7 @@ class DevotionalImportExportManager {
 
         // Export media files if present
         if let media = devotional.media, !media.isEmpty {
-            try exportMediaFiles(media, devotionalId: devotional.meta.id, moduleId: moduleId, to: exportDir)
+            try exportMediaFiles(media, devotionalId: devotional.meta.id, moduleId: moduleId, to: exportDir, store: store)
         }
 
         // Generate markdown with media references
@@ -233,7 +233,7 @@ class DevotionalImportExportManager {
     }
 
     func exportAllDevotionals(
-        _ devotionals: [Devotional], moduleId: String, to exportDir: URL
+        _ devotionals: [Devotional], moduleId: String, to exportDir: URL, store: WritingStore = .shared
     ) throws -> [URL] {
         // Create export directory if needed
         if !fileManager.fileExists(atPath: exportDir.path) {
@@ -250,7 +250,9 @@ class DevotionalImportExportManager {
             do {
                 // Export media files to shared media folder
                 if let media = devotional.media, !media.isEmpty {
-                    try exportMediaFiles(media, devotionalId: devotional.meta.id, moduleId: moduleId, to: exportDir)
+                    try exportMediaFiles(
+                        media, devotionalId: devotional.meta.id, moduleId: moduleId, to: exportDir, store: store
+                    )
                 }
 
                 // Generate markdown with media references
@@ -276,7 +278,8 @@ class DevotionalImportExportManager {
         _ mediaRefs: [DevotionalMediaReference],
         devotionalId: String,
         moduleId: String,
-        to exportDir: URL
+        to exportDir: URL,
+        store: WritingStore
     ) throws {
         let mediaDir = exportDir.appendingPathComponent("media")
 
@@ -286,7 +289,7 @@ class DevotionalImportExportManager {
         }
 
         for mediaRef in mediaRefs {
-            guard let sourceURL = try WritingStore.shared.mediaURL(
+            guard let sourceURL = try store.mediaURL(
                 for: mediaRef,
                 writingId: devotionalId,
                 moduleId: moduleId

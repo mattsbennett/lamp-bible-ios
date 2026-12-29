@@ -1177,6 +1177,7 @@ struct StudyUITestLibrary {
         }
         try claim(.highlights)
         try claim(.notes)
+        try claim(.devotional)
         try await install(dictionary, id: "places", kind: .dictionary)
         if let people = ProcessInfo.processInfo.environment["LAMP_TEST_PEOPLE"] {
             try await install(people, id: "people", kind: .dictionary)

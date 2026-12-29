@@ -1449,7 +1449,7 @@ struct WritingDocumentPage: View {
         } catch WritingDocumentProblem.leftBehind {
             leftBehind = true
         } catch {
-            if asksOnLeaving { failedOnLeaving = true } else { problem = error.localizedDescription }
+            if asksOnLeaving { failedOnLeaving = true } else { problem = ModuleDatabase.notice(of: error) }
         }
     }
 
@@ -1486,7 +1486,7 @@ struct WritingDocumentPage: View {
     /// Not a failure: nothing to try again, and the page can be left.
     private func refused(_ error: Error) {
         guard let why = error as? PersonalWriteEnded else {
-            problem = error.localizedDescription
+            problem = ModuleDatabase.notice(of: error)
             return
         }
         guard ended == nil else { return }
@@ -2779,7 +2779,7 @@ struct WritingDocumentEditor: View {
         switch error as? PersonalWriteEnded {
         case .wiped: dismiss()
         case .unfinished: problem = "\(error.localizedDescription) Copy your text before leaving."
-        case nil: problem = error.localizedDescription
+        case nil: problem = ModuleDatabase.notice(of: error)
         }
     }
 

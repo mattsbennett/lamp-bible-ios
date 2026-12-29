@@ -62,6 +62,11 @@ enum UserModulesFixture {
                     SELECT id FROM modules WHERE type = 'notes' AND id <> 'notes'
                     UNION SELECT module_id || '/' || verse_id FROM note_entries
                     """)
+                // So is My Writing.
+                case .devotional: try String.fetchAll(db, sql: """
+                    SELECT id FROM modules WHERE type = 'devotional' AND id <> ?
+                    UNION SELECT module_id || '/' || id FROM devotional_entries
+                    """, arguments: [WritingCollection.id])
                 default: try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [$0.rawValue])
                 }
             }
@@ -81,6 +86,15 @@ enum UserModulesFixture {
                 let module = LampExactID.same(id, LampPersonalModule.notes.id) ? "notes" : id
                 moved += try await library.verseNotes(moduleID: id).map { "\(module)/\($0.reference)" }
             }
+        }
+        if kinds.contains(.devotional) {
+            let library = store.phone.library, mine = LampPersonalModule.writing.id
+            let editable = try await library.editableModules(kind: .devotional).map(\.id)
+            let installed = try store.phone.installedModules().filter { $0.module.kind == .devotional }.map(\.module.id)
+            moved += editable
+            moved += try await library.devotionals(
+                moduleIDs: Set([mine] + editable + installed), preferringEditable: Set((editable + [mine]).map { LampExactID($0) })
+            ).map { "\(LampExactID.same($0.moduleID, mine) ? WritingCollection.id : $0.moduleID)/\($0.id)" }
         }
         XCTAssertEqual(Set(moved.map { LampExactID($0) }), Set(held.map { LampExactID($0) }))
     }

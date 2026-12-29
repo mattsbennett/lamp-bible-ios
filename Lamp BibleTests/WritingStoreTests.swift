@@ -5550,6 +5550,110 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
+    private static let notSetUp = "Lamp hasn’t finished setting up your writing. Close Lamp and open it again."
+    private static let notSetUpHolding =
+        "Lamp hasn’t finished setting up your writing. Copy your text, then close Lamp and open it again."
+
+    /// Trying again soon won't save them, so the page says what will, and has
+    /// the words to copy. Once writing is set up, one try saves them.
+    @MainActor func testWordsTypedInWritingNotSetUpStayToBeCopied() async throws {
+        for mode in ["Visual Edit", "Markdown Edit"] {
+            var store = try await claimedStore()
+            let refusing = OSAllocatedUnfairLock(initialState: false), refused = OSAllocatedUnfairLock(initialState: 0)
+            store.beforeWrite = {
+                guard refusing.withLock({ $0 }) else { return }
+                refused.withLock { $0 += 1 }
+                throw ModuleDatabase.KindNotReady(kind: .devotional)
+            }
+            let unstored = WritingSaveLine.Unstored()
+            let (hosted, line) = try await openHeld(store, unstored: unstored)
+            defer { hosted.close() }
+            try await startEditing(hosted, mode)
+            refusing.withLock { $0 = true }
+            try await type(" Later.", in: hosted, markdown: mode == "Markdown Edit")
+            _ = hosted.spoken
+            try await hosted.eventually("the notice, \(mode)") { hosted.says(Self.notSetUpHolding) }
+            XCTAssertFalse(hosted.says("Your last changes aren’t saved yet."), mode)
+            XCTAssertTrue(line.access.isStopped, mode)
+            try await hosted.eventually("reading, \(mode)") { await hosted.pageTakesTyping() == false }
+            if mode == "Visual Edit" { keepShot("writing-not-set-up", of: hosted) }
+            let page = await hosted.pageText()
+            XCTAssertEqual(page, "Text of Held Later.", mode)
+            var stored = try await text(store)
+            XCTAssertEqual(stored, "Text of Held", mode)
+            UIPasteboard.general.string = ""
+            try await hosted.tap("Copy Text")
+            XCTAssertEqual(UIPasteboard.general.string, "Text of Held Later.", mode)
+
+            // Refused again, they're still here.
+            let tries = refused.withLock { $0 }
+            try await hosted.tap("Retry")
+            try await hosted.eventually("another try, \(mode)") {
+                refused.withLock { $0 } > tries && !line.isBusy && hosted.says(Self.notSetUpHolding)
+            }
+            let still = await hosted.pageText()
+            XCTAssertEqual(still, "Text of Held Later.", mode)
+            refusing.withLock { $0 = false }
+            try await hosted.tap("Retry")
+            try await hosted.eventually("the save, \(mode)") { try await self.text(store) == "Text of Held Later." }
+            await line.drained()
+            try await hosted.eventually("nothing said, \(mode)") { !hosted.says("setting up your writing") }
+            XCTAssertTrue(line.access.canEdit, mode)
+            stored = try await text(store)
+            XCTAssertEqual(stored, "Text of Held Later.", mode)
+            XCTAssertEqual(unstored.edits, [], mode)
+        }
+    }
+
+    /// The view is gone, and its words with it but for these.
+    @MainActor func testWordsOfAClosedPageNotSetUpAreOfferedToCopy() async throws {
+        var store = try await claimedStore()
+        store.beforeWrite = { throw ModuleDatabase.KindNotReady(kind: .devotional) }
+        let unstored = WritingSaveLine.Unstored()
+        let (hosted, line) = try await openHeld(store, unstored: unstored)
+        try await startEditing(hosted, "Visual Edit")
+        try await type(" Later.", in: hosted, markdown: false)
+        hosted.close()
+        try await hosted.eventually("the words") { unstored.next?.markdown == "Text of Held Later." }
+        await line.drained()
+        XCTAssertEqual(unstored.edits.map(\.markdown), ["Text of Held Later."])
+        let app = Hosted(Text("Under").offersUnstored(unstored))
+        defer { app.close() }
+        try await app.eventually("the offer") { app.alert?.title == "Writing Couldn’t Be Saved" }
+        XCTAssertEqual(app.alert?.message, "Your last changes to “Held” couldn’t be saved. \(Self.notSetUpHolding)")
+        UIPasteboard.general.string = ""
+        try await app.choose("Copy Text")
+        try await app.eventually("nothing left") { unstored.edits.isEmpty }
+        XCTAssertEqual(UIPasteboard.general.string, "Text of Held Later.")
+        let stored = try await text(store)
+        XCTAssertEqual(stored, "Text of Held")
+    }
+
+    @MainActor func testOnlyWritingNotSetUpCanBeAskedAboutAgainOnceStopped() async throws {
+        let store = try await claimedStore(), access = WritingSaveLine.Access()
+        let why = ModuleDatabase.KindNotReady(kind: .devotional)
+        var name = await access.check { throw why }
+        XCTAssertNil(name)
+        XCTAssertFalse(access.canType)
+        XCTAssertEqual(access.mode(for: .edit), .read)
+        XCTAssertEqual(access.stopped, Self.notSetUpHolding)
+        XCTAssertTrue(access.canAskAgain)
+        name = await access.check { try await store.editorAccess(moduleId: "journal") }
+        XCTAssertEqual(name, "Journal")
+        XCTAssertTrue(access.canEdit)
+        XCTAssertNil(access.message)
+        // A reason that no check changes is the one said.
+        _ = await access.check { throw why }
+        access.stop(.writingDeleted)
+        XCTAssertFalse(access.canAskAgain)
+        XCTAssertEqual(access.stopped?.hasPrefix("This writing was deleted on"), true)
+        _ = await access.check { try await store.editorAccess(moduleId: "journal") }
+        XCTAssertTrue(access.isStopped)
+        access.end()
+        access.stop(why)
+        XCTAssertNil(access.message)
+    }
+
     /// Whichever comes first, the save or the offer.
     @MainActor func testWordsSavedAfterAllArentOffered() async throws {
         for before in [true, false] {
