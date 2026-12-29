@@ -600,7 +600,7 @@ final class CommentaryPanelReadTests: XCTestCase {
                 CREATE TABLE modules(id, type);
                 CREATE TABLE commentary_books(module_id, book_number, media_json);
                 """)
-            for (module, type) in [(id, "commentary"), ("other", "commentary"), ("words", "dictionary")] {
+            for (module, type) in [(id, "commentary"), ("other", "commentary"), (id.lowercased(), "dictionary")] {
                 try db.execute(sql: "INSERT INTO modules VALUES (?, ?)", arguments: [module, type])
             }
             try db.execute(sql: "INSERT INTO commentary_books VALUES (?, 43, ?)", arguments: [id, stored])
@@ -609,8 +609,13 @@ final class CommentaryPanelReadTests: XCTestCase {
                 media = try CommentaryMedia.read(in: db, module: .init(id: id, name: id), bookNumber: 43)
             }
             XCTAssertFalse(media.byID.isEmpty)
-            XCTAssertNotNil(media.folders)
+            XCTAssertEqual(media.folders?.read.isEmpty, false)
             XCTAssertEqual(made.last, "SELECT id FROM modules WHERE type = 'commentary'")
+            // Another commentary whose folder would have the same name.
+            try db.execute(sql: "UPDATE modules SET type = 'commentary' WHERE id = ?", arguments: [id.lowercased()])
+            media = try CommentaryMedia.read(in: db, module: .init(id: id, name: id), bookNumber: 43)
+            XCTAssertFalse(media.byID.isEmpty)
+            XCTAssertEqual(media.folders?.read, [])
         }
     }
 

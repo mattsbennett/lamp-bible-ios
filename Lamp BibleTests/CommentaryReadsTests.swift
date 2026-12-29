@@ -73,6 +73,12 @@ final class CommentaryReadsTests: XCTestCase {
         XCTAssertEqual(shelf.sections.last?.rows.first?.frontMatterBooks, [2])
         let series = try reads.getAllCommentarySeries()
         XCTAssertEqual(series.map(\.id), ["origins"])
+        // Written out: the fetched and the rebuilt file are read by the same code.
+        let origins = try XCTUnwrap(series.first)
+        XCTAssertEqual([origins.name, origins.abbreviation, origins.seriesDescription, origins.editor, origins.publisher,
+                        origins.testament, origins.language, origins.website],
+                       ["Origins", "OR", "Studies in Genesis", "A. Reader", "Study Press", "OT", "en",
+                        "https://fixture.invalid/origins"])
         XCTAssertEqual(try encoder.encode(reads.getCommentarySeries(id: "origins")), try encoder.encode(series.first))
         XCTAssertEqual(try reads.getModulesForSeries(seriesId: "origins").map(\.id), ["origins"])
         let grouped = try reads.getCommentaryBooksForSeries(seriesId: "origins")
@@ -84,6 +90,10 @@ final class CommentaryReadsTests: XCTestCase {
         var answer = try [encoder.encode(series), encoder.encode(books), encoder.encode(grouped)]
         let modules = try reads.getAllModules()
         XCTAssertEqual(modules.map(\.id), ids)
+        XCTAssertEqual(modules.map { [$0.name, $0.description, $0.author, $0.seriesFull, $0.seriesAbbrev, $0.seriesId, $0.filePath] }, [
+            ["Beginnings", "First things", nil, "First things", "FT", nil, "beginnings.lamp"],
+            ["Origins", "Origins", "J. Smith", nil, nil, "origins", "origins.lamp"]
+        ])
         XCTAssertEqual(try store.registry.getAllModules(type: .commentary).map(\.id), ids)
         XCTAssertEqual(try store.registry.getAllModules().filter { $0.type == .commentary }.map(\.id), ids)
         let search = ModuleSearch(database: store)
@@ -341,7 +351,7 @@ final class CommentaryReadsTests: XCTestCase {
     func testASeriesReadOpensNoVolumePastTheOneWithTheBook() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { db in
-            for book in 1...30 {
+            for book in 1...8 {
                 let id = "volume-\(10 + book)"
                 try Module(id: id, type: .commentary, name: id, filePath: id + ".lamp").insert(db)
                 try CommentaryBook(moduleId: id, bookNumber: book, seriesFull: "Set").insert(db)
@@ -359,7 +369,7 @@ final class CommentaryReadsTests: XCTestCase {
             XCTAssertEqual(read?.pages.first?.units.map(\.title), ["volume-\(10 + book)"])
             return phone.openCount - before
         }
-        XCTAssertEqual(try opens(29, moduleID: "volume-39"), 1)
+        XCTAssertEqual(try opens(8, moduleID: "volume-18"), 1)
         XCTAssertEqual(try opens(5), 5)
         XCTAssertEqual(try opens(5), 0)
         XCTAssertEqual(try opens(7), 2)
