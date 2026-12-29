@@ -2800,10 +2800,11 @@ final class NotesPane {
             scope: scope, localDeletions: source?.localDeletions ?? 0, since: since, load: number
         )) else { return }
         // Moved since, and changed by another editor: newer words than these,
-        // which are asked about unless they are there too.
+        // which are asked about. The view gives an editor the note as it is,
+        // so one that goes on with its own words is never taken for another.
         if scope == load.scope, number == load.number, let moved = sections.first(where: { $0.identity == section.identity }),
-           moved.verseStart != section.verseStart, moved.content != section.content, !content.hasPrefix(moved.content) {
-            if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !moved.content.contains(content) {
+           moved.verseStart != section.verseStart, moved.content != section.content {
+            if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, content != moved.content {
                 askAbout([written], over: [], in: scope, source: source, since: since, load: number, store: store)
             }
             return

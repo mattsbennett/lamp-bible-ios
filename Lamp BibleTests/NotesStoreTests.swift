@@ -862,7 +862,12 @@ final class NotesStoreTests: XCTestCase {
     /// Two editors had one note. The one closed first hands back its words
     /// once the note has others, at other verses.
     @MainActor func testALateReplyLeavesTheNewerWordsOfANoteMovedSince() async throws {
-        for (late, question) in [("", []), ("First, and more", ["First, and more"]), ("Newer", [])] {
+        // Words that go on from the newer ones, or are part of them, can be
+        // older all the same.
+        for (late, question) in [
+            ("", []), ("Newer words", []), ("First, and more", ["First, and more"]), ("New", ["New"]),
+            ("Newer words, not these", ["Newer words, not these"])
+        ] {
             let store = try await claimedNotes()
             try await store.saveChapter([.verse(3, content: "First")], base: [], in: scope)
             let pane = await panel(on: store), asked = Asked(pane)
@@ -886,8 +891,10 @@ final class NotesStoreTests: XCTestCase {
             try await store.saveChapter([.verse(3, content: "First")], base: [], in: scope)
             let pane = try await pane(on: store)
             let write = try await store.database.personalWrites.entry(since: store.database.personalWrites.count)
-            let target = NoteTarget(scope: scope, sectionID: "v3"), editor = pane.editing(pane.sections[0], store: store)
-            if typedBefore { editor.wrote("First, and") }
+            let target = NoteTarget(scope: scope, sectionID: "v3")
+            if typedBefore { pane.editing(pane.sections[0], store: store).wrote("First, and") }
+            // The view gives the editor the note as it now is.
+            let editor = pane.editing(pane.sections[0], store: store)
             XCTAssertTrue(pane.changeVerses(of: target, to: 5, 5, store: store, in: write))
             write.end()
             XCTAssertEqual(pane.addSection(3, 3, in: scope), "v3")
