@@ -229,8 +229,6 @@ extension HighlightStore {
         try await deleteModule(id: id, source: source, since: now)
     }
 
-    func writeHere(_ edit: Edit) throws -> Written? { try database.personalWrites.now { try writeHere(edit, in: $0) } }
-
     @discardableResult
     @concurrent func writeLibrary(_ edit: Edit) async throws -> Written {
         try await database.personalWrites.now { try await writeLibrary(edit, in: $0) }

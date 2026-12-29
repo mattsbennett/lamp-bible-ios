@@ -4,8 +4,9 @@ import LampCore
 import LampModuleKit
 import os
 
-/// A set switch must draw its marks in the same turn as the tap.
-/// The old store still assigns a saved mark's ID synchronously.
+/// Highlights in the library. Until they have moved there, what only shows
+/// them shows none, and everything else throws `KindNotReady`. Nothing here
+/// asks the old store.
 struct HighlightStore {
     let database: ModuleDatabase
     var willReadSearchMarks: @Sendable () -> Void = {}
@@ -13,20 +14,30 @@ struct HighlightStore {
     var beforeRead: @Sendable () async throws -> Void = {}
     var afterRead: @Sendable () async -> Void = {}
 
-    var claimed: Bool { database.isClaimed(.highlights) }
-    private var library: LampLibrary { database.phone.library }
-    private var door: PersonalWriteDoor { database.personalWrites }
-
-    @concurrent func sync(moduleID: String, using manager: ModuleSyncManager) async throws {
-        if claimed {
-            await manager.scheduleLibraryPass()
-        } else {
-            try await manager.exportModule(id: moduleID)
+    /// Every call to the library comes this way, so none reaches one that
+    /// highlights haven't moved to.
+    private var library: LampLibrary {
+        get throws {
+            try database.requireClaimed(.highlights)
+            return database.phone.library
         }
     }
 
+    /// What a read that only shows highlights has of a kind that isn't ready.
+    /// It hasn't failed: a retry would find the same.
+    private func orNothing<T>(_ nothing: T, _ read: () async throws -> T) async throws -> T {
+        do { return try await read() } catch is ModuleDatabase.KindNotReady { return nothing }
+    }
+
+    private var door: PersonalWriteDoor { database.personalWrites }
+
+    /// The way in for a save that can wait.
+    private func enter(since count: Int) async throws -> PersonalWriteDoor.Entry {
+        try database.requireClaimed(.highlights)
+        return try await door.entry(since: count)
+    }
+
     struct Passage {
-        var storeName = "ModuleDatabase"
         var sets: [HighlightSet] = []
         var marks: [LampExactID: [Int: [HighlightEntry]]] = [:]
         var themes: [LampExactID: [HighlightTheme]] = [:]
@@ -36,11 +47,11 @@ struct HighlightStore {
         translation: String, chapters: [HighlightManager.Chapter]
     ) async throws -> Passage {
         try await beforeRead()
-        if claimed {
+        let result = try await orNothing(Passage()) {
             let snapshot = try await library.highlightPassage(
                 translationID: translation, chapters: chapters.map { ($0.book, $0.chapter) }
             )
-            var result = Passage(storeName: "LampLibrary", sets: Self.ordered(snapshot.sets.map(\.set)))
+            var result = Passage(sets: Self.ordered(snapshot.sets.map(\.set)))
             for group in snapshot.sets {
                 let key = LampExactID(group.set.id)
                 if !chapters.isEmpty { result.marks[key] = [:] }
@@ -55,30 +66,7 @@ struct HighlightStore {
             for mark in visible.reversed() {
                 result.marks[LampExactID(mark.setID), default: [:]][mark.reference, default: []].append(HighlightEntry(mark))
             }
-            await afterRead()
             return result
-        }
-        let result = try database.read { db in
-            let sets = try ModuleDatabase.highlightSets(forTranslation: translation, in: db)
-            var passage = Passage(sets: sets)
-            guard !sets.isEmpty else { return passage }
-            let ids = sets.map(\.id)
-            if !chapters.isEmpty {
-                // An empty set is cached too, so its first edit draws immediately.
-                for id in ids { passage.marks[LampExactID(id)] = [:] }
-                for chapter in chapters {
-                    let rows = try ModuleDatabase.highlights(
-                        setIDs: ids, book: chapter.book, chapter: chapter.chapter, in: db
-                    )
-                    for row in rows {
-                        passage.marks[LampExactID(row.setId), default: [:]][row.ref, default: []].append(row)
-                    }
-                }
-            }
-            let themes = try HighlightTheme.filter(ids.contains(Column("set_id")))
-                .order(Column("style"), Column("color")).fetchAll(db)
-            passage.themes = Dictionary(grouping: themes) { LampExactID($0.setId) }
-            return passage
         }
         await afterRead()
         return result
@@ -86,15 +74,9 @@ struct HighlightStore {
 
     @concurrent nonisolated func marks(setId: String, refs: Set<Int>) async throws -> [Int: [HighlightEntry]] {
         try await beforeRead()
-        var result: [Int: [HighlightEntry]] = [:]
-        if claimed {
-            let marks = try await library.verseHighlights(setIDs: [setId], references: refs)
-            result = Dictionary(grouping: marks.map(HighlightEntry.init), by: \.ref)
-        } else {
-            for ref in refs { result[ref] = try database.getHighlights(setId: setId, ref: ref) }
-        }
+        let marks = try await library.verseHighlights(setIDs: [setId], references: refs)
         await afterRead()
-        return result
+        return Dictionary(grouping: marks.map(HighlightEntry.init), by: \.ref)
     }
 
     @concurrent nonisolated func length(translation: String, ref: Int) async throws -> Int {
@@ -104,8 +86,7 @@ struct HighlightStore {
     }
 
     @concurrent nonisolated func set(id: String) async throws -> HighlightSet? {
-        if claimed { return try await librarySet(id).map(HighlightSet.init) }
-        return try database.getHighlightSet(id: id)
+        try await librarySet(id).map(HighlightSet.init)
     }
 
     private func librarySet(_ id: String) async throws -> LampHighlightSet? {
@@ -117,77 +98,51 @@ struct HighlightStore {
     }
 
     @concurrent func removeSearchHit(_ entry: HighlightEntry, in write: PersonalWriteDoor.Entry) async throws -> Bool {
-        if !claimed {
-            guard let set = try database.getHighlightSet(id: entry.setId),
-                  try database.registry.getModule(id: set.moduleId)?.isEditable == true,
-                  let current = try database.getHighlights(setId: entry.setId, ref: entry.ref)
-                    .first(where: { $0.key == entry.key }) else { return false }
-            if try writeHere(.remove(current), in: write) != nil { return true }
-        }
         guard entry.libraryKey != nil else { return false }
         return try await !writeLibrary(.remove(entry), in: write).missedRemoval
     }
 
     @concurrent func count(setID: String) async throws -> Int {
-        if claimed { return try await library.verseHighlights(setIDs: [setID]).count }
-        return try database.getHighlightCount(setId: setID)
+        try await library.verseHighlights(setIDs: [setID]).count
     }
 
     @concurrent func themes(setID: String) async throws -> [HighlightTheme] {
-        if claimed { return try await library.highlightThemes(setID: setID).map(HighlightTheme.init) }
-        return try database.getHighlightThemes(setId: setID)
+        try await library.highlightThemes(setID: setID).map(HighlightTheme.init)
     }
 
     struct SearchSource {
         var sets: [HighlightSet] = []
         var marks: [LampExactID: [LampVerseHighlight]] = [:]
-        // Core searches known styles. Preserve the stored value for a hit's deletion key.
-        var unknownStyles: [Int64: Int] = [:]
         var themes: [HighlightTheme] = []
         var colors: Set<String> = []
         var failed = false
     }
 
-    /// Synchronous callers without a prepared snapshot can still read the
-    /// old store until the flip. They must never search its frozen rows.
-    func oldSearchSource(includeMarks: Bool = true) throws -> SearchSource {
-        guard !claimed else { return SearchSource(failed: true) }
-        var source = SearchSource(sets: try database.getAllHighlightSets())
-        source.themes = try database.getAllHighlightThemes()
-        source.colors = Set(try database.getUniqueHighlightColors())
-        guard includeMarks else { return source }
-        for set in source.sets {
-            try Task.checkCancellation()
-            willReadSearchMarks()
-            source.marks[LampExactID(set.id)] = try database.getAllHighlights(setId: set.id).compactMap { entry in
-                guard let id = entry.id else { return nil }
-                if HighlightStyle(rawValue: entry.style) == nil { source.unknownStyles[id] = entry.style }
-                return LampVerseHighlight(
-                    id: id, setID: set.id, translationID: set.translationId, reference: entry.ref,
-                    startOffset: entry.sc, endOffset: entry.ec, style: entry.highlightStyle.core, color: entry.color
-                )
-            }
-        }
-        return source
+    /// For a search given no source, which can't wait for the library: of a
+    /// kind that isn't ready there is nothing to miss, and otherwise it says
+    /// it left highlights out.
+    var unpreparedSource: SearchSource {
+        SearchSource(failed: (try? database.requireClaimed(.highlights)) != nil)
     }
 
     @concurrent func searchSource(includeMarks: Bool = true) async throws -> SearchSource {
-        guard claimed else { return try oldSearchSource(includeMarks: includeMarks) }
-        let sets = try await Self.ordered(library.highlightSets())
-        var source = SearchSource(sets: sets)
-        if includeMarks {
-            willReadSearchMarks()
-            let marks = try await library.verseHighlights(setIDs: sets.map(\.id))
-            source.marks = Dictionary(grouping: marks) { LampExactID($0.setID) }
-            source.colors = Set(marks.compactMap(\.color))
-        } else {
-            source.colors = try await library.highlightColorsInUse()
+        try await orNothing(SearchSource()) {
+            let sets = try await Self.ordered(library.highlightSets())
+            var source = SearchSource(sets: sets)
+            if includeMarks {
+                willReadSearchMarks()
+                let marks = try await library.verseHighlights(setIDs: sets.map(\.id))
+                source.marks = Dictionary(grouping: marks) { LampExactID($0.setID) }
+                source.colors = Set(marks.compactMap(\.color))
+            } else {
+                source.colors = try await library.highlightColorsInUse()
+            }
+            for set in sets {
+                try Task.checkCancellation()
+                source.themes += try await library.highlightThemes(setID: set.id).map(HighlightTheme.init)
+            }
+            return source
         }
-        for set in sets {
-            try Task.checkCancellation()
-            source.themes += try await library.highlightThemes(setID: set.id).map(HighlightTheme.init)
-        }
-        return source
     }
 
     struct Deletion {
@@ -206,18 +161,8 @@ struct HighlightStore {
     }
 
     @concurrent nonisolated func deleteSet(id: String, source: String? = nil, since count: Int) async throws -> Deletion? {
-        let write = try await door.entry(since: count)
+        let write = try await enter(since: count)
         defer { write.end() }
-        if !claimed {
-            do {
-                guard let set = try database.getHighlightSet(id: id) else { return nil }
-                try database.deleteModule(id: set.moduleId)
-                database.personalMarksDidChange()
-                let deletion = Deletion(set: set, foldedModuleIDs: [])
-                await record(deletion, source: source, in: write)
-                return deletion
-            } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
-        }
         guard let set = try await librarySet(id) else { return nil }
         if let moduleID = set.moduleID, !moduleID.isEmpty {
             // A second live set sharing this name must be resolved by the pass first.
@@ -279,47 +224,14 @@ struct HighlightStore {
     @concurrent nonisolated func makeSet(
         name: String?, description: String?, translationId: String, forFirstHighlight: Bool = false, since count: Int
     ) async throws -> HighlightSet {
-        let write = try await door.entry(since: count)
+        let write = try await enter(since: count)
         defer { write.end() }
         let translation = try database.isAppDatabase
             ? TranslationDatabase.shared.getTranslation(id: translationId)
             : database.translations.getTranslation(id: translationId)
         let abbreviation = translation?.abbreviation ?? translationId
         let title = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let automatic = forFirstHighlight && title.isEmpty
-        let setName = title.isEmpty
-            ? (automatic ? "My \(abbreviation.uppercased()) Highlights" : "\(abbreviation.uppercased()) Highlights")
-            : title
-        let base = "\(abbreviation.lowercased())-highlights"
-        // The old store needs a module immediately. Reserve the
-        // unsuffixed name for its automatic first set.
-        func legacyName() throws -> String {
-            var suffix = automatic ? 1 : 2
-            while true {
-                try Task.checkCancellation()
-                let id = suffix == 1 ? base : "\(base)-\(suffix)"
-                if try !database.registry.contains(id: id) { return id }
-                suffix += 1
-            }
-        }
-        while !claimed {
-            let moduleId = try legacyName()
-            let now = Int(Date().timeIntervalSince1970)
-            let module = Module(
-                id: moduleId, type: .highlights, name: setName, description: description,
-                filePath: "\(moduleId).lamp", isEditable: true, createdAt: now, updatedAt: now
-            )
-            // Both devices record the translation's original ID.
-            let set = HighlightSet(
-                moduleId: moduleId, name: setName, description: description,
-                translationId: LampTranslationID.original(translationId), created: now, lastModified: now
-            )
-            try Task.checkCancellation()
-            do {
-                if try database.createHighlightSet(set, module: module) { return set }
-            } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) { break }
-        }
-        if automatic {
+        if forFirstHighlight && title.isEmpty {
             let sets = try await library.highlightSets()
             // A menu captured before the first load may have missed a set.
             if let existing = Self.ordered(sets.filter {
@@ -332,7 +244,8 @@ struct HighlightStore {
         // would give independent choices on two phones the same file.
         try Task.checkCancellation()
         return try await HighlightSet(library.saveHighlightSet(.init(
-            name: setName, description: description, translationID: translationId
+            name: title.isEmpty ? "\(abbreviation.uppercased()) Highlights" : title,
+            description: description, translationID: translationId
         )))
     }
 
@@ -340,26 +253,22 @@ struct HighlightStore {
         let set: HighlightSet
         let module: Module
         let count: Int
-        var librarySetID: String? = nil
+        let librarySetID: String
     }
 
     @concurrent func listing() async throws -> [Listing] {
-        if !claimed {
-            return try database.getAllHighlightSets().compactMap { set in
-                guard let module = try database.registry.getModule(id: set.moduleId) else { return nil }
-                return Listing(set: set, module: module, count: (try? database.getHighlightCount(setId: set.id)) ?? 0)
+        try await orNothing([]) {
+            let sets = try await Self.ordered(library.highlightSets())
+            let counts = try await library.verseHighlights(setIDs: sets.map(\.id)).reduce(into: [LampExactID: Int]()) {
+                $0[LampExactID($1.setID), default: 0] += 1
             }
-        }
-        let sets = try await Self.ordered(library.highlightSets())
-        let counts = try await library.verseHighlights(setIDs: sets.map(\.id)).reduce(into: [LampExactID: Int]()) {
-            $0[LampExactID($1.setID), default: 0] += 1
-        }
-        return sets.map { set in
-            let module = Module(id: set.moduleId, type: .highlights, name: set.name, description: set.description,
-                                filePath: set.moduleId.isEmpty ? "" : "\(set.moduleId).lamp", isEditable: true,
-                                createdAt: set.created, updatedAt: set.lastModified)
-            return Listing(set: set, module: module, count: counts[LampExactID(set.id), default: 0],
-                           librarySetID: set.id)
+            return sets.map { set in
+                let module = Module(id: set.moduleId, type: .highlights, name: set.name, description: set.description,
+                                    filePath: set.moduleId.isEmpty ? "" : "\(set.moduleId).lamp", isEditable: true,
+                                    createdAt: set.created, updatedAt: set.lastModified)
+                return Listing(set: set, module: module, count: counts[LampExactID(set.id), default: 0],
+                               librarySetID: set.id)
+            }
         }
     }
 
@@ -372,25 +281,16 @@ struct HighlightStore {
     }
 
     @concurrent func existingName(moduleID: String) async throws -> String? {
-        guard claimed else { return nil }
-        return try await owner(of: moduleID)?.name
+        try await orNothing(nil) { try await owner(of: moduleID)?.name }
     }
 
     @concurrent func rename(_ module: Module, librarySetID: String? = nil, since count: Int) async throws {
-        let write = try await door.entry(since: count)
+        let write = try await enter(since: count)
         defer { write.end() }
-        if !claimed {
-            do {
-                try database.saveModule(module)
-                try database.renameHighlightSets(forModule: module.id, name: module.name, description: module.description)
-                return
-            } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
-        }
         let target: LampHighlightSet?
         if let librarySetID {
             target = try await librarySet(librarySetID)
         } else {
-            // An old-store row can still be open when the claim lands.
             target = try await owner(of: module.id)
         }
         guard let set = target else { throw ModuleSyncError.moduleNotFound(librarySetID ?? module.id) }
@@ -399,16 +299,8 @@ struct HighlightStore {
     }
 
     @concurrent func deleteModule(id: String, source: String?, since count: Int) async throws {
-        let write = try await door.entry(since: count)
+        let write = try await enter(since: count)
         defer { write.end() }
-        if !claimed {
-            do {
-                try database.deleteModule(id: id)
-                database.personalMarksDidChange()
-                await database.recordRemoval(of: id, type: .highlights, source: source, in: write)
-                return
-            } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
-        }
         guard let set = try await owner(of: id) else { throw ModuleSyncError.moduleNotFound(id) }
         _ = try await deleteLibrarySet(set, source: source, in: write)
     }
@@ -477,52 +369,9 @@ struct HighlightStore {
         }
     }
 
-    /// nil hands the edit to the library FIFO. Only a refusal of the
-    /// edit itself can do this. Once committed, the flip includes it.
     struct Written {
         var saved: HighlightEntry?
         var missedRemoval = false
-    }
-
-    func writeHere(_ edit: Edit, in write: PersonalWriteDoor.Entry) throws -> Written? {
-        guard !claimed else { return nil }
-        var result = Written()
-        do {
-            switch edit {
-            case .add(let entry): result.saved = try database.saveHighlight(entry)
-            case .remove(let entry):
-                if let id = entry.id { try database.deleteHighlight(id: id) }
-            case .move(let entry, let sc, let ec):
-                if let id = entry.id { try database.updateHighlight(id: id, sc: sc, ec: ec) }
-            case .clear(let id, let ref): try database.deleteHighlights(setId: id, ref: ref)
-            case .theme(let theme, let removing):
-                if removing { try database.deleteHighlightTheme(id: theme.id) }
-                else { try database.saveHighlightTheme(theme) }
-                return result
-            }
-        } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) { return nil }
-        defer { database.personalMarksDidChange() }
-        do { try database.updateHighlightSetModified(id: edit.setID) }
-        catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
-        return result
-    }
-
-    /// An edit that waited at the door may name a mark by the number it was
-    /// drawn with, before the one ahead of it was saved.
-    @concurrent func writeHereAfterWaiting(_ edit: Edit, in write: PersonalWriteDoor.Entry) async throws -> Written? {
-        guard !claimed else { return nil }
-        func saved(_ entry: HighlightEntry) throws -> HighlightEntry {
-            guard let id = entry.id, id < 0 else { return entry }
-            return try database.getHighlights(setId: entry.setId, ref: entry.ref).first { $0.key == entry.key } ?? entry
-        }
-        switch edit {
-        case .remove(let entry): return try writeHere(.remove(saved(entry)), in: write)
-        case .move(let entry, let sc, let ec): return try writeHere(.move(saved(entry), sc, ec), in: write)
-        case .add(var entry):
-            entry.id = nil
-            return try writeHere(.add(entry), in: write)
-        case .clear, .theme: return try writeHere(edit, in: write)
-        }
     }
 
     @discardableResult
@@ -571,8 +420,8 @@ struct HighlightStore {
 extension HighlightEntry {
     var key: LampExactID { LampExactID(ModuleDatabase.ledgerKey(self)) }
 
-    // An old search hit can outlive the claim. Never substitute the display
-    // style for an unknown stored style when identifying a library row.
+    // Never substitute the display style for an unknown one when identifying
+    // a row: it would name another mark.
     var libraryKey: LampVerseHighlightKey? {
         guard let style = LampHighlightStyle(rawValue: style) else { return nil }
         return .init(setID: setId, reference: ref, startOffset: sc, endOffset: ec, style: style, color: color)

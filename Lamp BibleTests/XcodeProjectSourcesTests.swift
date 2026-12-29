@@ -660,7 +660,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// checks call sites, not control flow inside a permitted function.
     func testHighlightsStayBehindTheStore() throws {
         let allowed = Set([
-            "HighlightStore", "ModuleDatabase", "LibraryConversion", "PersonalConversionDryRun",
+            "ModuleDatabase", "LibraryConversion", "PersonalConversionDryRun",
             "Sync/PersonalConversionPreflight", "Sync/LibraryConversionPreflight"
         ].map { "Lamp Bible/Data/\($0).swift" })
         let calls = [
@@ -680,7 +680,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
             if allowed.contains(path) { continue }
             let source = try String(contentsOf: file, encoding: .utf8)
             guard source.contains("Highlight") || source.contains("highlight") else { continue }
-            let code = try strippingTrivia(source)
+            var code = try strippingTrivia(source)
+            if path == "Lamp Bible/Data/HighlightStore.swift" {
+                // Core names some of its own the same. There `library` is core's.
+                code = code.replacingOccurrences(of: #"\blibrary\s*\.\s*\w+"#, with: "", options: .regularExpression)
+            }
             if path.hasPrefix("Lamp Bible/View/") {
                 let direct = #"\bModuleDatabase\s*\.\s*shared\s*\.\s*\w*[Hh]ighlight\w*\s*\("#
                 XCTAssertTrue(try capture(direct, in: code).isEmpty, path)
@@ -696,6 +700,25 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getAllHighlights": 1,
             "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightThemes": 1,
         ])
+    }
+
+    /// A personal kind read only from the library: its store asks whether it
+    /// has moved in one place, by a question that throws, and leaves the old
+    /// store alone. The records' move counts what is left to move.
+    func testMovedPersonalKindsAskForTheirClaimByRefusing() throws {
+        let asks = #"\bisClaimed\(\s*\.highlights\s*\)"#
+        var asked: [String: Int] = [:]
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let count = try capture(asks, in: strippingTrivia(String(contentsOf: file, encoding: .utf8))).count
+            if count > 0 { asked[file.lastPathComponent] = count }
+        }
+        XCTAssertEqual(asked, ["LibraryRecordsMove.swift": 1])
+        for name in ["HighlightStore", "HighlightWrites", "HighlightManager"] {
+            let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            XCTAssertEqual(try capture(#"\bclaimed(?:Kinds)?\b|\bdatabase\s*\.\s*(?:read|write)\b"#, in: source).map { $0[0] }, [], name)
+            XCTAssertEqual(try capture(#"\bphone\s*\.\s*library\b"#, in: source).count, name == "HighlightStore" ? 1 : 0, name)
+        }
     }
 
     func testProductionWritingHasK26AgreementMap() throws {

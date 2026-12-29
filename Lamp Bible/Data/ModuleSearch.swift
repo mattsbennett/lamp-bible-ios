@@ -349,19 +349,14 @@ class ModuleSearch {
         })
 
         // Highlight sets
-        do {
-            let highlightSets = try (highlights ?? HighlightStore(database: database).oldSearchSource(includeMarks: false)).sets
-            for set in highlightSets {
-                modules.append(SearchableModule(
-                    id: set.id,
-                    name: set.name,
-                    type: .highlights,
-                    isBundled: false,
-                    seriesAbbrev: set.translationId.uppercased()
-                ))
-            }
-        } catch {
-            print("Failed to get highlight sets: \(error)")
+        for set in highlights?.sets ?? [] {
+            modules.append(SearchableModule(
+                id: set.id,
+                name: set.name,
+                type: .highlights,
+                isBundled: false,
+                seriesAbbrev: set.translationId.uppercased()
+            ))
         }
 
         return modules
@@ -1395,7 +1390,7 @@ class ModuleSearch {
         source: HighlightStore.SearchSource?, query: String, filter: ModuleSearchFilter, limit: Int,
         unsearched: (String) -> Void
     ) throws -> [ModuleSearchResult] {
-        let snapshot = try source ?? HighlightStore(database: database).oldSearchSource()
+        let snapshot = source ?? HighlightStore(database: database).unpreparedSource
         guard !snapshot.failed else {
             unsearched(TranslationSearchPage.library)
             return []
@@ -1460,9 +1455,7 @@ class ModuleSearch {
             )
             result.highlightColor = LampHighlightSearch.normalizedColor(highlight.color)
             result.highlightStyle = HighlightStyle(highlight.style)
-            var entry = HighlightEntry(highlight)
-            if let stored = snapshot.unknownStyles[highlight.id] { entry.style = stored }
-            result.highlight = entry
+            result.highlight = HighlightEntry(highlight)
             // Stored as the translation's first ID: as installed.
             result.translationId = translationDb.held(highlight.translationID)
             result.holdsPhrase = hit.holdsPhrase

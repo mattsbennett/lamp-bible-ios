@@ -47,10 +47,16 @@ enum PhoneNotesAndHighlights {
     }
 
     @concurrent static func read(_ query: Query, after cursor: Query.Cursor?, limit: Int) async throws -> Query.Page {
-        let database = ModuleDatabase.shared
-        let page = try await page(query, after: cursor, limit: limit,
-                                  notesClaimed: NotesStore.shared.claimed,
-                                  highlightsClaimed: HighlightStore(database: database).claimed) { part, after, size in
+        try await read(query, after: cursor, limit: limit, in: .shared)
+    }
+
+    @concurrent static func read(
+        _ query: Query, after cursor: Query.Cursor?, limit: Int, in database: ModuleDatabase
+    ) async throws -> Query.Page {
+        // Before highlights have moved, the list has none of them.
+        let ready = (try? database.requireClaimed(.highlights)) != nil
+        let page = try await page(ready ? query : withoutHighlights(query), after: cursor, limit: limit,
+                                  notesClaimed: database.isClaimed(.notes), highlightsClaimed: true) { part, after, size in
             try await database.phone.library.notesAndHighlights(part, after: after, limit: size)
         } local: { part, after, size in
             try database.read { try part.page(in: $0, after: after, limit: size) }
@@ -63,6 +69,15 @@ enum PhoneNotesAndHighlights {
             guard !refs.isEmpty else { return [:] }
             return (try? TranslationDatabase.shared.getVerseTexts(translationId: translation, refs: refs)) ?? [:]
         }
+    }
+
+    /// The same list with no highlights in it.
+    private static func withoutHighlights(_ query: Query) -> Query {
+        var notes = query
+        // No note has a colour, so a list of highlights alone comes back empty.
+        if query.kind == .highlight { notes.color = query.color ?? "" }
+        notes.kind = .note
+        return notes
     }
 
     static func page(

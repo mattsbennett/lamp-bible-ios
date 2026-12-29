@@ -245,7 +245,7 @@ class HighlightManager: ObservableObject {
                 let start = DispatchTime.now().uptimeNanoseconds
                 let loaded = try await store.passage(translation: translationId, chapters: chapters)
                 let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-                print("[HighlightManager] \(loaded.storeName) passage read \(String(format: "%.2f", ms)) ms")
+                print("[HighlightManager] Passage read \(String(format: "%.2f", ms)) ms")
                 result = .success(loaded)
             } catch {
                 result = .failure(error)
@@ -478,19 +478,12 @@ class HighlightManager: ObservableObject {
             color: color
         )
 
-        if let saved = try writes.persist(.add(highlight), since: target.since)?.saved {
-            highlight = saved
-        } else {
-            highlight.id = writes.nextProvisionalID()
-            edit(setId: setId, ref: ref) { [highlight] entries in
-                if let key = highlight.libraryKey { entries.removeAll { $0.libraryKey == key } }
-                entries.append(highlight)
-            }
-            return highlight
+        try writes.persist(.add(highlight), since: target.since)
+        highlight.id = writes.nextProvisionalID()
+        edit(setId: setId, ref: ref) { [highlight] entries in
+            if let key = highlight.libraryKey { entries.removeAll { $0.libraryKey == key } }
+            entries.append(highlight)
         }
-
-        edit(setId: setId, ref: ref) { [highlight] in $0.append(highlight) }
-
         return highlight
     }
 
@@ -607,10 +600,9 @@ class HighlightManager: ObservableObject {
 
     func removeHighlight(_ highlight: HighlightEntry, since count: Int) throws {
         let highlight = writes.live(highlight)
-        guard let id = highlight.id else { return }
-        let queued = try writes.persist(.remove(highlight), since: count) == nil
+        try writes.persist(.remove(highlight), since: count)
         edit(setId: highlight.setId, ref: highlight.ref) { entries in
-            if let index = entries.firstIndex(where: { queued ? $0.key == highlight.key : $0.id == id }) {
+            if let index = entries.firstIndex(where: { $0.key == highlight.key }) {
                 entries.remove(at: index)
             }
         }
@@ -618,19 +610,16 @@ class HighlightManager: ObservableObject {
 
     func updateHighlight(_ highlight: HighlightEntry, newSc: Int, newEc: Int, since count: Int) throws {
         let highlight = writes.live(highlight)
-        guard let id = highlight.id else { return }
-        let queued = try writes.persist(.move(highlight, newSc, newEc), since: count) == nil
+        try writes.persist(.move(highlight, newSc, newEc), since: count)
         edit(setId: highlight.setId, ref: highlight.ref) { entries in
-            guard let index = entries.firstIndex(where: { queued ? $0.key == highlight.key : $0.id == id }) else { return }
-            if queued {
-                guard highlight.sc != newSc || highlight.ec != newEc else { return }
-                var destination = highlight
-                destination.sc = newSc
-                destination.ec = newEc
-                if let key = destination.libraryKey, entries.contains(where: { $0.libraryKey == key }) {
-                    entries.remove(at: index)
-                    return
-                }
+            guard let index = entries.firstIndex(where: { $0.key == highlight.key }),
+                  highlight.sc != newSc || highlight.ec != newEc else { return }
+            var destination = highlight
+            destination.sc = newSc
+            destination.ec = newEc
+            if let key = destination.libraryKey, entries.contains(where: { $0.libraryKey == key }) {
+                entries.remove(at: index)
+                return
             }
             entries[index].sc = newSc
             entries[index].ec = newEc

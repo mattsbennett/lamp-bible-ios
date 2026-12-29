@@ -975,21 +975,6 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(try Self.frozen(database), before)
     }
 
-    func testWriteMeetingFlipLandsOnce() async throws {
-        let (database, _) = try UserModulesFixture.personal(in: self)
-        // This connection took its ownership snapshot before the other one committed.
-        let writer = try ModuleDatabase(at: database.fileURL, phone: database.phone)
-        let manager = HighlightManager(database: writer)
-        await flip(database)
-        XCTAssertFalse(writer.isClaimed(.highlights))
-        try manager.addHighlight(ref: 1001000, startChar: 0, endChar: 2, style: .highlight, color: .pink,
-                                 to: .init(setId: "verbs", translationId: "HEB1"))
-        await manager.writeTail?.value
-        let marks = try await database.phone.library.verseHighlights(setIDs: ["verbs"], references: [1001000])
-        XCTAssertEqual(marks.count, 1)
-        XCTAssertTrue(try database.getHighlights(setId: "verbs", ref: 1001000).isEmpty)
-    }
-
     func testClaimedTapDrawsImmediatelyAndReadWaitsForFIFO() async throws {
         let (database, _) = try UserModulesFixture.personal(in: self)
         await flip(database)
@@ -1175,25 +1160,6 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertFalse(manager.hasHighlights(for: 1001001))
         let sets = try await database.phone.library.highlightSets(translationID: "OTHER")
         XCTAssertTrue(sets.isEmpty)
-    }
-
-    func testOpenReaderKeepsMarksUntilClaimedSnapshotPublishes() async throws {
-        let (database, _) = try UserModulesFixture.personal(in: self)
-        let reads = Reads()
-        let manager = HighlightManager(database: database) { await reads.afterRead() }
-        reads.manager = manager
-        await manager.loadHighlights(forChapters: [first], translation: "HEB1")
-        manager.selectSet("verbs")
-        let ref = UserModulesFixture.verse
-        var frames: [[Int]] = []
-        let observer = manager.$highlightsByVerse.sink { frames.append($0[ref, default: []].map(\.sc)) }
-        defer { observer.cancel() }
-        await flip(database)
-        try await database.phone.library.saveVerseHighlight(translationID: "HEB1", reference: ref,
-                                                             startOffset: 12, endOffset: 14, setID: "verbs")
-        reads.action = { _, manager in XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), [0, 7]) }
-        await manager.reloadAfterExternalChange()
-        XCTAssertEqual(frames, [[0, 7], [0, 7, 12]])
     }
 
     @concurrent nonisolated func testModuleListRenameAndDeleteUseLiveOwners() async throws {
@@ -2185,5 +2151,284 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(HighlightManager.chapters(of: [1001001, 1001002, 1002001, 2001001].map(verse)),
                        [first, second, .init(book: 2, chapter: 1)])
         XCTAssertEqual(HighlightManager.chapters(of: []), [])
+    }
+
+    // MARK: Before highlights have moved
+
+    private static let notReady = "Lamp hasn’t finished setting up your highlights. Close Lamp and open it again."
+
+    /// A store whose highlights haven't moved, with the rows they'd come from.
+    private func unmoved(claimed kinds: Set<ModuleType> = []) throws -> ModuleDatabase {
+        let store = try UserModulesFixture.empty(in: self)
+        try Self.saveSet("a", translation: "DEMO", in: store)
+        try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 2, ec: 4, color: .yellow))
+        try store.saveHighlightTheme(HighlightTheme(setId: "a", color: .yellow, style: .highlight, name: "a"))
+        try store.write { db in for kind in kinds { try store.recordClaim(kind, in: db) } }
+        return store
+    }
+
+    /// What a try at moving them that didn't finish can leave in the library.
+    private func leaveHalfAMove(in library: LampLibrary) async throws {
+        try await library.saveHighlightSet(.init(id: "half", name: "half", translationID: "DEMO"))
+        try await library.saveVerseHighlight(inExistingSet: .init(
+            setID: "half", reference: 1001003, startOffset: 0, endOffset: 3, color: HighlightColor.yellow.hex
+        ))
+    }
+
+    private func refused(_ what: String, _ body: () async throws -> Void) async {
+        do {
+            try await body()
+            XCTFail("\(what) was let through")
+        } catch {
+            XCTAssertEqual(error as? ModuleDatabase.KindNotReady, .init(kind: .highlights), what)
+            XCTAssertEqual(error.localizedDescription, Self.notReady, what)
+        }
+    }
+
+    /// The reader, Search and the lists show nothing, which isn't a failure,
+    /// until highlights have moved. Then the open reader has them.
+    func testHighlightsYetToMoveAreNotShownUntilTheyHave() async throws {
+        let database = try unmoved(claimed: [.notes]), before = try Self.frozen(database), library = database.phone.library
+        try await library.setPersonalVerseNote(reference: 1001002, content: "Garden")
+        try await leaveHalfAMove(in: library)
+        let gate = ReadGate(), notices = NotificationCenter(), kept = TemporaryDefaults()
+        kept.defaults.set("a", forKey: "highlight_active_set_id")
+        let writes = HighlightWrites(database: database, preferences: kept.defaults, notices: notices, beforeRead: gate.beforeRead)
+        let reader = HighlightManager(writes: writes), store = writes.store
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertFalse(reader.loadFailed)
+        XCTAssertNil(reader.pendingReload)
+        XCTAssertEqual(gate.reads, 1, "Not read again")
+        XCTAssertTrue(reader.availableSets.isEmpty)
+        XCTAssertNil(reader.activeSetId)
+        XCTAssertTrue(reader.highlightsByVerse.isEmpty)
+        XCTAssertNil(reader.writeFailure)
+
+        for marks in [true, false] {
+            let source = try await store.searchSource(includeMarks: marks)
+            XCTAssertFalse(source.failed)
+            XCTAssertTrue(source.sets.isEmpty && source.marks.isEmpty && source.themes.isEmpty && source.colors.isEmpty)
+        }
+        XCTAssertFalse(store.unpreparedSource.failed)
+        XCTAssertTrue(store.unpreparedSource.sets.isEmpty)
+        let search = ModuleSearch(database: database, translationDb: Verses(userDb: database, index: StrongsIndex(dbQueue: nil)))
+        func found() async throws -> ([Int], [String]) {
+            try await Task.detached {
+                var filter = ModuleSearchFilter()
+                filter.types = [.highlights]
+                filter.listsHighlights = true
+                let page = try search.searchByKind(query: "", filter: filter)
+                return (page.results.compactMap(\.verseId), page.unsearched)
+            }.value
+        }
+        let offered = await Task.detached { search.getSearchableModules().filter { $0.type == .highlights } }.value
+        XCTAssertEqual(offered.map(\.id), [])
+        let early = try await found()
+        XCTAssertEqual(early.0, [])
+        XCTAssertEqual(early.1, [])
+        let rows = try await store.listing(), name = try await store.existingName(moduleID: "a")
+        XCTAssertTrue(rows.isEmpty)
+        XCTAssertNil(name)
+
+        func listed(_ query: LampNotesAndHighlights = .init()) async throws -> [Int] {
+            try await PhoneNotesAndHighlights.read(query, after: nil, limit: 5, in: database).items.map(\.reference)
+        }
+        var marksOnly = LampNotesAndHighlights()
+        marksOnly.kind = .highlight
+        var yellow = LampNotesAndHighlights()
+        yellow.color = HighlightColor.yellow.hex
+        var notesOnly = LampNotesAndHighlights()
+        notesOnly.kind = .note
+        for (query, expected) in [(LampNotesAndHighlights(), [1001002]), (marksOnly, []), (yellow, []), (notesOnly, [1001002])] {
+            let references = try await listed(query)
+            XCTAssertEqual(references, expected)
+        }
+        XCTAssertEqual(try Self.frozen(database), before)
+
+        // The next try clears that away, then moves them.
+        try await library.erasePersonalData(kinds: [.highlights], includingLedger: true, keepingModules: false)
+        try await UserModulesFixture.move([.highlights], in: database)
+        notices.post(name: .libraryModulesDidChange, object: nil,
+                     userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.highlights])])
+        try await settled { reader.getHighlights(for: 1001001).map(\.sc) == [2] }
+        XCTAssertEqual(reader.activeSetId, "a", "The set last chosen")
+        XCTAssertEqual(reader.themes(for: "a")?.map(\.name), ["a"])
+        for (query, expected) in [(LampNotesAndHighlights(), [1001001, 1001002]), (marksOnly, [1001001]), (yellow, [1001001]),
+                                  (notesOnly, [1001002])] {
+            let references = try await listed(query)
+            XCTAssertEqual(references, expected)
+        }
+        let late = try await found()
+        XCTAssertEqual(late.0, [])
+        XCTAssertEqual(late.1, [TranslationSearchPage.library], "This search can't wait for the library")
+        let after = try await store.listing()
+        XCTAssertEqual(after.map(\.count), [1])
+        XCTAssertEqual(try Self.frozen(database), before)
+    }
+
+    /// Every way to change a highlight says why it can't be, before a mark is
+    /// drawn or anything is written.
+    func testEverySaveOfHighlightsYetToMoveIsRefused() async throws {
+        let database = try unmoved(), before = try Self.frozen(database), door = database.personalWrites
+        let count = door.count, writes = HighlightWrites(database: database), store = writes.store
+        let reader = HighlightManager(writes: writes), manager = ModuleSyncManager.forPass(in: database)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        // It goes through the door too, as it opens.
+        await manager.initialConflictLoad?.value
+        func untouched(_ what: String) throws {
+            XCTAssertTrue(reader.highlightsByVerse.isEmpty, what)
+            XCTAssertNil(writes.writeTail, what)
+            XCTAssertEqual([door.count, door.insideCount, door.waitingCount], [count, 0, 0], what)
+            XCTAssertEqual(try Self.frozen(database), before, what)
+            let root = database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.path), what)
+        }
+        let mark = HighlightEntry(id: 1, setId: "a", ref: 1001001, sc: 2, ec: 4, color: .yellow)
+        let theme = HighlightTheme(setId: "a", color: .pink, style: .highlight, name: "Promise")
+        let span = [HighlightSpan(ref: 1001001, sc: 0, ec: 5)], module = Module(id: "a", type: .highlights, name: "New", filePath: "a.lamp")
+        let edits: [(String, () async throws -> Void)] = [
+            ("A first mark", { _ = try await reader.resolved(reader.target) }),
+            ("A set", { _ = try await reader.createHighlightSet(name: "New") }),
+            ("A set made outside a reader", { _ = try await writes.makeSet(name: "New", translationId: "DEMO", since: count) }),
+            ("A rename", { try await store.rename(module) }),
+            ("A rename in the list", {
+                try await ModuleMetadataEdit(module: module, librarySetID: "a", since: count)
+                    .save(module, in: database, manager: manager)
+            }),
+            ("A set deleted", { try await reader.deleteHighlightSet(id: "a") }),
+            ("A module deleted", { try await store.deleteModule(id: "a", source: nil) }),
+            ("A removal in Search", { _ = try await reader.removeSearchHit(mark, setId: "a") }),
+            ("Another in the store", { _ = try await store.removeSearchHit(mark) }),
+            ("Marks read for a save", { _ = try await store.marks(setId: "a", refs: [1001001]) }),
+            ("A set read for one", { _ = try await store.set(id: "a") }),
+            ("Its count", { _ = try await store.count(setID: "a") }),
+            ("Its themes", { _ = try await store.themes(setID: "a") }),
+        ] + [HighlightStore.Edit.add(mark), .remove(mark), .move(mark, 1, 3), .clear("a", 1001001), .theme(theme, removing: false),
+             .theme(theme, removing: true)].map { edit in ("\(edit) in line", { try await store.writeLibrary(edit) }) }
+        for (what, edit) in edits {
+            await refused(what, edit)
+            try untouched(what)
+        }
+
+        // As when the kind's claim goes with a set on screen.
+        reader.activeSetId = "a"
+        let target = HighlightManager.Target(setId: "a", translationId: "DEMO", since: reader.since)
+        let taps: [(String, () async throws -> Void)] = [
+            ("A colour", { try reader.addHighlight(ref: 1001001, startChar: 0, endChar: 5, style: .highlight, color: .pink, to: target) }),
+            ("A colour over others", { try await reader.mark(span, style: .highlight, color: .pink, to: target) }),
+            ("The eraser", { try reader.removeHighlight(mark) }),
+            ("A mark cut short", { try reader.updateHighlight(mark, newSc: 3, newEc: 4) }),
+            ("A verse cleared", { try reader.removeHighlightsForVerse(ref: 1001001) }),
+        ]
+        for (what, tap) in taps {
+            await refused(what, tap)
+            try untouched(what)
+        }
+        var said: [String] = []
+        reader.highlightEntireVerse(1001001, textLength: 5, to: target) { said.append($0.localizedDescription) }
+        try await settled { said == [Self.notReady] }
+        try untouched("A whole verse")
+        XCTAssertNil(writes.writeFailure)
+        let revision = reader.themesRevision
+        reader.changeTheme(theme)
+        XCTAssertEqual(writes.writeFailure, Self.notReady)
+        XCTAssertEqual(reader.themesRevision, revision)
+        try untouched("A theme")
+    }
+
+    /// While a wipe is under way a save waits for how it ends. One that would
+    /// be refused in any case is refused then, not made to wait.
+    func testASaveOfHighlightsYetToMoveDoesNotWaitForAWipe() async throws {
+        let database = try unmoved(), door = database.personalWrites, writes = HighlightWrites(database: database)
+        let mark = HighlightEntry(id: 1, setId: "a", ref: 1001001, sc: 2, ec: 4, color: .yellow)
+        try await door.close()
+        let saves: [(String, @MainActor () async throws -> Void)] = [
+            ("A set", { _ = try await writes.makeSet(name: "New", translationId: "DEMO", since: 0) }),
+            ("A rename", { try await writes.store.rename(Module(id: "a", type: .highlights, name: "New", filePath: "a.lamp")) }),
+            ("A set deleted", { try await writes.deleteSet(id: "a", since: 0) }),
+            ("A module deleted", { try await writes.store.deleteModule(id: "a", source: nil) }),
+            ("A removal in Search", { _ = try await writes.removeSearchHit(mark, setId: "a") }),
+            ("A mark", { try writes.persist(.add(mark), since: 0) }),
+        ]
+        for (what, save) in saves {
+            var over = false
+            let asked = Task { await refused(what, save); over = true }
+            await until("\(what) is over", within: .seconds(5)) { over || door.waitingCount > 0 }
+            XCTAssertEqual(door.waitingCount, 0, what)
+            XCTAssertNil(writes.writeTail, what)
+            if !over { break }
+            await asked.value
+        }
+        door.reopen()
+    }
+
+    /// The colour tapped in the panel: it says so, and nothing is drawn.
+    func testThePanelSaysAFirstMarkWasRefused() async throws {
+        let database = try unmoved(), reader = HighlightManager(database: database)
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        let model = panel(reader)
+        model.apply(color: .pink, style: .highlight)
+        try await settled { model.highlightError != nil }
+        XCTAssertEqual(model.highlightError, "Couldn’t save the highlight. \(Self.notReady)")
+        XCTAssertTrue(model.current.isEmpty)
+        XCTAssertTrue(reader.highlightsByVerse.isEmpty)
+        XCTAssertNil(reader.writeTail)
+    }
+
+    /// Marks on screen as the store is started over, which takes the claims.
+    /// A tap changes none of them, and the eraser says why.
+    func testATapOnMarksOfAKindNoLongerReadyChangesNothing() async throws {
+        let database = try unmoved()
+        try await UserModulesFixture.move([.highlights], in: database)
+        let reader = HighlightManager(database: database), door = database.personalWrites
+        await reader.loadHighlights(forChapters: [first], translation: "DEMO")
+        let mark = try XCTUnwrap(reader.getHighlights(for: 1001001).first), target = reader.target
+        let model = panel(reader)
+        try database.forceResetDatabase()
+
+        await refused("The eraser") {
+            do { try reader.removeHighlight(mark) } catch { reader.report(error); throw error }
+        }
+        XCTAssertEqual(reader.writeFailure, Self.notReady)
+        await refused("A mark cut short") { try reader.updateHighlight(mark, newSc: 3, newEc: 4) }
+        await refused("A verse cleared") { try reader.removeHighlightsForVerse(ref: 1001001) }
+        await refused("A colour") {
+            try reader.addHighlight(ref: 1001001, startChar: 6, endChar: 9, style: .highlight, color: .pink, to: target)
+        }
+        model.apply(color: .pink, style: .underlineSolid)
+        XCTAssertEqual(model.highlightError, "Couldn’t save the highlight. \(Self.notReady)")
+        XCTAssertEqual(model.current.map(\.sc), [2])
+        let theme = try XCTUnwrap(reader.themes(for: "a")?.first)
+        reader.changeTheme(theme, removing: true)
+        XCTAssertEqual(reader.themes(for: "a"), [theme])
+        XCTAssertEqual(reader.getHighlights(for: 1001001).map { [$0.sc, $0.ec] }, [[2, 4]])
+        XCTAssertNil(reader.writeTail)
+        XCTAssertEqual([door.count, door.insideCount, door.waitingCount], [0, 0, 0])
+        let kept = try await database.phone.library.verseHighlights(setIDs: ["a"])
+        XCTAssertEqual(kept.map(\.startOffset), [2])
+    }
+
+    /// A save in line as the claims go.
+    func testAMarkInLineAsItsKindIsNoLongerReadyIsTakenBack() async throws {
+        let database = try unmoved()
+        try await UserModulesFixture.move([.highlights], in: database)
+        let (writes, reader, other) = twoReaders(database), library = database.phone.library
+        for each in [reader, other] { await each.loadHighlights(forChapters: [first], translation: "DEMO") }
+        writes.beforeLibraryWrite = { [weak writes] in
+            writes?.beforeLibraryWrite = nil
+            try database.forceResetDatabase()
+        }
+        try reader.addHighlight(ref: 1001001, startChar: 6, endChar: 9, style: .highlight, color: .pink, to: reader.target)
+        XCTAssertEqual(other.getHighlights(for: 1001001).map(\.sc), [2, 6])
+        await writes.writeTail?.value
+        XCTAssertEqual(writes.writeFailure, "Couldn’t save the highlight. \(Self.notReady)")
+        for each in [reader, other] {
+            await each.pendingReload?.value
+            XCTAssertTrue(each.highlightsByVerse.isEmpty)
+            XCTAssertFalse(each.loadFailed)
+        }
+        let kept = try await library.verseHighlights(setIDs: ["a"])
+        XCTAssertEqual(kept.map(\.startOffset), [2])
+        XCTAssertEqual(database.personalWrites.insideCount, 0)
     }
 }

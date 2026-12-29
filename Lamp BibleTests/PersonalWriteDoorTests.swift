@@ -206,8 +206,7 @@ final class PersonalWriteDoorTests: XCTestCase {
             "resolve", "savePicture", "picturesAfterAdding", "movePictures",
         ],
         "Data/HighlightStore": [
-            "removeSearchHit", "deleteSet", "makeSet", "rename", "deleteModule", "writeHere", "writeHereAfterWaiting",
-            "writeLibrary",
+            "removeSearchHit", "deleteSet", "makeSet", "rename", "deleteModule", "writeLibrary",
         ],
         "Data/HighlightManager": [
             "changeTheme", "createHighlightSet", "deleteHighlightSet", "removeHighlight", "updateHighlight",
@@ -237,8 +236,8 @@ final class PersonalWriteDoorTests: XCTestCase {
     private static let insideAlready: [String: [String]] = [
         // Private, called from one that says.
         "WritingStore": ["saveLibraryEdit", "deleteFromLibrary", "noteDeletedHere", "libraryConflicts"],
-        // `legacyName` is inside `makeSet`.
-        "HighlightStore": ["legacyName", "importFile"],
+        // Inside the import's own write.
+        "HighlightStore": ["importFile"],
         // Each goes in itself, or is handed the write it is part of.
         "WritingFilesSheet": ["recordRestore", "change"],
         "WritingReviewSession": ["record"],

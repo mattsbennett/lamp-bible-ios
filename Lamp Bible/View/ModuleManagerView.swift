@@ -527,7 +527,7 @@ struct ModuleMetadataEdit: Identifiable {
             try await store.rename(module, librarySetID: librarySetID, since: since)
             // An open reader lists the set by its name.
             if database.isAppDatabase { await HighlightWrites.shared.externalChange() }
-            try await store.sync(moduleID: module.id, using: manager)
+            await manager.scheduleLibraryPass()
         } else if module.type == .devotional {
             let store = WritingStore(database: database, manager: manager)
             try await database.personalWrites.write(since: since) {

@@ -64,10 +64,6 @@ final class HighlightWrites: ObservableObject {
     private var wiped: AnyCancellable?
     private var modulesChanged: AnyCancellable?
 
-    /// Pending syncs, one per highlights module.
-    private var syncWorkItems: [LampExactID: DispatchWorkItem] = [:]
-    private let syncDebounceInterval: TimeInterval = 2.0  // Wait 2 seconds before syncing
-
     /// Only the app's own hears of every sync and import. Another hears those
     /// of the `notices` it is given.
     init(
@@ -165,8 +161,6 @@ final class HighlightWrites: ObservableObject {
 
     private func forget() {
         since = store.database.personalWrites.count
-        for item in syncWorkItems.values { item.cancel() }
-        syncWorkItems = [:]
         firstSetIDs = [:]
         chosenSetIds = [:]
         retired = [:]
@@ -213,47 +207,10 @@ final class HighlightWrites: ObservableObject {
 
     // MARK: - Sync
 
-    /// Schedule a debounced sync for a highlight set's module
-    private func scheduleSync(setId: String?) {
-        guard isAppDatabase, let setId else { return }
-
-        if store.claimed {
-            Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
-            return
-        }
-        if let set = loadedSet(setId) {
-            debounce(moduleId: set.moduleId)
-        } else {
-            Task {
-                do {
-                    if let set = try await store.set(id: setId) { debounce(moduleId: set.moduleId) }
-                } catch { print("[HighlightWrites] Could not find module: \(error)") }
-            }
-        }
-    }
-
-    private func debounce(moduleId: String) {
-        syncWorkItems[LampExactID(moduleId)]?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                self?.syncWorkItems[LampExactID(moduleId)] = nil
-                self?.performSync(moduleId: moduleId)
-            }
-        }
-        syncWorkItems[LampExactID(moduleId)] = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + syncDebounceInterval, execute: workItem)
-    }
-
-    /// Perform the actual sync
-    private func performSync(moduleId: String) {
-        Task {
-            do {
-                try await store.sync(moduleID: moduleId, using: .shared)
-                print("[HighlightWrites] Synced highlights module: \(moduleId)")
-            } catch {
-                print("[HighlightWrites] Failed to sync highlights: \(error)")
-            }
-        }
+    /// What is saved here goes out with the library's next pass.
+    private func schedulePass() {
+        guard isAppDatabase else { return }
+        Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
     }
 
     // MARK: - Folds
@@ -394,7 +351,7 @@ final class HighlightWrites: ObservableObject {
         // as it folded. Publish the survivor, including its name and path.
         // An existing one can have marks and themes, from a sync no reader
         // has read. A first mark is to replace those it covers.
-        var empty = !(forFirstHighlight && store.claimed)
+        var empty = !forFirstHighlight
         while !LampExactID.same(set.id, live(set.id)) {
             empty = false
             let id = live(set.id)
@@ -439,15 +396,7 @@ final class HighlightWrites: ObservableObject {
         }
         if !empty { await readAgain() }
 
-        guard isAppDatabase else { return set }
-        Task {
-            do {
-                try await store.sync(moduleID: set.moduleId, using: .shared)
-                print("[HighlightWrites] Synced new highlights module: \(set.moduleId)")
-            } catch {
-                print("[HighlightWrites] Failed to sync new highlights module: \(error)")
-            }
-        }
+        schedulePass()
         return set
     }
 
@@ -481,14 +430,6 @@ final class HighlightWrites: ObservableObject {
             if !removing { entries.append(theme) }
             entries.sort { ($0.style, $0.color) < ($1.style, $1.color) }
         })
-        guard isAppDatabase, !store.claimed else { return }
-        Task { [theme] in
-            do {
-                if let set = try await store.set(id: theme.setId) {
-                    try await store.sync(moduleID: set.moduleId, using: .shared)
-                }
-            } catch { print("[HighlightWrites] Could not sync theme: \(error)") }
-        }
     }
 
     // MARK: - Saving
@@ -502,28 +443,17 @@ final class HighlightWrites: ObservableObject {
     /// A tap draws before this turn ends. A later read waits for all
     /// edits already submitted, even if the reader has since moved.
     ///
-    /// A refusal throws before anything is drawn. While a wipe is under way
-    /// the edit draws and waits in line for how it ends.
-    @discardableResult
-    func persist(_ edit: HighlightStore.Edit, since count: Int) throws -> HighlightStore.Written? {
+    /// A refusal throws before anything is drawn or written, and before the
+    /// door, which has nothing to count. While a wipe is under way the edit
+    /// draws and waits in line for how it ends.
+    func persist(_ edit: HighlightStore.Edit, since count: Int) throws {
+        try store.database.requireClaimed(.highlights)
         let door = store.database.personalWrites
         let entry: PersonalWriteDoor.Entry?
         switch door.enter(since: count) {
         case .refused(let why): throw why
         case .wait: entry = nil
-        case .enter(let write):
-            entry = write
-            do {
-                if let written = try store.writeHere(edit, in: write) {
-                    write.end()
-                    if case .theme = edit { return written }
-                    scheduleSync(setId: edit.setID)
-                    return written
-                }
-            } catch {
-                write.end()
-                throw error
-            }
+        case .enter(let write): entry = write
         }
         writeTail = Task { [writeTail] in
             defer { entry?.end() }
@@ -533,19 +463,13 @@ final class HighlightWrites: ObservableObject {
                 // been told to wait too.
                 let write = if let entry { entry } else { try await door.entry(since: count) }
                 defer { write.end() }
-                if entry == nil, try await store.writeHereAfterWaiting(edit, in: write) != nil {
-                    scheduleSync(setId: edit.setID)
-                    // Drawn without the number it was saved with.
-                    send(.stale)
-                    return
-                }
                 // Another fold can land while this edit waits its turn.
                 let pending = edit.inSet(live(edit.setID))
                 #if DEBUG
                 try await beforeLibraryWrite?()
                 #endif
                 try await writeLibrary(pending, in: write)
-                scheduleSync(setId: live(pending.setID))
+                schedulePass()
             } catch PersonalWriteEnded.wiped {
                 // What it was drawn on has gone too.
             } catch {
@@ -561,7 +485,6 @@ final class HighlightWrites: ObservableObject {
                 send(.stale)
             }
         }
-        return nil
     }
 
     // The fold can commit after the FIFO chose a set. Only retry
@@ -583,6 +506,7 @@ final class HighlightWrites: ObservableObject {
 
     func removeSearchHit(_ found: HighlightEntry, setId: String) async throws -> Bool {
         guard LampExactID.same(found.setId, setId) else { return false }
+        try store.database.requireClaimed(.highlights)
         let count = since, door = store.database.personalWrites
         // Through the door before joining the line, as `persist` goes. Held at
         // the door from a place in line, it would hold up an edit behind it
@@ -615,7 +539,7 @@ final class HighlightWrites: ObservableObject {
             send(.marks(setId: hit.setId, ref: hit.ref) { [hit] entries in
                 if let index = entries.firstIndex(where: { $0.key == hit.key }) { entries.remove(at: index) }
             })
-            scheduleSync(setId: hit.setId)
+            schedulePass()
             return true
         }
         writeTail = Task { _ = await removal.result }

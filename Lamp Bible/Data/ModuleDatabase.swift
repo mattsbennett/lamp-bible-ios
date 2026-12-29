@@ -709,8 +709,8 @@ class ModuleDatabase {
         return false
     }
 
-    /// An import or a removal of a kind the opening left unclaimed. The next
-    /// opening claims it.
+    /// A change to a kind the opening left unclaimed, which the next opening
+    /// claims.
     struct KindNotReady: LocalizedError, Equatable {
         let kind: ModuleType
 
