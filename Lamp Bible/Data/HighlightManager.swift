@@ -467,24 +467,52 @@ class HighlightManager: ObservableObject {
     @discardableResult
     func addHighlight(ref: Int, startChar: Int, endChar: Int, style: HighlightStyle, color: HighlightColor, to target: Target) throws -> HighlightEntry {
         guard let id = target.setId else { throw HighlightError.noActiveSet }
-        let setId = writes.live(id)
+        let mark = HighlightEntry(setId: id, ref: ref, sc: startChar, ec: endChar, style: style, color: color)
+        return try replace([], with: [mark], requiringOld: false, since: target.since)[0]
+    }
 
-        var highlight = HighlightEntry(
-            setId: setId,
-            ref: ref,
-            sc: startChar,
-            ec: endChar,
-            style: style,
-            color: color
-        )
-
-        try writes.persist(.add(highlight), since: target.since)
-        highlight.id = writes.nextProvisionalID()
-        edit(setId: setId, ref: ref) { [highlight] entries in
-            if let key = highlight.libraryKey { entries.removeAll { $0.libraryKey == key } }
-            entries.append(highlight)
+    /// `new` in place of `old`: all of it is saved, or none. With
+    /// `requiringOld`, they are the parts of one mark.
+    private func replace(
+        _ old: [HighlightEntry], with new: [HighlightEntry], requiringOld: Bool, since count: Int
+    ) throws -> [HighlightEntry] {
+        guard !new.isEmpty else { return [] }
+        let old = old.map(writes.live)
+        var made = new.map(writes.live)
+        try writes.persist(old.isEmpty && made.count == 1 ? .add(made[0]) : .replace(old, with: made, requiringOld: requiringOld),
+                           since: count)
+        for index in made.indices { made[index].id = writes.nextProvisionalID() }
+        if requiringOld, let whole = old.first {
+            // In its place, so a mark drawn over it stays over its parts.
+            edit(setId: whole.setId, ref: whole.ref) { [made] entries in
+                let keys = Set(made.map(\.key))
+                entries.removeAll { $0.key != whole.key && keys.contains($0.key) }
+                let place = entries.firstIndex { $0.key == whole.key } ?? entries.count
+                entries.removeAll { $0.key == whole.key }
+                entries.insert(contentsOf: made, at: min(place, entries.count))
+            }
+            return made
         }
-        return highlight
+        for mark in old { edit(setId: mark.setId, ref: mark.ref) { $0.removeAll { $0.key == mark.key } } }
+        for mark in made {
+            edit(setId: mark.setId, ref: mark.ref) { entries in
+                if let key = mark.libraryKey { entries.removeAll { $0.libraryKey == key } }
+                entries.append(mark)
+            }
+        }
+        return made
+    }
+
+    /// Leaves a mark only on `spans` of its words.
+    func cut(_ mark: HighlightEntry, to spans: [(sc: Int, ec: Int)], since count: Int) throws {
+        guard let first = spans.first else { return try removeHighlight(mark, since: count) }
+        guard spans.count > 1 else { return try updateHighlight(mark, newSc: first.sc, newEc: first.ec, since: count) }
+        // Copies, so each keeps the colour as it is stored.
+        _ = try replace([mark], with: spans.map { span in
+            var part = mark
+            (part.sc, part.ec) = span
+            return part
+        }, requiringOld: true, since: count)
     }
 
     /// Drawn in every reader that shows it, in this turn.
@@ -544,17 +572,14 @@ class HighlightManager: ObservableObject {
     }
 
     /// Replace only marks wholly inside the selection. Keep partial
-    /// overlaps beneath it. Publish each assigned ID before returning.
+    /// overlaps beneath it.
     func mark(_ spans: [HighlightSpan], style: HighlightStyle, color: HighlightColor, to target: Target,
               replacing rows: [Int: [HighlightEntry]]) throws -> [HighlightEntry] {
-        var made: [HighlightEntry] = []
-        for span in spans {
-            for covered in rows[span.ref] ?? [] where covered.sc >= span.sc && covered.ec <= span.ec {
-                try removeHighlight(covered, since: target.since)
-            }
-            made.append(try addHighlight(ref: span.ref, startChar: span.sc, endChar: span.ec, style: style, color: color, to: target))
-        }
-        return made
+        guard let id = target.setId else { throw HighlightError.noActiveSet }
+        let covered = spans.flatMap { span in (rows[span.ref] ?? []).filter { $0.sc >= span.sc && $0.ec <= span.ec } }
+        return try replace(covered, with: spans.map {
+            HighlightEntry(setId: id, ref: $0.ref, sc: $0.sc, ec: $0.ec, style: style, color: color)
+        }, requiringOld: false, since: target.since)
     }
 
     func highlightEntireVerse(

@@ -706,10 +706,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// has moved in one place, by a question that throws, and leaves the old
     /// store alone. The records' move counts what is left to move.
     func testMovedPersonalKindsAskForTheirClaimByRefusing() throws {
-        let asks = #"\bisClaimed\(\s*\.highlights\s*\)"#
+        let asks = #"\bisClaimed\(\s*(?:ModuleType\s*)?\.highlights\s*\)|\bclaimedKinds\s*\)?\s*\.\s*contains\(\s*(?:ModuleType\s*)?\.highlights\b"#
         var asked: [String: Int] = [:]
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
-            let count = try capture(asks, in: strippingTrivia(String(contentsOf: file, encoding: .utf8))).count
+            let count = try capture(asks, in: strippingTrivia(String(contentsOf: file, encoding: .utf8)), acrossLines: true).count
             if count > 0 { asked[file.lastPathComponent] = count }
         }
         XCTAssertEqual(asked, ["LibraryRecordsMove.swift": 1])

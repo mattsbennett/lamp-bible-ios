@@ -1792,64 +1792,17 @@ struct ChapterTextView: UIViewRepresentable {
                             continue
                         }
 
-                        guard let highlightId = highlight.id else {
+                        guard highlight.id != nil else {
                             print("[Highlight] WARNING: Highlight has no ID - reloading...")
                             await manager.reloadAfterExternalChange()
                             return
                         }
 
                         do {
-                            // Determine removal type based on overlap
-                            let coversStart = selScInVerse <= highlight.sc
-                            let coversEnd = selEcInVerse >= highlight.ec
-                            // What is left either side of the selection, without
-                            // the whitespace next to it
-                            let before = VerseTextOffsets.trimmed(highlight.sc, selScInVerse, in: verseText)
-                            let after = VerseTextOffsets.trimmed(selEcInVerse, highlight.ec, in: verseText)
-
-                            if coversStart && coversEnd {
-                                // Selection covers entire highlight → remove
-                                print("[Highlight] Removing entire highlight id=\(highlightId)")
-                                try manager.removeHighlight(highlight, since: since)
-                            } else if coversStart {
-                                // Selection covers start → shrink highlight to start after selection
-                                if let after {
-                                    try manager.updateHighlight(highlight, newSc: after.start, newEc: highlight.ec, since: since)
-                                } else {
-                                    // Nothing left after trimming
-                                    try manager.removeHighlight(highlight, since: since)
-                                }
-                            } else if coversEnd {
-                                // Selection covers end → shrink highlight to end before selection
-                                if let before {
-                                    try manager.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end, since: since)
-                                } else {
-                                    // Nothing left after trimming
-                                    try manager.removeHighlight(highlight, since: since)
-                                }
-                            } else {
-                                // Selection in middle → split into two highlights
-                                print("[Highlight] Splitting highlight id=\(highlightId) at \(selScInVerse)-\(selEcInVerse)")
-
-                                // Update or remove the "before" part
-                                if let before {
-                                    try manager.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end, since: since)
-                                } else {
-                                    try manager.removeHighlight(highlight, since: since)
-                                }
-
-                                // Create the "after" part, in the highlight's own set
-                                if let after {
-                                    try manager.addHighlight(
-                                        ref: selection.ref,
-                                        startChar: after.start,
-                                        endChar: highlight.ec,
-                                        style: highlight.highlightStyle,
-                                        color: highlight.highlightColor,
-                                        to: HighlightManager.Target(setId: highlight.setId, translationId: nil, since: since)
-                                    )
-                                }
-                            }
+                            let left = VerseTextOffsets.left(
+                                of: (highlight.sc, highlight.ec), without: (selScInVerse, selEcInVerse), in: verseText
+                            )
+                            try manager.cut(highlight, to: left, since: since)
                         } catch {
                             print("[Highlight] Error modifying highlight: \(error)")
                             manager.report(error)
@@ -2085,6 +2038,16 @@ enum VerseTextOffsets {
         let upper = text.index(text.startIndex, offsetBy: max(0, end), limitedBy: text.endIndex) ?? text.endIndex
         guard lower < upper else { return nil }
         return NSRange(lower..<upper, in: text)
+    }
+
+    /// What `erased` leaves of `mark`: up to two parts, each without the
+    /// whitespace next to what was erased. The mark's own ends stay.
+    static func left(
+        of mark: (sc: Int, ec: Int), without erased: (sc: Int, ec: Int), in text: [Character]
+    ) -> [(sc: Int, ec: Int)] {
+        let before = erased.sc > mark.sc ? trimmed(mark.sc, erased.sc, in: text).map { (sc: mark.sc, ec: $0.end) } : nil
+        let after = erased.ec < mark.ec ? trimmed(erased.ec, mark.ec, in: text).map { (sc: $0.start, ec: mark.ec) } : nil
+        return [before, after].compactMap { $0 }
     }
 
     /// `start..<end` of `text` without whitespace at either end, or nil

@@ -74,6 +74,8 @@ final class HighlightWrites: ObservableObject {
         store = HighlightStore(database: database, beforeRead: beforeRead, afterRead: afterRead)
         since = database.personalWrites.count
         isAppDatabase = database.isAppDatabase
+        let syncs = isAppDatabase
+        requestPass = { if syncs { Task { await ModuleSyncManager.shared.scheduleLibraryPass() } } }
         self.preferences = isAppDatabase ? .standard : preferences
         if let preferences = self.preferences {
             _highlightsHidden = Published(initialValue: preferences.bool(forKey: "highlightsHidden"))
@@ -94,6 +96,9 @@ final class HighlightWrites: ObservableObject {
             Task { @MainActor in await self?.externalChange() }
         }
     }
+
+    /// Asks for the library's next pass. Only the app's own store syncs.
+    var requestPass: () -> Void
 
     // MARK: Readers
 
@@ -209,8 +214,7 @@ final class HighlightWrites: ObservableObject {
 
     /// What is saved here goes out with the library's next pass.
     private func schedulePass() {
-        guard isAppDatabase else { return }
-        Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
+        requestPass()
     }
 
     // MARK: - Folds
@@ -404,7 +408,7 @@ final class HighlightWrites: ObservableObject {
         await writeTail?.value
         let storage = isAppDatabase ? ModuleSyncManager.shared.getStorage() : nil
         let source = await LibrarySyncPass.activeSource(for: storage)
-        guard let deletion = try await store.deleteSet(id: id, source: source, since: count) else { return }
+        guard let deletion = try await store.deleteSet(id: id, source: source, since: count) else { return await readAgain() }
         let key = Self.translationKey(deletion.set.translationId)
         if LampExactID.same(firstSetIDs[key], id) { firstSetIDs[key] = nil }
         if LampExactID.same(rememberedSetId, id) { remember(nil) }
@@ -426,7 +430,9 @@ final class HighlightWrites: ObservableObject {
             return
         }
         send(.themes(setId: theme.setId) { [theme] entries in
-            entries.removeAll { LampExactID.same($0.id, theme.id) }
+            // By what it names: one opened before its set was folded into
+            // another still has the ID it had there.
+            entries.removeAll { LampExactID.same($0.color, theme.color) && $0.style == theme.style }
             if !removing { entries.append(theme) }
             entries.sort { ($0.style, $0.color) < ($1.style, $1.color) }
         })
@@ -474,7 +480,7 @@ final class HighlightWrites: ObservableObject {
                 // What it was drawn on has gone too.
             } catch {
                 let message = switch edit {
-                case .add: "Couldn’t save the highlight."
+                case .add, .replace: "Couldn’t save the highlight."
                 case .remove: "Couldn’t remove the highlight."
                 case .move: "Couldn’t move the highlight."
                 case .clear: "Couldn’t clear the highlights."
@@ -492,16 +498,16 @@ final class HighlightWrites: ObservableObject {
     private func writeLibrary(_ pending: HighlightStore.Edit, in write: PersonalWriteDoor.Entry) async throws {
         do {
             let result = try await store.writeLibrary(pending, in: write)
-            guard result.missedRemoval else { return }
+            guard result.missedOld else { return }
         } catch LampLibraryError.highlightSetNotFound(let id) {
-            guard case .add = pending, !LampExactID.same(id, live(id)) else {
-                throw LampLibraryError.highlightSetNotFound(id)
-            }
+            let adds = switch pending { case .add, .replace: true; default: false }
+            guard adds, !LampExactID.same(id, live(id)) else { throw LampLibraryError.highlightSetNotFound(id) }
         }
         let survivor = live(pending.setID)
-        if !LampExactID.same(survivor, pending.setID) {
-            try await store.writeLibrary(pending.inSet(survivor), in: write)
-        }
+        if !LampExactID.same(survivor, pending.setID),
+           try await !store.writeLibrary(pending.inSet(survivor), in: write).missedOld { return }
+        // A mark to be removed can have gone already. One to be cut can't.
+        if case .replace = pending { throw HighlightError.highlightNotFound }
     }
 
     func removeSearchHit(_ found: HighlightEntry, setId: String) async throws -> Bool {

@@ -12,6 +12,8 @@ struct HighlightStore {
     var willReadSearchMarks: @Sendable () -> Void = {}
     /// Around each read a reader waits for. One that throws fails the read.
     var beforeRead: @Sendable () async throws -> Void = {}
+    /// Between finding the set to delete and deleting it.
+    var beforeDeletion: @Sendable () async throws -> Void = {}
     var afterRead: @Sendable () async -> Void = {}
 
     /// Every call to the library comes this way, so none reaches one that
@@ -99,7 +101,7 @@ struct HighlightStore {
 
     @concurrent func removeSearchHit(_ entry: HighlightEntry, in write: PersonalWriteDoor.Entry) async throws -> Bool {
         guard entry.libraryKey != nil else { return false }
-        return try await !writeLibrary(.remove(entry), in: write).missedRemoval
+        return try await !writeLibrary(.remove(entry), in: write).missedOld
     }
 
     @concurrent func count(setID: String) async throws -> Int {
@@ -181,7 +183,7 @@ struct HighlightStore {
 
     @concurrent private func deleteLibrarySet(
         _ set: LampHighlightSet, source: String?, in write: PersonalWriteDoor.Entry
-    ) async throws -> Deletion {
+    ) async throws -> Deletion? {
         // Gather can name a set before it ever syncs. Another device may
         // already have a default with the same ID and marks we never saw.
         let keepingSetElsewhere: Bool
@@ -194,7 +196,12 @@ struct HighlightStore {
             // A picked archive can also carry a name the sync folder won't accept.
             keepingSetElsewhere = true
         }
-        let folded = try await library.deleteHighlightSet(id: set.id, keepingSetElsewhere: keepingSetElsewhere)
+        try await beforeDeletion()
+        // Folded into another as it was being deleted, it is left alone. Its
+        // file isn't this device's to remove.
+        guard let folded = try await library.deleteHighlightSetUnlessFolded(
+            id: set.id, keepingSetElsewhere: keepingSetElsewhere
+        ) else { return nil }
         database.personalMarksDidChange()
         // A changed file can now name a different set. The fold row
         // remembers its old path, not who owns that path today.
@@ -302,7 +309,9 @@ struct HighlightStore {
         let write = try await enter(since: count)
         defer { write.end() }
         guard let set = try await owner(of: id) else { throw ModuleSyncError.moduleNotFound(id) }
-        _ = try await deleteLibrarySet(set, source: source, in: write)
+        guard try await deleteLibrarySet(set, source: source, in: write) != nil else {
+            throw ModuleSyncError.moduleNotFound(id)
+        }
     }
 
     /// Inside the import's own write.
@@ -337,6 +346,10 @@ struct HighlightStore {
         case add(HighlightEntry)
         case remove(HighlightEntry)
         case move(HighlightEntry, Int, Int)
+        /// Marks in place of others in the same set: a new colour over words,
+        /// saved whether or not what it covers is still there, or what is
+        /// left of a mark cut in two, which needs the mark.
+        case replace([HighlightEntry], with: [HighlightEntry], requiringOld: Bool)
         case clear(String, Int)
         case theme(HighlightTheme, removing: Bool)
 
@@ -352,6 +365,13 @@ struct HighlightStore {
             case .move(var entry, let start, let end):
                 entry.setId = id
                 return .move(entry, start, end)
+            case .replace(let old, let new, let requiringOld):
+                func moved(_ entry: HighlightEntry) -> HighlightEntry {
+                    var entry = entry
+                    entry.setId = id
+                    return entry
+                }
+                return .replace(old.map(moved), with: new.map(moved), requiringOld: requiringOld)
             case .clear(_, let ref):
                 return .clear(id, ref)
             case .theme(var theme, let removing):
@@ -363,6 +383,7 @@ struct HighlightStore {
         var setID: String {
             switch self {
             case .add(let entry), .remove(let entry), .move(let entry, _, _): entry.setId
+            case .replace(let old, let new, _): (new.first ?? old.first)?.setId ?? ""
             case .clear(let id, _): id
             case .theme(let theme, _): theme.setId
             }
@@ -370,8 +391,8 @@ struct HighlightStore {
     }
 
     struct Written {
-        var saved: HighlightEntry?
-        var missedRemoval = false
+        /// The mark to be changed isn't there, so nothing was.
+        var missedOld = false
     }
 
     @discardableResult
@@ -380,15 +401,10 @@ struct HighlightStore {
         switch edit {
         case .add(let entry):
             guard let key = entry.libraryKey else { throw HighlightError.highlightNotFound }
-            let rows = try await library.verseHighlights(setIDs: [key.setID], references: [key.reference])
-            if let existing = rows.first(where: { $0.key == key }) {
-                return Written(saved: HighlightEntry(existing))
-            }
-            let saved = try await library.saveVerseHighlight(inExistingSet: key)
-            result.saved = HighlightEntry(saved)
+            try await library.replaceVerseHighlights([], with: [key], requiringOld: false)
         case .remove(let entry):
             guard let key = entry.libraryKey else { return Written() }
-            guard try await library.deleteVerseHighlight(key: key) else { return Written(missedRemoval: true) }
+            guard try await library.deleteVerseHighlight(key: key) else { return Written(missedOld: true) }
         case .move(var entry, let sc, let ec):
             guard entry.sc != sc || entry.ec != ec else { return Written() }
             guard let source = entry.libraryKey else { throw HighlightError.highlightNotFound }
@@ -397,6 +413,12 @@ struct HighlightStore {
             guard let destination = entry.libraryKey,
                   try await library.moveVerseHighlight(from: source, to: destination)
             else { throw HighlightError.highlightNotFound }
+        case .replace(let old, let new, let requiringOld):
+            let made = new.compactMap(\.libraryKey)
+            guard made.count == new.count else { throw HighlightError.highlightNotFound }
+            guard try await library.replaceVerseHighlights(
+                old.compactMap(\.libraryKey), with: made, requiringOld: requiringOld
+            ) else { return Written(missedOld: true) }
         case .clear(let id, let ref):
             try await library.deleteVerseHighlights(setID: id, reference: ref)
         case .theme(let theme, let removing):

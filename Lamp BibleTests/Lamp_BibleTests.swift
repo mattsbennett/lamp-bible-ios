@@ -22313,6 +22313,23 @@ final class VerseTextOffsetsTests: XCTestCase {
         XCTAssertNil(VerseTextOffsets.trimmed(0, 2, in: text))
         XCTAssertNil(VerseTextOffsets.trimmed(5, 99, in: Array("abc")))
     }
+
+    /// The space next to what was erased goes with it. The mark's own ends
+    /// stay, a space there included.
+    func testErasingPartOfAMarkLeavesItsOwnEnds() {
+        let text = Array(" one two three ")
+        func left(_ mark: (Int, Int), _ erased: (Int, Int)) -> [[Int]] {
+            VerseTextOffsets.left(of: mark, without: erased, in: text).map { [$0.sc, $0.ec] }
+        }
+        XCTAssertEqual(left((0, 15), (5, 8)), [[0, 4], [9, 15]])
+        XCTAssertEqual(left((0, 15), (0, 4)), [[5, 15]])
+        XCTAssertEqual(left((0, 8), (5, 8)), [[0, 4]])
+        XCTAssertEqual(left((0, 8), (5, 12)), [[0, 4]])
+        XCTAssertEqual(left((1, 8), (1, 8)), [])
+        XCTAssertEqual(left((5, 8), (0, 15)), [])
+        XCTAssertEqual(left((0, 4), (1, 4)), [], "A space alone isn't left")
+        XCTAssertEqual(left((4, 9), (5, 8)), [])
+    }
 }
 
 /// The reader's highlight panel: what it copies, and how a mark chosen

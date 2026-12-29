@@ -417,7 +417,7 @@ final class PersonalWriteDoorTests: XCTestCase {
         "deleteEditableModuleWriting", "importPersonalDevotional",
         "resolveWritingConflictKeepingBoth", "createEditableModule", "updateEditableModule", "deleteEditableModule",
         "makeInstalledModulesEditable", "saveVerseNote", "setPersonalVerseNote", "deleteVerseNote", "saveHighlightSet",
-        "deleteHighlightSet", "ensureDefaultHighlightSet", "recordHighlightSetModuleID", "saveHighlightTheme",
+        "deleteHighlightSet", "deleteHighlightSetUnlessFolded", "replaceVerseHighlights", "ensureDefaultHighlightSet", "recordHighlightSetModuleID", "saveHighlightTheme",
         "deleteHighlightTheme", "saveVerseHighlight", "deleteVerseHighlight", "deleteVerseHighlights", "moveVerseHighlight",
         "importPersonalStudyData", "applyVerseNoteOperations", "recoverWriting", "recoverNote", "resolveWritingConflict",
         "resolveNoteConflict", "resolveNoteConflictByDeleting", "discardSyncConflict", "sweepStaleSyncConflicts",
