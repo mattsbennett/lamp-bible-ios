@@ -314,7 +314,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
             let folders = ModuleMediaStorage(database: store).commentaryFolders(for: id, among: [id])
             try store.phone.read(moduleID: id, kind: .commentary) { db in
                 func lookup() throws -> CommentaryBook {
-                    try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db, installed: true), id)
+                    try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db), id)
                 }
                 func core() throws {
                     let book = try lookup()

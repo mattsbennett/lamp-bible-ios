@@ -3308,6 +3308,50 @@ final class CompiledModuleLandingTests: XCTestCase {
         XCTAssertEqual(toast.message, "C\n2 media files added.")
     }
 
+    /// A commentary's pictures have no place here while another commentary
+    /// has its ID in another case, since the two could share a folder: one
+    /// in the library, or, before the kind has moved, one in the old store.
+    func testACommentarysPicturesNeedAFolderNoOtherSpellingOwns() async throws {
+        let id = "exr_landing", other = "EXR_landing"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        _ = try Self.carrying(Self.richCommentary(id: id), id: id, files: [("prologue-map.png", Self.firstPicture)], in: folder)
+
+        for moved in [false, true] {
+            for held in [false, true] {
+                let store = moved ? try await UserModulesFixture.claimed(in: self) : try UserModulesFixture.empty(in: self)
+                let manager = ModuleSyncManager(database: store)
+                if held, moved {
+                    let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
+                    try FileManager.default.createDirectory(at: volumes, withIntermediateDirectories: true)
+                    let volume = volumes.appendingPathComponent("\(other).lamp")
+                    _ = try LampModuleCompiler().compile(
+                        data: Data(Self.richCommentary(id: other).utf8), sourceFilename: "\(other).json", destinationURL: volume
+                    )
+                    try await manager.takeIn(Data(contentsOf: volume), id: other, type: .commentary)
+                } else if held {
+                    try store.write { try Module(id: other, type: .commentary, name: other, filePath: "\(other).lamp").insert($0) }
+                }
+                let work = folder.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                let copy = work.appendingPathComponent("module.sqlite")
+                try FileManager.default.copyItem(at: folder.appendingPathComponent("carrying.sqlite"), to: copy)
+                let prepared = try LampModuleMedia.prepare(
+                    databaseAt: copy, moduleID: id, kind: .commentary, stagingFolder: work.appendingPathComponent("media")
+                )
+                var placed: [LampModuleMedia.Placed] = []
+                let report = try manager.placeCarriedMedia(
+                    prepared, of: id, type: .commentary, libraryPaths: [],
+                    conversionCache: ModuleMediaStorage(documentsURL: store.documentsURL),
+                    stagingFolder: work.appendingPathComponent("placing"), placed: &placed
+                )
+                XCTAssertEqual(report.files.map(\.outcome), [held ? .leftAlone(.noPlaceHere) : .placed], "moved \(moved)")
+                XCTAssertEqual(placed.count, held ? 0 : 1)
+            }
+        }
+    }
+
     /// A dictionary's pictures go in its own folder, where its articles
     /// look, and never over another case of the same name.
     func testADictionaryCarryingItsPicturesPlacesThemInItsOwnFolder() async throws {

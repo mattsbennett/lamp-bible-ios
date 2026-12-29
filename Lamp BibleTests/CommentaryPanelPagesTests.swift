@@ -530,7 +530,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         let read = Task { () throws -> CommentaryPanelContent? in
             withUnsafeCurrentTask { $0?.cancel() }
             return try store.phone.read(moduleID: id, kind: .commentary) { db in
-                try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db, installed: true).map {
+                try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db).map {
                     try CommentaryPanelPages.load(in: db, book: $0, series: seriesFull, chapters: 1...2)
                 }
             }
@@ -561,7 +561,7 @@ final class CommentaryPanelReadTests: XCTestCase {
             let seriesFull = try await installLateVolume(id: id, series: series, pictures: true)
             let folders = ModuleMediaStorage(database: store).commentaryFolders(for: id, among: [id])
             try store.phone.read(moduleID: id, kind: .commentary) { db in
-                let book = try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db, installed: true), id)
+                let book = try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db), id)
                 let module = LampCommentaryReader.Module(id: book.moduleId, name: book.seriesFull ?? seriesFull, abbreviation: book.seriesAbbrev)
                 func pages() throws {
                     for chapter in 1...2 {

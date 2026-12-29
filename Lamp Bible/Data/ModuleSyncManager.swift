@@ -882,8 +882,9 @@ class ModuleSyncManager: ObservableObject {
                 )
             }
         case .commentary:
-            let reads = CommentaryReads(store: database, claimed: (claims ?? database.claimedKinds).contains(.commentary))
-            let commentaries = try reads.commentaryIDs()
+            // The conversion places pictures before the kind has moved.
+            let commentaries = (claims ?? database.claimedKinds).contains(.commentary)
+                ? try database.commentaries.commentaryIDs() : try database.oldModuleIDs(of: .commentary)
             let ids = LampBookMediaFiles.CommentaryIDs(
                 commentaries: commentaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? commentaries : commentaries + [id],
                 remotePaths: libraryPaths
@@ -1506,8 +1507,7 @@ class ModuleSyncManager: ObservableObject {
         if let file = files.first(where: { LampExactID.same($0.module.id, moduleId) }) {
             // The file listing names even a single volume by its series.
             if file.module.kind == .commentary {
-                let reads = CommentaryReads(store: database, claimed: true)
-                return (try? reads.getModule(id: moduleId)?.name) ?? file.module.name
+                return (try? database.commentaries.getModule(id: moduleId)?.name) ?? file.module.name
             }
             return file.module.name
         }

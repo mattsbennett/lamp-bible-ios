@@ -574,7 +574,6 @@ class ModuleSearch {
                           missedHighlight: { missedHighlights.insert(LampExactID($0)) })
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
         var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
-        try orderSharedHits(.commentary, in: &page, from: found)
         page.unsearched = missed.union(missedHighlights).sorted().map(\.string)
         let searched = preferred.flatMap { id in
             listed?.contains(where: { LampExactID.same($0, id) }) == true ? id : nil
@@ -587,67 +586,6 @@ class ModuleSearch {
             SearchScripture(preferred: page.preferredUnsearched ? nil : searched, choice: $0)
         }
         return page
-    }
-
-    /// Core breaks equal ranks and turns in discovery order. The shared
-    /// index discovers tied modules by rowid, the files by title and ID. Give core
-    /// the latter order within the shared index's bounded set of hits.
-    private func orderSharedHits(
-        _ kind: ModuleType, in page: inout ModuleSearchPage, from found: LampModuleSearchGathering<ModuleSearchResult>
-    ) throws {
-        let slots = page.results.indices.filter { page.results[$0].unsnipped != nil && page.results[$0].moduleType == kind }
-        guard !slots.isEmpty else { return }
-        defer {
-            for index in slots { page.results[index].unsnipped = nil }
-        }
-        let hits = found.results.filter { $0.moduleType == kind && $0.unsnipped != nil }
-        guard let first = hits.first, hits.contains(where: { !LampExactID.same($0.moduleId, first.moduleId) })
-        else { return }
-        let ordered = hits.sorted {
-            (LampExactID($0.moduleName), LampExactID($0.moduleId)) < (LampExactID($1.moduleName), LampExactID($1.moduleId))
-        }
-        let shape = Self.resultShape
-        let query = found.request.parsedQuery
-        let kept = LampModuleSearch.ranked(
-            ordered, by: query, limit: slots.count,
-            named: shape.named, shown: shape.shown, holdingPhrase: shape.holdsPhrase,
-            from: { ($0.moduleType.rawValue, LampModuleSearch.turnStream(module: $0.moduleId, frontMatter: $0.frontMatterPlace != nil)) }
-        )
-        let filled = try sharedSnippets(for: kept, using: slots.map { page.results[$0] }, query: query)
-        for (index, hit) in zip(slots, filled) {
-            page.results[index] = hit
-        }
-    }
-
-    /// Only a tie crossing the page boundary needs a snippet that core
-    /// hasn't already cut. A section ID names a hit within its own book.
-    func sharedSnippets(
-        for kept: [ModuleSearchResult], using page: [ModuleSearchResult], query: LampSearchQuery
-    ) throws -> [ModuleSearchResult] {
-        struct Key: Hashable {
-            let module: LampExactID
-            let section: LampExactID
-
-            init(_ result: ModuleSearchResult) {
-                module = LampExactID(result.moduleId)
-                section = LampExactID(result.id)
-            }
-        }
-        var snippets: [Key: String] = [:]
-        for result in page { snippets[Key(result)] = result.snippet }
-        let missing = kept.filter { snippets[Key($0)] == nil }.compactMap { $0.unsnipped?.hit }
-        if !missing.isEmpty {
-            try Task.checkCancellation()
-            for hit in try database.read({ try Self.snippets(for: missing, in: $0, query: query) }) {
-                let result = hit.kind == .commentary ? Self.commentaryResult(hit) : Self.bookResult(hit)
-                snippets[Key(result)] = hit.snippet
-            }
-        }
-        return kept.map { hit in
-            var result = hit
-            result.snippet = snippets[Key(hit)] ?? hit.snippet
-            return result
-        }
     }
 
     /// What core's search is asked for `filter`. The phone's own searches
@@ -857,11 +795,7 @@ class ModuleSearch {
                     articlePlace: hit.opensDictionaryArticle ? hit.place.flatMap(DictionaryArticlePlace.init) : nil
                 )
             }
-        case .commentary: hits.map { hit in
-            var result = commentaryResult(hit, seriesFile: source.hasPrefix("commentary-series:"))
-            if source == "user" { result.unsnipped = (hit, false) }
-            return result
-        }
+        case .commentary: hits.map { commentaryResult($0, seriesFile: source.hasPrefix("commentary-series:")) }
         case .book: hits.map { bookResult($0) }
         case .notes: hits.map { noteResult($0) }
         case .devotional: try devotionalResults(from: hits, in: db, library: source != "user")

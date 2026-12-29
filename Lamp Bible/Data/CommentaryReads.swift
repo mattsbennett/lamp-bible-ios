@@ -21,22 +21,19 @@ enum CommentaryReadRetry {
 }
 
 extension ModuleDatabase {
-    var commentaries: CommentaryReads { CommentaryReads(store: self, claimed: isClaimed(.commentary)) }
+    var commentaries: CommentaryReads { CommentaryReads(store: self) }
 }
 
-/// One claim snapshot per operation. Core reads the original tables. Only
-/// the phone's records need the columns and keys added by the old import.
-/// In a series, the panel uses core's stored unitID (local in a compiled
-/// file, module-prefixed in the shared database). Phone lookups and search
-/// hits always use the prefixed ID. Volume keys are unchanged in both stores.
+/// Installed commentaries are read from the library. The bundle has its own
+/// reader. Core reads the original tables. In a series, the panel uses the
+/// unit ID the file holds, which names no module. Phone lookups and search
+/// hits put the module's ID before it. A volume's own IDs name their module.
 struct CommentaryReads {
     let store: ModuleDatabase
-    let claimed: Bool
 
     private func read<T>(_ id: String, missing: T, _ body: (Database) throws -> T) throws -> T {
         try Task.checkCancellation()
         guard !id.utf8.contains(0) else { return missing }
-        guard claimed else { return try store.read(body) }
         do {
             return try store.phone.read(moduleID: id, kind: .commentary, body)
         } catch LampLibraryError.moduleNotFound {
@@ -48,19 +45,15 @@ struct CommentaryReads {
     /// never infer an unused ID from a partial display list.
     func commentaryIDs() throws -> [String] {
         try Task.checkCancellation()
-        guard claimed else {
-            return try store.read { try String.fetchAll($0, sql: "SELECT id FROM modules WHERE type = 'commentary' ORDER BY id") }
-        }
         return try store.phone.installedModules().filter { $0.module.kind == .commentary }
             .map(\.module.id).sorted { LampExactID($0) < LampExactID($1) }
     }
 
     private func listing<T>(
         selecting chosen: Set<LampExactID>? = nil, onUnavailable: () -> Void = {},
-        _ body: (Database, String?) throws -> [T]
+        _ body: (Database, String) throws -> [T]
     ) throws -> [T] {
         try Task.checkCancellation()
-        guard claimed else { return try store.read { try body($0, nil) } }
         let ids = try commentaryIDs().filter { chosen?.contains(LampExactID($0)) != false }
         return try ids.flatMap { id in
             try store.phone.readForListing(moduleID: id, kind: .commentary, { try body($0, id) }) {
@@ -71,9 +64,6 @@ struct CommentaryReads {
     }
 
     private func header(_ id: String, in db: Database) throws -> Module? {
-        guard claimed else {
-            return try Module.filter(Column("type") == "commentary" && Column("id") == id).fetchOne(db)
-        }
         guard let book = try CommentaryRows.books(in: db, module: id, first: true).first else { return nil }
         let series = try db.tableExists("series_meta", in: "main")
         let name = try CommentaryRows.moduleName(bookTitle: book.title, seriesName: series ? book.seriesFull : nil,
@@ -86,13 +76,8 @@ struct CommentaryReads {
 
     func shelfModules() throws -> [PhoneCommentaries.Volume] {
         try listing { db, id in
-            if let id {
-                guard let module = try header(id, in: db) else { return [] }
-                return [try PhoneCommentaries.Volume(module, in: db, bundled: false)]
-            }
-            return try Module.filter(Column("type") == "commentary").fetchAll(db).map {
-                try PhoneCommentaries.Volume($0, in: db, bundled: false)
-            }
+            guard let module = try header(id, in: db) else { return [] }
+            return [try PhoneCommentaries.Volume(module, in: db, bundled: false)]
         }
     }
 
@@ -106,9 +91,7 @@ struct CommentaryReads {
 
     private func modules(selecting chosen: Set<LampExactID>?) throws -> [Module] {
         let modules: [Module] = try listing(selecting: chosen) { db, id in
-            if let id { return try header(id, in: db).map { [$0] } ?? [] }
-            return try Module.filter(Column("type") == "commentary").fetchAll(db)
-                .filter { chosen?.contains(LampExactID($0.id)) != false }
+            try header(id, in: db).map { [$0] } ?? []
         }
         return modules.sorted {
             (LampExactID($0.name), LampExactID($0.id)) < (LampExactID($1.name), LampExactID($1.id))
@@ -120,16 +103,12 @@ struct CommentaryReads {
     }
 
     func getCommentarySeries(id: String) throws -> CommentarySeries? {
-        try read(id, missing: nil) { db in
-            if !claimed { return try CommentarySeries.fetchOne(db, key: id) }
-            return try CommentaryRows.series(in: db, module: id)
-        }
+        try read(id, missing: nil) { try CommentaryRows.series(in: $0, module: id) }
     }
 
     func getAllCommentarySeries() throws -> [CommentarySeries] {
         let series: [CommentarySeries] = try listing { db, id in
-            guard let id else { return try CommentarySeries.fetchAll(db) }
-            return try CommentaryRows.series(in: db, module: id).map { [$0] } ?? []
+            try CommentaryRows.series(in: db, module: id).map { [$0] } ?? []
         }
         return series.sorted {
             (LampExactID($0.name), LampExactID($0.id)) < (LampExactID($1.name), LampExactID($1.id))
@@ -138,7 +117,7 @@ struct CommentaryReads {
 
     func getCommentaryBook(moduleId: String, bookNumber: Int) throws -> CommentaryBook? {
         try read(moduleId, missing: nil) {
-            try CommentaryRows.book(moduleID: moduleId, bookNumber: bookNumber, in: $0, installed: claimed)
+            try CommentaryRows.book(moduleID: moduleId, bookNumber: bookNumber, in: $0)
         }
     }
 
@@ -149,15 +128,6 @@ struct CommentaryReads {
     func getCommentaryBooksForSeries(seriesId: String) throws -> [CommentaryBook] {
         try Task.checkCancellation()
         guard !seriesId.utf8.contains(0) else { return [] }
-        if !claimed {
-            return try store.read {
-                try CommentaryBook.fetchAll($0, sql: """
-                    SELECT * FROM commentary_books WHERE module_id IN
-                    (SELECT id FROM modules WHERE type = 'commentary' AND series_id = ?)
-                    ORDER BY book_number, module_id, rowid
-                    """, arguments: [seriesId])
-            }
-        }
         return try store.phone.readForListing(moduleID: seriesId, kind: .commentary, { db in
             guard try db.tableExists("series_meta", in: "main") else { return [] }
             return try CommentaryRows.books(in: db, module: seriesId)
@@ -174,8 +144,8 @@ struct CommentaryReads {
     }
 
     func getCommentarySeriesNames(onUnavailable: () -> Void = {}) throws -> [String] {
-        let names: [String] = try listing(onUnavailable: onUnavailable) { db, id in
-            if id != nil, try db.tableExists("series_meta", in: "main") {
+        let names: [String] = try listing(onUnavailable: onUnavailable) { db, _ in
+            if try db.tableExists("series_meta", in: "main") {
                 return try String.fetchAll(db, sql: "SELECT name FROM series_meta LIMIT 1")
             }
             return try String.fetchAll(db, sql: """
@@ -216,8 +186,8 @@ struct CommentaryReads {
         }
     }
 
-    /// Search files in module-ID order, the same tie break as the shared
-    /// query. Read only the selected volume's pages, on its own connection.
+    /// Ask the chosen volume, then the files in the order of their module
+    /// IDs, up to the first of the series with the book.
     private func withBook<T>(
         _ series: String, _ number: Int, moduleID: LampExactID?, _ body: (Database, CommentaryBook, [String]) throws -> T
     ) throws -> T? {
@@ -225,21 +195,14 @@ struct CommentaryReads {
         let ids = try commentaryIDs()
         if let moduleID {
             let selected: T? = try read(moduleID.string, missing: nil) { db in
-                guard let book = try CommentaryRows.book(moduleID: moduleID.string, bookNumber: number,
-                                                          in: db, installed: claimed) else { return nil }
+                guard let book = try CommentaryRows.book(moduleID: moduleID.string, bookNumber: number, in: db) else { return nil }
                 return try body(db, book, ids)
             }
             if let selected { return selected }
         }
-        if !claimed {
-            return try store.read { db in
-                guard let book = try CommentaryRows.book(seriesFull: series, bookNumber: number, in: db) else { return nil }
-                return try body(db, book, ids)
-            }
-        }
         for id in ids {
             let value: T? = try store.phone.readForListing(moduleID: id, kind: .commentary, { db in
-                guard let book = try CommentaryRows.book(moduleID: id, bookNumber: number, in: db, installed: true),
+                guard let book = try CommentaryRows.book(moduleID: id, bookNumber: number, in: db),
                       LampExactID.same(book.seriesFull, series) else { return nil }
                 return try body(db, book, ids)
             }) { nil }
@@ -270,7 +233,7 @@ struct CommentaryReads {
         let locations = try folders(place.moduleID, among: commentaryIDs())
         return try read(place.moduleID, missing: nil) { db in
             guard let book = try CommentaryRows.book(
-                moduleID: place.moduleID, bookNumber: place.bookNumber, in: db, installed: claimed
+                moduleID: place.moduleID, bookNumber: place.bookNumber, in: db
             ) else { return nil }
             return try CommentaryFrontMatterPages.load(in: db, book: book, place: place, fontSize: fontSize, folders: locations)
         }
@@ -281,7 +244,7 @@ struct CommentaryReads {
         let locations = try folders(place.moduleID, among: commentaryIDs())
         return try read(place.moduleID, missing: nil) { db in
             try CommentaryLinkRead.read(link, fontSize: fontSize, in: db, books: {
-                try CommentaryRows.book(moduleID: $0, bookNumber: $1, in: $2, installed: claimed)
+                try CommentaryRows.book(moduleID: $0, bookNumber: $1, in: $2)
             }, folders: locations)
         }
     }
@@ -293,20 +256,13 @@ struct CommentaryReads {
     }
 
     func recordTables(id: String) throws -> [LampModuleRecord.Table] {
-        try read(id, missing: []) { db in
-            try claimed ? LampModuleRecord.tables(moduleDatabase: db)
-                : LampModuleRecord.tables(sharedLayoutIn: db, kind: .commentary, id: id)
-        }
+        try read(id, missing: []) { try LampModuleRecord.tables(moduleDatabase: $0) }
     }
 
     func searchDatabases(filter: ModuleSearchFilter) throws -> [LampModuleSearchDatabase] {
         let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
         let headers = try modules(selecting: chosen)
         let modules = headers.map { LampSearchedModule(id: $0.id, name: $0.name) }
-        guard !modules.isEmpty else { return [] }
-        guard claimed else {
-            return [LampModuleSearchDatabase(id: "user", modules: modules) { try store.read($0) }]
-        }
         return zip(headers, modules).map { header, module in
             let id = module.id
             let source = header.seriesId == nil ? "commentary:" : "commentary-series:"
@@ -331,8 +287,8 @@ struct CommentaryReads {
     }
 }
 
-/// The two projections reproduce copyCompiled's keys without changing the
-/// database seen by core's resolver, outline or full-text indexes.
+/// A series file's books and units name no module. These reads give them the
+/// phone's keys, and leave the file as core's readers and indexes see it.
 enum CommentaryRows {
     // A series may span several files. Only count books in this module's file.
     static func moduleName(bookTitle: String?, seriesName: String?, schema: String, in db: Database) throws -> String {
@@ -352,38 +308,25 @@ enum CommentaryRows {
         return series
     }
 
-    static func book(seriesFull: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
-        try CommentaryBook.fetchOne(db, sql: """
-            SELECT * FROM commentary_books WHERE series_full = ? AND book_number = ?
-            ORDER BY module_id COLLATE BINARY, rowid LIMIT 1
-            """, arguments: [seriesFull, bookNumber])
-    }
-
-    static func book(moduleID: String, bookNumber: Int, in db: Database, installed: Bool = false) throws -> CommentaryBook? {
+    static func book(moduleID: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
         guard !moduleID.utf8.contains(0) else { return nil }
-        if installed { return try books(in: db, module: moduleID, number: bookNumber).first }
-        return try CommentaryBook.fetchOne(db, sql: """
-            SELECT * FROM commentary_books WHERE module_id = ? COLLATE BINARY AND book_number = ? LIMIT 1
-            """, arguments: [moduleID, bookNumber])
+        return try books(in: db, module: moduleID, number: bookNumber).first
     }
 
-    static func books(in db: Database, module: String?, number: Int? = nil, first: Bool = false) throws -> [CommentaryBook] {
-        var arguments = StatementArguments()
+    static func books(in db: Database, module: String, number: Int? = nil, first: Bool = false) throws -> [CommentaryBook] {
+        var arguments: StatementArguments
         var sql: String
-        if let module, try db.tableExists("series_meta", in: "main") {
+        if try db.tableExists("series_meta", in: "main") {
             sql = """
                 SELECT ? || ':' || b.book_number AS id, ? AS module_id,
                        s.name AS series_full, s.abbreviation AS series_abbrev, b.book_number,
                        b.title, b.author, b.editor, b.publisher, b.year, b.abbreviations_json, b.front_matter_json, b.indices_json
                 FROM commentary_books b CROSS JOIN (SELECT name, abbreviation FROM series_meta LIMIT 1) s WHERE 1
                 """
-            arguments += [module, module]
+            arguments = [module, module]
         } else {
-            sql = "SELECT b.* FROM commentary_books b WHERE 1"
-            if let module {
-                sql += " AND b.module_id = ? COLLATE BINARY"
-                arguments += [module]
-            }
+            sql = "SELECT b.* FROM commentary_books b WHERE b.module_id = ? COLLATE BINARY"
+            arguments = [module]
         }
         if let number {
             sql += " AND b.book_number = ?"
@@ -397,8 +340,8 @@ enum CommentaryRows {
         case id(String), parent(String), verses(Int, Int), type(CommentaryUnitType)
     }
 
-    static func units(in db: Database, module: String?, matching filter: UnitFilter) throws -> [CommentaryUnit] {
-        let series = try module.flatMap { try db.tableExists("series_meta", in: "main") ? $0 : nil }
+    static func units(in db: Database, module: String, matching filter: UnitFilter) throws -> [CommentaryUnit] {
+        let series = try db.tableExists("series_meta", in: "main") ? module : nil
         let condition: String
         let arguments: StatementArguments
         switch filter {
@@ -427,10 +370,10 @@ enum CommentaryRows {
                 FROM commentary_units u WHERE \(condition) ORDER BY u.order_index, u.rowid
                 """, arguments: [series, series, series] + arguments)
         }
-        let scope = module == nil ? "" : " AND u.module_id = ? COLLATE BINARY"
         return try CommentaryUnit.fetchAll(db, sql: """
-            SELECT u.* FROM commentary_units u WHERE \(condition)\(scope) ORDER BY u.order_index, u.module_id, u.rowid
-            """, arguments: arguments + (module.map { StatementArguments([$0]) } ?? StatementArguments()))
+            SELECT u.* FROM commentary_units u WHERE \(condition) AND u.module_id = ? COLLATE BINARY
+            ORDER BY u.order_index, u.rowid
+            """, arguments: arguments + [module])
     }
 }
 

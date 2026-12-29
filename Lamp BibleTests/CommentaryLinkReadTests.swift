@@ -101,7 +101,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// The read in a module's own file, inside a read of it.
     private static func read(_ link: LampApplicationLink, in db: Database) throws -> CommentaryLinkOpening? {
         try CommentaryLinkRead.read(link, fontSize: 17, in: db, books: {
-            try CommentaryRows.book(moduleID: $0, bookNumber: $1, in: $2, installed: true)
+            try CommentaryRows.book(moduleID: $0, bookNumber: $1, in: $2)
         })
     }
 
@@ -636,7 +636,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         for id in try await installBoth("LNKQ") {
             let link = Self.link(id, unit: "prologue", anchor: "sign-jars")
             try store.phone.read(moduleID: id, kind: .commentary) { db in
-                let book = try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db, installed: true))
+                let book = try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db))
                 func core() throws {
                     guard case .unit(_, let block?)? = try LampCommentaryReader.resolve(link, in: db) else {
                         return XCTFail("core found no block in \(id)")

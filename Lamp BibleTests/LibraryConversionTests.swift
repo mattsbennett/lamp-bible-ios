@@ -733,6 +733,10 @@ final class LibraryConversionTests: XCTestCase {
         var reached = false
         let path = "Commentaries/origins.lamp"
         let before = try store.syncFileRecord(source: source, path: path)
+        let tables = ["modules", "commentary_series", "commentary_books", "commentary_units", "commentary_front_matter"]
+        let rows = try oldRows(tables, in: store)
+        XCTAssertEqual(rows[2].count, 3)
+        XCTAssertFalse(rows[3].isEmpty)
         job.hook = { step in
             if step == stop { reached = true; throw Stop() }
         }
@@ -748,10 +752,11 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(reopened.isClaimed(.commentary), stop == .committed)
         if stop != .committed {
             XCTAssertEqual(try reopened.syncFileRecord(source: source, path: path)?.uploadedDigest, before?.uploadedDigest)
+            XCTAssertEqual(try oldRows(tables, in: reopened), rows, "\(stop)")
         }
-        XCTAssertEqual(try reopened.commentaries.getAllCommentaryBooks().count, 3)
         await conversion(reopened, kind: .commentary).run(fetch ? evidence : nil)
         XCTAssertEqual(reopened.claimedKinds, [.commentary])
+        XCTAssertEqual(try reopened.commentaries.getAllCommentaryBooks().count, 3, "\(stop)")
         XCTAssertEqual(try reopened.commentaries.media(moduleID: "origins").map(\.filename), ["map.png"])
         try await quiet(reopened, server)
     }

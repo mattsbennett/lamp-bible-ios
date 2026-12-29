@@ -1914,12 +1914,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// The kinds read only from the library: whether they have moved is
     /// asked nowhere, and their façades leave the old store alone.
     func testMovedKindsAreReadOnlyFromTheLibrary() throws {
-        let asks = #"\bisClaimed\(\s*\.(?:quiz|plan|dictionary|book)\s*\)"#
+        let asks = #"\bisClaimed\(\s*\.(?:quiz|plan|dictionary|book|commentary)\s*\)"#
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             XCTAssertEqual(try capture(asks, in: source).map { $0[0] }, [], file.lastPathComponent)
         }
-        for (name, reads) in [("QuizReads", 0), ("PlanReads", 1), ("DictionaryReads", 0), ("BookReads", 0)] {
+        for (name, reads) in [("QuizReads", 0), ("PlanReads", 1), ("DictionaryReads", 0), ("BookReads", 0),
+                              ("CommentaryReads", 0)] {
             let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
             let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             XCTAssertEqual(try capture(#"\bstore\s*\.\s*read\b"#, in: source).count, reads, name)
@@ -1930,11 +1931,12 @@ final class XcodeProjectSourcesTests: XCTestCase {
             contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/Data/PlanReads.swift"), encoding: .utf8
         )).filter { !$0.isWhitespace }
         XCTAssertTrue(plans.contains("ifletclaims,!claims.contains(.plan){returntrystore.read"))
-        // The conversion places a dictionary's pictures before the kind has
-        // moved, and nothing else asks the old store for IDs of these kinds.
+        // The conversion places a commentary's or a dictionary's pictures
+        // before the kind has moved, and nothing else asks the old store for
+        // IDs of these kinds.
         let asked = try uses(of: "oldModuleIDs")
         XCTAssertEqual(asked.declared, ["ModuleDatabase.swift"])
-        XCTAssertEqual(asked.used, ["ModuleSyncManager.swift (of: .dictionary)"])
+        XCTAssertEqual(asked.used, ["ModuleSyncManager.swift (of: .commentary)", "ModuleSyncManager.swift (of: .dictionary)"])
         // It checks the files of plans it has yet to move, too. Sharing names
         // no claims, which reads the library.
         let files = try uses(of: "installedPlanFiles")

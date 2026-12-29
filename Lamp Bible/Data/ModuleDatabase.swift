@@ -96,11 +96,8 @@ struct ModuleRegistry {
             return note
         }
         if let other = try oldModule(id: id, excluding: excluded(claims)) { return other }
-        let commentaries = CommentaryReads(store: database, claimed: claims.contains(.commentary))
-        // A missing library listing must not hide an old-store owner.
-        if !commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
         if let dictionary = try database.dictionaries.getModule(id: id) { return dictionary }
-        if commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
+        if let commentary = try database.commentaries.getModule(id: id) { return commentary }
         if let book = try database.books.getModule(id: id) { return book }
         if notes == nil, let note = try notesForLookup(in: claims).first(where: { LampExactID.same($0.id, id) }) {
             return note
