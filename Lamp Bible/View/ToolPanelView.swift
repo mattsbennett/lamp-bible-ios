@@ -732,7 +732,7 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
     var toolbarsCollapsed: Bool = false
     /// A row to scroll to, once per serial, after the items are applied.
     var landing: VerseListLanding? = nil
-    /// Told a landing's serial once it is made, a turn later.
+    /// Told a landing's serial a turn after the list is given it.
     var onLanded: ((Int) -> Void)? = nil
     /// Whether the list follows the reader's verse and the reader follows
     /// its (`UIKitVerseListController.syncsWithReader`).
@@ -852,8 +852,6 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     private var lastResolvedRowID: String?
     private var isProgrammaticScroll: Bool = false
     private var items: [VerseItem] = []
-    /// A row asked for before the list was laid out, made once it is.
-    private var pendingLanding: Int?
     /// How long after a landing the reader's verse isn't followed: the
     /// jump that comes with a landing reports its verse in the reader's
     /// numbering, which can differ from the rows' (a Hebrew-numbered
@@ -861,6 +859,8 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     /// the landing (found by Codex).
     var landingHold: CFTimeInterval = 1.5
     private var holdsLandingUntil: CFTimeInterval = 0
+    /// The row landed on, until either pane is dragged.
+    private var landedRowID: String?
 
     /// Whether the list follows the reader and leads it: off while the
     /// commentary panel shows a note's own page away from the reader's
@@ -883,9 +883,16 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
 
     /// A drag in either pane is the reader's own move: a landing's hold,
     /// which keeps the reader's jump from undoing it, ends there, so the
-    /// verse the drag settles on is followed (found by Codex).
+    /// verse the drag settles on is followed (found by Codex). One still to
+    /// be made isn't: it would move the list from under the finger.
     func readerBeganDragging() {
+        letLandingGo()
+    }
+
+    private func letLandingGo() {
         holdsLandingUntil = 0
+        waitingLanding = nil
+        landedRowID = nil
     }
 
     override func viewDidLoad() {
@@ -903,33 +910,62 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         if collectionView.contentInset.bottom != bottomInset {
             collectionView.contentInset.bottom = bottomInset
         }
-        landIfLaidOut()
+        makeWaitingScrolls()
     }
 
-    /// Scrolls the row at `index` to the reading line, as a verse is: now
-    /// if the list is laid out, else once it is.
+    /// Scrolls the row at `index` to the reading line, as a verse is, as the
+    /// list is next laid out.
     func land(at index: Int) {
-        pendingLanding = index
-        landIfLaidOut()
-        if pendingLanding != nil { view.setNeedsLayout() }
+        guard items.indices.contains(index) else { return }
+        waitingLanding = Landing(rowID: items[index].id, taken: {})
+        view.setNeedsLayout()
     }
 
-    private func landIfLaidOut() {
-        guard let index = pendingLanding, collectionView.bounds.height > 0 else { return }
-        pendingLanding = nil
-        guard index < items.count else { return }
-        collectionView.layoutIfNeeded()
-        scrollToIndex(index, animated: false)
-        // The landed row isn't reported back: the reader went where it is.
-        lastResolvedRowID = items[index].id
-        holdsLandingUntil = CACurrentMediaTime() + landingHold
+    /// Whether the list has been laid out at a height.
+    private var isLaidOut = false
+
+    /// Whether the list is to move before its rows are next drawn.
+    private var isAboutToScroll: Bool { waitingVerse != nil || waitingLanding != nil }
+
+    /// Scrolls to the verse and the row waiting for the list to be laid out.
+    /// That is after the SwiftUI update that asked for them and before the
+    /// new rows are drawn, so they are never seen from their top first.
+    private func makeWaitingScrolls() {
+        // Laid out as rows are taken in, or with others on their way: these
+        // ask for a layout of their own.
+        guard waiting == nil, !isBusy, collectionView.bounds.height > 0 else { return }
+        isLaidOut = true
+        if let verse = waitingVerse {
+            waitingVerse = nil
+            follow(verse)
+        }
+        // After the verse: the landing is the row asked for, which may be
+        // the second of two at that verse.
+        guard let landing = waitingLanding else { return }
+        waitingLanding = nil
+        if scrollToRow(landing.rowID) {
+            // The landed row isn't reported back: the reader went where it is.
+            lastResolvedRowID = landing.rowID
+            holdsLandingUntil = CACurrentMediaTime() + landingHold
+            landedRowID = landing.rowID
+        }
         // Rows size themselves as they come on screen, so the first offset
         // was worked out from estimates for those above: once more, laid out.
         DispatchQueue.main.async { [weak self] in
-            guard let self, index < self.items.count else { return }
-            self.collectionView.layoutIfNeeded()
-            self.scrollToIndex(index, animated: false)
+            guard let self, landedRowID == landing.rowID else { return }
+            scrollToRow(landing.rowID)
         }
+    }
+
+    /// Whether there was such a row to scroll to.
+    @discardableResult
+    private func scrollToRow(_ id: String) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+        isBusy = true
+        collectionView.layoutIfNeeded()
+        isBusy = false
+        scrollToIndex(index, animated: false)
+        return true
     }
 
     private func setupCollectionView() {
@@ -982,18 +1018,20 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     /// the landing is made.
     struct Landing {
         let rowID: String
-        /// Called once it is made, a turn later.
-        let made: () -> Void
+        /// Called a turn after the list is given it, made or not: a list that
+        /// goes before it is laid out would leave it to be taken by another,
+        /// whose rows can have the same IDs.
+        let taken: () -> Void
     }
 
     /// The newest rows not shown yet, and the verse and row to scroll to
-    /// once they are.
+    /// once they are and the list is laid out.
     private var waiting: Rows?
     private var waitingVerse: Int?
     private var waitingLanding: Landing?
 
-    /// Whether the list is taking in rows now.
-    private var isShowing = false
+    /// Whether the list is taking in rows now, or laying them out.
+    private var isBusy = false
 
     /// Takes in what a SwiftUI update shows. A row that goes with the focus
     /// in it, a note open in its editor or commentary words selected, makes
@@ -1002,11 +1040,20 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     /// the app could go round in there for ever. So the rows then wait for
     /// the next turn of the main loop. Until it comes the list is wholly as
     /// it was, and a newer update takes the place of the one waiting.
+    ///
+    /// Nor is the list laid out or scrolled here (`makeWaitingScrolls`): that
+    /// puts rows in sight, and a note's editor coming into sight can take the
+    /// focus, which asks the same views. Taking rows in makes their views
+    /// without putting them in the window.
     func update(_ rows: Rows, scrollingTo verse: Int?, landing: Landing?) {
         waiting = rows
-        if let verse { waitingVerse = verse }
-        if let landing { waitingLanding = landing }
-        guard isShowing || losesFocus(to: rows.items) else { return showWaiting() }
+        // A list just made starts at its first row.
+        if let verse, isLaidOut { waitingVerse = verse }
+        if let landing {
+            waitingLanding = landing
+            DispatchQueue.main.async { landing.taken() }
+        }
+        guard isBusy || losesFocus(to: rows.items) else { return showWaiting() }
         DispatchQueue.main.async { [weak self] in
             guard let self, let rows = waiting else { return }
             // Let go of before the rows change: asked for the next view,
@@ -1021,25 +1068,13 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         guard let rows = waiting else { return }
         waiting = nil
         cellContent = rows.cellContent
-        // Before the scroll below, which it may make nothing of.
+        // Before the scrolls, which it may make nothing of.
         syncsWithReader = rows.syncsWithReader
         verseMapping = rows.verseMapping
-        isShowing = true
+        isBusy = true
         updateItems(rows.items, rawData: rows.data)
-        isShowing = false
-        // Newer rows came meanwhile: the scrolls are to those.
-        guard waiting == nil else { return }
-        if let verse = waitingVerse {
-            waitingVerse = nil
-            scrollToVerse(verse)
-        }
-        // After the verse: the landing is the row asked for, which may be
-        // the second of two at that verse.
-        if let landing = waitingLanding {
-            waitingLanding = nil
-            if let index = items.firstIndex(where: { $0.id == landing.rowID }) { land(at: index) }
-            DispatchQueue.main.async { landing.made() }
-        }
+        isBusy = false
+        if isAboutToScroll { view.setNeedsLayout() }
     }
 
     /// Whether the row with the focus in it isn't among `newItems`.
@@ -1073,11 +1108,16 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     }
 
     func scrollToVerse(_ verse: Int, animated: Bool = false) {
-        // For the rows on their way, not those they replace.
-        guard waiting == nil else {
+        // For the rows on their way, not those they replace, and before a
+        // landing that waits.
+        guard waiting == nil, !isAboutToScroll else {
             waitingVerse = verse
             return
         }
+        follow(verse, animated: animated)
+    }
+
+    private func follow(_ verse: Int, animated: Bool = false) {
         guard syncsWithReader else { return }
         // The reader's verse in the rows' numbering: all its counterparts,
         // or none, where it has none there.
@@ -1151,7 +1191,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     // MARK: - UIScrollViewDelegate (Direct coordinator sync - no SwiftUI)
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isProgrammaticScroll else { return }
+        guard !isProgrammaticScroll, !isAboutToScroll else { return }
 
         if let onToolbarCollapseChange,
            let collapsed = collapseTracker.update(scrollView: scrollView) {
@@ -1179,7 +1219,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        holdsLandingUntil = 0
+        letLandingGo()
         guard syncsWithReader else { return }
         scrollCoordinator.toolPanelBeganScrolling()
     }

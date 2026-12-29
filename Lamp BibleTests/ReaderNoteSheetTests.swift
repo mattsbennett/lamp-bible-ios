@@ -856,7 +856,10 @@ final class ReaderLoadTests: XCTestCase {
     /// The note a sheet's verses overlap opens as the sheet closes, scrolled
     /// to, in the chapter the place has stayed at.
     func testEditingTheNoteInTheWayOpensIt() async throws {
+        let watchdog = VerseListFocusTests.Watchdog()
+        defer { withExtendedLifetime(watchdog) {} }
         for changing in [false, true] {
+            watchdog.now("the sheet asked for to change the verses: \(changing)")
             try await holding { shown, request, _ in
                 ScrollSyncCoordinator.shared.readerDidScrollToVerse(1_002_002)
                 if changing {

@@ -827,7 +827,7 @@ final class CommentaryLandingListTests: XCTestCase {
 final class VerseListFocusTests: XCTestCase {
     /// Ends the tests when the main thread stops: the app going round in one
     /// update would otherwise hold them for ever.
-    private final class Watchdog: @unchecked Sendable {
+    final class Watchdog: @unchecked Sendable {
         /// Ticks in a row the main thread hasn't answered. Not the time gone
         /// by: the whole app can be given none for a while.
         private let state = OSAllocatedUnfairLock(initialState: (unanswered: 0, doing: ""))
@@ -1046,6 +1046,358 @@ final class VerseListFocusTests: XCTestCase {
         let deadline = Date().addingTimeInterval(10)
         while list != nil, Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertNil(list)
+    }
+
+    // MARK: Scrolls asked for with the rows
+
+    /// Takes the focus as it comes into a window, as a note's editor can, and
+    /// says what happened to it inside SwiftUI's update.
+    private final class Taker: UITextView {
+        var takesFocus = false
+        var inUpdate: (String) -> Void = { _ in }
+        private func check(_ what: String) {
+            if VerseListFocusTests.isInUpdate { inUpdate(what) }
+        }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            check("\(text ?? "") put in the window")
+            if takesFocus { becomeFirstResponder() }
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            check("\(text ?? "") laid out")
+        }
+        override func becomeFirstResponder() -> Bool {
+            check("\(text ?? "") given the focus")
+            return super.becomeFirstResponder()
+        }
+    }
+
+    private struct TakerView: UIViewRepresentable {
+        let text: String
+        let takesFocus: Bool
+        let inUpdate: (String) -> Void
+        func makeUIView(context: Context) -> Taker { Taker() }
+        func updateUIView(_ view: Taker, context: Context) {
+            view.text = text
+            view.takesFocus = takesFocus
+            view.inUpdate = inUpdate
+        }
+    }
+
+    nonisolated private static var isInUpdate: Bool {
+        Thread.callStackSymbols.contains { $0.contains("updateUIViewController") }
+    }
+
+    /// Rows of three heights, each at the verse after the last one's.
+    @Observable @MainActor fileprivate final class Asked {
+        var ids = (0..<30).map { "a\($0)" }
+        var list = "a"
+        var landing: VerseListLanding?
+        var inset: CGFloat = 0
+        /// The row whose view takes the focus.
+        var taker = ""
+        @ObservationIgnored var landed: [Int] = []
+        @ObservationIgnored var inUpdate: [String] = []
+
+        func land(on id: String, serial: Int = 1) {
+            landing = ids.firstIndex(of: id).map { VerseListLanding(index: $0, serial: serial) }
+        }
+    }
+
+    private struct AskedList: View {
+        let asked: Asked
+        var body: some View {
+            UIKitVerseList(
+                items: asked.ids.enumerated().map { (verse: 43_001_001 + $0, data: $1) },
+                cellContent: { [taker = asked.taker] id in
+                    TakerView(text: id, takesFocus: id == taker) { asked.inUpdate.append($0) }
+                        .frame(height: 90 + 60 * CGFloat(id.utf8.reduce(0) { $0 + Int($1) } % 3))
+                },
+                listId: asked.list, rowID: { $0 }, topInset: asked.inset, landing: asked.landing,
+                onLanded: { asked.landed.append($0) }
+            )
+        }
+    }
+
+    /// The row at the reading line, by its text.
+    private func top(of list: UICollectionView) -> String? {
+        let line = list.contentOffset.y + list.adjustedContentInset.top + ScrollSyncCoordinator.readingLineInset
+        let cell = list.visibleCells.first { !$0.isHidden && $0.frame.minY <= line && $0.frame.maxY > line }
+        return cell.flatMap { seen(Taker.self, in: $0).first?.text ?? fields(in: $0).first?.text }
+    }
+
+    /// Puts the reader at a verse, with neither pane scrolling.
+    private func putReader(at verse: Int) {
+        let sync = ScrollSyncCoordinator.shared
+        sync.scrollEnded(from: .toolPanel)
+        sync.readerDidScrollToVerse(verse)
+        sync.scrollEnded(from: .reader)
+    }
+
+    private func withScrollsLinked(_ body: () async throws -> Void) async throws {
+        let key = "toolPanelScrollLinked", linked = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer {
+            UserDefaults.standard.set(linked, forKey: key)
+            ScrollSyncCoordinator.shared.scrollEnded(from: .toolPanel)
+        }
+        try await body()
+    }
+
+    /// The rows an update brings are laid out and scrolled to after it: a row
+    /// that takes the focus as it comes into sight would otherwise ask the
+    /// views being updated for it, and the app could go round in there for
+    /// ever.
+    func testNoRowIsLaidOutOrScrolledToInTheUpdateThatAsksForIt() async throws {
+        let ways: [(name: String, top: String, landings: [Int], change: (Asked) -> Void)] = [
+            ("another list, landed far down at the reader's verse", "b45", [1], {
+                ($0.list, $0.ids, $0.taker) = ("b", (0..<50).map { "b\($0)" }, "b45")
+                $0.land(on: "b45")
+            }),
+            ("another list, landed near its top", "b1", [1], {
+                ($0.list, $0.ids, $0.taker) = ("b", (0..<50).map { "b\($0)" }, "b1")
+                $0.land(on: "b1")
+            }),
+            ("another list, at the reader's verse", "b45", [], {
+                ($0.list, $0.ids, $0.taker) = ("b", (0..<50).map { "b\($0)" }, "b45")
+            }),
+            ("a row put in and landed on", "new", [1], {
+                $0.ids.insert("new", at: 1)
+                $0.taker = "new"
+                $0.land(on: "new")
+            }),
+            ("a row far down landed on under a taller bar", "a20", [1], {
+                ($0.inset, $0.taker) = (60, "a20")
+                $0.land(on: "a20")
+            }),
+            ("a row in sight drawn otherwise", "a0", [], { $0.taker = "a0" })
+        ]
+        let watchdog = Watchdog()
+        try await withScrollsLinked {
+            for (name, row, landings, change) in ways {
+                watchdog.now(name)
+                putReader(at: 43_001_001)
+                let asked = Asked()
+                let shown = Hosted(AskedList(asked: asked))
+                defer { close(shown) }
+                try await shown.eventually("the rows, \(name)") { !seen(Taker.self, in: shown.window).isEmpty }
+                let list = try XCTUnwrap(seen(UICollectionView.self, in: shown.window).first)
+                try await shown.eventually("the first row, \(name)") { top(of: list) == "a0" }
+                let moves = list.observe(\.contentOffset, options: [.old, .new]) { _, change in
+                    guard change.oldValue != change.newValue, VerseListFocusTests.isInUpdate else { return }
+                    MainActor.assumeIsolated { asked.inUpdate.append("scrolled to \(change.newValue?.y ?? 0)") }
+                }
+                defer { moves.invalidate() }
+                asked.inUpdate = []
+                // The reader's verse alone, which would move the list now.
+                ScrollSyncCoordinator.shared.registerToolPanel(Deaf.shared)
+                putReader(at: 43_001_046)
+                change(asked)
+                try await shown.eventually("the row, \(name)") { top(of: list) == row && asked.landed == landings }
+                try await Task.sleep(for: .milliseconds(200))
+                XCTAssertEqual(top(of: list), row, name)
+                XCTAssertEqual(asked.landed, landings, name)
+                XCTAssertEqual(asked.inUpdate, [], name)
+            }
+        }
+        withExtendedLifetime(watchdog) {}
+    }
+
+    /// In the list's place while the reader's verse changes.
+    private final class Deaf: ToolPanelScrollable {
+        static let shared = Deaf()
+        func scrollToVerse(_ verse: Int, animated: Bool) {}
+        func readerBeganDragging() {}
+    }
+
+    /// Rows drawn for the first time are drawn where the list is to be, not
+    /// from their top first.
+    func testNewRowsAreFirstDrawnAtTheRowAskedFor() async throws {
+        try await withScrollsLinked {
+            for landsToo in [false, true] {
+                putReader(at: 43_001_001)
+                let asked = Asked()
+                let shown = Hosted(AskedList(asked: asked))
+                defer { close(shown) }
+                try await shown.eventually("the rows") { !seen(Taker.self, in: shown.window).isEmpty }
+                let list = try XCTUnwrap(seen(UICollectionView.self, in: shown.window).first)
+                try await shown.eventually("the first row") { top(of: list) == "a0" }
+                var drawn: [String] = []
+                let mark = Mark(frame: CGRect(x: 0, y: 0, width: 4, height: 4))
+                mark.drawn = { [self] in if let row = top(of: list), drawn.last != row { drawn.append(row) } }
+                shown.window.addSubview(mark)
+                try await shown.eventually("the mark") { drawn == ["a0"] }
+
+                ScrollSyncCoordinator.shared.registerToolPanel(Deaf.shared)
+                putReader(at: 43_001_046)
+                (asked.list, asked.ids) = ("b", (0..<50).map { "b\($0)" })
+                let row = landsToo ? "b20" : "b45"
+                if landsToo { asked.land(on: row) }
+                try await shown.eventually("the row") { drawn.last == row }
+                try await Task.sleep(for: .milliseconds(200))
+                XCTAssertEqual(drawn, ["a0", row])
+            }
+        }
+    }
+
+    /// Drawn with every commit to the screen, once the views are laid out.
+    private final class Mark: UIView {
+        var drawn: () -> Void = {}
+        override func draw(_ rect: CGRect) {
+            drawn()
+            DispatchQueue.main.async { [weak self] in self?.setNeedsDisplay() }
+        }
+    }
+
+    /// The list by itself, laid out with rows drawn at one height.
+    private func plainList(_ ids: [String], height: CGFloat = 700) async throws -> (Hosted, List) {
+        let controller = List(), shown = Hosted(EmptyView())
+        shown.window.rootViewController = UIViewController()
+        let root = try XCTUnwrap(shown.window.rootViewController)
+        root.addChild(controller)
+        root.view.addSubview(controller.view)
+        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: height)
+        controller.landingHold = 0
+        controller.update(rows(ids, ""), scrollingTo: nil, landing: nil)
+        if height > 0 { try await shown.eventually("the rows") { !fields(in: shown.window).isEmpty } }
+        return (shown, controller)
+    }
+
+    /// Until the list is laid out nothing moves; then it is at the newest
+    /// landing asked for, found by its id in the newest rows, whatever verse
+    /// the reader came to meanwhile. Each is told of once.
+    func testTheNewestLandingIsMadeOnceTheListIsLaidOut() async throws {
+        try await withScrollsLinked {
+            let ids = (0..<20).map { "a\($0)" }
+            let (shown, controller) = try await plainList(ids)
+            defer { close(shown) }
+            var taken: [String] = []
+            func landing(_ id: String) -> List.Landing { .init(rowID: id) { taken.append(id) } }
+            let next = (0..<20).map { "b\($0)" }
+            controller.update(rows(next, ""), scrollingTo: 43_001_016, landing: landing("b4"))
+            controller.update(rows(next, ""), scrollingTo: nil, landing: landing("b8"))
+            controller.scrollToVerse(43_001_003)
+            controller.update(rows(["n0", "n1"] + next, ""), scrollingTo: nil, landing: nil)
+            XCTAssertEqual(controller.indexAtReadingLine(), 0)
+            XCTAssertEqual(taken, [])
+            try await shown.eventually("the landing") { controller.indexAtReadingLine() == 10 }
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(controller.indexAtReadingLine(), 10)
+            XCTAssertEqual(taken, ["b4", "b8"])
+
+            // Of two verses the newest is scrolled to: the first row's, which
+            // no guess at the heights above it can miss.
+            controller.update(rows(next, ""), scrollingTo: 43_001_006, landing: nil)
+            controller.scrollToVerse(43_001_001)
+            try await shown.eventually("the verse") { controller.indexAtReadingLine() == 0 }
+
+            // The one asked for has gone by the time the list is laid out.
+            controller.update(rows(next, ""), scrollingTo: nil, landing: landing("b9"))
+            controller.update(rows(ids, ""), scrollingTo: nil, landing: nil)
+            try await shown.eventually("no landing") { taken == ["b4", "b8", "b9"] }
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(controller.indexAtReadingLine(), 0)
+        }
+    }
+
+    /// A drag of either pane lets go of a landing: before it is made, and
+    /// before the second scroll that puts it right.
+    func testADragLetsALandingGo() async throws {
+        let drags: [(String, (List, UICollectionView) -> Void)] = [
+            ("the list", { $0.scrollViewWillBeginDragging($1) }), ("the reader", { list, _ in list.readerBeganDragging() })
+        ]
+        for (name, drag) in drags {
+            for isMade in [false, true] {
+                let (shown, controller) = try await plainList((0..<20).map { "a\($0)" })
+                defer { close(shown) }
+                let list = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+                controller.update(rows((0..<20).map { "b\($0)" }, ""), scrollingTo: nil, landing: .init(rowID: "b9") {})
+                if isMade {
+                    controller.view.layoutIfNeeded()
+                    XCTAssertGreaterThan(controller.indexAtReadingLine() ?? 0, 0)
+                }
+                drag(controller, list)
+                // Where the finger takes it.
+                list.contentOffset.y = -list.adjustedContentInset.top
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertEqual(controller.indexAtReadingLine(), 0, "\(name), made: \(isMade)")
+            }
+        }
+    }
+
+    /// The rows are new and the list hasn't moved to the one asked for: the
+    /// one in its place isn't the reader's to follow.
+    func testAListAboutToMoveReportsNoVerse() async throws {
+        try await withScrollsLinked {
+            putReader(at: 43_001_001)
+            let (shown, controller) = try await plainList((0..<20).map { "a\($0)" })
+            defer { close(shown) }
+            let list = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+            for asksForVerse in [true, false] {
+                try await Task.sleep(for: .milliseconds(400))
+                putReader(at: 43_001_001)
+                controller.update(
+                    rows((0..<20).map { "b\($0)\(asksForVerse)" }, ""), scrollingTo: asksForVerse ? 43_001_009 : nil,
+                    landing: asksForVerse ? nil : .init(rowID: "b12false") {}
+                )
+                list.contentOffset.y += 500
+                XCTAssertEqual(ScrollSyncCoordinator.shared.currentVerse, 43_001_001)
+                // A verse is scrolled to by the heights guessed for the rows
+                // above it, which is only near it.
+                try await shown.eventually("the scroll") {
+                    controller.indexAtReadingLine().map { asksForVerse ? (7...9).contains($0) : $0 == 12 } == true
+                }
+                XCTAssertEqual(ScrollSyncCoordinator.shared.currentVerse, 43_001_001)
+            }
+        }
+    }
+
+    func testAListWithNoHeightLandsOnceItHasOne() async throws {
+        let (shown, controller) = try await plainList((0..<20).map { "a\($0)" }, height: 0)
+        defer { close(shown) }
+        var taken = 0
+        controller.update(rows((0..<20).map { "b\($0)" }, ""), scrollingTo: nil, landing: .init(rowID: "b9") { taken += 1 })
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(taken, 1)
+        controller.view.frame.size.height = 700
+        try await shown.eventually("the landing") { controller.indexAtReadingLine() == 9 }
+        XCTAssertEqual(taken, 1)
+    }
+
+    /// A list gone before it is laid out is let go of. The landing it took is
+    /// told of all the same, or the next list would land on a row of its own.
+    func testAListGoneBeforeItLandsIsLetGo() async throws {
+        weak var list: List?
+        var taken = 0
+        do {
+            let (shown, controller) = try await plainList(["a"])
+            list = controller
+            controller.update(rows(["b", "c"], ""), scrollingTo: nil, landing: .init(rowID: "c") { taken += 1 })
+            controller.view.removeFromSuperview()
+            controller.removeFromParent()
+            shown.close()
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while list != nil, Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertNil(list)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(taken, 1)
+    }
+
+    /// A list just made starts at its first row, wherever the reader is.
+    func testAListJustMadeStartsAtItsFirstRow() async throws {
+        try await withScrollsLinked {
+            ScrollSyncCoordinator.shared.registerToolPanel(Deaf.shared)
+            putReader(at: 43_001_021)
+            let asked = Asked()
+            let shown = Hosted(AskedList(asked: asked))
+            defer { close(shown) }
+            try await shown.eventually("the rows") { !seen(Taker.self, in: shown.window).isEmpty }
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(top(of: try XCTUnwrap(seen(UICollectionView.self, in: shown.window).first)), "a0")
+        }
     }
 
     // MARK: A note open in its editor
