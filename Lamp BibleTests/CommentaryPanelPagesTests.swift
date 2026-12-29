@@ -388,8 +388,8 @@ final class CommentaryPanelReadTests: XCTestCase {
     private var store: ModuleDatabase { manager.database }
     private var installed: [String] = []
 
-    override func setUpWithError() throws {
-        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    override func setUp() async throws {
+        manager = ModuleSyncManager(database: try await UserModulesFixture.claimed(in: self))
     }
 
     override func tearDown() {
@@ -432,8 +432,8 @@ final class CommentaryPanelReadTests: XCTestCase {
         """#
     }
 
-    /// Installs the volume as itself, or in a series file, whose units the
-    /// phone names `<module>:<id>`; gives the series name it's read by.
+    /// Installs the volume as itself, or in a series file; gives the series
+    /// name it's read by.
     private func installLateVolume(id: String, series: Bool, blocks: Bool = false, pictures: Bool = false) async throws -> String {
         let seriesFull = "Late Notes \(id)"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -459,21 +459,22 @@ final class CommentaryPanelReadTests: XCTestCase {
             )
         }
         installed.append(id)
-        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: store)
+        try await manager.takeIn(Data(contentsOf: compiled), id: id, type: .commentary)
         return seriesFull
     }
 
     /// The units a chapter held by the query the panel read before core did,
-    /// frozen here.
-    private static func frozenChapter(module: String, book: Int, chapter: Int, in db: Database) throws -> [String] {
+    /// frozen here. A series file names no module in its rows: nil there.
+    private static func frozenChapter(module: String?, book: Int, chapter: Int, in db: Database) throws -> [String] {
         try String.fetchAll(db, sql: """
-            SELECT id FROM commentary_units WHERE module_id = ? AND book = ? AND chapter = ? ORDER BY order_index
-            """, arguments: [module, book, chapter])
+            SELECT id FROM commentary_units
+            WHERE \(module == nil ? "" : "module_id = ? AND ")book = ? AND chapter = ? ORDER BY order_index
+            """, arguments: StatementArguments(module.map { [$0] } ?? []) + [book, chapter])
     }
 
-    /// Chapter 2 of the volume read from the user's database, as a volume
-    /// and in a series file: core's units in order with the sections above
-    /// them, and the chapters' units the ones the panel's old query gave.
+    /// Chapter 2 of the installed volume, as a volume and in a series file:
+    /// core's units in order with the sections above them, and the chapters'
+    /// units the ones the panel's old query gives in the file.
     func testAnInstalledVolumeGivesCoresPages() async throws {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         for (id, series) in [("LATEV\(suffix)", false), ("LATES\(suffix)", true)] {
@@ -487,18 +488,26 @@ final class CommentaryPanelReadTests: XCTestCase {
             XCTAssertEqual(page.units.map(\.title), ["The wedding at Cana", "Water into wine", nil, nil], id)
             XCTAssertEqual(page.units.map(\.commentary), [nil, nil, "They have no wine.", "Filed a chapter later."], id)
             XCTAssertEqual(page.ancestors.map(\.title), ["The Word made flesh", "Passage on one"], id)
-            if series {
-                XCTAssertTrue(page.units.allSatisfy { $0.unitID.hasPrefix("\(id):") }, "a series' units are named for it")
+            // A unit of the panel's, asked for by itself: a series' under the
+            // module's name, which the panel's own ids leave out.
+            for unit in page.units {
+                XCTAssertEqual(unit.moduleID, id)
+                let alone = try XCTUnwrap(
+                    try store.commentaries.getCommentaryUnit(moduleId: id, id: series ? unit.id : unit.unitID), unit.unitID
+                )
+                XCTAssertEqual(alone.title, unit.title, id)
+                XCTAssertEqual(alone.sv, unit.startReference, id)
+                XCTAssertEqual(alone.orderIndex, unit.orderIndex, id)
             }
 
             let range = try XCTUnwrap(
                 try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2))
             )
-            try store.read { db in
+            try store.phone.read(moduleID: id, kind: .commentary) { db in
                 for (chapter, page) in zip(1...2, range.pages) {
                     XCTAssertEqual(
                         page.units.map(\.unitID),
-                        try Self.frozenChapter(module: id, book: 43, chapter: chapter, in: db),
+                        try Self.frozenChapter(module: series ? nil : id, book: 43, chapter: chapter, in: db),
                         "\(id) chapter \(chapter)"
                     )
                 }
@@ -520,7 +529,11 @@ final class CommentaryPanelReadTests: XCTestCase {
         let store = self.store
         let read = Task { () throws -> CommentaryPanelContent? in
             withUnsafeCurrentTask { $0?.cancel() }
-            return try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2))
+            return try store.phone.read(moduleID: id, kind: .commentary) { db in
+                try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db, installed: true).map {
+                    try CommentaryPanelPages.load(in: db, book: $0, series: seriesFull, chapters: 1...2)
+                }
+            }
         }
         switch await read.result {
         case .success: XCTFail("a cancelled read went on to the end")
@@ -541,14 +554,14 @@ final class CommentaryPanelReadTests: XCTestCase {
     /// pages and no others, as a volume and in a series file: the units
     /// carry what the cell draws, so nothing reads `commentary_units` again.
     /// The book's pictures, which two units name, are read once for the
-    /// range: core's media list, then the commentaries they are told apart
-    /// from.
+    /// range: core's media list.
     func testThePanelsReadMakesCoresStatementsAndNoOthers() async throws {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         for (id, series) in [("LATEQ\(suffix)", false), ("LATER\(suffix)", true)] {
             let seriesFull = try await installLateVolume(id: id, series: series, pictures: true)
-            try store.read { db in
-                let book = try XCTUnwrap(try CommentaryRows.book(seriesFull: seriesFull, bookNumber: 43, in: db), id)
+            let folders = ModuleMediaStorage(database: store).commentaryFolders(for: id, among: [id])
+            try store.phone.read(moduleID: id, kind: .commentary) { db in
+                let book = try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db, installed: true), id)
                 let module = LampCommentaryReader.Module(id: book.moduleId, name: book.seriesFull ?? seriesFull, abbreviation: book.seriesAbbrev)
                 func pages() throws {
                     for chapter in 1...2 {
@@ -558,13 +571,14 @@ final class CommentaryPanelReadTests: XCTestCase {
                         )
                     }
                     _ = try LampCommentaryReader.media(in: db, module: module, bookNumber: 43)
-                    _ = try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: ["commentary"])
                 }
                 // Once untraced, so neither traced read pays for a cache the
                 // other filled.
                 try pages()
                 let panel = try Self.statements(in: db) {
-                    _ = try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: 1...2)
+                    _ = try CommentaryPanelPages.load(
+                        in: db, book: book, series: seriesFull, chapters: .numbered(1...2), folders: folders
+                    )
                 }
                 let core = try Self.statements(in: db, pages)
                 XCTAssertFalse(core.isEmpty, id)
@@ -573,13 +587,40 @@ final class CommentaryPanelReadTests: XCTestCase {
         }
     }
 
+    /// A database of several commentaries tells a module's picture folders
+    /// from those of the others it holds.
+    func testPicturesInADatabaseOfSeveralAreToldFromTheOthers() async throws {
+        let id = "LATEM\(UUID().uuidString.prefix(6).uppercased())"
+        _ = try await installLateVolume(id: id, series: false, pictures: true)
+        let stored = try store.phone.read(moduleID: id, kind: .commentary) {
+            try XCTUnwrap(try String.fetchOne($0, sql: "SELECT media_json FROM commentary_books"))
+        }
+        try await DatabaseQueue().write { db in
+            try db.execute(sql: """
+                CREATE TABLE modules(id, type);
+                CREATE TABLE commentary_books(module_id, book_number, media_json);
+                """)
+            for (module, type) in [(id, "commentary"), ("other", "commentary"), ("words", "dictionary")] {
+                try db.execute(sql: "INSERT INTO modules VALUES (?, ?)", arguments: [module, type])
+            }
+            try db.execute(sql: "INSERT INTO commentary_books VALUES (?, 43, ?)", arguments: [id, stored])
+            var media = CommentaryMedia.none
+            let made = try Self.statements(in: db) {
+                media = try CommentaryMedia.read(in: db, module: .init(id: id, name: id), bookNumber: 43)
+            }
+            XCTAssertFalse(media.byID.isEmpty)
+            XCTAssertNotNil(media.folders)
+            XCTAssertEqual(made.last, "SELECT id FROM modules WHERE type = 'commentary'")
+        }
+    }
+
     /// Each stored column of an installed volume's rows, by id, frozen here.
-    private static func storedColumns(module: String, in db: Database) throws -> [String: [String?]] {
+    private static func storedColumns(in db: Database) throws -> [String: [String?]] {
         var columns: [String: [String?]] = [:]
         for row in try Row.fetchAll(db, sql: """
             SELECT id, introduction_json, translation_json, commentary_json, footnotes_json, blocks_json, suffix
-            FROM commentary_units WHERE module_id = ?
-            """, arguments: [module]) {
+            FROM commentary_units
+            """) {
             columns[row["id"]] = [
                 row["introduction_json"], row["translation_json"], row["commentary_json"],
                 row["footnotes_json"], row["blocks_json"], row["suffix"],
@@ -598,7 +639,7 @@ final class CommentaryPanelReadTests: XCTestCase {
             let content = try XCTUnwrap(
                 try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2)), id
             )
-            let stored = try store.read { db in try Self.storedColumns(module: id, in: db) }
+            let stored = try store.phone.read(moduleID: id, kind: .commentary) { try Self.storedColumns(in: $0) }
             let units = content.pages.flatMap(\.units)
             XCTAssertEqual(units.count, stored.count, id)
             for unit in units {
@@ -688,11 +729,9 @@ final class CommentaryPanelReadTests: XCTestCase {
         let id = "LATEW\(UUID().uuidString.prefix(6).uppercased())"
         let seriesFull = try await installLateVolume(id: id, series: false, pictures: true)
         try CommentaryPictureFixture.keep(for: id, in: store)
-        let content = try XCTUnwrap(
-            try store.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1))
-        )
-        let rows = try CommentaryPanelPages.rows(content, fontSize: 17)
-        let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }).drawn
+        let request = CommentaryPanelRequest(series: seriesFull, book: 43, chapters: .numbered(1...1), fontSize: 17)
+        let read = await ToolPanelView.readCommentaryRows(request, bundled: .shared, user: store)
+        let after = try XCTUnwrap(read?.1.first { $0.unit.startReference == 43_001_022 }).drawn
         let drawn = await CommentaryPictureFixture.colours(
             CommentaryUnitView(unit: after, blockStyle: .tool(.current))
         )
@@ -1003,8 +1042,8 @@ final class CommentaryPanelCoveringTests: XCTestCase {
     private var store: ModuleDatabase { manager.database }
     private var translations: TranslationDatabase!
 
-    override func setUpWithError() throws {
-        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    override func setUp() async throws {
+        manager = ModuleSyncManager(database: try await UserModulesFixture.claimed(in: self, except: [.translation]))
         translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
     }
 
@@ -1097,7 +1136,7 @@ final class CommentaryPanelCoveringTests: XCTestCase {
         _ = try LampModuleCompiler().compileSeries(
             seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
         )
-        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: store)
+        try await manager.takeIn(Data(contentsOf: compiled), id: id, type: .commentary)
         return seriesFull
     }
 

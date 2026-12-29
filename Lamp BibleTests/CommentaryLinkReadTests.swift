@@ -7,30 +7,20 @@ import UIKit
 @testable import Lamp_Bible
 
 /// The read a tap on a commentary link makes: a 2.3 volume of John installed
-/// here as itself and in a series file, read from the user's database.
+/// here as itself and in a series file, read from the library.
 final class CommentaryLinkReadTests: XCTestCase {
     private var manager: ModuleSyncManager!
     private var store: ModuleDatabase { manager.database }
     private var installed: [String] = []
-    private var installedInTheApp: [String] = []
 
-    override func setUpWithError() throws {
-        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    override func setUp() async throws {
+        manager = ModuleSyncManager(database: try await UserModulesFixture.claimed(in: self))
     }
 
     override func tearDown() {
         for id in installed { CommentaryPictureFixture.removeDecoys(for: id) }
         installed = []
         manager = nil
-        let database = ModuleDatabase.shared
-        for id in installedInTheApp {
-            try? database.deleteAllEntriesForModule(moduleId: id)
-            try? database.deleteModule(id: id)
-            try? database.write { db in
-                try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
-            }
-        }
-        installedInTheApp = []
         super.tearDown()
     }
 
@@ -54,8 +44,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         """#
     }
 
-    /// The volume compiled as itself, or in a series file of that id, whose
-    /// units the phone names `<module>:<id>`.
+    /// The volume compiled as itself, or in a series file of that id.
     private static func compile(
         id: String, series: Bool, volume: (_ id: String, _ seriesFull: String) -> String, in folder: URL
     ) throws -> URL {
@@ -91,19 +80,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let compiled = try Self.compile(id: id, series: series, volume: volume, in: folder)
         installed.append(id)
-        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: store)
-    }
-
-    /// Installs the volume in the app's own store, for a screen or manager
-    /// that reads no other.
-    private func installInTheAppsOwnStore(_ tag: String, series: Bool) async throws -> String {
-        let id = "\(tag)\(UUID().uuidString.prefix(6).uppercased())"
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let compiled = try Self.compile(id: id, series: series, volume: Self.volume(id:seriesFull:), in: folder)
-        installedInTheApp.append(id)
-        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: .shared)
-        return id
+        try await manager.takeIn(Data(contentsOf: compiled), id: id, type: .commentary)
     }
 
     /// Both installs, each under a fresh id.
@@ -121,15 +98,15 @@ final class CommentaryLinkReadTests: XCTestCase {
         .commentaryPassage(moduleID: module, reference: reference, endReference: nil, suffix: nil, unit: unit, anchor: anchor)
     }
 
-    /// The read in the user's database, inside a read of it.
+    /// The read in a module's own file, inside a read of it.
     private static func read(_ link: LampApplicationLink, in db: Database) throws -> CommentaryLinkOpening? {
         try CommentaryLinkRead.read(link, fontSize: 17, in: db, books: {
-            try CommentaryRows.book(moduleID: $0, bookNumber: $1, in: $2)
+            try CommentaryRows.book(moduleID: $0, bookNumber: $1, in: $2, installed: true)
         })
     }
 
     private func read(_ link: LampApplicationLink) throws -> CommentaryLinkOpening? {
-        try store.read { db in try Self.read(link, in: db) }
+        try store.commentaries.opening(link, fontSize: 17)
     }
 
     /// Where an opening goes, as a test names it: a note by its title or
@@ -170,7 +147,7 @@ final class CommentaryLinkReadTests: XCTestCase {
             XCTAssertEqual(Self.describe(try read(Self.link(id, unit: "prologue"))), "note Prologue (1) []", id)
             XCTAssertEqual(Self.describe(try read(Self.link(id))), "note In the beginning was the Word. (1) []", id)
             guard case .note(let note)? = try read(Self.link(id, unit: "prologue")) else { return XCTFail(id) }
-            XCTAssertTrue(note.unit.unitID.hasPrefix("\(id):"), note.unit.unitID)
+            XCTAssertEqual(note.unit.moduleID, id)
             XCTAssertEqual(note.book.moduleId, id)
             XCTAssertEqual(note.book.bookNumber, 43)
         }
@@ -213,11 +190,8 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// passage.
     func testAUnitFiledUnderNoChapterOpensItsNote() async throws {
         for id in try await installBoth("LNKU") {
-            try store.write { db in
-                try db.execute(
-                    sql: "UPDATE commentary_units SET chapter = NULL WHERE substr(id, 1, ?) = ? AND title = 'The First Sign'",
-                    arguments: [id.count + 1, "\(id):"]
-                )
+            try await UserModulesFixture.alter(id, in: store) { db in
+                try db.execute(sql: "UPDATE commentary_units SET chapter = NULL WHERE title = 'The First Sign'")
                 XCTAssertEqual(db.changesCount, 1, id)
             }
             XCTAssertEqual(
@@ -234,11 +208,8 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// numbered page.
     func testAUnitFiledUnderNoChapterIsOnThePanelsUnfiledPage() async throws {
         for id in try await installBoth("LNKP") {
-            try store.write { db in
-                try db.execute(
-                    sql: "UPDATE commentary_units SET chapter = NULL WHERE substr(id, 1, ?) = ? AND title = 'The First Sign'",
-                    arguments: [id.count + 1, "\(id):"]
-                )
+            try await UserModulesFixture.alter(id, in: store) { db in
+                try db.execute(sql: "UPDATE commentary_units SET chapter = NULL WHERE title = 'The First Sign'")
                 XCTAssertEqual(db.changesCount, 1, id)
             }
             guard case .note(let note)? = try read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else {
@@ -265,7 +236,8 @@ final class CommentaryLinkReadTests: XCTestCase {
     @MainActor
     func testTheNoteSheetDrawsItsArrow() async throws {
         let id = try await installBoth("LNKR")[0]
-        guard case .note(let note)? = try read(Self.link(id, 43_002_001)) else { return XCTFail(id) }
+        guard case .note(let note) = try await CommentaryLinkOpener.read(Self.link(id, 43_002_001), fontSize: 17, user: store)
+        else { return XCTFail(id) }
         let reader = bundledID("ASV")
         let start = await Task.detached { ReaderPlaces.opens(43_002_001, in: reader)?.start }.value
         XCTAssertEqual(start, 43_002_001, "the arrow's verse in \(reader)")
@@ -297,7 +269,8 @@ final class CommentaryLinkReadTests: XCTestCase {
     @MainActor
     func testTheNotesOwnPageIsDrawnUnderTheAwayBar() async throws {
         let id = try await installBoth("LNKW")[0]
-        guard case .note(let note)? = try read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else { return XCTFail(id) }
+        let link = Self.link(id, unit: "prologue", anchor: "sign-jars")
+        guard case .note(let note) = try await CommentaryLinkOpener.read(link, fontSize: 17, user: store) else { return XCTFail(id) }
         let series = try XCTUnwrap(note.book.seriesFull)
         let landings = CommentaryLandings()
         landings.land(note, readerStart: 43_001_001)
@@ -306,10 +279,8 @@ final class CommentaryLinkReadTests: XCTestCase {
         let away = try XCTUnwrap(CommentaryPanelAway.settled(nil, pending: landing, series: series, reader: reader, now: Date()))
         let request = CommentaryPanelRequest.shown(series: series, reader: reader, away: away, fontSize: 16)
         XCTAssertEqual(request.chapters, .numbered(2...2))
-        let content = try XCTUnwrap(
-            try store.commentaries.commentaryPanelPages(seriesFull: series, bookNumber: request.book, chapters: request.chapters)
-        )
-        let rows = try CommentaryPanelPages.rows(content, fontSize: request.fontSize)
+        let read = await ToolPanelView.readCommentaryRows(request, bundled: .shared, user: store)
+        let rows = try XCTUnwrap(read).1
         let row = try XCTUnwrap(CommentaryLanding.rowToLand(pending: landing, away: away, series: series, reader: reader, now: Date()))
         let index = try XCTUnwrap(CommentaryPanelPages.rowIndex(holding: row.unitID, in: rows))
         let text = LampToolText(size: 16, typeface: LampProseTypeface.serif.rawValue, lineSpacing: LampTextScale.toolLineSpacing.defaultValue)
@@ -350,9 +321,9 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// so missed a reader leaving and coming back (found by Codex).
     @MainActor
     func testThePanelSettlesTheAwayWhileNotesShow() async throws {
-        let id = try await installInTheAppsOwnStore("LNKZ", series: false)
-        let opening = try ModuleDatabase.shared.read { try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), in: $0) }
-        guard case .note(let note)? = opening else { return XCTFail(id) }
+        let id = try await installBoth("LNKZ")[0]
+        let link = Self.link(id, unit: "prologue", anchor: "sign-jars")
+        guard case .note(let note) = try await CommentaryLinkOpener.read(link, fontSize: 17, user: store) else { return XCTFail(id) }
         let series = try XCTUnwrap(note.book.seriesFull)
         let defaults = UserDefaults.standard
         let kept = defaults.object(forKey: "selectedCommentarySeries")
@@ -375,10 +346,11 @@ final class CommentaryLinkReadTests: XCTestCase {
         window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         window.windowLevel = .alert + 1
         window.rootViewController = UIHostingController(rootView: ToolPanelView(
-            verseSource: PhoneVerseSource(), highlightManager: HighlightManager(writes: .shared), book: 43, chapter: 1,
+            verseSource: PhoneVerseSource(), highlightManager: HighlightManager(database: store), book: 43, chapter: 1,
             currentVerse: 1, readerTranslationId: translation,
             toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
-            requestAddNoteForVerse: .constant(nil), pane: pane
+            requestAddNoteForVerse: .constant(nil), pane: pane,
+            moduleDatabase: store, notesStore: NotesStore(database: store, manager: manager)
         ))
         window.makeKeyAndVisible()
         defer { window.isHidden = true }
@@ -463,34 +435,37 @@ final class CommentaryLinkReadTests: XCTestCase {
         try await shown.eventually("a writing that has gone to be let go") { !OpenFiles.writings.contains(id) }
     }
 
+    /// A manager of links from outside that reads this test's store, off
+    /// the main thread.
+    @MainActor
+    private func linkManager() -> DeepLinkManager {
+        DeepLinkManager(endedNow: { 0 }, store: { [store] in
+            XCTAssertFalse(Thread.isMainThread)
+            return store
+        })
+    }
+
     /// A commentary link from outside the app, handed to the deep-link
     /// manager as the system hands it, opens its note in a sheet of the
     /// window it came to, at the anchor's block, and moves no reader.
     @MainActor
     func testACommentaryLinkFromOutsideOpensItsNote() async throws {
-        let id = try await installInTheAppsOwnStore("LNKX", series: true)
-        let manager = DeepLinkManager.shared
-        manager.pendingCommentaryPage = nil
-        manager.clearPending()
-        defer {
-            manager.pendingCommentaryPage = nil
-            manager.clearPending()
-        }
+        let id = try await installBoth("LNKX")[1]
+        let links = linkManager()
         let url = try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue&anchor=sign-jars"))
-        // A window of the test's own, or the app's would take it.
         let window = AppNavigator.seeing()
         window.belongs(to: .init(scene: "links", isInFront: { true }, bringForward: { _ in true }))
-        manager.handleURL(url, scene: "links", readerTranslationID: bundledID("ASV"))
+        links.handleURL(url, scene: "links", readerTranslationID: bundledID("ASV"))
         let deadline = Date().addingTimeInterval(10)
-        while manager.arrival == nil, Date() < deadline {
+        while links.arrival == nil, Date() < deadline {
             try await Task.sleep(for: .milliseconds(50))
         }
-        manager.openArrival(in: window)
+        links.openArrival(in: window)
         guard case .commentary(.note(let page))? = window.presented?.item else {
             return XCTFail("no note sheet: \(String(describing: window.presented))")
         }
         XCTAssertEqual(Self.describe(.note(page.note)), "note The First Sign (2) @ 1.0 [\"Prologue\"]")
-        XCTAssertNil(manager.pendingVerseId)
+        XCTAssertNil(links.pendingVerseId)
     }
 
     /// A link from outside handled while a commentary link is still being
@@ -498,35 +473,29 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// opens nothing after it (found by Codex).
     @MainActor
     func testALaterLinkFromOutsideSupersedesACommentaryRead() async throws {
-        let id = try await installInTheAppsOwnStore("LNKY", series: false)
-        let manager = DeepLinkManager.shared
-        manager.pendingCommentaryPage = nil
-        manager.clearPending()
-        defer {
-            manager.pendingCommentaryPage = nil
-            manager.clearPending()
-        }
-        // A window that takes nothing, where the app's would take both.
-        let window = AppNavigator()
-        window.belongs(to: .init(scene: "links", isInFront: { true }, bringForward: { _ in true }))
-        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue")), scene: "links")
-        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://verse/43003016")), scene: "links")
-        XCTAssertEqual(manager.pendingVerseId, 43_003_016)
+        let id = try await installBoth("LNKY")[0]
+        let links = linkManager()
+        links.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue")), scene: "links")
+        links.handleURL(try XCTUnwrap(URL(string: "lampbible://verse/43003016")), scene: "links")
+        XCTAssertEqual(links.pendingVerseId, 43_003_016)
         try await Task.sleep(for: .seconds(2))
-        XCTAssertNil(manager.pendingCommentaryPage, "the superseded note opened")
-        XCTAssertEqual(manager.arrival?.wanted, .reader)
-        withExtendedLifetime(window) {}
+        XCTAssertNil(links.pendingCommentaryPage, "the superseded note opened")
+        XCTAssertEqual(links.arrival?.wanted, .reader)
     }
 
-    /// A module this database doesn't hold is left to the next, with only
-    /// the book lookup made: core's resolver would answer its passage here.
-    /// Held by neither database, the link opens its passage.
+    /// A module the bundled database doesn't hold is left to the library,
+    /// with only the book lookup made: core's resolver would answer its
+    /// passage there. Held by neither, the link opens its passage.
     func testAModuleNotInstalledGivesThePassageWithoutResolving() async throws {
         let id = "LNKN\(UUID().uuidString.prefix(6).uppercased())"
         let link = Self.link(id, 43_003_016, unit: "prologue", anchor: "pro-open")
-        let made = try store.read { db -> [String] in
+        let made = try BundledModuleDatabase.shared.read { db -> [String] in
             var opening: CommentaryLinkOpening?
-            let made = try Self.statements(in: db) { opening = try Self.read(link, in: db) }
+            let made = try Self.statements(in: db) {
+                opening = try CommentaryLinkRead.read(
+                    link, fontSize: 17, in: db, books: BundledModuleDatabase.commentaryBook(moduleID:bookNumber:in:)
+                )
+            }
             XCTAssertEqual(Self.describe(opening), "not here")
             return made
         }
@@ -644,13 +613,15 @@ final class CommentaryLinkReadTests: XCTestCase {
     }
 
     /// A read whose task is cancelled stops, rather than reading on while
-    /// holding the database's queue.
+    /// holding the file's queue.
     func testACancelledReadThrows() async throws {
         let id = try await installBoth("LNKC")[0]
         let store = self.store
         let read = Task { () throws -> CommentaryLinkOpening? in
             withUnsafeCurrentTask { $0?.cancel() }
-            return try store.read { try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), in: $0) }
+            return try store.phone.read(moduleID: id, kind: .commentary) {
+                try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), in: $0)
+            }
         }
         switch await read.result {
         case .success(let opening): XCTFail("a cancelled read went on: \(Self.describe(opening))")
@@ -664,8 +635,8 @@ final class CommentaryLinkReadTests: XCTestCase {
     func testTheReadMakesCoresStatementsAndTheBookLookup() async throws {
         for id in try await installBoth("LNKQ") {
             let link = Self.link(id, unit: "prologue", anchor: "sign-jars")
-            try store.read { db in
-                let book = try XCTUnwrap(try CommentaryBook.filter(Column("module_id") == id).fetchOne(db))
+            try store.phone.read(moduleID: id, kind: .commentary) { db in
+                let book = try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db, installed: true))
                 func core() throws {
                     guard case .unit(_, let block?)? = try LampCommentaryReader.resolve(link, in: db) else {
                         return XCTFail("core found no block in \(id)")

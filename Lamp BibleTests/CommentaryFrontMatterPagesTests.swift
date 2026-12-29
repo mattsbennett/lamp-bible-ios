@@ -13,8 +13,8 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
     private var store: ModuleDatabase { manager.database }
     private var installed: [String] = []
 
-    override func setUpWithError() throws {
-        manager = ModuleSyncManager(database: try UserModulesFixture.empty(in: self))
+    override func setUp() async throws {
+        manager = ModuleSyncManager(database: try await UserModulesFixture.claimed(in: self))
     }
 
     override func tearDown() {
@@ -70,8 +70,8 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         """#
     }
 
-    /// Installs the volume as itself, or in a series file, whose rows the
-    /// phone names for the module; gives the series name it's read by.
+    /// Installs the volume as itself, or in a series file; gives the series
+    /// name it's read by.
     @discardableResult
     private func install(id: String, series: Bool, oneRoot: Bool = false, pictures: Bool = false) async throws -> String {
         let seriesFull = "Front Matter Notes \(id)"
@@ -98,7 +98,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
             )
         }
         installed.append(id)
-        try UserModulesFixture.keep(Data(contentsOf: compiled), id: id, type: .commentary, in: store)
+        try await manager.takeIn(Data(contentsOf: compiled), id: id, type: .commentary)
         return seriesFull
     }
 
@@ -155,13 +155,6 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
                 XCTAssertEqual(opened.section, section, id)
             }
         }
-        // A series' rows are stored under names its install gave them.
-        let stored = try store.read { db in
-            try String.fetchOne(db, sql: """
-                SELECT id FROM commentary_front_matter WHERE module_id = ? AND section_id = 'themes'
-                """, arguments: [series])
-        }
-        XCTAssertEqual(stored, "\(series):\(series):43:front:themes")
         // The series' module is the series, not its volume.
         XCTAssertNil(try store.commentaries.commentaryFrontMatter(Self.place("\(series)_John", "themes"), fontSize: 17))
     }
@@ -313,14 +306,15 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
 
     /// A page's read makes the volume's lookup and core's statements, no
     /// others, as a volume and in a series file: its book's pictures once,
-    /// core's media list, then the commentaries they are told apart from.
+    /// core's media list.
     func testAPagesReadMakesCoresStatementsAndNoOthers() async throws {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         for (id, series) in [("FMQ\(suffix)", false), ("FMR\(suffix)", true)] {
             try await install(id: id, series: series, pictures: true)
-            try store.read { db in
+            let folders = ModuleMediaStorage(database: store).commentaryFolders(for: id, among: [id])
+            try store.phone.read(moduleID: id, kind: .commentary) { db in
                 func lookup() throws -> CommentaryBook {
-                    try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db), id)
+                    try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db, installed: true), id)
                 }
                 func core() throws {
                     let book = try lookup()
@@ -328,18 +322,22 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
                     _ = try LampCommentaryReader.frontMatterSections(in: db, module: module, bookNumber: 43)
                     _ = try LampCommentaryReader.frontMatterSection(in: db, module: module, bookNumber: 43, sectionID: "themes")
                     _ = try LampCommentaryReader.media(in: db, module: module, bookNumber: 43)
-                    _ = try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: ["commentary"])
                 }
                 // Once untraced, so neither traced read pays for a cache
                 // the other filled.
                 try core()
                 let phone = try Self.statements(in: db) {
-                    _ = try CommentaryFrontMatterPages.load(in: db, book: try lookup(), place: Self.place(id, "themes"), fontSize: 17)
+                    _ = try CommentaryFrontMatterPages.load(
+                        in: db, book: try lookup(), place: Self.place(id, "themes"), fontSize: 17, folders: folders
+                    )
                 }
                 let cores = try Self.statements(in: db, core)
                 XCTAssertFalse(cores.isEmpty, id)
                 XCTAssertEqual(phone, cores, id)
-                XCTAssertTrue(phone.first?.contains("COLLATE BINARY") == true, "\(id): \(phone.first ?? "")")
+                // A series file holds one module, and names it in no row.
+                let volumes = phone.filter { $0.contains("FROM commentary_books b") }
+                XCTAssertEqual(volumes.count, 1, id)
+                XCTAssertEqual(volumes.first?.contains("COLLATE BINARY"), !series, "\(id): \(volumes)")
             }
         }
     }
@@ -374,7 +372,9 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         let id = "FMW\(UUID().uuidString.prefix(6).uppercased())"
         try await install(id: id, series: false, pictures: true)
         try CommentaryPictureFixture.keep(for: id, in: store)
-        let page = try Self.page(try store.commentaries.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+        let page = try Self.page(await CommentaryFrontMatterPages.read(
+            CommentaryFrontMatterRequest(place: Self.place(id, "themes"), fontSize: 17), bundled: .shared, user: store
+        ))
         let drawn = await CommentaryPictureFixture.colours(
             CommentaryFrontMatterPageBody(page: page, text: .current, onOpen: { _ in }, onStep: { _ in }, isLazy: false)
         )
@@ -539,7 +539,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
             sourceFilename: "\(older).json", destinationURL: compiled
         )
         installed.append(older)
-        try UserModulesFixture.keep(Data(contentsOf: compiled), id: older, type: .commentary, in: store)
+        try await manager.takeIn(Data(contentsOf: compiled), id: older, type: .commentary)
         let none = try XCTUnwrap(try user.commentaries.commentaryFrontMatterContents(seriesFull: olderName, bookNumber: 43))
         XCTAssertEqual(none.moduleID, older)
         XCTAssertTrue(none.sections.isEmpty)

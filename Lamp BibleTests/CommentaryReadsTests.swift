@@ -253,13 +253,14 @@ final class CommentaryReadsTests: XCTestCase {
                 }
             }
         }
+        try await convert(store)
         let loaded = try await PhoneCommentaries.load(database: store)
         XCTAssertEqual(loaded.shelf.sections.map(\.title), ["Whole Bible", "Origins", "Single Volumes"])
         let rows = loaded.shelf.sections.flatMap(\.rows)
         XCTAssertEqual(rows.map(\.moduleID), ["all", "one", "single"])
         XCTAssertEqual(rows.first?.coverageLine, "Whole Bible with Apocrypha")
         XCTAssertEqual(rows.last?.books, [67])
-        let empty = try UserModulesFixture.empty(in: self)
+        let empty = try await UserModulesFixture.claimed(in: self)
         let none = try await PhoneCommentaries.load(database: empty)
         XCTAssertTrue(none.shelf.sections.isEmpty)
 
@@ -281,6 +282,7 @@ final class CommentaryReadsTests: XCTestCase {
                                    unitType: .section, title: id).insert(db)
             }
         }
+        try await convert(store)
         let shelf = try await PhoneCommentaries.load(database: store).shelf
         let genesis = try XCTUnwrap(shelf.sections.first?.rows.first)
         XCTAssertEqual(genesis.moduleID, "Genesis")
@@ -303,6 +305,7 @@ final class CommentaryReadsTests: XCTestCase {
         try store.write { db in
             try db.execute(sql: "UPDATE commentary_books SET series_full = 'Origins' WHERE module_id = 'beginnings'")
         }
+        try await convert(store)
         let shelf = try await PhoneCommentaries.load(database: store).shelf
         let genesis = try XCTUnwrap(shelf.sections.flatMap(\.rows).first { $0.moduleID == "beginnings" })
         let suite = TemporaryDefaults()
@@ -325,16 +328,50 @@ final class CommentaryReadsTests: XCTestCase {
         let combined = try XCTUnwrap(shelf.sections.flatMap(\.rows).first { $0.moduleID == "origins" })
         restored.showCommentary(.init(row: combined, in: shelf))
         XCTAssertEqual(restored.commentaryModuleID, combined.id)
-        let reads = store.commentaries
-        let panel = try reads.commentaryPanelPages(seriesFull: "Origins", bookNumber: 1,
-                                                   chapters: .numbered(1...1), moduleID: restored.commentaryModuleID)
-        let front = try reads.commentaryFrontMatterContents(seriesFull: "Origins", bookNumber: 1,
-                                                            moduleID: restored.commentaryModuleID)
-        XCTAssertEqual(panel?.book.moduleId, "origins")
-        XCTAssertEqual(front?.moduleID, "origins")
+        let chosen = restored.commentaryModuleID
+        let (panel, front) = try await Task.detached {
+            let reads = store.commentaries
+            return (try reads.commentaryPanelPages(seriesFull: "Origins", bookNumber: 1,
+                                                   chapters: .numbered(1...1), moduleID: chosen)?.book.moduleId,
+                    try reads.commentaryFrontMatterContents(seriesFull: "Origins", bookNumber: 1, moduleID: chosen)?.moduleID)
+        }.value
+        XCTAssertEqual(panel, "origins")
+        XCTAssertEqual(front, "origins")
         restored.followCommentarySeries()
         XCTAssertNil(PhoneStudyPane(defaults: suite.defaults, aiEnabled: false).commentaryModuleID)
     }
+
+    #if DEBUG
+    /// A read by a series' name opens the volumes in the order of their IDs
+    /// and stops at the one with the book, and each stays open for the next.
+    /// With a volume chosen, only its own file is opened.
+    func testASeriesReadOpensNoVolumePastTheOneWithTheBook() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            for book in 1...30 {
+                let id = "volume-\(10 + book)"
+                try Module(id: id, type: .commentary, name: id, filePath: id + ".lamp").insert(db)
+                try CommentaryBook(moduleId: id, bookNumber: book, seriesFull: "Set").insert(db)
+                try CommentaryUnit(moduleId: id, book: book, chapter: 1, sv: book * 1_000_000 + 1_001,
+                                   unitType: .section, title: id).insert(db)
+            }
+        }
+        try await convert(store)
+        let reopened = try ModuleDatabase(at: store.fileURL), phone = reopened.phone
+        func opens(_ book: Int, moduleID: String? = nil) throws -> Int {
+            let before = phone.openCount
+            let read = try reopened.commentaries.commentaryPanelPages(
+                seriesFull: "Set", bookNumber: book, chapters: .numbered(1...1), moduleID: moduleID.map(LampExactID.init)
+            )
+            XCTAssertEqual(read?.pages.first?.units.map(\.title), ["volume-\(10 + book)"])
+            return phone.openCount - before
+        }
+        XCTAssertEqual(try opens(29, moduleID: "volume-39"), 1)
+        XCTAssertEqual(try opens(5), 5)
+        XCTAssertEqual(try opens(5), 0)
+        XCTAssertEqual(try opens(7), 2)
+    }
+    #endif
 
     func testBundledSeriesFallbackForMissingBook() throws {
         let bundled = BundledModuleDatabase.shared
@@ -353,6 +390,7 @@ final class CommentaryReadsTests: XCTestCase {
         try store.write { db in
             try db.execute(sql: "UPDATE commentary_books SET series_full = NULL WHERE module_id = 'beginnings'")
         }
+        try await convert(store)
         let shelf = try await PhoneCommentaries.load(database: store).shelf
         let row = try XCTUnwrap(shelf.sections.flatMap(\.rows).first { $0.moduleID == "beginnings" })
         XCTAssertNil(row.series)
@@ -474,12 +512,7 @@ final class CommentaryReadsTests: XCTestCase {
     func testInstalledSeriesUsesMetadataRegardlessOfRowID() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try await convert(store)
-        let files = try store.phone.installedModules()
-        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "origins"))
-        let writer = try DatabaseQueue(path: url.path)
-        try await writer.write { try $0.execute(sql: "UPDATE series_meta SET id = 'different'") }
-        try writer.close()
-        try await store.phone.load { files }
+        try await UserModulesFixture.alter("origins", in: store) { try $0.execute(sql: "UPDATE series_meta SET id = 'different'") }
         let reads = store.commentaries
         XCTAssertEqual(try reads.getCommentarySeries(id: "origins")?.name, "Origins")
         XCTAssertEqual(try reads.getAllCommentarySeries().map(\.id), ["origins"])

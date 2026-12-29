@@ -66,6 +66,19 @@ enum UserModulesFixture {
         XCTAssertEqual(Set(moved.map { LampExactID($0.module.id) }), Set(held.map { LampExactID($0) }))
     }
 
+    /// Changes an installed module's own file, to hold what no import here
+    /// would leave in it.
+    static func alter(
+        _ id: String, in store: ModuleDatabase, _ change: @escaping @Sendable (Database) throws -> Void
+    ) async throws {
+        let files = try store.phone.installedModules()
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
+        let writer = try DatabaseQueue(path: url.path)
+        try await writer.write(change)
+        try writer.close()
+        try await store.phone.load { files }
+    }
+
     /// A library of dictionaries, each with an entry for every key.
     static func dictionaries(
         _ dictionaries: [(id: String, keyType: String?, entries: KeyValuePairs<String, String>)], in test: XCTestCase
