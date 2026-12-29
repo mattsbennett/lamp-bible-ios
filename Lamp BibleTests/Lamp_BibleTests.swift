@@ -32612,8 +32612,16 @@ extension FinalConversionTests {
                 // With no date either, it says only that the server had one.
                 try await f.agree(quiz, revision: blank ? nil : revision, at: blank ? 0 : 1)
                 let before = await f.server.files.mapValues(\.data)
-                // At once, and again on a phone that moved before.
-                for _ in 0..<2 {
+                // At once, and again on a phone that moved before, which goes
+                // by the library's name for it.
+                for again in [false, true] {
+                    if again {
+                        XCTAssertTrue(f.store.isSyncClaimed)
+                        try await f.store.write {
+                            try $0.execute(sql: "UPDATE quiz_modules SET name = 'Before' WHERE id = 'review'")
+                            XCTAssertEqual($0.changesCount, 1)
+                        }
+                    }
                     let outcome = try await f.run()
                     XCTAssertEqual(outcome, .moving(.init(reason: "missingBundle", moduleID: "review")))
                     XCTAssertTrue(f.checks.conversionPause?.contains("Day one") == true)

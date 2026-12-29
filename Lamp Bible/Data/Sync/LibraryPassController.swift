@@ -517,8 +517,13 @@ extension SyncCoordinator {
             let name: String?
             if case .moving(let pause) = result, let id = pause?.moduleID {
                 name = await Task.detached {
-                    if let name = try? store.read({ try ConversionInventory.moduleName(id: id, in: $0) }) { return name }
-                    return try? store.phone.installedModules().first { LampExactID.same($0.module.id, id) }?.module.name
+                    if let file = try? store.phone.installedModules().first(where: { LampExactID.same($0.module.id, id) }) {
+                        return file.module.name
+                    }
+                    if let name = try? store.registry.getModule(id: id)?.name { return name }
+                    // Its old row's, while it may be still to move.
+                    guard !store.isSyncClaimed else { return nil }
+                    return try? store.read { try ConversionInventory.moduleName(id: id, in: $0) }
                 }.value
             } else { name = nil }
             guard store.isSyncClaimed || (!Task.isCancelled && LampExactID.same(source, moveSource.withLock { $0 })) else { return }

@@ -48,8 +48,21 @@ final class TranslationImportTests: XCTestCase {
         let found = try store.translations.searchVerses(query: "shepherd", translationIds: [destination.moduleID], bookRange: nil, limit: 5)
         XCTAssertEqual(found.results.map(\.ref), [19_023_001])
 
+        // Decided before that one was here, so nobody was told it goes.
+        do {
+            try await manager.importTranslation(
+                translation, into: destination, name: "Another", abbreviation: abbreviation, language: "en"
+            )
+            XCTFail("A Bible replaced one the person wasn't told of")
+        } catch ModuleSyncError.importFailed {}
+        XCTAssertEqual(try translations.getTranslation(id: destination.moduleID)?.name, "Test Psalter")
+
         let again = try manager.translationImportLibrary().destination(abbreviation: abbreviation)
         XCTAssertEqual(again.replacedModuleID, destination.moduleID)
         XCTAssertEqual(again.moduleID, destination.moduleID)
+        try await manager.importTranslation(
+            translation, into: again, name: "Corrected", abbreviation: abbreviation, language: "en"
+        )
+        XCTAssertEqual(try translations.getTranslation(id: again.moduleID)?.name, "Corrected")
     }
 }

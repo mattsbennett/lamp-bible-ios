@@ -596,7 +596,9 @@ class ModuleSyncManager: ObservableObject {
             LampTranslationImporter.destination(
                 abbreviation: abbreviation,
                 replaceableTranslationIDs: replaceableTranslationIDs,
-                otherModuleIDs: otherModuleIDs
+                // Core asks first whether it replaces one. A new ID it makes
+                // must be no translation's either.
+                otherModuleIDs: otherModuleIDs.union(replaceableTranslationIDs)
             )
         }
 
@@ -657,6 +659,14 @@ class ModuleSyncManager: ObservableObject {
             abbreviation: abbreviation,
             language: language
         )
+        // A Bible can have arrived under this ID since the person was told
+        // what this one would replace.
+        let now = try await Task.detached { [self] in
+            try translationImportLibrary().destination(abbreviation: abbreviation)
+        }.value
+        guard now == destination else {
+            throw ModuleSyncError.importFailed("The Bibles in Lamp have changed since you opened this one. Import it again.")
+        }
         try await importModuleFromFile(url: compiled.outputURL, moduleType: .translation)
     }
 

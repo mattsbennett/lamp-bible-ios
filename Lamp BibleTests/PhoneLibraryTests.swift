@@ -395,6 +395,24 @@ final class PhoneLibraryTests: XCTestCase {
         XCTAssertTrue(inventory.replaceableTranslationIDs.contains("HEB1"))
     }
 
+    /// A Bible replaces only the one it's said to. An ID made up as its own
+    /// is held by something else is no other Bible's.
+    func testAnImportedBibleNeverTakesAnotherBiblesID() {
+        func chosen(_ bibles: Set<String>, _ others: Set<String>) -> LampTranslationImportDestination {
+            ModuleSyncManager.TranslationImportLibrary(
+                replaceableTranslationIDs: bibles, otherModuleIDs: others, abbreviationsByTranslationID: [:], namesByTranslationID: [:]
+            ).destination(abbreviation: "ABC")
+        }
+        let own = chosen([], []).moduleID
+        let second = chosen([], [own]).moduleID
+        XCTAssertNotEqual(second, own)
+        let third = chosen([second], [own])
+        XCTAssertFalse([own, second].contains(third.moduleID), third.moduleID)
+        XCTAssertNil(third.replacedModuleID)
+        // Its own earlier import is replaced, and said to be.
+        XCTAssertEqual(chosen([own, second], []).replacedModuleID, own)
+    }
+
     func testOnlySuccessfulNotesRefreshSupersedesAnOlderLoad() async throws {
         let phone = try makeLibrary()
         let first = try await phone.refreshEditableNotes {
