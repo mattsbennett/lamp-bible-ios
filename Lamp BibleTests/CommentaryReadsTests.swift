@@ -178,12 +178,12 @@ final class CommentaryReadsTests: XCTestCase {
                 answer.append(try Data(contentsOf: image))
             }
             let filter = ModuleSearchFilter(types: [.commentary], moduleIds: [id])
-            let found = try search.search(query: number == 1 ? "First" : "Egypt", filter: filter)
+            let found = try await search.search(query: number == 1 ? "First" : "Egypt", filter: filter)
             let hit = try XCTUnwrap(found.first)
             XCTAssertEqual(hit.moduleId, id)
             let unit = try reads.getCommentaryUnit(moduleId: id, id: hit.id)
             XCTAssertEqual(unit?.id, units.first?.id)
-            let frontHits = try search.search(query: "Places", filter: filter)
+            let frontHits = try await search.search(query: "Places", filter: filter)
             XCTAssertEqual(frontHits.first?.frontMatterPlace, place)
             answer += try [encoder.encode(unit), encoder.encode([hit.id, hit.title, hit.snippet])]
         }
@@ -593,15 +593,16 @@ final class CommentaryReadsTests: XCTestCase {
             }
             let filter = ModuleSearchFilter(types: [.commentary], moduleIds: ["Café", "beginnings"])
             let search = ModuleSearch(database: store)
-            func check(_ expected: [String]) throws {
+            func check(_ expected: [String]) async throws {
                 let reads = store.commentaries
                 XCTAssertEqual(try reads.getAllModules().map(\.id), expected + ["origins"])
                 XCTAssertEqual(try reads.getAllCommentaryBooks().prefix(expected.count).map(\.moduleId), expected)
                 XCTAssertEqual(try reads.commentaryPanelPages(seriesFull: "First things", bookNumber: 1,
                                                               chapters: .numbered(1...1))?.book.moduleId, expected.first)
                 XCTAssertEqual(try reads.searchDatabases(filter: filter).count, expected.count)
-                XCTAssertEqual(try search.search(query: "first", filter: filter).map(\.moduleId), expected)
-                let page = try search.searchByKind(query: "first", filter: filter, limit: 1)
+                let hits = try await search.search(query: "first", filter: filter)
+                XCTAssertEqual(hits.map(\.moduleId), expected)
+                let page = try await search.searchByKind(query: "first", filter: filter, limit: 1)
                 XCTAssertEqual(page.results.first?.moduleId, expected.first)
                 XCTAssertEqual(page.moreIn, expected.count == 1 ? [] : [.commentary])
                 XCTAssertNil(try reads.getCommentaryBook(moduleId: "Cafe\u{301}", bookNumber: 1))
@@ -611,7 +612,7 @@ final class CommentaryReadsTests: XCTestCase {
             try await convert(store)
             let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
             try await store.phone.load { files }
-            try check(["Café", "beginnings"])
+            try await check(["Café", "beginnings"])
             XCTAssertNil(try store.commentaries.getCommentaryUnit(moduleId: "Café", id: "Cafe\u{301}"))
             let sources = try store.commentaries.searchDatabases(filter: filter)
             let all = LampModuleSearchSources(
@@ -639,7 +640,7 @@ final class CommentaryReadsTests: XCTestCase {
             var remaining: [String] = []
             for source in sources { try source.read { remaining += try source.modules($0).map(\.id) } }
             XCTAssertEqual(remaining, ["beginnings"])
-            try check(["beginnings"])
+            try await check(["beginnings"])
         }
     }
 
@@ -696,9 +697,10 @@ final class CommentaryReadsTests: XCTestCase {
         reopened.phone.afterOpen.withLock { hook in hook = { throw CancellationError() } }
         XCTAssertThrowsError(try reopened.commentaries.getAllCommentaryBooks()) { XCTAssertTrue($0 is CancellationError) }
         XCTAssertThrowsError(try reopened.registry.getAllModules()) { XCTAssertTrue($0 is CancellationError) }
-        XCTAssertThrowsError(try ModuleSearch(database: reopened).search(query: "first", filter: .init(types: [.commentary]))) {
-            XCTAssertTrue($0 is CancellationError)
-        }
+        do {
+            _ = try await ModuleSearch(database: reopened).search(query: "first", filter: .init(types: [.commentary]))
+            XCTFail("Cancelled")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
     }
     #endif
 

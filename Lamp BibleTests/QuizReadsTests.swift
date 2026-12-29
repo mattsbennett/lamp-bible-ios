@@ -187,7 +187,7 @@ final class QuizReadsTests: XCTestCase {
         XCTAssertEqual(try store.quizzes.getAllQuizModules().map(\.id), ["review"])
         XCTAssertEqual(try store.quizzes.getQuizModulesForPlan(planId: "start").map(\.id), ["review"])
         let filter = ModuleSearchFilter(types: [.quiz], moduleIds: ["practice", "review"])
-        let hits = try ModuleSearch(database: store).search(query: "God", filter: filter)
+        let hits = try await ModuleSearch(database: store).search(query: "God", filter: filter)
         XCTAssertEqual(hits.map(\.moduleId), ["review", "review"])
     }
 
@@ -303,12 +303,12 @@ final class QuizReadsTests: XCTestCase {
     private let created = Hit(module: "practice", name: "Practice", question: "What did God create?",
                               answer: "The heavens and the earth.", verse: 1_001_001, phrase: false)
 
-    private func search(_ store: ModuleDatabase) throws -> [[Hit]] {
+    private func search(_ store: ModuleDatabase) async throws -> [[Hit]] {
         let search = ModuleSearch(database: store)
         var filter = ModuleSearchFilter(types: [.quiz], moduleIds: ["practice", "review"])
         var pages: [[Hit]] = []
         for limit in [1, 2, 10] {
-            let page = try search.searchByKind(query: "God", filter: filter, limit: limit)
+            let page = try await search.searchByKind(query: "God", filter: filter, limit: limit)
             XCTAssertEqual(page.moreIn, limit < 3 ? [.quiz] : [])
             XCTAssertEqual(page.results.count, min(limit, 3))
             XCTAssertEqual(Set(page.results.map(\.id)).count, page.results.count)
@@ -319,7 +319,8 @@ final class QuizReadsTests: XCTestCase {
             })
         }
         filter.moduleIds = ["practice"]
-        XCTAssertEqual(try search.search(query: "God", filter: filter).map(\.moduleId), ["practice"])
+        let chosen = try await search.search(query: "God", filter: filter)
+        XCTAssertEqual(chosen.map(\.moduleId), ["practice"])
         return pages
     }
 
@@ -327,7 +328,8 @@ final class QuizReadsTests: XCTestCase {
         for fetch in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(in: self)
             try await convert(store, fetching: fetch ? server : nil)
-            XCTAssertEqual(try search(store), [[created], [created, withGod], [created, withGod, creator]])
+            let pages = try await search(store)
+            XCTAssertEqual(pages, [[created], [created, withGod], [created, withGod, creator]])
         }
     }
 
@@ -339,7 +341,8 @@ final class QuizReadsTests: XCTestCase {
             try db.execute(sql: "UPDATE quiz_questions SET day = 2 WHERE quiz_module_id = 'practice'")
         }
         try await convert(store, fetching: nil)
-        XCTAssertEqual(try search(store), [[withGod], [withGod, created], [withGod, created, creator]])
+        let pages = try await search(store)
+        XCTAssertEqual(pages, [[withGod], [withGod, created], [withGod, created, creator]])
     }
 
     func testTiedFilesShareGatherLimitBesideBundledQuiz() async throws {

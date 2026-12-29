@@ -18805,16 +18805,16 @@ final class CommentaryFootnoteSearchTests: XCTestCase {
         }
     }
 
-    /// Core searches the phone's own database: a unit found only by its note
-    /// shows the note, its Greek as read, and opens as the unit it is.
-    func testCommentaryIsSearchedByCoreInThePhonesDatabase() throws {
-        let queue = try DatabaseQueue()
-        try queue.write { db in
-            try makeCurrentSchema(db)
+    /// A unit found only by its note shows the note, its Greek as read, and
+    /// opens as the unit it is.
+    func testACommentaryIsFoundByItsNotes() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await store.write { db in
             try db.execute(sql: """
-                INSERT INTO modules (id, type, name) VALUES
-                    ('NIC', 'commentary', 'The Gospel of John'), ('OTHER', 'commentary', 'Another'),
-                    ('NOTES', 'notes', 'My Notes')
+                INSERT INTO modules (id, type, name, file_path) VALUES
+                    ('NIC', 'commentary', 'The Gospel of John', 'NIC.lamp'), ('OTHER', 'commentary', 'Another', 'OTHER.lamp');
+                INSERT INTO commentary_books (id, module_id, book_number, title) VALUES
+                    ('NIC:43', 'NIC', 43, 'The Gospel of John'), ('OTHER:43', 'OTHER', 43, 'Another');
                 """)
             try db.execute(sql: """
                 INSERT INTO commentary_units
@@ -18828,16 +18828,16 @@ final class CommentaryFootnoteSearchTests: XCTestCase {
                 VALUES ('OTHER:1', 'OTHER', 43, 1, 43001001, 'pericope', 'Zuntz again', '')
                 """)
         }
+        try await UserModulesFixture.move([.commentary], in: store)
 
-        func search(_ text: String, in modules: Set<String>? = nil) throws -> [ModuleSearchResult] {
-            var filter = ModuleSearchFilter()
-            filter.moduleIds = modules
-            return try queue.read { db in
-                try ModuleSearch.commentaryResults(in: db, query: LampSearchQuery(text), filter: filter, limit: 10)
-            }
+        func search(_ text: String, in modules: Set<String> = ["NIC", "OTHER"]) async throws -> [ModuleSearchResult] {
+            try await ModuleSearch(database: store).search(
+                query: text, filter: ModuleSearchFilter(types: [.commentary], moduleIds: modules), limit: 10
+            )
         }
-        let note = try XCTUnwrap(try search("Zuntz", in: ["NIC"]).first)
-        XCTAssertEqual(try search("Zuntz", in: ["NIC"]).count, 1, "the other commentary isn't asked")
+        let notes = try await search("Zuntz", in: ["NIC"])
+        XCTAssertEqual(notes.count, 1, "the other commentary isn't asked")
+        let note = try XCTUnwrap(notes.first)
         XCTAssertEqual(note.id, "NIC:43:pericope:1:2")
         XCTAssertEqual(note.moduleId, "NIC")
         XCTAssertEqual(note.moduleName, "The Gospel of John")
@@ -18845,10 +18845,12 @@ final class CommentaryFootnoteSearchTests: XCTestCase {
         XCTAssertTrue(note.snippet.contains("<mark>Zuntz</mark>"), note.snippet)
         XCTAssertTrue(note.snippet.contains("ὁ λόγος"), note.snippet)
         XCTAssertFalse(note.snippet.contains("lo/gos"), note.snippet)
-        XCTAssertEqual(Set(try search("Zuntz").map(\.moduleId)), ["NIC", "OTHER"])
+        let both = try await search("Zuntz")
+        XCTAssertEqual(Set(both.map(\.moduleId)), ["NIC", "OTHER"])
 
         // Where the text holds the words, it is what shows.
-        let body = try XCTUnwrap(try search("beginning").first)
+        let bodies = try await search("beginning")
+        let body = try XCTUnwrap(bodies.first)
         XCTAssertTrue(body.snippet.contains("<mark>beginning</mark>"), body.snippet)
         XCTAssertFalse(body.snippet.contains("Zuntz"), body.snippet)
     }
@@ -18962,7 +18964,7 @@ final class CoreModuleSearchTests: XCTestCase {
         try await UserModulesFixture.move([.book], in: store)
         let search = ModuleSearch(database: store)
         let filter = ModuleSearchFilter(types: [.book], moduleIds: ["mere"])
-        let hits = try search.search(query: "hope", filter: filter, limit: 10)
+        let hits = try await search.search(query: "hope", filter: filter, limit: 10)
         XCTAssertEqual(hits.map(\.id), ["mere:hope"], "the section, as the book opens at it; the other book isn't asked")
         XCTAssertEqual(hits.first?.title, "Hope: Book 3, Chapter 10")
         XCTAssertEqual(hits.first?.moduleName, "Mere Christianity")
@@ -18971,13 +18973,12 @@ final class CoreModuleSearchTests: XCTestCase {
 
         // Whether a section holds the words together comes from core, for
         // the phone's merge to rank by.
-        let together = try search.search(query: "aim at heaven", filter: filter, limit: 10)
+        let together = try await search.search(query: "aim at heaven", filter: filter, limit: 10)
         XCTAssertEqual(together.map(\.id), ["mere:hope"])
         XCTAssertEqual(together.first?.holdsPhrase, true)
         XCTAssertEqual(hits.first?.holdsPhrase, false, "one word is no phrase")
 
         XCTAssertTrue(try XCTUnwrap(together.first).snippet.contains("<mark>"))
-        XCTAssertNil(together.first?.unsnipped)
     }
 
     @concurrent func testUnclaimedNotesSearchUsesLegacyRowsAndFilter() async throws {
@@ -19020,30 +19021,23 @@ final class CoreModuleSearchTests: XCTestCase {
         XCTAssertEqual(hits.first?.verseId, 1_001_001)
     }
 
-    func testWritingsAreSearchedByCoreWithTheirDateAndTags() throws {
-        let queue = try DatabaseQueue()
-        try queue.write { db in
-            try db.execute(sql: """
-                CREATE TABLE modules (id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL);
-                CREATE TABLE devotional_entries (
-                    id TEXT PRIMARY KEY, module_id TEXT NOT NULL, title TEXT NOT NULL, subtitle TEXT, author TEXT,
-                    date TEXT, tags TEXT, category TEXT, series_name TEXT, series_order INTEGER,
-                    key_scriptures_json TEXT, summary_json TEXT, content_json TEXT NOT NULL, search_text TEXT);
-                CREATE VIRTUAL TABLE devotional_entries_fts USING fts5(id UNINDEXED, title, search_text);
-                INSERT INTO modules (id, type, name) VALUES ('mine', 'devotional', 'My Writing');
-                INSERT INTO devotional_entries (id, module_id, title, subtitle, date, tags, category, content_json, search_text) VALUES
-                    ('w1', 'mine', 'Abiding', 'John 15', '2026-02-01', 'Prayer, Fruit', 'Reflection',
-                     '[{"type":"paragraph","content":{"text":"Abide in the vine."}}]', 'Abiding John 15 Abide in the vine.'),
-                    ('w2', 'mine', 'Vines', NULL, '2026-02-02', 'Gardens', 'Study',
-                     '[{"type":"paragraph","content":{"text":"The vine and its branches."}}]', 'Vines The vine and its branches.');
-                INSERT INTO devotional_entries_fts(id, title, search_text) SELECT id, title, search_text FROM devotional_entries;
-                """)
+    func testWritingsAreFoundWithTheirDateAndTags() async throws {
+        let store = try await UserModulesFixture.claimed(in: self)
+        for (id, title, subtitle, date, tags, text) in [
+            ("w1", "Abiding", "John 15", "2026-02-01", ["Prayer", "Fruit"], "Abide in the vine."),
+            ("w2", "Vines", nil, "2026-02-02", ["Gardens"], "The vine and its branches.")
+        ] {
+            var writing = Devotional(meta: DevotionalMeta(id: id, title: title, created: 1, lastModified: 1), markdownContent: text)
+            writing.meta.subtitle = subtitle
+            writing.meta.date = date
+            writing.meta.tags = tags
+            try await store.phone.library.savePersonalDevotional(
+                WritingStore.libraryWriting(writing, moduleId: WritingCollection.id, moduleName: "My Writing")
+            )
         }
-        var filter = ModuleSearchFilter()
-        filter.tags = ["prayer"]
-        let hits = try queue.read { db in
-            try ModuleSearch.devotionalResults(in: db, query: LampSearchQuery("vine"), filter: filter, limit: 10)
-        }
+        let hits = try await ModuleSearch(database: store).search(
+            query: "vine", filter: ModuleSearchFilter(types: [.devotional], tags: ["prayer"]), limit: 10
+        )
         XCTAssertEqual(hits.map(\.id), ["w1"], "the writing, as its sheet opens it, by the tag asked for")
         XCTAssertEqual(hits.first?.title, "Abiding: John 15")
         XCTAssertEqual(hits.first?.monthDay, "2026-02-01")
@@ -19108,12 +19102,12 @@ final class SearchAuditFixTests: XCTestCase {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.commentary]
-        let results = try ModuleSearch.shared.search(query: "love", filter: filter, limit: 20)
+        let results = try await ModuleSearch.shared.search(query: "love", filter: filter, limit: 20)
         XCTAssertTrue(results.contains { $0.moduleId == "tske" || $0.moduleId == "crossrefs" })
         // Found without their snippets, the kept ones have them cut from the
         // database they came from, not the stand-in they were ranked by.
         let standIn = LampModuleSearch.rankingSnippet(for: LampSearchQuery("love"))
-        XCTAssertTrue(results.allSatisfy { $0.unsnipped == nil && $0.snippet != standIn })
+        XCTAssertTrue(results.allSatisfy { $0.snippet != standIn })
         XCTAssertTrue(ModuleSearch.shared.getSearchableModules().contains { $0.id == "tske" && $0.type == .commentary })
     }
 
@@ -19249,7 +19243,7 @@ final class SearchFeatureTests: XCTestCase {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.plan]
-        let results = try ModuleSearch.shared.search(query: "assimilation", filter: filter, limit: 20)
+        let results = try await ModuleSearch.shared.search(query: "assimilation", filter: filter, limit: 20)
         XCTAssertTrue(results.contains { $0.moduleId == "the_bible_companion" && $0.moduleType == .plan })
         XCTAssertTrue(ModuleSearch.shared.getSearchableModules().contains { $0.type == .plan })
     }
@@ -19258,12 +19252,13 @@ final class SearchFeatureTests: XCTestCase {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.quiz]
-        let found = try ModuleSearch.shared.search(query: "Abraham", filter: filter, limit: 20)
+        let found = try await ModuleSearch.shared.search(query: "Abraham", filter: filter, limit: 20)
         let first = try XCTUnwrap(found.first)
         XCTAssertTrue(first.id.hasPrefix("quiz:bundled:"))
         XCTAssertFalse(first.title.contains("{"), "The question's words, not its JSON")
         XCTAssertNotNil(first.verseId)
-        XCTAssertTrue(try ModuleSearch.shared.search(query: "annotations", filter: filter, limit: 20).isEmpty)
+        let fields = try await ModuleSearch.shared.search(query: "annotations", filter: filter, limit: 20)
+        XCTAssertTrue(fields.isEmpty)
     }
 }
 
@@ -20289,7 +20284,7 @@ final class BundledLexiconTests: XCTestCase {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
-        let found = try ModuleSearch.shared.search(query: "grace", filter: filter, limit: 50)
+        let found = try await ModuleSearch.shared.search(query: "grace", filter: filter, limit: 50)
         let articles = found.prefix { $0.articlePlace != nil }
         XCTAssertEqual(Set(articles.map(\.title)), ["Grace"])
         XCTAssertEqual(Set(articles.map(\.moduleId)), ["bible_teaching", "open_bible_dictionary"])
@@ -20347,7 +20342,7 @@ final class BundledLexiconTests: XCTestCase {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
-        let results = try ModuleSearch.shared.search(query: "charis", filter: filter, limit: 50)
+        let results = try await ModuleSearch.shared.search(query: "charis", filter: filter, limit: 50)
         let first = try XCTUnwrap(results.first)
         XCTAssertEqual(first.strongsKey, "G5485", "\(results.prefix(5).map { "\($0.title) \($0.transliteration ?? "-")" })")
     }
@@ -20356,7 +20351,7 @@ final class BundledLexiconTests: XCTestCase {
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
         filter.moduleIds = ["tbesg"]
-        let results = try ModuleSearch.shared.search(query: "love", filter: filter, limit: 50)
+        let results = try await ModuleSearch.shared.search(query: "love", filter: filter, limit: 50)
         XCTAssertFalse(results.isEmpty)
         XCTAssertTrue(results.allSatisfy { $0.moduleId == "tbesg" }, "No user dictionary or other lexicon answers")
         XCTAssertTrue(results.contains { $0.strongsKey == "G26" })

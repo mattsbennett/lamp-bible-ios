@@ -28,7 +28,7 @@ final class PlanReadsTests: XCTestCase {
         try store.write { try $0.execute(sql: "DELETE FROM plan_days; DELETE FROM plans") }
     }
 
-    private func answers(_ store: ModuleDatabase) throws -> [Data] {
+    private func answers(_ store: ModuleDatabase) async throws -> [Data] {
         let reads = store.plans
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
@@ -55,7 +55,7 @@ final class PlanReadsTests: XCTestCase {
         XCTAssertNil(files.first?.fileHash)
         let search = ModuleSearch(database: store)
         let filter = ModuleSearchFilter(types: [.plan], moduleIds: ["start"])
-        let hits = try search.search(query: "Genesis", filter: filter)
+        let hits = try await search.search(query: "Genesis", filter: filter)
         XCTAssertEqual(hits.map(\.moduleId), ["start"])
         XCTAssertEqual(hits.map(\.moduleName), ["J. Smith"])
         XCTAssertEqual(hits.map(\.title), ["Beginnings"])
@@ -70,7 +70,7 @@ final class PlanReadsTests: XCTestCase {
         for fetch in [true, false] {
             let (store, server, _) = try await UserModulesFixture.agreed(in: self)
             try await convert(store, fetching: fetch ? server : nil)
-            found.append(try answers(store))
+            try await found.append(answers(store))
         }
         XCTAssertEqual(found[0], found[1])
     }
@@ -106,7 +106,7 @@ final class PlanReadsTests: XCTestCase {
         XCTAssertThrowsError(try reopened.plans.getPlan(id: "alpha"))
         XCTAssertEqual(try reopened.plans.getAllPlans().map(\.id), ["start"])
         let filter = ModuleSearchFilter(types: [.plan], moduleIds: ["start", "alpha"])
-        let hits = try ModuleSearch(database: reopened).search(query: "Beginnings", filter: filter)
+        let hits = try await ModuleSearch(database: reopened).search(query: "Beginnings", filter: filter)
         XCTAssertEqual(hits.map(\.moduleId), ["start"])
     }
 
@@ -114,25 +114,26 @@ final class PlanReadsTests: XCTestCase {
         let store = try twoPlans()
         let search = ModuleSearch(database: store)
         let filter = ModuleSearchFilter(types: [.plan], moduleIds: ["start", "alpha"])
-        func check() throws {
+        func check() async throws {
             XCTAssertEqual(try store.plans.getAllPlans().map(\.id), ["alpha", "start"])
-            let page = try search.searchByKind(query: "Beginnings", filter: filter, limit: 1)
+            let page = try await search.searchByKind(query: "Beginnings", filter: filter, limit: 1)
             XCTAssertEqual(page.results.map(\.moduleId), ["alpha"])
             XCTAssertEqual(page.moreIn, [.plan])
-            let hits = try search.search(query: "Beginnings", filter: filter)
+            let hits = try await search.search(query: "Beginnings", filter: filter)
             XCTAssertEqual(hits.map(\.moduleId), ["alpha", "start"])
             XCTAssertEqual(hits.map(\.moduleName), ["Other", "J. Smith"])
         }
         try await convert(store)
         let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
         try await store.phone.load { files }
-        try check()
+        try await check()
         let removed = try XCTUnwrap(files.first { $0.module.id == "alpha" })
         try FileManager.default.removeItem(at: removed.fileURL)
         XCTAssertNil(try store.plans.getPlan(id: "alpha"))
         XCTAssertEqual(try store.plans.getAllPlans().map(\.id), ["start"])
         XCTAssertEqual(try store.plans.installedPlanFiles().map { $0.id }, ["start"])
-        XCTAssertEqual(try search.search(query: "Beginnings", filter: filter).map(\.moduleId), ["start"])
+        let left = try await search.search(query: "Beginnings", filter: filter)
+        XCTAssertEqual(left.map(\.moduleId), ["start"])
     }
 
     func testSearchFiltersByExactID() async throws {
@@ -146,7 +147,7 @@ final class PlanReadsTests: XCTestCase {
         try await convert(store)
         for (id, author) in [("Café", "First"), ("Cafe\u{301}", "Second")] {
             let filter = ModuleSearchFilter(types: [.plan], moduleIds: [id])
-            let hits = try ModuleSearch(database: store).search(query: "Spelling", filter: filter)
+            let hits = try await ModuleSearch(database: store).search(query: "Spelling", filter: filter)
             XCTAssertEqual(hits.map { LampExactID($0.moduleId) }, [LampExactID(id)])
             XCTAssertEqual(hits.map(\.moduleName), [author])
         }

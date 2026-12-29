@@ -289,8 +289,10 @@ final class ModuleRebuildTests: XCTestCase {
         XCTAssertTrue(first[2...].contains { $0["dictionary_entries"]?.contains { ($0["search_text"] as String?) == "as it came" } == true })
         XCTAssertTrue(first[1]["commentary_units"]?.contains { ($0["footnotes_text"] as String?) == "as it came" } == true)
 
-        let defaults = TemporaryDefaults()
-        await SearchIndexMaintenance.maintain(store, defaults: defaults.defaults).value
+        let queue = try ModuleDatabase.openStore(at: store.fileURL, Configuration())
+        defer { try? queue.close() }
+        _ = try DictionarySearchText.fillMissing(in: queue)
+        _ = try CommentaryFootnoteSearchText.fillMissing(in: queue)
         XCTAssertEqual(try waiting(), [0, 0])
         let second = try await files()
         for (index, module) in modules.enumerated() {

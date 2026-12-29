@@ -107,7 +107,7 @@ final class BookReadsTests: XCTestCase {
                 XCTAssertEqual(try source.modules(db), searched)
             }
         }
-        let hits = try ModuleSearch(database: store).search(query: "connections", filter: filter)
+        let hits = try await ModuleSearch(database: store).search(query: "connections", filter: filter)
         XCTAssertEqual(hits.map(\.id), ["guide:first"])
         let hit = try XCTUnwrap(hits.first)
         XCTAssertEqual(hit.verseId, 1_001_001)
@@ -173,7 +173,7 @@ final class BookReadsTests: XCTestCase {
         for id in ["alpha", "beta"] {
             XCTAssertEqual(try store.books.getBookSections(moduleId: id).map(\.id), ["first", "second"])
         }
-        let hits = try ModuleSearch(database: store).search(
+        let hits = try await ModuleSearch(database: store).search(
             query: "connections", filter: ModuleSearchFilter(types: [.book], moduleIds: ["alpha", "beta"])
         )
         XCTAssertEqual(hits.map { "\($0.moduleId) \($0.id): \($0.snippet)" }.sorted(), [
@@ -196,7 +196,7 @@ final class BookReadsTests: XCTestCase {
             }
             let search = ModuleSearch(database: store)
             let filter = ModuleSearchFilter(types: [.book], moduleIds: ["guide", "alpha"])
-            func check(_ expected: [String]) throws {
+            func check(_ expected: [String]) async throws {
                 let sources = try store.books.searchDatabases(filter: filter)
                 XCTAssertEqual(sources.count, expected.count)
                 var searched: [String] = []
@@ -204,11 +204,11 @@ final class BookReadsTests: XCTestCase {
                 XCTAssertEqual(searched, expected)
                 XCTAssertEqual(try store.books.getBookModules().map(\.id), expected)
                 XCTAssertEqual(try store.registry.getAllModules(type: .book).map(\.id), expected)
-                let hits = try search.search(query: "connections", filter: filter)
+                let hits = try await search.search(query: "connections", filter: filter)
                 XCTAssertEqual(hits.map(\.moduleId), expected)
                 XCTAssertEqual(hits.map(\.id), expected.map { $0 == "alpha" ? "legacy" : "guide:first" })
                 XCTAssertTrue(hits.allSatisfy { $0.snippet.contains("<mark>") })
-                let page = try search.searchByKind(query: "connections", filter: filter, limit: 1)
+                let page = try await search.searchByKind(query: "connections", filter: filter, limit: 1)
                 XCTAssertEqual(page.results.map(\.moduleId), [expected[0]])
                 XCTAssertEqual(page.results.first?.snippet, hits.first?.snippet)
                 if expected.first == "alpha" {
@@ -221,7 +221,7 @@ final class BookReadsTests: XCTestCase {
             try await convert(store)
             let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
             try await store.phone.load { files }
-            try check(["alpha", "guide"])
+            try await check(["alpha", "guide"])
             XCTAssertEqual(try store.books.getBookSection(id: "legacy")?.moduleId, "alpha")
             let sources = try store.books.searchDatabases(filter: filter)
             let all = LampModuleSearchSources(
@@ -247,7 +247,7 @@ final class BookReadsTests: XCTestCase {
             var remaining: [String] = []
             for source in sources { try source.read { remaining += try source.modules($0).map(\.id) } }
             XCTAssertEqual(remaining, ["guide"])
-            try check(["guide"])
+            try await check(["guide"])
             XCTAssertNil(try store.books.getBookSection(id: "legacy"))
         }
     }
@@ -388,9 +388,10 @@ final class BookReadsTests: XCTestCase {
         reopened.phone.afterOpen.withLock { hook in hook = { throw CancellationError() } }
         XCTAssertThrowsError(try reopened.books.getBookModules()) { XCTAssertTrue($0 is CancellationError) }
         XCTAssertThrowsError(try reopened.registry.getAllModules()) { XCTAssertTrue($0 is CancellationError) }
-        XCTAssertThrowsError(try ModuleSearch(database: reopened).search(query: "connections", filter: .init(types: [.book]))) {
-            XCTAssertTrue($0 is CancellationError)
-        }
+        do {
+            _ = try await ModuleSearch(database: reopened).search(query: "connections", filter: .init(types: [.book]))
+            XCTFail("Cancelled")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
     }
     #endif
 

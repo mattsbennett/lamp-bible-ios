@@ -316,7 +316,7 @@ final class PictureEditionsTests: XCTestCase {
             let search = ModuleSearch(database: store)
             return (try store.dictionaries.bundledHeadwords().map(\.moduleId),
                     search.getSearchableModules().filter { $0.id == "ubs_fauna" }.map(\.isBundled),
-                    try search.search(query: "made-up", filter: filter))
+                    try await search.search(query: "made-up", filter: filter))
         }.value
         XCTAssertFalse(bundled.contains("ubs_fauna"))
         XCTAssertEqual(listed, [false], "Listed once, as the installed one")

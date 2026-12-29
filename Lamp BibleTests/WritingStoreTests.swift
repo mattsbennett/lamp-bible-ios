@@ -2314,14 +2314,17 @@ final class WritingStoreTests: XCTestCase {
     @concurrent func testClaimedWritingSearchFailureLeavesNotes() async throws {
         let store = try await claimedStore()
         let library = store.database.phone.library
-        let notes = LampSyncLocalDeletion.notesCollectionID
-        try store.database.saveModule(Module(id: notes, type: .notes, name: "My Notes",
-                                             filePath: "notes.lamp", isEditable: true))
-        try store.database.saveNoteEntry(NoteEntry(id: NoteEntry.panelID(moduleId: notes, verseId: 1_001_001),
-                                                   moduleId: notes, verseId: 1_001_001, content: "Old testament"))
-        // A damaged index file is rebuilt automatically. Block the directory
-        // in this fixture so even the rebuild fails, leaving old notes intact.
-        try Data([1]).write(to: library.rootURL.appendingPathComponent("Indexes"))
+        try await store.database.write { try store.database.recordClaim(.notes, in: $0) }
+        try await library.setPersonalVerseNote(reference: 1_001_001, content: "Old testament")
+        // A damaged index file is rebuilt automatically. A folder that can't
+        // be emptied in its place fails even the rebuild, and leaves the
+        // notes' own index alone.
+        let files = FileManager.default
+        let index = library.rootURL.appendingPathComponent("Indexes/PersonalDevotionals.sqlite")
+        try files.createDirectory(at: index, withIntermediateDirectories: true)
+        try Data([1]).write(to: index.appendingPathComponent("held"))
+        try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: index.path)
+        addTeardownBlock { try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: index.path) }
         do {
             _ = try await library.searchDatabases(of: .devotional)
             XCTFail("Writing index must be unreadable")

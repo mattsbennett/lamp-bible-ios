@@ -2477,13 +2477,11 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertTrue(store.unpreparedSource.sets.isEmpty)
         let search = ModuleSearch(database: database, translationDb: Verses(userDb: database, index: StrongsIndex(dbQueue: nil)))
         func found() async throws -> ([Int], [String]) {
-            try await Task.detached {
-                var filter = ModuleSearchFilter()
-                filter.types = [.highlights]
-                filter.listsHighlights = true
-                let page = try search.searchByKind(query: "", filter: filter)
-                return (page.results.compactMap(\.verseId), page.unsearched)
-            }.value
+            var filter = ModuleSearchFilter()
+            filter.types = [.highlights]
+            filter.listsHighlights = true
+            let page = try await search.searchByKind(query: "", filter: filter)
+            return (page.results.compactMap(\.verseId), page.unsearched)
         }
         let offered = await Task.detached { search.getSearchableModules().filter { $0.type == .highlights } }.value
         XCTAssertEqual(offered.map(\.id), [])

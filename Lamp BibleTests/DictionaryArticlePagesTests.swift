@@ -333,22 +333,24 @@ final class DictionaryArticlePagesTests: XCTestCase {
         var filter = ModuleSearchFilter()
         filter.types = [.dictionary]
         filter.includeBundledDictionaries = false
-        let word = try search.search(query: "spindle", filter: filter)
+        let word = try await search.search(query: "spindle", filter: filter)
         XCTAssertEqual(word.count, 1)
         let hit = try XCTUnwrap(word.first)
         XCTAssertEqual(hit.moduleType, .dictionary)
         XCTAssertEqual(hit.strongsKey, "wheel")
         XCTAssertEqual(hit.articlePlace, try place("wheel"))
         XCTAssertTrue(hit.snippet.contains("invented <mark>spindle</mark>"), hit.snippet)
-        let title = try search.search(query: "Wheel", filter: filter)
+        let title = try await search.search(query: "Wheel", filter: filter)
         XCTAssertEqual(title.map(\.articlePlace), [try place("wheel")])
-        let older = try search.search(query: "Alpha", filter: filter)
+        let older = try await search.search(query: "Alpha", filter: filter)
         XCTAssertEqual(older.map(\.strongsKey), ["alpha"])
         XCTAssertNil(older.first?.articlePlace)
 
         filter.strongsKey = "G42"
-        XCTAssertTrue(try search.search(query: "spindle", filter: filter).isEmpty)
-        XCTAssertTrue(try search.search(query: "", filter: filter).isEmpty)
+        for query in ["spindle", ""] {
+            let byKey = try await search.search(query: query, filter: filter)
+            XCTAssertTrue(byKey.isEmpty, query)
+        }
     }
 
     /// Laid out as lamp-bible-modules' `bundle_lexicons.py` writes it.
@@ -394,7 +396,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
         let bundle = try bundle()
         let search = ModuleSearch(database: user, bundle: bundle)
         var filter = ModuleSearchFilter(types: [.dictionary])
-        let hits = try search.search(query: "spindle", filter: filter)
+        let hits = try await search.search(query: "spindle", filter: filter)
         XCTAssertEqual(Set(hits.map { "\($0.moduleId) \($0.strongsKey ?? "")" }),
                        ["strongs-greek G42", "sample wheel", "sample hub", "crafts loom", "crafts distaff"])
         XCTAssertEqual(hits.count, 5)
@@ -414,17 +416,19 @@ final class DictionaryArticlePagesTests: XCTestCase {
         XCTAssertTrue(greek.isLexiconHit(in: modules))
 
         // Its entry has the same name, and gives way to the article.
-        XCTAssertEqual(try search.search(query: "Loom", filter: filter).map(\.articlePlace), [try place("loom", module: "crafts")])
-        let looms = try await search.searchByKind(query: "Loom", filter: filter, limit: 5)
-        XCTAssertEqual(looms.results.count, 1)
+        let looms = try await search.search(query: "Loom", filter: filter)
+        XCTAssertEqual(looms.map(\.articlePlace), [try place("loom", module: "crafts")])
 
         filter.moduleIds = ["sample"]
-        XCTAssertEqual(try search.search(query: "spindle", filter: filter).map(\.moduleId), ["sample", "sample"])
+        let samples = try await search.search(query: "spindle", filter: filter)
+        XCTAssertEqual(samples.map(\.moduleId), ["sample", "sample"])
         filter.includeBundledDictionaries = false
-        XCTAssertTrue(try search.search(query: "spindle", filter: filter).isEmpty)
+        let installed = try await search.search(query: "spindle", filter: filter)
+        XCTAssertTrue(installed.isEmpty)
 
         let key = ModuleSearchFilter(types: [.dictionary], strongsKey: "G42")
-        XCTAssertEqual(try search.search(query: "", filter: key).map(\.moduleId), ["strongs-greek"])
+        let byKey = try await search.search(query: "", filter: key)
+        XCTAssertEqual(byKey.map(\.moduleId), ["strongs-greek"])
     }
 
     func testAnInstalledDictionaryReplacesTheBundledCopyInSearch() async throws {
@@ -434,33 +438,20 @@ final class DictionaryArticlePagesTests: XCTestCase {
         for chosen in [nil, Set(["sample"])] {
             let filter = ModuleSearchFilter(types: [.dictionary], moduleIds: chosen)
             for query in ["spindle", "Wheel"] {
-                let hits = try search.search(query: query, filter: filter).filter { $0.moduleId == "sample" }
+                let hits = try await search.search(query: query, filter: filter).filter { $0.moduleId == "sample" }
                 XCTAssertEqual(hits.map(\.moduleName), ["Sample"], query)
             }
         }
         let filter = ModuleSearchFilter(types: [.dictionary], moduleIds: ["sample"])
-        XCTAssertTrue(try search.search(query: "bundled", filter: filter).isEmpty)
+        let bundled = try await search.search(query: "bundled", filter: filter)
+        XCTAssertTrue(bundled.isEmpty)
         // Found by its senses alone, with no article hit to stand in for it.
-        XCTAssertEqual(try search.search(query: "gloss", filter: filter).map(\.moduleName), ["Sample"])
+        let glossed = try await search.search(query: "gloss", filter: filter)
+        XCTAssertEqual(glossed.map(\.moduleName), ["Sample"])
         let listed = search.getSearchableModules().filter { $0.type == .dictionary }
         XCTAssertEqual(listed.filter { $0.id == "sample" }.map(\.isBundled), [false])
         XCTAssertEqual(listed.first { $0.id == "crafts" }?.seriesAbbrev, "Dictionaries")
         XCTAssertEqual(listed.first { $0.id == "strongs-greek" }?.seriesAbbrev, "Greek")
-    }
-
-    func testDeferredSnippetKeepsTheArticlePlace() async throws {
-        let user = try await database { try Self.insert($0, key: "wheel") }
-        let sources = try user.dictionaries.searchDatabases(filter: .init(moduleIds: ["sample"]))
-        let source = try XCTUnwrap(sources.first)
-        try source.read { db in
-            let query = LampSearchQuery("spindle")
-            let modules = try source.modules(db)
-            let hits = try LampModuleSearch.dictionaryArticles(in: db, modules: modules, query: query, limit: 1, snippets: false)
-            let filled = try ModuleSearch.snippets(for: hits, in: db, query: query)
-            let hit = try XCTUnwrap(filled.first)
-            XCTAssertTrue(hit.snippet.contains("invented <mark>spindle</mark>"), hit.snippet)
-            XCTAssertEqual(hit.place, .dictionaryEntry(moduleID: "sample", key: "wheel", anchor: nil))
-        }
     }
 
     @MainActor
@@ -483,7 +474,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
         filter.types = [.dictionary]
         filter.includeBundledDictionaries = false
         let unfiltered = filter
-        let all = try await Task.detached { try search.search(query: "cogwheel", filter: unfiltered) }.value
+        let all = try await search.search(query: "cogwheel", filter: unfiltered)
         XCTAssertEqual(Set(all.map(\.moduleName)), ["Volume 0", "Volume 1"])
         let both = LexiconLoader()
         both.load(strongs: ["cogwheel"], restrictToLexicon: nil,
@@ -495,7 +486,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
         }
         for (index, id) in ids.enumerated() {
             filter.moduleIds = [id]
-            let hits = try await Task.detached { [filter] in try search.search(query: "cogwheel", filter: filter) }.value
+            let hits = try await search.search(query: "cogwheel", filter: filter)
             XCTAssertEqual(hits.map { LampExactID($0.moduleId) }, [LampExactID(id)])
             let loader = LexiconLoader()
             let lexicon = "user-\(id)"

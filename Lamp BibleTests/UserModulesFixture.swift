@@ -834,6 +834,13 @@ enum UserModulesFixture {
     }
 }
 
+extension ModuleSearch {
+    /// What the app's search finds, without the rest of the page.
+    func search(query: String, filter: ModuleSearchFilter = .default, limit: Int = 50) async throws -> [ModuleSearchResult] {
+        try await searchByKind(query: query, filter: filter, limit: limit).results
+    }
+}
+
 extension ModuleDatabase {
     /// Where a fixture's old store is kept, open or not.
     var fileURL: URL { documentsURL.appendingPathComponent("usermodules.db") }

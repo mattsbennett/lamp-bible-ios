@@ -168,14 +168,15 @@ final class DictionaryReadsTests: XCTestCase {
         let words = try reads.searchEntries(query: query, filter: filter, limit: 5)
         XCTAssertEqual(words.map(\.id), [entry.id])
         let search = ModuleSearch(database: store)
-        let articles = try search.search(query: "first", filter: filter)
+        let articles = try await search.search(query: "first", filter: filter)
         XCTAssertEqual(articles.map(\.strongsKey), ["light"])
         XCTAssertEqual(articles.first?.articlePlace?.moduleID, LampExactID("terms"))
         XCTAssertTrue(try XCTUnwrap(articles.first).snippet.contains("<mark>first</mark>"))
         filter.strongsKey = "H1254"
         let byKey = try reads.searchEntries(query: nil, filter: filter, limit: 5)
         XCTAssertEqual(byKey.map(\.id), [entry.id])
-        XCTAssertEqual(try search.search(query: "", filter: filter).map(\.id), [entry.id])
+        let foundByKey = try await search.search(query: "", filter: filter)
+        XCTAssertEqual(foundByKey.map(\.id), [entry.id])
         for hit in words + byKey + articles {
             values.append(try encoder.encode([hit.id, hit.moduleId, hit.moduleName, hit.title, hit.snippet]))
         }
@@ -291,21 +292,21 @@ final class DictionaryReadsTests: XCTestCase {
             let filter = ModuleSearchFilter(types: [.dictionary], moduleIds: ["alpha", "terms"],
                                             includeBundledDictionaries: false)
             let search = ModuleSearch(database: store)
-            func check(_ expected: [String]) throws {
+            func check(_ expected: [String]) async throws {
                 XCTAssertEqual(try store.registry.getAllModules(type: .dictionary).map(\.id), ["roots"] + expected)
                 let entries = try store.dictionaries.searchEntries(query: LampSearchQuery("light"), filter: filter, limit: 5)
                 XCTAssertEqual(entries.map(\.moduleId), expected)
-                let hits = try search.search(query: "first", filter: filter)
+                let hits = try await search.search(query: "first", filter: filter)
                 XCTAssertEqual(hits.map(\.moduleId), expected)
                 XCTAssertEqual(hits.map { $0.articlePlace?.moduleID.string }, expected.map(Optional.some))
-                let page = try search.searchByKind(query: "first", filter: filter, limit: 1)
+                let page = try await search.searchByKind(query: "first", filter: filter, limit: 1)
                 XCTAssertEqual(page.results.map(\.moduleId), [expected[0]])
                 XCTAssertEqual(page.moreIn, expected.count == 1 ? [] : [.dictionary])
             }
             try await convert(store)
             let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
             try await store.phone.load { files }
-            try check(["alpha", "terms"])
+            try await check(["alpha", "terms"])
             XCTAssertEqual(try store.dictionaries.getDictionaryEntry(id: "legacy-id")?.moduleId, "alpha")
             if damage {
                 let database = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "alpha"))
@@ -317,7 +318,7 @@ final class DictionaryReadsTests: XCTestCase {
                 XCTAssertNil(try store.registry.getModule(id: "alpha"))
                 XCTAssertNil(try store.dictionaries.getDictionaryEntry(moduleId: "alpha", key: "light"))
             }
-            try check(["terms"])
+            try await check(["terms"])
             XCTAssertNil(try store.dictionaries.getDictionaryEntry(id: "legacy-id"))
         }
     }
@@ -524,10 +525,10 @@ final class DictionaryReadsTests: XCTestCase {
         }
         XCTAssertThrowsError(try reopened.dictionaries.getAllModules()) { XCTAssertTrue($0 is CancellationError) }
         XCTAssertThrowsError(try reopened.registry.getAllModules()) { XCTAssertTrue($0 is CancellationError) }
-        let search = ModuleSearch(database: reopened)
-        XCTAssertThrowsError(try search.search(query: "light", filter: .init(types: [.dictionary]))) {
-            XCTAssertTrue($0 is CancellationError)
-        }
+        do {
+            _ = try await ModuleSearch(database: reopened).search(query: "light", filter: .init(types: [.dictionary]))
+            XCTFail("Cancelled")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
     }
     #endif
 
