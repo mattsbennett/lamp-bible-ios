@@ -1303,7 +1303,8 @@ final class VerseListFocusTests: XCTestCase {
     }
 
     /// A drag of either pane lets go of a landing: before it is made, and
-    /// before the second scroll that puts it right.
+    /// before the second scroll that puts it right. A drag of the list lets go
+    /// of the reader's verse too.
     func testADragLetsALandingGo() async throws {
         let drags: [(String, (List, UICollectionView) -> Void)] = [
             ("the list", { $0.scrollViewWillBeginDragging($1) }), ("the reader", { list, _ in list.readerBeganDragging() })
@@ -1324,6 +1325,35 @@ final class VerseListFocusTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(300))
                 XCTAssertEqual(controller.indexAtReadingLine(), 0, "\(name), made: \(isMade)")
             }
+        }
+
+        // A verse waiting to be scrolled to is the reader's, so a drag of the
+        // reader keeps it, and a drag of the list lets go of it. Not with the
+        // rows it is among still on their way.
+        for (name, drag, rowsWait, isKept) in [
+            ("the list", drags[0].1, false, false), ("the reader", drags[1].1, false, true),
+            ("the list, with rows on their way", drags[0].1, true, true)
+        ] {
+            let (shown, controller) = try await plainList((0..<20).map { "a\($0)" })
+            defer { close(shown) }
+            let list = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+            // A list not laid out since its first rows starts at the first.
+            controller.view.setNeedsLayout()
+            controller.view.layoutIfNeeded()
+            if rowsWait {
+                XCTAssertTrue(try XCTUnwrap(fields(in: shown.window).first { $0.text == "a0" }).becomeFirstResponder())
+            }
+            controller.update(rows((0..<20).map { "b\($0)" }, ""), scrollingTo: 43_001_013, landing: nil)
+            drag(controller, list)
+            XCTAssertEqual(controller.indexAtReadingLine(), 0, name)
+            if isKept {
+                // By the heights guessed for the rows above it, near it.
+                try await shown.eventually("the verse, \(name)") { (10...12).contains(controller.indexAtReadingLine() ?? 0) }
+            } else {
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertEqual(controller.indexAtReadingLine(), 0, name)
+            }
+            XCTAssertTrue(fields(in: shown.window).allSatisfy { $0.text.hasPrefix("b") }, name)
         }
     }
 

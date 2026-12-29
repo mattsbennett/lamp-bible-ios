@@ -1220,6 +1220,9 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         letLandingGo()
+        // Nor to the reader's verse. With rows on their way it stays: they
+        // are another list than the one under the finger.
+        if waiting == nil { waitingVerse = nil }
         guard syncsWithReader else { return }
         scrollCoordinator.toolPanelBeganScrolling()
     }
