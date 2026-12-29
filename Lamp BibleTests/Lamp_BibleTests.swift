@@ -10263,6 +10263,22 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(manager.rescueNotice, try XCTUnwrap(notices.first))
     }
 
+    func testFailedPassStillReloadsConflicts() async throws {
+        let (store, server, original) = try await settledNotes()
+        let manager = ModuleSyncManager(database: store)
+        await manager.initialConflictLoad?.value
+        var pass = original
+        pass.noticeManager = manager
+        _ = try await setAsideNote(in: store)
+        XCTAssertTrue(manager.pendingConflicts.isEmpty)
+        await server.seed(LampSyncSettingsStore.path, Data("broken bundle".utf8))
+        do {
+            _ = try await pass.run()
+            XCTFail("Expected a bad bundle")
+        } catch {}
+        XCTAssertEqual(manager.pendingConflicts.map(\.cloudEntry.content), ["Other copy"])
+    }
+
     func testClaimedRegistrySuppliesPickersAndManagerAtFlipAndAfterEdits() async throws {
         let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self)
         let bundle = await server.file(LampSyncSettingsStore.path)

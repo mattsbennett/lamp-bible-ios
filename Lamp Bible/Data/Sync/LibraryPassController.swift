@@ -774,7 +774,7 @@ extension LibrarySyncPass {
                 pass.claimedAttempt = ClaimedPassTally.Attempt()
             }
             do {
-                outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: database.claimedKinds)
+                outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision)
             } catch { throw ICloudLibraryStorage.inThisAppsWords(error) }
         } catch {
             await pass.claimedAttempt?.finish(pass, error: error)

@@ -207,14 +207,9 @@ struct LibrarySyncPass {
     }
 
     func run(knownArchiveRevision: String? = nil) async throws -> Outcome {
-        try await run(knownArchiveRevision: knownArchiveRevision, claims: database.claimedKinds)
-    }
-
-    func run(knownArchiveRevision: String?, claims: Set<ModuleType>) async throws -> Outcome {
         // A rescue can commit before a later transfer fails. Include early
         // exits too, so a previously unreadable notice gets another chance.
-        guard !claims.isDisjoint(with: [.notes, .devotional]),
-              let manager = noticeManager ?? (database.isAppDatabase ? .shared : nil) else {
+        guard let manager = noticeManager ?? (database.isAppDatabase ? .shared : nil) else {
             return try await performPass(knownArchiveRevision: knownArchiveRevision)
         }
         let result: Result<Outcome, Error>
