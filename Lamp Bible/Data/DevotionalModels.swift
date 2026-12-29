@@ -781,46 +781,24 @@ extension Devotional {
         markdownContent = text
     }
 
-    /// Drops the pictures and recordings nothing in the writing links to. The
-    /// list keeps one whose link was taken out of the text, and whoever is
-    /// sent the writing would have it still.
-    mutating func leaveOutUnnamedMedia() {
-        guard let listed = media else { return }
-        media = nil
-        defer { if media?.isEmpty == true { media = nil } }
-        guard let data = try? JSONEncoder().encode(self), let words = try? JSONSerialization.jsonObject(with: data) else {
-            media = listed
-            return
-        }
-        var named = Set<String>()
-        Self.collectLinks(in: words, into: &named)
-        media = listed.filter { named.contains($0.id) || named.contains($0.filename) }
+    /// Drops the pictures and recordings that `text`, the writing as its page
+    /// has it, doesn't link to. The list keeps one whose link was taken out,
+    /// and whoever is sent the writing would have it still.
+    mutating func leaveOutMedia(notLinkedIn text: String) {
+        let texts = [text, footnotesText, meta.title, meta.subtitle].compactMap { $0 }
+            .joined(separator: "\n").precomposedStringWithCanonicalMapping
+        let linked = media?.filter { ref in [ref.id, ref.filename].contains { Self.links(in: texts, to: $0) } }
+        media = linked?.isEmpty == true ? nil : linked
     }
 
-    /// Every address linked to in the texts of `value`, whole and as the name
-    /// it ends in, and every block's own picture.
-    private static func collectLinks(in value: Any, into named: inout Set<String>) {
-        if let list = value as? [Any] { return list.forEach { collectLinks(in: $0, into: &named) } }
-        if let fields = value as? [String: Any] {
-            if let id = fields["mediaId"] as? String { named.insert(id) }
-            return fields.values.forEach { collectLinks(in: $0, into: &named) }
-        }
-        guard let text = value as? String else { return }
-        for opening in ["](", "]:", "=\""] {
-            for rest in text.components(separatedBy: opening).dropFirst() {
-                let line = rest.prefix { !$0.isNewline }
-                // A name can hold a bracket or a quote, so each that could end
-                // the address is taken to.
-                let ends = line.indices.filter { ")>\"'".contains(line[$0]) }.prefix(6) + [line.endIndex]
-                for end in ends {
-                    let address = line[..<end].trimmingCharacters(in: CharacterSet(charactersIn: "<").union(.whitespaces))
-                    for address in [address, address.removingPercentEncoding ?? address] {
-                        named.insert(address)
-                        if address.hasPrefix("media/") { named.insert(String(address.dropFirst("media/".count))) }
-                        if let name = address.split(separator: "/").last { named.insert(String(name)) }
-                    }
-                }
-            }
+    /// Whether `text` has a link to the file `name`, spelled as it is or
+    /// percent-encoded, with a title after it or without.
+    private static func links(in text: String, to name: String) -> Bool {
+        let spellings = [name, name.removingPercentEncoding, name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)]
+        return spellings.compactMap { $0?.precomposedStringWithCanonicalMapping }.contains { spelling in
+            let address = spelling.hasPrefix("lamp-media://") ? spelling : "media/" + spelling
+            let link = #"\]\(\s*<?"# + NSRegularExpression.escapedPattern(for: address) + #">?(?:\)|\s+["'(]|\s+\))"#
+            return text.range(of: link, options: .regularExpression) != nil
         }
     }
 

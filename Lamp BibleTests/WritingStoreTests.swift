@@ -1650,8 +1650,8 @@ final class WritingStoreTests: XCTestCase {
                 if reading == .after {
                     try await Task.sleep(for: .milliseconds(150))
                     read.performWithSender(nil, target: nil)
-                    try await Task.sleep(for: .milliseconds(150))
                 }
+                if stuck != nil { try await Task.sleep(for: .milliseconds(150)) }
                 stuck?.letGo()
                 try await hosted.eventually("the file, \(name)") { !given.isEmpty }
                 let url = try XCTUnwrap(given.first)
@@ -1781,30 +1781,47 @@ final class WritingStoreTests: XCTestCase {
     }
 
     /// The list keeps a picture whose link was taken out of the text. What's
-    /// shared goes without it, but for one named anywhere else.
-    func testASharedWritingLeavesOutPicturesNothingNames() {
-        func ref(_ id: String, _ file: String) -> DevotionalMediaReference {
-            .init(id: id, type: .image, filename: file, mimeType: "image/png")
+    /// shared goes without it, but for one linked to anywhere else.
+    func testASharedWritingLeavesOutPicturesNothingLinksTo() {
+        func ref(_ id: String, _ file: String, _ type: DevotionalMediaType = .image) -> DevotionalMediaReference {
+            .init(id: id, type: type, filename: file, mimeType: type == .image ? "image/png" : "audio/mp4")
         }
-        var writing = draft("Held")
-        writing.markdownContent = "50% ![A](media/kept) ![B](media/by%20file.png) ![C](lamp-media://abc/a%20\"b\".png)\n"
-            + "![E](media/roadmap.png \"map.png, title and all\") ![F](media/a (1).png)"
-        writing.content = .blocks([.audio(mediaId: "spoken")])
-        writing.footnotesText = "[^1]: ![D](media/noted)"
-        writing.media = [
-            ref("kept", "1.png"), ref("x1", "by file.png"), ref("lamp-media://abc/a%20\"b\".png", "a \"b\".png"),
-            ref("noted", "2.png"), ref("x2", "roadmap.png"), ref("x3", "a (1).png"), ref("spoken", "3.m4a"),
-            ref("x4", "map.png"), ref("title", "gone.png"),
+        let text = """
+            50% done ![A](media/kept) ![B](media/by%20file.png) ![C](lamp-media://abc/a'b'c'd'e'f'g.png)
+            ![D](media/roadmap.png "map.png, title and all") ![E](<media/e e.png>) [Talk](media/spoken)
+            ![F](lamp-media://abc/caf\u{65}\u{301}.png) [Source](https://example.org/gone.png) media/prose gone.png
+            """
+        let linked = [
+            ref("kept", "1.png"), ref("x1", "by file.png"), ref("lamp-media://abc/a'b'c'd'e'f'g.png", "a'b'c'd'e'f'g.png"),
+            ref("x2", "roadmap.png"), ref("x3", "e e.png"), ref("spoken", "3.m4a", .audio),
+            ref("lamp-media://abc/caf\u{E9}.png", "caf\u{E9}.png"), ref("noted", "2.png"),
         ]
-        writing.leaveOutUnnamedMedia()
-        XCTAssertEqual(writing.media?.map(\.filename), [
-            "1.png", "by file.png", "a \"b\".png", "2.png", "roadmap.png", "a (1).png", "3.m4a",
-        ])
-        writing.content = .blocks([])
-        writing.markdownContent = "Words."
+        let others = [
+            ref("x4", "map.png"), ref("title", "x.png"), ref("x5", "gone.png"), ref("prose", "4.png"), ref("kep", "5.png"),
+            ref("heard", "6.m4a", .audio),
+        ]
+        var writing = draft("Held")
+        writing.footnotesText = "[^1]: ![G](media/noted)"
+        writing.media = linked + others
+        writing.leaveOutMedia(notLinkedIn: text)
+        XCTAssertEqual(writing.media?.map(\.id), linked.map(\.id))
         writing.footnotesText = nil
-        writing.leaveOutUnnamedMedia()
+        writing.leaveOutMedia(notLinkedIn: "Words.")
         XCTAssertNil(writing.media)
+    }
+
+    /// A picture set within a paragraph of a writing kept as blocks is linked
+    /// to by its page's text alone.
+    func testAPictureWithinAParagraphOfBlocksIsShared() throws {
+        let json = #"[{"type":"paragraph","content":{"text":"See Map","annotations":[{"type":"link","start":4,"end":7,"data":{"url":"media/pic"}}]}}]"#
+        var writing = draft("Held")
+        writing.markdownContent = nil
+        writing.content = try JSONDecoder().decode(DevotionalContent.self, from: Data(json.utf8))
+        writing.media = [.init(id: "pic", type: .image, filename: "pic.png", mimeType: "image/png")]
+        let shown = Devotional.Opened(writing).text
+        XCTAssertTrue(shown.contains("](media/pic)"), shown)
+        writing.leaveOutMedia(notLinkedIn: shown)
+        XCTAssertEqual(writing.media?.map(\.id), ["pic"])
     }
 
     /// The page is slow with its last report while another device's version

@@ -2798,7 +2798,7 @@ struct DevotionalView: View {
                 saveState = .error
                 return
             }
-            shared.leaveOutUnnamedMedia()
+            shared.leaveOutMedia(notLinkedIn: words)
             DevotionalSharingManager.shared.share(shared, moduleId: moduleId, store: store)
         }
     }
