@@ -1687,3 +1687,85 @@ final class LibraryLaunchGateTests: XCTestCase {
         }
     }
 }
+
+/// A hand import under an ID that a module of a kind left unclaimed has. The
+/// phone's own check asks only about claimed kinds, and the file can be the
+/// only copy, so core's refusal is what keeps it.
+final class UnclaimedModuleIDTests: XCTestCase {
+    private static let content: [ModuleType] = [.quiz, .plan, .dictionary, .book, .commentary, .translation]
+    private static let archives = content + [.notes, .devotional]
+
+    private func archive(_ kind: ModuleType, id: String, in store: ModuleDatabase) throws -> URL {
+        let folder = store.documentsURL.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let url = folder.appendingPathComponent("\(id).lamp")
+        let sources: [ModuleType: (json: String, id: String)] = [
+            .quiz: (UserModulesFixture.practice, "practice"), .plan: (UserModulesFixture.plan, "start"),
+            .dictionary: (UserModulesFixture.terms, "terms"), .book: (UserModulesFixture.book, "guide"),
+            .commentary: (UserModulesFixture.volume, "beginnings"), .translation: (UserModulesFixture.translation, "HEB1"),
+        ]
+        if let source = sources[kind] {
+            let json = source.json.replacingOccurrences(of: #""id":"\#(source.id)""#, with: #""id":"\#(id)""#)
+            _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: url)
+        } else if kind == .notes {
+            try UserModulesFixture.readOnlyNotes(id: id).write(to: url)
+        } else {
+            try LampPersonalFile.archive(
+                kind: .devotional, moduleID: id, schema: LampPersonalFile.metaSchema + LampPersonalWritingFile.schema
+            ) { db in
+                try db.execute(sql: "INSERT INTO module_meta (id, name, is_editable) VALUES (?, ?, 0)", arguments: [id, id])
+                try DevotionalEntry(id: "morning", moduleId: id, title: "Morning", content: "Read Genesis.", lastModified: 1).insert(db)
+            }.write(to: url)
+        }
+        return url
+    }
+
+    /// The module's archive and its database, which the readers use.
+    private func files(_ id: String, in store: ModuleDatabase) throws -> [URL] {
+        let library = store.phone.library
+        return [LibraryConversion.archive(of: id, in: library.rootURL), try XCTUnwrap(library.installedDatabaseURL(moduleID: id))]
+    }
+
+    private func importing(_ kind: ModuleType, id: String, into store: ModuleDatabase) async throws -> Error? {
+        let file = try archive(kind, id: id, in: store)
+        do {
+            try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: file, moduleType: kind)
+            return nil
+        } catch { return error }
+    }
+
+    func testAnImportLeavesAnUnclaimedKindsModuleAsItWas() async throws {
+        for held in Self.archives {
+            let store = try await UserModulesFixture.claimed(in: self, except: [held])
+            _ = try await store.phone.conversionLibrary.install(from: archive(held, id: "shared", in: store))
+            try await store.phone.load()
+            XCTAssertFalse(store.claimedKinds.contains(held))
+            let urls = try files("shared", in: store), before = try urls.map { try Data(contentsOf: $0) }
+            for incoming in Self.archives where incoming != held {
+                let error = try await importing(incoming, id: "shared", into: store)
+                XCTAssertNotNil(error, "\(incoming) over \(held)")
+                XCTAssertEqual(try urls.map { try Data(contentsOf: $0) }, before, "\(incoming) over \(held)")
+            }
+            try await store.phone.load()
+            XCTAssertEqual(try store.phone.installedModules().map(\.module.kind.rawValue), [held.rawValue])
+        }
+    }
+
+    func testAnImportLeavesAnUnclaimedEditableModuleAsItWas() async throws {
+        for held in [ModuleType.notes, .devotional] {
+            for id in ["shared", "Shared"] {
+                let store = try await UserModulesFixture.claimed(in: self, except: [held])
+                let library = store.phone.library
+                _ = try await library.createEditableModule(kind: XCTUnwrap(LampModuleKind(rawValue: held.rawValue)), name: "Shared", id: "shared")
+                for incoming in Self.archives where incoming != held {
+                    let error = try await importing(incoming, id: id, into: store)
+                    XCTAssertNotNil(error, "\(incoming) over \(held)")
+                }
+                let modules = try await library.editableModules()
+                XCTAssertEqual(modules.map(\.id), ["shared"])
+                try await store.phone.load()
+                XCTAssertEqual(try store.phone.installedModules().count, 0)
+            }
+        }
+    }
+}
