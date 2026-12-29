@@ -2776,12 +2776,32 @@ struct DevotionalView: View {
     /// A save is running or waiting its turn.
     private var isSaving: Bool { saveLine.isBusy }
 
-    /// Share the devotional as a .devotional file
+    /// Shares the writing as a file, with the words now on the page. Those
+    /// last saved or reported can hold a passage taken out since.
     private func shareDevotional() {
-        DevotionalSharingManager.shared.share(devotional, moduleId: moduleId)
+        Task { @MainActor in
+            guard await takeUnreported(within: 5) != .unread else {
+                putBackToast = LampToast(
+                    title: "Not Shared", message: "The writing is slow to respond. Please try again in a moment.",
+                    systemImage: "exclamationmark.circle.fill", isError: true, seconds: 8
+                )
+                return
+            }
+            var shared = devotional
+            do { try shared.take(markdownContent, from: opened) } catch {
+                saveState = .error
+                return
+            }
+            #if DEBUG && targetEnvironment(simulator)
+            if let share = Self.sharesInstead { return share(shared) }
+            #endif
+            DevotionalSharingManager.shared.share(shared, moduleId: moduleId)
+        }
     }
 
     #if DEBUG && targetEnvironment(simulator)
+    /// Set by a test, to be given what would be shared.
+    static var sharesInstead: ((Devotional) -> Void)?
     /// Set by a test that must see another save do the saving.
     static var autosaveIsHeld = false
     #endif

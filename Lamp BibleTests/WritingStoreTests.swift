@@ -1615,6 +1615,50 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
+    /// Shared before a save, and before the page has reported: the file has
+    /// the words on the page, and none taken out of them.
+    @MainActor func testASharedWritingHasTheWordsOnThePage() async throws {
+        DevotionalView.autosaveIsHeld = true
+        var given: [Devotional] = []
+        DevotionalView.sharesInstead = { given.append($0) }
+        defer {
+            DevotionalView.autosaveIsHeld = false
+            DevotionalView.sharesInstead = nil
+        }
+        for mode in ["Visual Edit", "Markdown Edit"] {
+            given = []
+            let (hosted, store, id) = try await hostedWriting("Opening words. Between us only.")
+            defer { hosted.close() }
+            try await startEditing(hosted, mode)
+            let share = try await hosted.modeChoice("Share Writing File")
+            try await type(" Between us only.", insert: false, in: hosted, markdown: mode == "Markdown Edit")
+            share.performWithSender(nil, target: nil)
+            try await hosted.eventually("the file, \(mode)") { !given.isEmpty }
+            let writing = try XCTUnwrap(given.first)
+            let url = try DevotionalSharingManager.shared.exportForSharing(writing, moduleId: "journal", store: store)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let file = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertTrue(file.contains("Opening words."), mode)
+            XCTAssertFalse(file.contains("Between us"), mode)
+            // Nothing was saved for it.
+            let stored = try await text(store, id)
+            XCTAssertEqual(stored, "Opening words. Between us only.", mode)
+            guard mode == "Visual Edit" else { continue }
+            // A page that doesn't answer may hold more taken out: said, and
+            // nothing is given.
+            given = []
+            _ = hosted.spoken
+            let stuck = StuckPage(try XCTUnwrap(hosted.find(WKWebView.self)), upTo: .seconds(20))
+            defer { stuck.letGo() }
+            try await hosted.eventually("the page stuck") { stuck.isHeld }
+            share.performWithSender(nil, target: nil)
+            try await hosted.eventually("what happened") { hosted.says("Not Shared") }
+            XCTAssertTrue(stuck.isHeld)
+            XCTAssertEqual(given.count, 0)
+            keepShot("writing-not-shared", of: hosted)
+        }
+    }
+
     /// The page is slow with its last report while another device's version
     /// is ready to be shown: the edit is kept beside that version.
     @MainActor func testAReportOnItsWayAsANewerWritingIsTakenInLosesNeither() async throws {
@@ -2179,7 +2223,7 @@ final class WritingStoreTests: XCTestCase {
         let code = try String(contentsOf: app.appendingPathComponent("DevotionalView.swift"), encoding: .utf8)
         XCTAssertFalse(code.contains("parseFootnotes"))
         XCTAssertFalse(code.contains("devotional.footnotes = "))
-        XCTAssertEqual(code.components(separatedBy: ".take(").count, 4)
+        XCTAssertEqual(code.components(separatedBy: ".take(").count, 5)
         // What the page was opened with changes only with what's on the page.
         let made = code.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { $0.hasPrefix("opened = ") }
         XCTAssertEqual(made, ["opened = .init(devotional)", "opened = .init(stored)", "opened = current.opened"])
@@ -4942,23 +4986,53 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual((store.manager as? FixtureManager)?.passes.withLock { $0 }, 2)
     }
 
+    /// The page closes behind a save that moves its writing to My Writing and
+    /// a picture still going in. Its last save goes to the new one, and has
+    /// the picture.
     @MainActor func testClosingEditUsesMediaRegisteredAfterRecovery() async throws {
-        let store = try await claimedStore()
-        let line = WritingSaveLine(moduleId: "journal", store: store)
+        DevotionalView.autosaveIsHeld = true
+        defer { DevotionalView.autosaveIsHeld = false }
+        let store = try await claimedStore(), shown = HeldHost.Shown()
+        let (hosted, line) = try await openHeld(store, in: shown)
+        defer { hosted.close() }
+        try await startEditing(hosted, "Visual Edit")
+        _ = try await XCTUnwrap(hosted.find(WKWebView.self)).evaluateJavaScript(
+            "window.webkit.messageHandlers.tiptapBridge.postMessage({ type: 'focusChanged', focused: true }); true")
+        try await hosted.modeChoice("Add Image").performWithSender(nil, target: nil)
+        func sheet() -> UIViewController? { hosted.window.rootViewController?.presentedViewController }
+        try await hosted.eventually("the sheet") { hosted.shown(ImagePickerSheet.self, in: sheet()) != nil }
+        let picker = try XCTUnwrap(hosted.shown(ImagePickerSheet.self, in: sheet()))
+        try await type(" Later.", in: hosted, markdown: false)
+        try await Task.sleep(for: .milliseconds(600))
         try await loseJournalElsewhere(store)
-        let captured = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
-        _ = try await line.saveHeld(captured, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
-        var live = line.followingRecovery(captured).writing
-        let recovered = try XCTUnwrap(line.recovery)
-        XCTAssertEqual(live.id, recovered.writing.id)
-        line.addMedia {
-            live.media = [.init(id: "later", type: .audio, filename: "later.wav", mimeType: "audio/wav")]
+
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        line.enqueue {
+            for await _ in gate {}
+            return .ended
         }
-        let leaving = line.enqueueLeaving(over: 42, text: captured.markdown, carry: nil) { _, _, _ in
-            XCTAssertEqual(live.media?.map(\.id), ["later"])
-            return .saved(42)
-        }
-        _ = await leaving.value
+        shown.phase = .background
+        try await Task.sleep(for: .milliseconds(300))
+        picker.onImageSelected(UIGraphicsImageRenderer(size: .init(width: 2, height: 2)).image { _ in })
+        shown.isOpen = false
+        try await hosted.eventually("the view to go") { line.putBack == nil }
+        XCTAssertNil(line.recovery)
+        open.finish()
+        try await hosted.eventually("the last read") { !line.isBusy && OpenFiles.writings.isEmpty }
+
+        let recovered = try XCTUnwrap(line.recovery).writing.id
+        XCTAssertNotEqual(recovered, "abc")
+        let everywhere = try await store.modificationDates()
+        XCTAssertEqual(everywhere.map(\.id), [recovered])
+        let held = try await store.database.phone.library.heldWriting(id: recovered)
+        let writing = try XCTUnwrap(held)
+        XCTAssertTrue(writing.content.hasPrefix("Text of Held Later."), writing.content)
+        let media = DevotionalMediaReference.list(fromJSON: writing.mediaJSON) ?? []
+        XCTAssertEqual(media.count, 1)
+        let picture = try XCTUnwrap(media.first)
+        XCTAssertTrue(writing.content.contains("](media/\(picture.id)"), writing.content)
+        let file = try XCTUnwrap(store.mediaURL(for: picture, writingId: recovered, moduleId: WritingCollection.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
     /// None of these has a view showing. Only the work holds the writing.
@@ -6771,6 +6845,15 @@ final class WritingStoreTests: XCTestCase {
             .init("One writing exported") {
                 _ = try DevotionalImportExportManager.shared.exportDevotional(pictured, moduleId: "journal", to: exports, store: store)
             },
+            .init("One writing exported to the person's folder") {
+                _ = try await DevotionalImportExportManager.shared.exportDevotional(pictured, moduleId: "journal", store: store)
+            },
+            .init("Every writing exported") {
+                _ = try await DevotionalImportExportManager.shared.exportAllDevotionals(moduleId: "journal", store: store)
+            },
+            .init("Every writing in one file") {
+                _ = try await DevotionalImportExportManager.shared.exportAllToSingleFile(moduleId: "journal", store: store)
+            },
             .init("One shared") { _ = try DevotionalSharingManager.shared.exportForSharing(pictured, moduleId: "journal", store: store) },
             .init("A picture's folder") { _ = try store.mediaFolder(writingId: "abc", moduleId: "journal") },
             .init("The folder made") { try store.ensureMediaFolder(writingId: "new", moduleId: "journal") },
@@ -7035,6 +7118,50 @@ final class WritingStoreTests: XCTestCase {
             let held = try await self.library(base)
             XCTAssertEqual(held.map(\.content), expected, "\(way)")
             XCTAssertEqual(try frozen(store).map(\.count), [0, 0, 0, 0, 0], "\(way)")
+        }
+    }
+
+    /// A document saved beside a writing deleted elsewhere brings it back.
+    /// Where that failed the page still owes it, and asks core again as it
+    /// closes: core may have heard since that it was deleted here.
+    @MainActor func testAPutBackThatFailedIsTriedAgainAsThePageCloses() async throws {
+        enum End: CaseIterable { case back, deletedHere, refused }
+        DevotionalView.autosaveIsHeld = true
+        defer { DevotionalView.autosaveIsHeld = false }
+        for end in End.allCases {
+            let base = try await claimedStore(), database = base.database, over = StartingOver()
+            var store = base
+            store.afterRead = { over.strike(database) }
+            let queue = try DatabaseQueue(path: database.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+            let unstored = WritingSaveLine.Unstored()
+            let (hosted, line) = try await openHeld(store, unstored: unstored)
+            defer { hosted.close() }
+            try await startEditing(hosted, "Visual Edit")
+            try await loseWritingElsewhere(base)
+            try await queue.write {
+                try $0.execute(sql: "CREATE TRIGGER refuse BEFORE INSERT ON personal_devotionals BEGIN SELECT RAISE(ABORT, 'full'); END")
+            }
+            _ = try? await WritingDocuments.save(
+                "Outline", writingID: "abc", name: "outline.md", opened: nil, store: store, beside: line, since: line.since
+            )
+            await line.drained()
+            let missing = try await text(base)
+            XCTAssertNil(missing, "\(end)")
+            XCTAssertFalse(line.access.isStopped, "\(end)")
+            try await queue.write {
+                try $0.execute(sql: "DROP TRIGGER refuse")
+                if end == .deletedHere { try $0.execute(sql: "UPDATE absent_writings SET deleted_here = 1") }
+            }
+            if end == .refused { over.arm() }
+            hosted.close()
+            try await hosted.eventually("the view to go, \(end)") { line.putBack == nil }
+            try await hosted.eventually("the last read, \(end)") { !line.isBusy && !OpenFiles.writings.contains("abc") }
+            let words = try await text(base)
+            XCTAssertEqual(words, end == .back ? "Text of Held" : nil, "\(end)")
+            XCTAssertEqual(unstored.edits.map(\.markdown), end == .back ? [] : ["Text of Held"], "\(end)")
+            if end == .refused { XCTAssertEqual(line.access.stopped, Self.notSetUpHolding) }
+            XCTAssertEqual(line.access.isStopped, end != .back, "\(end)")
+            XCTAssertFalse(over.isArmed, "\(end)")
         }
     }
 

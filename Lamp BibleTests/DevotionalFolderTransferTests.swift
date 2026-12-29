@@ -173,10 +173,10 @@ final class DevotionalFolderTransferTests: XCTestCase {
         ), preserveLastModified: true)
     }
 
-    private func makeDevotional(title: String = "Walking by Faith") -> Devotional {
+    private func makeDevotional(id: String? = nil, title: String = "Walking by Faith") -> Devotional {
         Devotional(
             meta: DevotionalMeta(
-                id: "folder-\(title.replacingOccurrences(of: " ", with: "-"))",
+                id: id ?? "folder-\(title.replacingOccurrences(of: " ", with: "-"))",
                 title: title,
                 author: "John Smith",
                 date: "2026-01-18",
@@ -526,6 +526,25 @@ final class DevotionalFolderTransferTests: XCTestCase {
         )
         for url in urls {
             XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    /// Titles alike, or alike once what a file name can't hold is taken out,
+    /// each keep a file of their own.
+    func testWritingsOfOneTitleAreWrittenOutApart() throws {
+        let titles = ["Morning", "morning", "A/B", "A:B", "Morning 2", "Caf\u{E9}", "Cafe\u{301}"]
+        let ids = titles.indices.map { "writing-\($0)" }
+        let urls = try manager.exportAllDevotionals(
+            zip(titles, ids).map { makeDevotional(id: $1, title: $0) }, moduleId: moduleId, to: folder, store: store
+        )
+        XCTAssertEqual(urls.map { $0.lastPathComponent.precomposedStringWithCanonicalMapping }, [
+            "Morning.md", "morning 2.md", "A-B.md", "A-B 2.md", "Morning 2 2.md", "Caf\u{E9}.md", "Caf\u{E9} 2.md",
+        ])
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "md" }
+        XCTAssertEqual(files.count, titles.count)
+        for (url, id) in zip(urls, ids) {
+            XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains(id), id)
         }
     }
 

@@ -169,16 +169,13 @@ class DevotionalImportExportManager {
     // MARK: - Export
 
     /// Export a single devotional to markdown (with media if present)
-    func exportDevotional(_ devotional: Devotional, moduleId: String = WritingCollection.id) async throws -> URL {
+    func exportDevotional(
+        _ devotional: Devotional, moduleId: String = WritingCollection.id, store: WritingStore = .shared
+    ) async throws -> URL {
         let files = OpenFiles.Hold(writing: devotional.meta.id)
         defer { files.end() }
-        guard await SyncCoordinator.shared.settings.backend.usesICloudDocuments else {
-            throw ExportError.directoryNotAvailable
-        }
-        guard let exportDir = exportDirectoryURL else {
-            throw ExportError.directoryNotAvailable
-        }
-        return try exportDevotional(devotional, moduleId: moduleId, to: exportDir)
+        let exportDir = try await exportFolder(for: store)
+        return try exportDevotional(devotional, moduleId: moduleId, to: exportDir, store: store)
     }
 
     func exportDevotional(
@@ -220,16 +217,11 @@ class DevotionalImportExportManager {
     }
 
     /// Export all devotionals from a module (with shared media folder)
-    func exportAllDevotionals(moduleId: String) async throws -> [URL] {
-        guard await SyncCoordinator.shared.settings.backend.usesICloudDocuments else {
-            throw ExportError.directoryNotAvailable
-        }
-        guard let exportDir = exportDirectoryURL else {
-            throw ExportError.directoryNotAvailable
-        }
-        let (writings, files) = try await exportRows(moduleId: moduleId)
+    func exportAllDevotionals(moduleId: String, store: WritingStore = .shared) async throws -> [URL] {
+        let exportDir = try await exportFolder(for: store)
+        let (writings, files) = try await exportRows(moduleId: moduleId, store: store)
         defer { files.end() }
-        return try exportAllDevotionals(writings, moduleId: moduleId, to: exportDir)
+        return try exportAllDevotionals(writings, moduleId: moduleId, to: exportDir, store: store)
     }
 
     func exportAllDevotionals(
@@ -244,7 +236,7 @@ class DevotionalImportExportManager {
             throw ExportError.noDevotionalsFound
         }
 
-        var exportedURLs: [URL] = []
+        var exportedURLs: [URL] = [], names = Set<String>()
 
         for devotional in devotionals {
             do {
@@ -257,7 +249,7 @@ class DevotionalImportExportManager {
 
                 // Generate markdown with media references
                 let markdown = generateMarkdownWithMedia(devotional)
-                let fileName = sanitizeFilename(devotional.meta.title) + ".md"
+                let fileName = Self.unusedName(sanitizeFilename(devotional.meta.title), in: &names) + ".md"
                 let fileURL = exportDir.appendingPathComponent(fileName)
 
                 try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
@@ -333,14 +325,9 @@ class DevotionalImportExportManager {
     }
 
     /// Export all devotionals to a single combined markdown file
-    func exportAllToSingleFile(moduleId: String) async throws -> URL {
-        guard await SyncCoordinator.shared.settings.backend.usesICloudDocuments else {
-            throw ExportError.directoryNotAvailable
-        }
-        guard let exportDir = exportDirectoryURL else {
-            throw ExportError.directoryNotAvailable
-        }
-        let (writings, files) = try await exportRows(moduleId: moduleId)
+    func exportAllToSingleFile(moduleId: String, store: WritingStore = .shared) async throws -> URL {
+        let exportDir = try await exportFolder(for: store)
+        let (writings, files) = try await exportRows(moduleId: moduleId, store: store)
         defer { files.end() }
         return try exportAllToSingleFile(writings, to: exportDir)
     }
@@ -374,6 +361,27 @@ class DevotionalImportExportManager {
     }
 
     // MARK: - Helper Methods
+
+    /// Where exports go. Asking for the folder can move an earlier one, so
+    /// nothing is asked of it until writing is set up.
+    private func exportFolder(for store: WritingStore) async throws -> URL {
+        try store.database.requireClaimed(.devotional)
+        guard await SyncCoordinator.shared.settings.backend.usesICloudDocuments, let folder = exportDirectoryURL else {
+            throw ExportError.directoryNotAvailable
+        }
+        return folder
+    }
+
+    /// `name`, or with a number where another writing of this export has it,
+    /// as a disk that ignores case and accents' spelling would say.
+    private static func unusedName(_ name: String, in used: inout Set<String>) -> String {
+        var unused = name, number = 2
+        while !used.insert(unused.precomposedStringWithCanonicalMapping.lowercased()).inserted {
+            unused = "\(name) \(number)"
+            number += 1
+        }
+        return unused
+    }
 
     private func sanitizeFilename(_ title: String) -> String {
         title
