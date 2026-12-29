@@ -804,9 +804,10 @@ extension Devotional {
     }
 
     /// A link to one of the writing's files, as `replaceMediaImages` in the
-    /// editor's page finds a picture's, without its title.
+    /// editor's page finds a picture's, without its title. One left unfinished
+    /// ends with its line, or where another link begins.
     private static var mediaLink: Regex<(Substring, Substring, Substring)> {
-        /\]\(\s*<?(media\/|lamp-media:\/\/)([^)]+?)>?(?:[ \t]+"(?:\\.|[^"\\\n])*")?\)/
+        /\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*<?(media\/|lamp-media:\/\/)((?:(?!\]\()[^)\n])+?)>?(?:[ \t]+"(?:\\.|[^"\\\n])*")?\)/
     }
 
     /// The text of a writing kept as blocks. Blocks hold no definitions, so

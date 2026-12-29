@@ -1791,18 +1791,23 @@ final class WritingStoreTests: XCTestCase {
             ![D](media/roadmap.png "map.png, title and all") ![E](<media/e e>) [Talk](media/spoken)
             ![H](lamp-media://abc/plan.png 'public'.png) ![I](media/lamp-media://abc/block.png "Shown")
             ![J](lamp-media://abc/quoted.png 'Its title') [Source](https://example.org/gone) media/prose gone.png
+            [Open](media/unfinished ![K](media/beside) ![a [b] c](media/nested) taken out: ](media/bare)
+            [Open](media/unfinished
+            ![L](media/below)
             """
         let linked = [
             ref("kept", "1.png"), ref("by file", "2.png"), ref("lamp-media://abc/a'b'c'd'e'f'g.png", "a'b'c'd'e'f'g.png"),
             ref("roadmap.png", "3.png"), ref("e e", "4.png"), ref("spoken", "5.m4a", .audio),
             ref("lamp-media://abc/plan.png 'public'.png", "plan.png 'public'.png"),
             ref("lamp-media://abc/block.png", "block.png"), ref("lamp-media://abc/quoted.png", "quoted.png"), ref("noted", "6.png"),
+            ref("beside", "13.png"), ref("nested", "14.png"), ref("below", "15.png"),
         ]
         let others = [
             // The page goes by the ID, and not by the file's name.
             ref("private", "kept"), ref("map.png", "7.png"), ref(#"roadmap.png "map.png, title and all""#, "8.png"),
             ref("title", "9.png"), ref("gone", "gone.png"), ref("prose", "10.png"), ref("kep", "11.png"),
-            ref("heard", "12.m4a", .audio), ref("lamp-media://abc/plan.png", "plan.png"),
+            ref("heard", "12.m4a", .audio), ref("lamp-media://abc/plan.png", "plan.png"), ref("bare", "16.png"),
+            ref("unfinished", "17.png"),
         ]
         var writing = draft("Held")
         writing.footnotesText = "[^1]: ![G](media/noted)"
