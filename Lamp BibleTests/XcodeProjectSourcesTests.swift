@@ -846,7 +846,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ))
         let app = try compact("LampBibleApp.swift")
         XCTAssertTrue(app.contains("Task(priority:.utility){awaitPhoneLibrary.shared.removeTakenAlongNote()}"))
-        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitSelf.realmMigration.valueawaitgate.pass()awaitLibraryRecordsMove.atLaunch()LibraryOpening.open()SearchIndexMaintenance.start()ModuleSyncManager.shared.startReadingConflicts()"))
+        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitgate.pass()awaitSelf.realmMigration.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()SearchIndexMaintenance.start()ModuleSyncManager.shared.startReadingConflicts()"))
         // The search upkeep starts nowhere else, and the gate doesn't wait for it.
         XCTAssertEqual(app.components(separatedBy: "SearchIndexMaintenance").count, 2)
         XCTAssertFalse(try compact("Data/LibraryLaunchGate.swift").contains("SearchIndexMaintenance"))
@@ -1087,10 +1087,30 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(try strippingTrivia(viewSource("OfferedModules")).contains("presentations.isCovered || TopAlert.isUp"))
     }
 
-    func testClaimedCatalogWaitIsBoundedBeforeIndexAndReader() throws {
+    /// The old app's choices are read after the gate, so its translation is
+    /// looked up in the library, and before a sync pass can start.
+    func testTheRealmImportRunsBetweenTheGateAndTheFirstPass() throws {
+        let app = try strippingTrivia(String(
+            contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/LampBibleApp.swift"), encoding: .utf8
+        )).filter { !$0.isWhitespace }
+        XCTAssertTrue(app.contains("awaitgate.pass()awaitSelf.realmMigration.valueawaitLibraryRecordsMove.atLaunch()"))
+        // Made where it is awaited, so nothing else can start it sooner.
+        XCTAssertEqual(app.components(separatedBy: "realmMigration").count, 3)
+        XCTAssertTrue(app.contains("privatestaticletrealmMigration=Task.detached(priority:.userInitiated){"
+            + "guardRealmMigrator.hasLegacyFileelse{return}_=BundledModuleDatabase.shared"
+            + "awaitPhoneLibrary.waitForLaunch()RealmMigrator.migrateIfNeeded()}"))
+        var imports: [String] = []
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            imports += try capture(#"\bRealmMigrator\s*\.\s*migrateIfNeeded\b"#, in: source).map { _ in file.lastPathComponent }
+        }
+        XCTAssertEqual(imports, ["LampBibleApp.swift"])
+    }
+
+    func testCatalogWaitIsBoundedBeforeIndexAndReader() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/LampBibleApp.swift")
         let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-        let wait = try XCTUnwrap(source.range(of: #"if ModuleDatabase\.shared\.isClaimed\(\.translation\), !\(await PhoneLibrary\.waitForLaunch\(\)\) \{\s*pendingListing = PhoneLibrary\.launchTask\s*\}"#,
+        let wait = try XCTUnwrap(source.range(of: #"if !\(await PhoneLibrary\.waitForLaunch\(\)\) \{\s*pendingListing = PhoneLibrary\.launchTask\s*\}"#,
                                               options: .regularExpression))
         for step in ["LibraryOpening.prepareTranslationIndexes(afterTimeout: pendingListing)", "StrongsIndex.shared.prepare(", "isReady = true"] {
             XCTAssertLessThan(wait.upperBound, try XCTUnwrap(source.range(of: step)).lowerBound, step)

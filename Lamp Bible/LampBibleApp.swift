@@ -473,13 +473,13 @@ enum LibraryOpening {
 /// seconds after an update; the sync once this device's own are open; and
 /// the one-time data migration.
 private struct ContentBootstrapView: View {
-    // All windows share one import. Only upgrades need the translation catalog before sync.
+    // All windows share one import, which first starts once the gate has
+    // passed, when every translation here is in the library or the bundle.
+    // Only an upgrade that still has its Realm waits for the listing.
     private static let realmMigration = Task.detached(priority: .userInitiated) {
         guard RealmMigrator.hasLegacyFile else { return }
         _ = BundledModuleDatabase.shared
-        if ModuleDatabase.shared.isClaimed(.translation) {
-            await PhoneLibrary.waitForLaunch()
-        }
+        await PhoneLibrary.waitForLaunch()
         RealmMigrator.migrateIfNeeded()
     }
 
@@ -576,9 +576,12 @@ private struct ContentBootstrapView: View {
             // Persist the provider before a Realm import waits for the bundle.
             // On relaunch even a just-created user.db looks like an upgrade.
             await SyncCoordinator.shared.launchTask?.value
-            await Self.realmMigration.value
-            // Neither waits for the bundle: no kind needs it to move.
+            // Doesn't wait for the bundle: no kind needs it to move.
             await gate.pass()
+            // After the gate, so the reader's translation is looked up where
+            // it is now. Before anything here starts a sync pass, which could
+            // take the default for their choice.
+            await Self.realmMigration.value
             await LibraryRecordsMove.atLaunch()
             LibraryOpening.open()
             // After the move, which needs nothing of it, and at once, so that
@@ -589,7 +592,7 @@ private struct ContentBootstrapView: View {
             let bundledNS = await bundled.value
             // The reader resolves its stored ID synchronously on first display.
             var pendingListing: Task<Void, Never>?
-            if ModuleDatabase.shared.isClaimed(.translation), !(await PhoneLibrary.waitForLaunch()) {
+            if !(await PhoneLibrary.waitForLaunch()) {
                 pendingListing = PhoneLibrary.launchTask
             }
             LibraryOpening.prepareTranslationIndexes(afterTimeout: pendingListing) {

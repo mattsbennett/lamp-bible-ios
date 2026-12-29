@@ -501,6 +501,32 @@ final class RealmMigrationTests: XCTestCase {
         }
     }
 
+    /// The import follows the move, which has taken a translation of the
+    /// reader's own out of the old store.
+    func testAReadersOwnTranslationIsFoundOnceItHasMoved() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await store.write { try UserModulesFixture.addTranslation("MINE", in: $0) }
+        try await UserModulesFixture.move([.translation], in: store)
+        let catalog = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["BSB"], in: self))
+        try writeRealm(translationID: "MINE")
+        RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: catalog)
+        XCTAssertEqual(try database.syncSnapshot().settings.readerTranslationId, "MINE")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    /// Coming from 1.0.13 the library is new and empty, and can still be
+    /// waiting to be listed. That it has no such file is enough to know.
+    func testARetiredTranslationIsReplacedBeforeTheFirstListing() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try claimCollections(store)
+        let catalog = TranslationDatabase(userDb: store, bundledDb: try UserModulesFixture.bundle(["ASV", "BSB"], in: self))
+        try writeRealm(translationID: "BBE")
+        XCTAssertNil(store.phone.installedModuleFiles)
+        RealmMigrator.migrateIfNeeded(in: folder, database: database, translations: catalog)
+        XCTAssertEqual(try database.syncSnapshot().settings.readerTranslationId, "BSB")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testRetiredLegacyTranslationSelectionFallsBackToBSB() throws {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { try UserModulesFixture.addTranslation("BSBs", in: $0) }

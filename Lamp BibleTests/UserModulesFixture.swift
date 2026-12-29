@@ -53,7 +53,10 @@ enum UserModulesFixture {
     @concurrent static func move(_ kinds: [ModuleType], in store: ModuleDatabase) async throws {
         let held = try await store.read { db in
             try kinds.flatMap {
-                try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [$0.rawValue])
+                try $0 == .translation
+                    // A bundled row stays in the bundle.
+                    ? String.fetchAll(db, sql: "SELECT id FROM translations WHERE is_bundled = 0")
+                    : String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [$0.rawValue])
             }
         }
         let exceptions = TemporaryDefaults()
