@@ -104,9 +104,12 @@ class HighlightManager: ObservableObject {
 
     /// A reader with a line of its own.
     convenience init(
-        database: ModuleDatabase, preferences: UserDefaults? = nil, afterRead: @escaping @Sendable () async -> Void = {}
+        database: ModuleDatabase, preferences: UserDefaults? = nil,
+        beforeRead: @escaping @Sendable () async throws -> Void = {}, afterRead: @escaping @Sendable () async -> Void = {}
     ) {
-        self.init(writes: HighlightWrites(database: database, preferences: preferences, afterRead: afterRead))
+        self.init(writes: HighlightWrites(
+            database: database, preferences: preferences, beforeRead: beforeRead, afterRead: afterRead
+        ))
     }
 
     func report(_ error: Error) { writes.report(error) }

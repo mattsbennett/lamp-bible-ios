@@ -104,6 +104,33 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(HighlightPanelModel.saveErrorMessage(other), "Couldn’t save the highlight. \(other.localizedDescription)")
     }
 
+    /// The eraser and the theme editor say what stopped them only here.
+    func testAChangeRefusedBeforeHighlightsAreSetUpIsSaid() throws {
+        let manager = HighlightManager(database: try UserModulesFixture.empty(in: self))
+        manager.report(PersonalWriteEnded.wiped)
+        manager.report(HighlightError.noActiveSet)
+        XCTAssertNil(manager.writeFailure)
+        manager.report(ModuleDatabase.KindNotReady(kind: .highlights))
+        XCTAssertEqual(manager.writeFailure,
+                       "Lamp hasn’t finished setting up your highlights. Close Lamp and open it again.")
+    }
+
+    func testAReadersReadsCanBeFailedInTheStore() async throws {
+        let database = try UserModulesFixture.empty(in: self)
+        let store = HighlightStore(database: database, beforeRead: { throw HighlightError.noActiveSet })
+        do {
+            _ = try await store.passage(translation: "DEMO", chapters: [first])
+            XCTFail("A passage was read")
+        } catch HighlightError.noActiveSet {}
+        do {
+            _ = try await store.marks(setId: "a", refs: [1001001])
+            XCTFail("Marks were read")
+        } catch HighlightError.noActiveSet {}
+        let manager = HighlightManager(database: database, beforeRead: { throw HighlightError.noActiveSet })
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertTrue(manager.loadFailed)
+    }
+
     func testFirstPublishedPassageAlreadyHasItsMarks() async throws {
         let row = TranslationVerse(translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning")
         let next = TranslationVerse(translationId: "DEMO", ref: 1002001, book: 1, chapter: 2, verse: 1, text: "Thus")

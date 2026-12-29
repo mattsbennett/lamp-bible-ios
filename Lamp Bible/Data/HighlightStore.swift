@@ -9,6 +9,8 @@ import os
 struct HighlightStore {
     let database: ModuleDatabase
     var willReadSearchMarks: @Sendable () -> Void = {}
+    /// Around each read a reader waits for. One that throws fails the read.
+    var beforeRead: @Sendable () async throws -> Void = {}
     var afterRead: @Sendable () async -> Void = {}
 
     var claimed: Bool { database.isClaimed(.highlights) }
@@ -33,6 +35,7 @@ struct HighlightStore {
     @concurrent nonisolated func passage(
         translation: String, chapters: [HighlightManager.Chapter]
     ) async throws -> Passage {
+        try await beforeRead()
         if claimed {
             let snapshot = try await library.highlightPassage(
                 translationID: translation, chapters: chapters.map { ($0.book, $0.chapter) }
@@ -82,6 +85,7 @@ struct HighlightStore {
     }
 
     @concurrent nonisolated func marks(setId: String, refs: Set<Int>) async throws -> [Int: [HighlightEntry]] {
+        try await beforeRead()
         var result: [Int: [HighlightEntry]] = [:]
         if claimed {
             let marks = try await library.verseHighlights(setIDs: [setId], references: refs)

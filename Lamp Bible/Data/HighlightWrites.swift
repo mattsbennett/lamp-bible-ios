@@ -72,9 +72,10 @@ final class HighlightWrites: ObservableObject {
     /// of the `notices` it is given.
     init(
         database: ModuleDatabase, preferences: UserDefaults? = nil, notices: NotificationCenter? = nil,
+        beforeRead: @escaping @Sendable () async throws -> Void = {},
         afterRead: @escaping @Sendable () async -> Void = {}
     ) {
-        store = HighlightStore(database: database, afterRead: afterRead)
+        store = HighlightStore(database: database, beforeRead: beforeRead, afterRead: afterRead)
         since = database.personalWrites.count
         isAppDatabase = database.isAppDatabase
         self.preferences = isAppDatabase ? .standard : preferences
@@ -174,10 +175,10 @@ final class HighlightWrites: ObservableObject {
         send(.forgotten)
     }
 
-    /// Says a change was refused while a wipe is unfinished. One a wipe
-    /// ended says nothing.
+    /// Says a change was refused, while a wipe is unfinished or before
+    /// highlights are set up. One a wipe ended says nothing.
     func report(_ error: Error) {
-        guard error as? PersonalWriteEnded == .unfinished else { return }
+        guard error as? PersonalWriteEnded == .unfinished || error is ModuleDatabase.KindNotReady else { return }
         writeFailure = error.localizedDescription
     }
 

@@ -1168,13 +1168,17 @@ struct StudyUITestLibrary {
         try user.saveSyncSettings(.default)
         _ = BundledModuleDatabase.shared
 
-        func install(_ source: String, id: String, kind: ModuleType) async throws {
-            try await put(source, id: id)
-            // Several fixture modules can share one library claim.
+        // Several fixture modules can share one library claim.
+        func claim(_ kind: ModuleType) throws {
             try store.write { db in
                 if !store.isClaimed(kind) { try store.recordClaim(kind, in: db) }
             }
         }
+        func install(_ source: String, id: String, kind: ModuleType) async throws {
+            try await put(source, id: id)
+            try claim(kind)
+        }
+        try claim(.highlights)
         try await install(dictionary, id: "places", kind: .dictionary)
         if let people = ProcessInfo.processInfo.environment["LAMP_TEST_PEOPLE"] {
             try await install(people, id: "people", kind: .dictionary)
@@ -1236,9 +1240,7 @@ struct StudyUITestLibrary {
             let mark = HighlightEntry(setId: set.id, ref: 1_001_003, sc: 0, ec: 12)
             let write = try await store.personalWrites.entry(since: since)
             defer { write.end() }
-            if try highlights.writeHere(.add(mark), in: write) == nil {
-                try await highlights.writeLibrary(.add(mark), in: write)
-            }
+            try await highlights.writeLibrary(.add(mark), in: write)
         } else {
             try await notes.saveChapter([.general(content: link)], base: base, in: scope, since: since)
         }
