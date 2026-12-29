@@ -1448,6 +1448,16 @@ final class LibraryLaunchGateTests: XCTestCase {
     func testConflictsAreFirstReadOnceTheLibraryIsOpen() async throws {
         for wiped in [false, true] {
             let store = try UserModulesFixture.make(in: self, editableBook: false)
+            // Notes moved at an earlier opening, and have a choice waiting.
+            try await store.write { try store.recordClaim(.notes, in: $0) }
+            func note(_ text: String, _ time: TimeInterval) -> LampVerseNote {
+                .init(id: "personal-notes:1001001", reference: 1_001_001, content: text, lastModified: Date(timeIntervalSince1970: time))
+            }
+            try await store.phone.library.saveVerseNote(note("Here", 1), preserveLastModified: true)
+            let file = store.documentsURL.appendingPathComponent("notes.lamp")
+            try LampPersonalNotesFile.archive([note("There", 2)], moduleID: "notes").write(to: file)
+            let waiting = try await store.phone.library.setAsideSyncConflicts(from: file)
+            XCTAssertEqual(waiting.setAside, ["personal-notes:1001001"])
             let device = await Device(store)
             device.job.hook = { _ in throw Killed() }
             let manager = ModuleSyncManager(database: store, readsConflicts: false)

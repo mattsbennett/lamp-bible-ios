@@ -6425,25 +6425,6 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(try store.manager.oldWritingConflicts(droppingSettled: false)?.conflicts.map(\.id), ["a"])
     }
 
-    func testUnreadableWritingLibraryStillLoadsLegacyNoteConflicts() async throws {
-        let store = try fixture()
-        await store.manager.initialConflictLoad?.value
-        let verse = UserModulesFixture.verse
-        let note = NoteEntry(id: "n", moduleId: "notes", verseId: verse, title: "Note", content: "Here", lastModified: 1)
-        let conflict = NoteConflict(id: String(verse), verseId: verse, localEntry: note, cloudEntry: note)
-        try store.database.replacePendingModuleConflicts(moduleId: "notes", type: .notes,
-                                                         conflicts: [conflict], key: { $0.id })
-        try store.database.write { try store.database.recordClaim(.devotional, in: $0) }
-        let file = store.database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
-        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
-        do {
-            try await store.manager.reloadPendingModuleConflicts()
-            XCTFail("Expected the library read to throw")
-        } catch {}
-        let loaded = await MainActor.run { store.manager.pendingConflicts.map(\.id) }
-        XCTAssertEqual(loaded, [conflict.id])
-    }
-
     func testWritingConflictsMatchFirstPendingModule() async throws {
         let store = try fixture()
         await store.manager.initialConflictLoad?.value
@@ -6555,24 +6536,31 @@ final class WritingStoreTests: XCTestCase {
 
     @MainActor func testOneUnreadableConflictListStillPublishesTheOther() async throws {
         for failed in [ModuleType.notes, .devotional] {
-            let store = try fixture()
+            let store = try fixture(), database = store.database, library = database.phone.library
+            try database.write { try database.recordClaim(.notes, in: $0) }
             let manager = store.manager
             await manager.initialConflictLoad?.value
             try pending(["a"], in: store)
-            let verse = UserModulesFixture.verse
-            let note = NoteEntry(id: "n", moduleId: "notes", verseId: verse, title: "Note", content: "Here", lastModified: 1)
-            let conflict = NoteConflict(id: String(verse), verseId: verse, localEntry: note, cloudEntry: note)
-            try store.database.replacePendingModuleConflicts(moduleId: "notes", type: .notes,
-                                                             conflicts: [conflict], key: { $0.id })
-            try store.database.write {
-                try $0.execute(sql: "UPDATE sync_pending_module_conflicts SET payload = X'00' WHERE type = ?",
-                               arguments: [failed.rawValue])
+            func note(_ text: String, _ time: TimeInterval) -> LampVerseNote {
+                .init(id: "personal-notes:1001001", reference: 1_001_001, content: text, lastModified: Date(timeIntervalSince1970: time))
+            }
+            try await library.saveVerseNote(note("Here", 1), preserveLastModified: true)
+            let file = database.documentsURL.appendingPathComponent("notes.lamp")
+            try LampPersonalNotesFile.archive([note("There", 2)], moduleID: "notes").write(to: file)
+            let result = try await library.setAsideSyncConflicts(from: file)
+            XCTAssertEqual(result.setAside, ["personal-notes:1001001"])
+            if failed == .notes {
+                let held = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
+                try await held.write { try $0.execute(sql: "ALTER TABLE sync_conflicts RENAME COLUMN detected TO hidden") }
+            } else {
+                try await database.write { try $0.execute(sql: "UPDATE sync_pending_module_conflicts SET payload = X'00'") }
             }
             do {
                 try await manager.reloadPendingModuleConflicts()
-                XCTFail("Expected decoding failure")
-            } catch is DecodingError {}
-            XCTAssertEqual(manager.pendingConflicts.map(\.id), failed == .notes ? [] : [conflict.id])
+                XCTFail("Expected a failed read of \(failed)")
+            } catch is GRDB.DatabaseError where failed == .notes {
+            } catch is DecodingError where failed == .devotional {}
+            XCTAssertEqual(manager.pendingConflicts.map(\.id), failed == .notes ? [] : ["1001001"])
             XCTAssertEqual(manager.pendingDevotionalConflicts.map(\.id), failed == .devotional ? [] : ["a"])
         }
     }

@@ -537,11 +537,14 @@ final class ReaderLoadTests: XCTestCase {
         }
     }
 
+    private final class QuietManager: ModuleSyncManager {
+        override func scheduleLibraryPass() async {}
+    }
+
     /// A library of its own, with nothing in My Notes.
     private func notesStore() async throws -> NotesStore {
-        let database = try UserModulesFixture.empty(in: self)
-        try database.saveModule(Module(id: "notes", type: .notes, name: "Notes", filePath: "notes.lamp", isEditable: true))
-        let manager = ModuleSyncManager(database: database)
+        let database = try await UserModulesFixture.claimed(in: self)
+        let manager = QuietManager(database: database)
         await manager.initialConflictLoad?.value
         return NotesStore(database: database, manager: manager)
     }

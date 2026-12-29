@@ -167,8 +167,9 @@ final class Lamp_BibleTests: XCTestCase {
         let moduleID = "invalid-markdown-\(UUID().uuidString)"
         try database.saveModule(Module(id: moduleID, type: .notes,
             name: "Notes fixture", filePath: "fixture.lamp", isEditable: true))
-        let original = NoteEntry(moduleId: moduleID, verseId: 43_001_001, content: "Keep this note.")
-        try database.saveImportedNoteEntry(original)
+        try database.saveImportedNoteEntry(NoteEntry(id: "\(moduleID):43001001", moduleId: moduleID, verseId: 43_001_001,
+                                                      content: "Keep this note."))
+        try await UserModulesFixture.move([.notes], in: database)
         do {
             _ = try await NotesImportExportManager(database: database).importNotesFromMarkdownString("""
             ## John 1:1
@@ -184,12 +185,13 @@ final class Lamp_BibleTests: XCTestCase {
         } catch {
             return XCTFail("Unexpected import error: \(error)")
         }
-        XCTAssertEqual(try database.getNoteEntry(id: original.id)?.content, "Keep this note.")
-        XCTAssertEqual(try database.getNotesForVerse(moduleId: moduleID, verseId: 43_001_001).count, 1)
+        let kept = try await database.phone.library.verseNotes(moduleID: moduleID)
+        XCTAssertEqual(kept.map(\.reference), [43_001_001])
+        XCTAssertEqual(kept.map(\.content), ["Keep this note."])
     }
 
     func testMultiBookNotesMarkdownAcceptsCrossChapterRanges() async throws {
-        let database = try UserModulesFixture.empty(in: self)
+        let database = try await UserModulesFixture.claimed(in: self)
         let moduleID = "markdown-ranges-\(UUID().uuidString)"
         let markdown = """
         # My Notes
@@ -209,15 +211,14 @@ final class Lamp_BibleTests: XCTestCase {
         let importedCount = try await NotesImportExportManager(database: database)
             .importNotesFromMarkdownString(markdown, moduleId: moduleID)
         XCTAssertEqual(importedCount, 1)
-        let note = try XCTUnwrap(try database.getNotesForVerse(
-            moduleId: moduleID, verseId: 43_001_001
-        ).first)
-        XCTAssertEqual(note.verseRefs, [43_002_003])
-        XCTAssertEqual(note.footnotes?.first?.plainText, "An explanatory footnote.")
+        let notes = try await database.phone.library.verseNotes(moduleID: moduleID)
+        XCTAssertEqual(notes.map(\.reference), [43_001_001])
+        XCTAssertEqual(notes.first?.verseReferences, [43_002_003])
+        XCTAssertEqual(notes.first?.footnotes.map(\.content), ["An explanatory footnote."])
     }
 
     func testNotesMarkdownImportsReferenceHeadingsAcrossBooksWithoutATitle() async throws {
-        let database = try UserModulesFixture.empty(in: self)
+        let database = try await UserModulesFixture.claimed(in: self)
         let moduleID = "reference-headings-\(UUID().uuidString)"
         let count = try await NotesImportExportManager(database: database).importNotesFromMarkdownString("""
         ## John 1:1
@@ -226,10 +227,9 @@ final class Lamp_BibleTests: XCTestCase {
         A note on Genesis.
         """, moduleId: moduleID)
         XCTAssertEqual(count, 2)
-        XCTAssertEqual(try database.getNotesForVerse(moduleId: moduleID, verseId: 43_001_001).first?.content,
-            "A note on John.")
-        XCTAssertEqual(try database.getNotesForVerse(moduleId: moduleID, verseId: 1_001_001).first?.content,
-            "A note on Genesis.")
+        let notes = try await database.phone.library.verseNotes(moduleID: moduleID)
+        XCTAssertEqual(notes.map(\.reference), [1_001_001, 43_001_001])
+        XCTAssertEqual(notes.map(\.content), ["A note on Genesis.", "A note on John."])
     }
 
     func testDevotionalMarkdownUsesSharedRichContentProjection() throws {
@@ -14637,33 +14637,34 @@ final class PersonalLibraryTests: XCTestCase {
         return (store, server, pass)
     }
 
-    /// Both claims can land while a note holds a picture its row doesn't name.
+    /// A picture added to a note before the claims, whose row was never saved
+    /// with it, is in the old folder alone.
     func testANotesPictureAddedBeforeTheClaimsIsInTheLibraryOnceSaved() async throws {
         for wiped in Wiped.allCases { try await checkANotesPicture(wiped: wiped) }
     }
 
     private func checkANotesPicture(wiped: Wiped) async throws {
         let (store, server, pass) = try await beforeTheClaims(wiped: wiped)
+        let old = store.documentsURL.appendingPathComponent("NoteMedia/notes/31002000")
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try Data("A picture".utf8).write(to: old.appendingPathComponent("late.png"))
+        try await claimEverything(store, server, pass)
         let manager = QuietManager(database: store)
         await manager.initialConflictLoad?.value
         let notes = NotesStore(database: store, manager: manager), pane = NotesPane()
         let scope = NotesScope(moduleId: "notes", book: 31, chapter: 2)
         let loaded = await pane.loadNote(scope, store: notes)
         XCTAssertTrue(loaded)
-        pane.askForPicture(in: "general")
-        let asked = try XCTUnwrap(pane.pictureAsked)
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
-        let added = try store.personalWrites.now { try pane.addPicture(image, for: asked, open: "general", store: notes, in: $0) }
-        let id = try XCTUnwrap(added).id
-        pane.sections[0].content = "![](media/\(id))"
-        pane.debounce = { try await Task.sleep(for: .seconds(600)) }
+        pane.sections[0].content = "![](media/late)"
+        pane.sections[0].mediaJson = #"[{"id":"late","type":"image","filename":"late.png","mimeType":"image/png"}]"#
         pane.scheduleSave(store: notes)
-        try await claimEverything(store, server, pass)
         pane.flushNotes(store: notes)
         await pane.waitForSaves()
         XCTAssertFalse(pane.hasUnsavedNotes)
-        let saved = try await store.phone.library.verseNotes().first { $0.reference == scope.verseId(0) }
-        XCTAssertNotNil(notes.pictures(try XCTUnwrap(saved).mediaJSON, moduleId: "notes", verseId: scope.verseId(0))[id], "\(wiped)")
+        let saved = try await store.phone.library.verseNotes().first { $0.reference == 31_002_000 }
+        XCTAssertEqual(saved?.content, "![](media/late)", "\(wiped)")
+        let kept = store.phone.library.rootURL.appendingPathComponent("Media/Notes/31002000/late.png")
+        XCTAssertEqual(try? Data(contentsOf: kept), Data("A picture".utf8), "\(wiped)")
     }
 
     func testANewWritingsPictureAddedBeforeTheClaimsIsInTheLibraryOnceSaved() async throws {
@@ -16802,8 +16803,8 @@ final class NoteEditorPageTests: XCTestCase {
         handle.run(js)
     }
 
-    func testPooledPageSwitchesFromDocumentsToClaimedPicturesAndRevokesOldURLs() async throws {
-        let database = try UserModulesFixture.empty(in: self)
+    func testPooledPageServesTheNextNotesPictureAndRevokesOldURLs() async throws {
+        let database = try await UserModulesFixture.claimed(in: self)
         let manager = ModuleSyncManager(database: database)
         await manager.initialConflictLoad?.value
         let store = NotesStore(database: database, manager: manager)
@@ -16848,7 +16849,6 @@ final class NoteEditorPageTests: XCTestCase {
         XCTAssertNotEqual(changed[0], same[0])
         view.detach()
 
-        try database.write { try database.recordClaim(.notes, in: $0) }
         let second = try await open("after", media: picture(width: 30))
         XCTAssertTrue(first === second)
         let current = try await shown(second)
@@ -26744,6 +26744,7 @@ final class NoteSaveStampTests: XCTestCase {
     /// before, a re-import over a note dated ahead went in older than it.
     func testAMarkdownImportOverANoteDatedAheadIsStoredAfterIt() async throws {
         try carriedIn(note("Theirs.", modified: ahead))
+        try await UserModulesFixture.move([.notes], in: database)
         let markdown = """
         # My Notes
 
@@ -26756,9 +26757,9 @@ final class NoteSaveStampTests: XCTestCase {
         Mine.
         """
         _ = try await NotesImportExportManager(database: database).importNotesFromMarkdownString(markdown, moduleId: moduleID)
-        let saved = try XCTUnwrap(stored(NoteEntry.panelID(moduleId: moduleID, verseId: verse)))
-        XCTAssertTrue(saved.content.contains("Mine."))
-        XCTAssertEqual(saved.lastModified, ahead + 1)
+        let saved = try await database.phone.library.verseNotes(moduleID: moduleID)
+        XCTAssertEqual(saved.map(\.content), ["Mine."])
+        XCTAssertEqual(saved.map { Int($0.lastModified.timeIntervalSince1970) }, [ahead + 1])
     }
 
     /// A note the panel adds where its module has none is inserted, never
@@ -26786,46 +26787,42 @@ final class NoteSaveStampTests: XCTestCase {
     /// present at that time, so a deletion made just after it, even by the
     /// clock alone, deletes it. Dated a second ahead with its presence at
     /// the clock, as before, such a deletion lost.
-    func testEachNoteChoiceIsDatedNowAndDeletedByALaterDeletion() throws {
-        for resolution in [ConflictResolution.keepLocal, .keepCloud, .keepBoth] {
-            // Both copies dated ahead of the clock and of the row stored
-            // here: the choice comes after them, or the next pass raises the
-            // same disagreement again.
-            let id = NoteEntry.panelID(moduleId: moduleID, verseId: verse)
-            try database.write { db in try db.execute(sql: "DELETE FROM note_entries WHERE id = ?", arguments: [id]) }
-            try carriedIn(note("Stored here.", modified: 1_700_000_000))
-            let aheadConflict = NoteConflict(
-                id: String(verse), verseId: verse,
-                localEntry: note("Written here.", modified: ahead), cloudEntry: note("Written there.", modified: ahead)
-            )
-            try ModuleSyncManager(database: database).saveNoteChoice(aheadConflict, resolution: resolution, moduleId: moduleID)
-            XCTAssertEqual(try stored(id)?.lastModified, ahead + 1, "after both copies: \(resolution)")
+    func testEachNoteChoiceIsDatedNowAndDeletedByALaterDeletion() async throws {
+        try await UserModulesFixture.move([.notes], in: database)
+        let library = database.phone.library
+        let manager = ModuleSyncManager(database: database)
+        await manager.initialConflictLoad?.value
+        let store = NotesStore(database: database, manager: manager)
+        /// The second a choice between two copies of a note is stored as.
+        func choose(_ resolution: ConflictResolution, at verse: Int, modified: Int) async throws -> Int {
+            func copy(_ text: String) -> LampVerseNote {
+                .init(id: "\(moduleID):\(verse)", moduleID: moduleID, reference: verse, content: text,
+                      lastModified: Date(timeIntervalSince1970: TimeInterval(modified)))
+            }
+            try await library.saveVerseNote(copy("Written here."), preserveLastModified: true)
+            let file = database.documentsURL.appendingPathComponent("\(moduleID).lamp")
+            try LampPersonalNotesFile.archive([copy("Written there.")], moduleID: moduleID).write(to: file)
+            _ = try await library.setAsideSyncConflicts(from: file)
+            let shown = try await store.conflicts(droppingSettled: false)
+            let last = try await store.resolve(XCTUnwrap(shown?.conflicts.first), in: moduleID, keeping: resolution)
+            XCTAssertTrue(last, "\(resolution)")
+            let saved = try await library.verseNotes(reference: verse, moduleID: moduleID)
+            XCTAssertEqual(saved.count, 1, "\(resolution)")
+            return Int(try XCTUnwrap(saved.first).lastModified.timeIntervalSince1970)
         }
+        // Each at verses of its own, so no earlier case's presence stands in.
         for (index, resolution) in [ConflictResolution.keepLocal, .keepCloud, .keepBoth].enumerated() {
-            // A verse of its own, so no earlier case's presence stands in.
-            let verse = self.verse + 100 + index
-            let id = NoteEntry.panelID(moduleId: moduleID, verseId: verse)
-            func note(_ text: String, modified: Int) -> NoteEntry {
-                NoteEntry(id: id, moduleId: moduleID, verseId: verse, title: nil, content: text,
-                          verseRefs: nil, lastModified: modified, footnotes: nil)
-            }
-            let here = note("Written here.", modified: 1_700_000_000)
-            try carriedIn(here)
-            let conflict = NoteConflict(
-                id: String(verse), verseId: verse,
-                localEntry: here, cloudEntry: note("Written there.", modified: 1_700_000_000)
-            )
-            let before = Int(Date().timeIntervalSince1970)
-            try ModuleSyncManager(database: database).saveNoteChoice(conflict, resolution: resolution, moduleId: moduleID)
-            let after = Int(Date().timeIntervalSince1970)
+            // Dated ahead of the clock: the choice comes after both copies,
+            // or the next pass raises the same disagreement again.
+            let late = try await choose(resolution, at: verse + index, modified: ahead)
+            XCTAssertEqual(late, ahead + 1, "after both copies: \(resolution)")
 
-            let second = try XCTUnwrap(stored(id)?.lastModified, "\(resolution)")
-            if before == after {
-                XCTAssertEqual(second, before, "dated now, not ahead of the clock: \(resolution)")
-            } else {
-                XCTAssertLessThanOrEqual(second, after, "dated now, not ahead of the clock: \(resolution)")
-            }
-            var ledger = try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }
+            let before = Int(Date().timeIntervalSince1970)
+            let second = try await choose(resolution, at: verse + 100 + index, modified: 1_700_000_000)
+            let after = Int(Date().timeIntervalSince1970)
+            XCTAssertTrue((before...after).contains(second), "dated now, not ahead of the clock: \(resolution)")
+            let id = "\(moduleID):\(verse + 100 + index)"
+            var ledger = try await library.personalDeletionLedger()
             let presence = try XCTUnwrap(ledger.entry(.note, id)?.presentSince)
             XCTAssertGreaterThanOrEqual(presence, Int64(second) * 1_000, "\(resolution)")
             // A deletion by the clock just after the choice deletes it.

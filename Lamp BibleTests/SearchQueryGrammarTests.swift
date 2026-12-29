@@ -17,10 +17,11 @@ final class SearchQueryGrammarTests: XCTestCase {
             "faith without works is dead", "faith works through love", "self-control and patience",
         ].enumerated() {
             let reference = 43_001_001 + index
-            try store.saveImportedNoteEntry(NoteEntry(id: "\(notesID):\(index)", moduleId: notesID,
+            try store.saveImportedNoteEntry(NoteEntry(id: "\(notesID):\(reference)", moduleId: notesID,
                 verseId: reference, title: "Fixture", content: text))
             verses[reference] = text
         }
+        try await UserModulesFixture.move([.notes], in: store)
         try await UserModulesFixture.installTranslation(translationID, name: "Search fixture", verses: verses, in: store)
     }
 
@@ -36,7 +37,8 @@ final class SearchQueryGrammarTests: XCTestCase {
         filter.translationIds = [translationID]
         filter.includeBundledDictionaries = false
         let translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
-        return try ModuleSearch(database: store, translationDb: translations).search(query: query, filter: filter)
+        return try await ModuleSearch(database: store, translationDb: translations)
+            .searchByKind(query: query, filter: filter).results
     }
 
     func testNotesAndVersesAgreeOnWordsAndQuotedPhrases() async throws {

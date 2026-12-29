@@ -1814,7 +1814,7 @@ final class VerseListFocusTests: XCTestCase {
             defer { withExtendedLifetime(suite) {} }
             let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
             tools.showChat()
-            let database = try UserModulesFixture.empty(in: self)
+            let database = try await UserModulesFixture.claimed(in: self)
             let notes = Notes(NotesStore(database: database, manager: FixtureManager(database: database)))
             (notes.asked, notes.focus) = (nil, NoteEditorFocus())
             let shown = Hosted(Panel(notes: notes, tools: tools))
