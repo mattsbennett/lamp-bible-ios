@@ -1264,6 +1264,45 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(try library.path(moduleID: "HEB1", type: .translation, name: retired.name), translationPath)
     }
 
+    /// A damaged module file can hold no title, which used to stop the app.
+    /// Picked by hand, it is refused and the library is as it was.
+    func testAPickedModuleWithNoTitleIsRefused() async throws {
+        let store = try await UserModulesFixture.claimed(in: self)
+        let layouts: [(type: ModuleType, table: String, sql: String)] = [
+            (.translation, "translation_meta", "id TEXT, name TEXT, abbreviation TEXT, language TEXT"),
+            (.dictionary, "module_metadata", "id TEXT, name TEXT, language TEXT); CREATE TABLE dictionary_entries (id TEXT"),
+            (.book, "book_modules", "id TEXT, title TEXT, language TEXT); CREATE TABLE book_sections (id TEXT"),
+            (.plan, "plans", "id TEXT, name TEXT"),
+            (.quiz, "quiz_modules", "id TEXT, name TEXT); CREATE TABLE quiz_questions (id TEXT"),
+            (.commentary, "series_meta", "id TEXT, name TEXT, abbreviation TEXT, language TEXT); CREATE TABLE commentary_units (id TEXT")
+        ]
+        for (type, table, columns) in layouts {
+            func pick(_ id: String, name: String) async throws {
+                let folder = store.documentsURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let file = folder.appendingPathComponent("module.sqlite"), picked = folder.appendingPathComponent("\(id).lamp")
+                let queue = try DatabaseQueue(path: file.path)
+                try await queue.write {
+                    let title = type == .book ? "title" : "name"
+                    try $0.execute(sql: "CREATE TABLE \(table) (\(columns)); INSERT INTO \(table) (id, \(title)) VALUES ('\(id)', \(name))")
+                }
+                try queue.close()
+                try LampPublishedSQLite.pack(fileAt: file, to: picked)
+                try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: picked, moduleType: type)
+            }
+            let library = store.phone.library, titled = "titled-\(type.rawValue)"
+            try await pick(titled, name: "'Study'")
+            let before = try await library.installedModules().map(\.id)
+            XCTAssertTrue(before.contains(titled), type.rawValue)
+            do {
+                try await pick("untitled", name: "NULL")
+                XCTFail("Took in a module with no title: \(type)")
+            } catch {}
+            let after = try await library.installedModules().map(\.id)
+            XCTAssertEqual(after, before, type.rawValue)
+        }
+    }
+
     func testClaimedHandImportPublishesOnPassAndHandRemovalTombstonesIt() async throws {
         let (store, server, evidence) = try await agreed(only: .quiz)
         await conversion(store).run(evidence)
