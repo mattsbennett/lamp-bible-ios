@@ -693,8 +693,9 @@ class ModuleDatabase {
         }
     }
 
-    /// What a list of modules says of the kinds it leaves out as they are
-    /// still unclaimed.
+    /// What a list of modules says of the kinds still unclaimed. It leaves
+    /// out their highlights, notes and writing; what is installed of the
+    /// others is listed, but can't be changed.
     var unlistedNotice: String? {
         let kinds = ModuleType.allCases.filter { !claimedKinds.contains($0) }
         return kinds.isEmpty ? nil : KindNotReady.notice(ModuleType.list(kinds))
