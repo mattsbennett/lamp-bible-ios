@@ -93,13 +93,10 @@ final class PersonalWriteClaimTests: XCTestCase {
         refused(.notes, try store.removePendingModuleConflict(moduleId: "notes", type: .notes, key: conflict.id))
     }
 
-    func testWritingsHeldCopiesPictureImportUndoAndConflict() async throws {
+    func testWritingsHeldCopiesAndConflict() async throws {
         let (store, _) = try UserModulesFixture.personal(in: self)
         let manager = ModuleSyncManager(database: store)
         await manager.initialConflictLoad?.value
-        let adapter = try await WritingStore(database: store, manager: manager).importStore(newWritingsInto: "journal")
-        let importer = try XCTUnwrap(adapter.legacy)
-        let writing = try XCTUnwrap(importer.importableWritings().first { $0.id == "evening" })
         var entry = try XCTUnwrap(store.getDevotionalEntry(id: "evening"))
         let second = try XCTUnwrap(entry.lastModified)
         let local = try XCTUnwrap(entry.toDevotional())
@@ -114,13 +111,7 @@ final class PersonalWriteClaimTests: XCTestCase {
         refused(.devotional, try store.deleteDevotionalEntry(id: entry.id))
         refused(.devotional, try store.resetPersonalModule(moduleId: "journal"))
         refused(.devotional, try store.importDevotionalEntries([entry]))
-        refused(.devotional, try DevotionalStorage(database: store).deleteAllDevotionals(moduleId: "journal"))
         refused(.devotional, try store.write { try ModuleDatabase.recordWritingDeletion($0, entry.id) })
-        refused(.devotional, try importer.saveImportedWriting(writing, expecting: writing))
-        refused(.devotional, try importer.deleteImportedWriting(id: writing.id, expecting: writing))
-        refused(.devotional, try ModuleSyncManager(database: store).saveDevotionalChoice(
-            conflict, resolution: .keepCloud, moduleId: "journal"
-        ))
         refused(.devotional, try store.removePendingModuleConflict(moduleId: "journal", type: .devotional, key: entry.id))
         refused(.devotional, try store.deleteDevotionalsForSubscription(subscriptionId: "feed"))
         refused(.devotional, try store.savePublication(DevotionalPublication(name: "Reading")))

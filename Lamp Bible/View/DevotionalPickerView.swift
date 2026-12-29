@@ -477,12 +477,7 @@ struct DevotionalPickerView: View {
         Task {
             do {
                 let pending = try await WritingImporter.plan(urls, access: access, since: since)
-                do {
-                    devotionalModules = try await WritingStore.shared.modules()
-                } catch {
-                    // The legacy sheet can still use its current destinations.
-                    if WritingStore.shared.usesLibrary { throw error }
-                }
+                devotionalModules = try await WritingStore.shared.modules()
                 try WritingStore.shared.database.personalWrites.check(since: since)
                 pendingWritingImport = pending
             } catch PersonalWriteEnded.wiped {
@@ -826,7 +821,7 @@ struct DevotionalPickerView: View {
             guard let entry else { return missing() }
             guard let whole = entry.toDevotional() else { return failed(CocoaError(.fileReadCorruptFile)) }
             let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-            WritingStore.logger.notice("WRITING OPEN store=\(store.usesLibrary ? "library" : "legacy", privacy: .public) ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
+            WritingStore.logger.notice("WRITING OPEN ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
             show(LinkedWriting(devotional: whole, moduleId: moduleId, files: files, openedAfter: openedAfter, since: since))
         } catch {
             guard !Task.isCancelled else { return }
@@ -869,9 +864,6 @@ struct DevotionalPickerView: View {
                 isLoading = true
             }
             do {
-                // Ensure the default devotionals module exists
-                do { try await WritingStore.shared.ensureMyWriting(since: since) } catch is PersonalWriteEnded {}
-
                 let loaded = try await Task.detached(priority: .userInitiated) {
                     let modules = try await WritingStore.shared.modules()
                     let moduleId = Self.selection(requestedModuleId, in: modules)
@@ -896,17 +888,13 @@ struct DevotionalPickerView: View {
                 listedSince = since
             } catch {
                 guard generation == loadGeneration else { return }
-                if WritingStore.shared.usesLibrary {
-                    if !LampExactID.same(requestedModuleId, lastLoadedModuleId) {
-                        devotionals = []
-                        devotionalsVersion &+= 1
-                        availableTags = []
-                        availableCategories = []
-                    }
-                    openError = error.localizedDescription
-                } else {
-                    print("Failed to load devotionals: \(error)")
+                if !LampExactID.same(requestedModuleId, lastLoadedModuleId) {
+                    devotionals = []
+                    devotionalsVersion &+= 1
+                    availableTags = []
+                    availableCategories = []
                 }
+                openError = error.localizedDescription
             }
             if generation == loadGeneration { isLoading = false }
         }
@@ -919,12 +907,9 @@ struct DevotionalPickerView: View {
         Task {
             for devotional in toDelete {
                 do {
-                    try await WritingStore.shared.delete(
-                        id: devotional.meta.id, moduleId: moduleId, copySavedAt: devotional.meta.lastModified,
-                        since: since
-                    )
+                    try await WritingStore.shared.delete(id: devotional.meta.id, moduleId: moduleId, since: since)
                 } catch {
-                    print("Failed to delete devotional: \(error)")
+                    report(error, "Failed to delete devotional")
                 }
             }
             await MainActor.run {
@@ -933,13 +918,18 @@ struct DevotionalPickerView: View {
         }
     }
 
+    /// Writing that isn't set up is said; nothing else that fails here is.
+    private func report(_ error: Error, _ what: String) {
+        if error is ModuleDatabase.KindNotReady { openError = error.localizedDescription } else { print("\(what): \(error)") }
+    }
+
     private func exportAll() {
         Task {
             do {
                 let urls = try await DevotionalImportExportManager.shared.exportAllDevotionals(moduleId: selectedModuleId)
                 print("Exported \(urls.count) devotionals")
             } catch {
-                print("Export failed: \(error)")
+                report(error, "Export failed")
             }
         }
     }
@@ -950,7 +940,7 @@ struct DevotionalPickerView: View {
                 let url = try await DevotionalImportExportManager.shared.exportAllToSingleFile(moduleId: selectedModuleId)
                 print("Exported to \(url.path)")
             } catch {
-                print("Export failed: \(error)")
+                report(error, "Export failed")
             }
         }
     }

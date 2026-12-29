@@ -87,7 +87,7 @@ enum WritingDocuments {
         if let source {
             WritingReviewTexts.shared.remember(source.text, for: opener, document: name)
         }
-        let write = try await store.database.personalWrites.entry(since: since)
+        let write = try await store.enter(since: since)
         defer { write.end() }
         // Recovered since it was opened, so it isn't there yet, unless
         // another view of it saved it there.
@@ -147,7 +147,7 @@ enum WritingDocuments {
     ) async throws -> WritingDocumentContents? {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
-        let write = try await store.database.personalWrites.entry(since: since)
+        let write = try await store.enter(since: since)
         defer { write.end() }
         let opener = opened.beside ?? writingID, writingID = line?.home(of: writingID) ?? writingID
         let taking = takingAlong(name, from: opener, line)
@@ -220,7 +220,7 @@ enum WritingDocuments {
     ) async throws -> String {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
-        let write = try await store.database.personalWrites.entry(since: since)
+        let write = try await store.enter(since: since)
         defer { write.end() }
         let device = LibrarySyncPass.deviceName
         let writingID = line?.home(of: writingID) ?? writingID
@@ -244,8 +244,7 @@ enum WritingDocuments {
 
     /// Writes a document as the person's own save, which core records against
     /// a deletion of its writing made earlier on another device. Nil if the
-    /// file changed meanwhile. Before the library holds writing there is
-    /// nowhere to record it. Gives what's stored, which has other links than
+    /// file changed meanwhile. Gives what's stored, which has other links than
     /// `data` where it was `taking` it along.
     nonisolated private static func put(
         _ data: Data, writingID: String, name: String, replacing expected: Data?, _ taking: TakingAlong? = nil,
@@ -256,10 +255,6 @@ enum WritingDocuments {
             guard !taking.wasDeleted(name, documents) else { return nil }
             return try documents.takeAlong(name, taking.links, saving: data, over: expected, takingOld: taking.old)
                 .map { ($0.data, $0.outcome) }
-        }
-        guard store.usesLibrary else {
-            return try documents.write(data, writingID: writingID, name: name, replacing: expected)
-                ? (data, .nothingToRecord) : nil
         }
         return try documents.write(
             data, writingID: writingID, name: name, replacing: expected,
@@ -381,7 +376,7 @@ enum WritingDocuments {
     static func takeAlong(
         _ name: String, from writingID: String, _ line: WritingSaveLine, store: WritingStore, since: Int
     ) async -> Bool {
-        guard let write = try? await store.database.personalWrites.entry(since: since) else { return false }
+        guard let write = try? await store.enter(since: since) else { return false }
         defer { write.end() }
         return await take(name, from: writingID, line, store: store, in: write)
     }
@@ -456,7 +451,7 @@ enum WritingDocuments {
     ) async throws -> String? {
         let files = OpenFiles.Hold(writing: line?.home(of: writingID) ?? writingID)
         defer { files.end() }
-        let write = try await store.database.personalWrites.entry(since: since)
+        let write = try await store.enter(since: since)
         defer { write.end() }
         let source = libraryEndpoint(for: store.manager.getStorage())?.librarySource
         let device = LibrarySyncPass.deviceName
@@ -1413,10 +1408,9 @@ struct WritingDocumentPage: View {
         // One at a time: the next waits, and saves what's there then.
         guard !saving else { return scheduleSave() }
         // Through the door before `saving`, which others inside wait on.
-        let door = store.database.personalWrites
         let write: PersonalWriteDoor.Entry
-        do { write = try await door.entry(since: since) } catch { return refused(error) }
-        await door.run(as: write) { await save(over: opened) }
+        do { write = try await store.enter(since: since) } catch { return refused(error) }
+        await store.database.personalWrites.run(as: write) { await save(over: opened) }
     }
 
     private func save(over opened: WritingDocumentContents) async {
@@ -1685,7 +1679,7 @@ struct WritingDocumentPage: View {
             guard let line, let links = line.links(from: heldBeside) else { return false }
             let there = await Task.detached { links.relinked(held.bytes) }.value
             if there == stored.bytes { return self.held?.bytes == held.bytes }
-            guard !isLast, let write = try? await store.database.personalWrites.entry(since: since) else { return false }
+            guard !isLast, let write = try? await store.enter(since: since) else { return false }
             await line.renewLinks(links, store: store)
             write.end()
         }
@@ -1762,7 +1756,7 @@ struct WritingDocumentPage: View {
             dismiss()
         } catch PersonalWriteEnded.wiped {
         } catch {
-            problem = error.localizedDescription
+            problem = isEdit(text) ? ModuleDatabase.notice(of: error) : error.localizedDescription
         }
     }
 }
@@ -2037,7 +2031,7 @@ struct WritingFileView: View {
                 working = false
             }
             let write: PersonalWriteDoor.Entry
-            do { write = try await store.database.personalWrites.entry(since: since) } catch {
+            do { write = try await store.enter(since: since) } catch {
                 // The mark is still there; nothing says it was read.
                 return
             }
@@ -2083,7 +2077,7 @@ struct WritingFileView: View {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
         let write: PersonalWriteDoor.Entry
-        do { write = try await store.database.personalWrites.entry(since: since) } catch {
+        do { write = try await store.enter(since: since) } catch {
             if error as? PersonalWriteEnded != .wiped { refusal = error.localizedDescription }
             return
         }
@@ -2817,7 +2811,7 @@ struct WritingDocumentEditor: View {
         } catch PersonalWriteEnded.wiped {
             dismiss()
         } catch {
-            problem = error.localizedDescription
+            problem = isEdited ? ModuleDatabase.notice(of: error) : error.localizedDescription
         }
     }
 }

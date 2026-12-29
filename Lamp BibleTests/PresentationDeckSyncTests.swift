@@ -115,27 +115,6 @@ final class PresentationDeckSyncTests: XCTestCase {
         XCTAssertEqual(decks.entries().count, 6, "nothing is removed")
     }
 
-    func testEveryWritingHeldIsReadInCapitals() throws {
-        let database = ModuleDatabase.shared
-        let moduleID = "deck-writings-\(UUID().uuidString)"
-        try database.saveModule(Module(
-            id: moduleID, type: .devotional, name: "Writings", filePath: "writings.lamp"
-        ))
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleID)
-            try? database.deleteModule(id: moduleID)
-        }
-        let writingID = UUID().uuidString.lowercased()
-        try database.saveDevotionalEntry(DevotionalEntry(
-            from: Devotional(
-                meta: DevotionalMeta(id: writingID, title: "Held"),
-                content: .blocks([.paragraph("Body")])
-            ),
-            moduleId: moduleID
-        ))
-        XCTAssertTrue(try ModuleDatabase.shared.getAllWritingIDs().contains(writingID.uppercased()))
-    }
-
     func testArchivePullStoresPublishedDecks() async throws {
         let archive = LampSyncArchive(entries: [
             try deckEntry(deck(id: "a", title: "Living Hope"), modifiedAt: .init(timeIntervalSince1970: 100)),

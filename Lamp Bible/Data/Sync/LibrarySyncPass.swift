@@ -448,9 +448,7 @@ struct LibrarySyncPass {
     /// walk names each file under /private/var though Documents is under
     /// /var, so both are standardized before one is taken from the other, as
     /// core takes a book's pictures.
-    nonisolated static func mediaFiles(
-        in documents: URL, directory: String, under prefix: String? = nil
-    ) -> [String: URL] {
+    nonisolated static func mediaFiles(in documents: URL, directory: String) -> [String: URL] {
         let root = documents.appendingPathComponent(directory, isDirectory: true)
         guard let files = FileManager.default.enumerator(
             at: root, includingPropertiesForKeys: [.isRegularFileKey]
@@ -459,9 +457,7 @@ struct LibrarySyncPass {
         for case let url as URL in files
         where (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
             guard !isTemporaryMedia(url), let relative = LampPath.relativePath(of: url, under: root) else { continue }
-            let path = "\(directory)/\(relative)"
-            if let prefix, LampPath.removingPrefix(prefix, from: path) == nil { continue }
-            media[path] = url
+            media["\(directory)/\(relative)"] = url
         }
         return media
     }

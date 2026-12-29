@@ -71,41 +71,6 @@ enum ModuleDocumentError: LocalizedError, Equatable {
     }
 }
 
-/// A collection can go away between loads, even in the same session.
-/// Only callers that overlap share the check. The database work runs
-/// off the main actor in insertModule.
-@MainActor
-private final class DefaultCollectionCreation {
-    nonisolated init() {}
-
-    private var current: Task<Void, Error>?
-
-    func run(_ create: @escaping @MainActor () async throws -> Void) async throws {
-        try Task.checkCancellation()
-        while let attempt = current {
-            let result = await attempt.result
-            try Task.checkCancellation()
-            // Only the owner left its screen. Start or join a fresh attempt.
-            if case .failure(is CancellationError) = result { continue }
-            return try result.get()
-        }
-
-        let attempt = Task {
-            defer { current = nil }
-            try Task.checkCancellation()
-            try await create()
-        }
-        current = attempt
-        let result = await withTaskCancellationHandler {
-            await attempt.result
-        } onCancel: {
-            attempt.cancel()
-        }
-        try Task.checkCancellation()
-        try result.get()
-    }
-}
-
 /// Takes translations in one at a time, so whether one is here can't change
 /// between asking and installing it.
 @MainActor
@@ -152,7 +117,6 @@ class ModuleSyncManager: ObservableObject {
 
     /// One pass at a time, archive or library.
     var isSyncing = false
-    private let devotionalCreation = DefaultCollectionCreation()
 
     @MainActor @Published private(set) var rescueNotice: LampRescueNotice?
     @MainActor @Published private(set) var phoneWorkspaceNoticeID: UUID?
@@ -1181,25 +1145,6 @@ class ModuleSyncManager: ObservableObject {
         return exports(a, as: b) || exports(b, as: a)
     }
 
-    /// Conflicts stored before the comparison above knew better: both sides
-    /// say the same thing, so there is nothing for anyone to choose. They
-    /// would otherwise stay until the remote file changed again, and block
-    /// publishing the module meanwhile.
-    private func dropSettledPendingConflicts() throws {
-        if let devotionals = try database.firstPendingModuleConflicts(
-            type: .devotional, as: DevotionalConflict.self
-        ) {
-            for conflict in devotionals.conflicts where Self.sameDevotionalContent(
-                DevotionalEntry(from: conflict.localEntry, moduleId: devotionals.moduleId),
-                DevotionalEntry(from: conflict.cloudEntry, moduleId: devotionals.moduleId)
-            ) {
-                _ = try database.removePendingModuleConflict(
-                    moduleId: devotionals.moduleId, type: .devotional, key: conflict.id
-                )
-            }
-        }
-    }
-
     @MainActor
     func resolveConflict(_ conflict: NoteConflict, resolution: ConflictResolution) {
         guard let moduleId = conflictModuleId,
@@ -1287,37 +1232,6 @@ class ModuleSyncManager: ObservableObject {
 
     // MARK: - Devotional Conflict Resolution
 
-    func oldWritingConflicts(droppingSettled: Bool) throws -> (moduleId: String, conflicts: [DevotionalConflict])? {
-        if droppingSettled && dropsSettledConflicts { try dropSettledPendingConflicts() }
-        return try database.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
-    }
-
-    /// True only when this choice settled the last conflict in its module.
-    func resolveOldWritingConflict(
-        _ conflict: DevotionalConflict, in moduleId: String, keeping choice: DevotionalConflictResolution
-    ) throws -> Bool {
-        guard choice != .dismiss else { return false }
-        return try database.writePersonal(.devotional) { db in
-            guard let payload = try Data.fetchOne(db, sql: """
-                SELECT payload FROM sync_pending_module_conflicts
-                WHERE module_id = ? AND type = ? AND entry_key = ?
-                """, arguments: [moduleId, ModuleType.devotional.rawValue, conflict.id])
-            else { return false }
-
-            // A pass can replace the pair under the same key while the choice
-            // waits. Compare every field by bytes, independent of JSON key order.
-            let pending = try JSONDecoder().decode(DevotionalConflict.self, from: payload)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .sortedKeys
-            guard try encoder.encode(pending) == encoder.encode(conflict) else { return false }
-
-            try saveDevotionalChoice(conflict, resolution: choice, moduleId: moduleId, in: db)
-            return try !ModuleDatabase.removePendingModuleConflict(
-                moduleId: moduleId, type: .devotional, key: conflict.id, in: db
-            )
-        }
-    }
-
     @MainActor
     func resolveDevotionalConflict(_ conflict: DevotionalConflict, resolution: DevotionalConflictResolution) {
         guard let moduleId = devotionalConflictModuleId,
@@ -1342,7 +1256,7 @@ class ModuleSyncManager: ObservableObject {
                 resolvingWritings[module] = nil
                 return
             } catch {
-                if conflict.libraryID != nil { refusal = error.localizedDescription }
+                refusal = error.localizedDescription
                 print("[DevotionalSync] Failed to resolve conflict: \(error)")
             }
             resolvingWritings[module]?.remove(key)
@@ -1369,52 +1283,6 @@ class ModuleSyncManager: ObservableObject {
                 do { try await writingStore.publish(moduleId: moduleId) }
                 catch { print("[DevotionalSync] Failed to export resolved conflict: \(error)") }
             }
-        }
-    }
-
-    /// Writes the copy, or copies, the person chose for a writing's conflict,
-    /// nothing more: as an edit made here is saved, by core, dated after both
-    /// copies and any deletion, and recorded present at that time. Dated a
-    /// second ahead with its presence at the clock, as before, a deletion
-    /// made just after the choice on another device lost to it.
-    func saveDevotionalChoice(
-        _ conflict: DevotionalConflict, resolution: DevotionalConflictResolution, moduleId: String
-    ) throws {
-        try database.writePersonal(.devotional) { db in
-            try saveDevotionalChoice(conflict, resolution: resolution, moduleId: moduleId, in: db)
-        }
-    }
-
-    private func saveDevotionalChoice(
-        _ conflict: DevotionalConflict, resolution: DevotionalConflictResolution, moduleId: String, in db: Database
-    ) throws {
-        let bothCopies = [conflict.localEntry.meta.lastModified, conflict.cloudEntry.meta.lastModified]
-            .compactMap { $0 }.max()
-        switch resolution {
-        case .dismiss:
-            return
-        case .keepLocal:
-            guard let entry = try DevotionalEntry.fetchOne(db, key: conflict.id) else {
-                throw ModuleSyncError.moduleNotFound(conflict.id)
-            }
-            _ = try ModuleDatabase.saveNewDevotionalEntry(entry, datedAfter: bothCopies, in: db)
-
-        case .keepCloud:
-            // Replace local with cloud version
-            let entry = DevotionalEntry(from: conflict.cloudEntry, moduleId: moduleId)
-            _ = try ModuleDatabase.saveNewDevotionalEntry(entry, datedAfter: bothCopies, in: db)
-
-        case .keepBoth:
-            guard let localEntry = try DevotionalEntry.fetchOne(db, key: conflict.id) else {
-                throw ModuleSyncError.moduleNotFound(conflict.id)
-            }
-            _ = try ModuleDatabase.saveNewDevotionalEntry(localEntry, datedAfter: bothCopies, in: db)
-            // Keep local, add cloud as new entry with modified ID.
-            var cloudDevotional = conflict.cloudEntry
-            cloudDevotional.meta.id = UUID().uuidString
-            cloudDevotional.meta.title = "[From other device] \(conflict.cloudEntry.meta.title)"
-            let entry = DevotionalEntry(from: cloudDevotional, moduleId: moduleId)
-            _ = try ModuleDatabase.saveNewDevotionalEntry(entry, in: db)
         }
     }
 
@@ -1534,18 +1402,6 @@ class ModuleSyncManager: ObservableObject {
     /// marks), where the library syncs.
     func scheduleLibraryPass() async {
         guard let storage = await getStorage(),
-              let endpoint = libraryEndpoint(for: storage) else { return }
-        await LibrarySyncPass.schedule(on: endpoint)
-    }
-
-    /// Marks an edited module for the library pass to publish, and asks for
-    /// a pass. A library that has not moved yet keeps the mark until it has.
-    @concurrent func exportModule(id: String) async throws {
-        guard let module = try database.registry.getModule(id: id) else {
-            throw ModuleSyncError.moduleNotFound(id)
-        }
-        try database.markPendingModulePublication(moduleId: id, type: module.type)
-        guard database.isAppDatabase, let storage = await getStorage(),
               let endpoint = libraryEndpoint(for: storage) else { return }
         await LibrarySyncPass.schedule(on: endpoint)
     }
@@ -1713,29 +1569,6 @@ class ModuleSyncManager: ObservableObject {
             destinationURL: folder.appendingPathComponent("\(moduleID).lamp")
         )
         return try Data(contentsOf: compiled.outputURL)
-    }
-
-    // MARK: - Default collections
-
-    /// The insert also marks the new collection for publication.
-    private func ensureDefaultCollection(_ module: Module) async throws {
-        if try await database.insertModule(module, creation: .defaultCollection), database.isAppDatabase {
-            await scheduleLibraryPass()
-        }
-    }
-
-    @MainActor func ensureDefaultDevotionalsModule() async throws {
-        try await devotionalCreation.run {
-            try await self.ensureDefaultCollection(Module(
-                id: WritingCollection.id,
-                type: .devotional,
-                name: "My Devotionals",
-                description: "Personal devotional writings",
-                filePath: "\(WritingCollection.id).lamp",
-                isEditable: true,
-                createdAt: Int(Date().timeIntervalSince1970)
-            ))
-        }
     }
 }
 

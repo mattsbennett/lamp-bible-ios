@@ -14,9 +14,6 @@ struct PendingWritingImport: Identifiable {
     /// The folder or file chosen, as the sheet names it.
     let sourceName: String
     let plan: LampWritingImportPlan
-    /// The writings the plan compared with, exactly as stored then, which
-    /// applying checks each write against.
-    var planned: [String: Data] = [:]
     /// For the iCloud drop folder: what it held when planned, so a plan the
     /// person cancelled isn't offered again until the folder changes.
     var dropFolderFingerprint: String?

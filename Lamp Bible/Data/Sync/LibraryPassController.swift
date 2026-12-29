@@ -1200,15 +1200,13 @@ extension LibrarySyncPass {
     /// so a collection sent only to an earlier server, or a picture whose
     /// upload failed in a pass that sent the rest, still is. A writing held
     /// over a picture link is unsent and the others in its collection aren't,
-    /// once a pass has run; until then each of them reads as unsent.
+    /// once a pass has run; until then each of them reads as unsent. Before
+    /// the library holds writing there is none to be.
     @concurrent nonisolated static func hasUnsentWriting(
         _ writingID: String, inModule moduleID: String, source: String,
         database: ModuleDatabase = .shared
     ) async -> Bool {
-        let claimed = database.isClaimed(.devotional)
-        if !claimed, (try? database.registry.getModule(id: moduleID)) == nil {
-            return false
-        }
+        guard (try? database.requireClaimed(.devotional)) != nil else { return false }
         guard let records = try? database.libraryRecords(source: source) else { return true }
         let unlisted: Set<String>
         if database.isSyncClaimed {
@@ -1235,84 +1233,44 @@ extension LibrarySyncPass {
             return unlisted.contains { LampWritingWorkspaceLayout.document(ofPath: $0)?.folder == folder }
         }
         let collection = "\(ModuleType.devotional.libraryFolder)/\(moduleID).lamp"
-        if claimed {
-            // The stamp covers other kinds too, and can advance even on
-            // a failed upload. Core compares what a pass would send with
-            // this source's copy, and the stamp catches an edit meanwhile.
-            let library = database.phone.library
-            do {
-                let before = try await library.personalChangeStamp()
-                if !LampExactID.same(moduleID, WritingCollection.id),
-                   try await library.editableModule(id: moduleID)?.kind != .devotional {
-                    guard try await library.checkedModules().contains(where: {
-                        $0.kind == .devotional && LampExactID.same($0.id, moduleID)
-                    }) else { return false }
-                    return unsentDocuments()
-                }
-                let record = records.record(collection, in: source)
-                if try await library.isWritingUnsent(
-                    writingID, inModule: moduleID, agreedDigest: record?.uploadedDigest
-                ) { return true }
-                guard try await library.personalChangeStamp() == before,
-                      record?.pendingRevision == nil, !unlisted.contains(collection) else { return true }
-            } catch { return true }
-        } else {
-            guard let exported = exportDigest(ofCollection: moduleID), !unsent(collection, digest: exported)
-            else { return true }
-        }
+        // The stamp covers other kinds too, and can advance even on
+        // a failed upload. Core compares what a pass would send with
+        // this source's copy, and the stamp catches an edit meanwhile.
+        let library = database.phone.library
+        do {
+            let before = try await library.personalChangeStamp()
+            if !LampExactID.same(moduleID, WritingCollection.id),
+               try await library.editableModule(id: moduleID)?.kind != .devotional {
+                guard try await library.checkedModules().contains(where: {
+                    $0.kind == .devotional && LampExactID.same($0.id, moduleID)
+                }) else { return false }
+                return unsentDocuments()
+            }
+            let record = records.record(collection, in: source)
+            if try await library.isWritingUnsent(
+                writingID, inModule: moduleID, agreedDigest: record?.uploadedDigest
+            ) { return true }
+            guard try await library.personalChangeStamp() == before,
+                  record?.pendingRevision == nil, !unlisted.contains(collection) else { return true }
+        } catch { return true }
         if unsentDocuments() { return true }
         let directory = LampSyncFolderLayout.devotionalMediaDirectory
         let own = "\(directory)/\(moduleID)/\(writingID)/"
-        if claimed {
-            // Match gather. A picture removed before its first sync can
-            // remain on disk, but no writing or endpoint names it.
-            let library = database.phone.library
-            do {
-                guard let writing = try await library.heldWriting(id: writingID) else { return false }
-                let known = records.sources[source]?.files.keys.filter { $0.utf8.starts(with: own.utf8) } ?? []
-                let media = LampSyncLocalFiles.devotionalMedia(
-                    for: [writing], remoteModuleID: moduleID, inLibraryAt: library.rootURL, members: Set(known)
-                )
-                // A picture that isn't here is none of this device's to send,
-                // and where it holds the writing back, that is asked above.
-                for file in media.candidates {
-                    if unsent(file.path, digest: try LampSyncContentRevision.digest(forFileAt: file.url)) { return true }
-                }
-                return false
-            } catch { return true }
-        }
-        let documents = database.documentsURL
-        return mediaFiles(in: documents, directory: directory, under: own).contains { path, url in
-            guard let digest = try? LampSyncContentRevision.digest(forFileAt: url) else { return true }
-            return unsent(path, digest: digest)
-        }
-    }
-
-    /// Before conversion, reuse a collection's digest while the database
-    /// generation and the collection's change count still match.
-    nonisolated private static let collectionDigests = NSLock()
-    nonisolated(unsafe) private static var collectionDigestsByID:
-        [String: (generation: UUID, changes: Int64, digest: String)] = [:]
-
-    /// A collection's export digest, as a pass would send it. The count is
-    /// read before the collection, so a change made while it's exported
-    /// counts as after it.
-    nonisolated private static func exportDigest(ofCollection moduleID: String) -> String? {
-        let database = ModuleDatabase.shared
-        guard let changes = try? database.devotionalCollectionChanges(moduleID: moduleID) else { return nil }
-        let generation = database.generation
-        collectionDigests.lock()
-        let kept = collectionDigestsByID[moduleID]
-        collectionDigests.unlock()
-        if let kept, kept.changes == changes, kept.generation == generation { return kept.digest }
-        guard let module = try? database.registry.getModule(id: moduleID),
-              let exported = try? ModuleSyncManager.shared.exportDevotionalModuleToSQLite(module)
-        else { return nil }
-        let taken = digest(exported)
-        collectionDigests.lock()
-        collectionDigestsByID[moduleID] = (generation, changes, taken)
-        collectionDigests.unlock()
-        return taken
+        // Match gather. A picture removed before its first sync can
+        // remain on disk, but no writing or endpoint names it.
+        do {
+            guard let writing = try await library.heldWriting(id: writingID) else { return false }
+            let known = records.sources[source]?.files.keys.filter { $0.utf8.starts(with: own.utf8) } ?? []
+            let media = LampSyncLocalFiles.devotionalMedia(
+                for: [writing], remoteModuleID: moduleID, inLibraryAt: library.rootURL, members: Set(known)
+            )
+            // A picture that isn't here is none of this device's to send,
+            // and where it holds the writing back, that is asked above.
+            for file in media.candidates {
+                if unsent(file.path, digest: try LampSyncContentRevision.digest(forFileAt: file.url)) { return true }
+            }
+            return false
+        } catch { return true }
     }
 
     /// Coalesce edits and check the selected endpoint when the pass starts.

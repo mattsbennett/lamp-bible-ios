@@ -1205,7 +1205,6 @@ struct StudyUITestLibrary {
 
         let writings = WritingStore.shared
         let since = store.personalWrites.count
-        try await writings.ensureMyWriting(since: since)
         // A page longer than the screen, with a count of two figures to review.
         let marked = ProcessInfo.processInfo.arguments.contains("-lamp-marked-writing")
         let paragraphs = { (word: String) -> String in

@@ -338,7 +338,7 @@ struct ContentView: View {
                 let preview = try DevotionalSharingManager.shared.previewFile(url)
                 guard preview.devotionalCount > 0 else { return .failed("Could not read .lamp file.") }
                 // Stage while access is held. Only this copy outlives the read.
-                devotionalModules = try await Self.writingDestinations()
+                devotionalModules = try await WritingStore.shared.modules()
                 try WritingStore.shared.database.personalWrites.check(since: since)
                 let staged = try DevotionalSharingManager.shared.stageForImport(url)
                 devotionalImportPreview = preview
@@ -398,7 +398,7 @@ struct ContentView: View {
         }
         guard isFree, let pending = await WritingDropFolder.pendingImport(since: since), isFree else { return }
         do {
-            devotionalModules = try await Self.writingDestinations()
+            devotionalModules = try await WritingStore.shared.modules()
             try WritingStore.shared.database.personalWrites.check(since: since)
             guard isFree else { return }
             dropFolderImport = pending
@@ -412,17 +412,6 @@ struct ContentView: View {
     /// Module used when the recipient has only one place to put the devotional
     private var defaultDevotionalModuleId: String {
         devotionalModules.first(where: { $0.isEditable })?.id ?? WritingCollection.id
-    }
-
-    @concurrent nonisolated private static func writingDestinations() async throws -> [Module] {
-        do {
-            let since = ModuleDatabase.shared.personalWrites.count
-            do { try await WritingStore.shared.ensureMyWriting(since: since) } catch is PersonalWriteEnded {}
-            return try await WritingStore.shared.modules()
-        } catch {
-            if WritingStore.shared.usesLibrary { throw error }
-            return []
-        }
     }
 
     // A swipe and Cancel both leave the selection nil. Take the staged

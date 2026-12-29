@@ -737,9 +737,9 @@ final class LibraryNavigationTests: XCTestCase {
         let listing = ContinueDeckListing(storage: storage)
         let linked = LampPresentationDeck.starter(title: "Linked", source: .init(kind: .devotional, id: "w"))
         try storage.syncedStore.save(linked)
-        let hidden = await listing.cards(titles: .held([:]), keeps: [])
+        let hidden = await listing.cards(titles: .init(held: [:]), keeps: [])
         XCTAssertTrue(hidden.isEmpty)
-        let titles = WritingStore.Titles.held([LampExactID("w"): "Writing"])
+        let titles = WritingStore.Titles(held: [LampExactID("w"): "Writing"])
         let shown = await listing.cards(titles: titles, keeps: [])
         XCTAssertEqual(shown.map(\.title), ["Linked"])
         let cached = await listing.cards(titles: titles, keeps: []) { _ in

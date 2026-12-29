@@ -1373,12 +1373,10 @@ final class Lamp_BibleTests: XCTestCase {
         await coordinator.prepareForSettings()
         XCTAssertEqual(coordinator.settings.backend, .none)
         let manager = ModuleSyncManager(database: database)
-        async let firstWriting: Void = manager.ensureDefaultDevotionalsModule()
-        async let secondWriting: Void = manager.ensureDefaultDevotionalsModule()
-        try await firstWriting
-        try await secondWriting
-        XCTAssertTrue(try database.registry.getAllModules(type: .devotional)
-            .contains(where: { $0.isEditable }))
+        try await UserModulesFixture.move([.devotional], in: database)
+        let writings = try await WritingStore(database: database, manager: manager).modules()
+        XCTAssertEqual(writings.map(\.id), [WritingCollection.id])
+        XCTAssertEqual(writings.map(\.isEditable), [true])
     }
 
     // MARK: - Taking modules in
@@ -3753,101 +3751,31 @@ final class ModuleDatabaseSetAsideTests: XCTestCase {
 }
 
 final class ModuleDatabaseWriteTests: XCTestCase {
-    private final class FirstPassStore: ModuleDatabase {
-        private let lock = NSLock()
-        private var attempts = 0
-        var creations: Int { lock.withLock { attempts } }
-        var arriving: Module?
-
-        @concurrent override func insertModule(_ module: Module, creation: ModuleCreation) async throws -> Bool {
-            lock.withLock { attempts += 1 }
-            return try await super.insertModule(module, creation: creation)
-        }
-
-        override func claimedModules(in snapshot: Set<ModuleType>?) throws -> [LampInstalledModuleFile] {
-            let files = try super.claimedModules(in: snapshot)
-            // The pass installs its copy after the first check, before the write.
-            if let arriving {
-                self.arriving = nil
-                try saveModule(arriving)
-            }
-            return files
-        }
-    }
-
-    func testDefaultWritingCanBeSavedAfterDeletionAndReset() async throws {
+    /// My Writing is there without being made, emptied or with the old store
+    /// started over.
+    func testMyWritingTakesAWritingAfterAResetAndAStoreStartedOver() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try await UserModulesFixture.move([.devotional], in: store)
         let manager = ModuleSyncManager(database: store)
-        let writings = WritingStore(database: store, manager: manager)
-        let id = WritingCollection.id
-        func reopenAndSave() async throws {
-            XCTAssertNil(try store.registry.getModule(id: id))
-            try await manager.ensureDefaultDevotionalsModule()
-            XCTAssertEqual(try store.registry.getModule(id: id)?.isEditable, true)
-            let writing = Devotional(
-                meta: DevotionalMeta(id: "reflection", title: "Saved", created: 100, lastModified: nil),
-                markdownContent: "A reflection."
-            )
-            try await writings.saveNew(writing, moduleId: id, publishing: false)
-            try await writings.publish(moduleId: id)
-            XCTAssertEqual(try store.getDevotionalEntry(id: "reflection")?.title, "Saved")
+        await manager.initialConflictLoad?.value
+        let writings = WritingStore(database: store, manager: manager), id = WritingCollection.id
+        func save(_ name: String) async throws {
+            let editable = try await writings.canEdit(moduleId: id)
+            XCTAssertTrue(editable)
+            try await writings.saveNew(Devotional(
+                meta: DevotionalMeta(id: name, title: "Saved", created: 100, lastModified: nil), markdownContent: "A reflection."
+            ), moduleId: id, publishing: false)
+            let held = try await store.phone.library.personalDevotionals()
+            XCTAssertEqual(held.map(\.id), [name])
+            XCTAssertEqual(held.map(\.content), ["A reflection."])
         }
-        try await manager.ensureDefaultDevotionalsModule()
-        try store.deleteModuleAndEntries(id: id)
-        try await reopenAndSave()
+        try await save("first")
+        try await writings.reset(moduleId: id)
+        try await save("second")
+        try await writings.reset(moduleId: id)
         try store.forceResetDatabase()
-        try await reopenAndSave()
-    }
-
-    func testDefaultCreationRetriesFailedPublicationWithoutRepublishing() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let manager = ModuleSyncManager(database: store)
-        for (id, type) in [(WritingCollection.id, ModuleType.devotional)] {
-            func ensure() async throws { try await manager.ensureDefaultDevotionalsModule() }
-            try store.write { db in
-                try db.execute(sql: """
-                    CREATE TRIGGER refusePublication BEFORE INSERT ON sync_pending_module_publications
-                    BEGIN SELECT RAISE(ABORT, 'publication refused'); END
-                    """)
-            }
-            do {
-                try await ensure()
-                XCTFail("Creation succeeded without recording publication")
-            } catch let error as GRDB.DatabaseError {
-                XCTAssertEqual(error.message, "publication refused")
-            }
-            XCTAssertNil(try store.registry.getModule(id: id))
-            try store.write { try $0.execute(sql: "DROP TRIGGER refusePublication") }
-            try await ensure()
-            XCTAssertEqual(try store.pendingModulePublications(type: type), [id])
-            try store.clearPendingModulePublication(moduleId: id)
-            try await ensure()
-            XCTAssertEqual(try store.pendingModulePublications(type: type), [])
-        }
-    }
-
-    func testReadOnlyDevotionalCannotStandInForDefaultWriting() async throws {
-        let store = try UserModulesFixture.empty(in: self)
-        let id = WritingCollection.id
-        try store.saveModule(Module(id: id, type: .devotional, name: "Read only", filePath: "\(id).lamp", isEditable: false))
-        do {
-            try await ModuleSyncManager(database: store).ensureDefaultDevotionalsModule()
-            XCTFail("An uneditable module passed for the writing collection")
-        } catch ModuleSyncError.importFailed {}
-        XCTAssertEqual(try store.registry.getModule(id: id)?.isEditable, false)
-        XCTAssertEqual(try store.pendingModulePublications(type: .devotional), [])
-    }
-
-    func testDefaultCollectionsInstalledDuringCreationKeepTheirMetadata() async throws {
-        let store = try FirstPassStore(at: UserModulesFixture.empty(in: self).fileURL)
-        let manager = ModuleSyncManager(database: store)
-        for (id, type) in [(WritingCollection.id, ModuleType.devotional)] {
-            store.arriving = Module(id: id, type: type, name: "From the Mac", filePath: "\(id).lamp", isEditable: true)
-            try await manager.ensureDefaultDevotionalsModule()
-            XCTAssertNil(store.arriving)
-            XCTAssertEqual(try store.registry.getModule(id: id)?.name, "From the Mac")
-            XCTAssertEqual(try store.pendingModulePublications(type: type), [])
-        }
+        try await UserModulesFixture.move([.devotional], in: store)
+        try await save("third")
     }
 
     func testExistingNotesIDCanBeEnsuredButCannotBeCreatedAsNew() async throws {
@@ -8341,13 +8269,34 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(count, 0, "A deletion's copy")
     }
 
-    func testADocumentSavedBeforeTheLibraryHoldsWritingIsAsEver() async throws {
+    /// Nothing is put in a folder of a library that writing hasn't moved to,
+    /// nor any there taken away.
+    func testADocumentIsNotSavedBeforeTheLibraryHoldsWriting() async throws {
         let store = try await Task.detached { [self] in try UserModulesFixture.empty(in: self) }.value
-        let writings = await writings(store)
-        XCTAssertFalse(writings.usesLibrary)
-        try await saveDocument("Words", over: nil, beside: "w", nil, writings)
-        XCTAssertEqual(try documentTexts("w", store), ["Words"])
+        let writings = await writings(store), since = store.personalWrites.count
+        func refused(_ what: String, _ body: () async throws -> Void) async {
+            do {
+                try await body()
+                XCTFail("\(what) was let through")
+            } catch { XCTAssertEqual(error as? ModuleDatabase.KindNotReady, .init(kind: .devotional), what) }
+        }
+        await refused("A new one") { try await saveDocument("Words", over: nil, beside: "w", nil, writings) }
+        XCTAssertEqual(try documentTexts("w", store), [])
         XCTAssertEqual(store.unrecordedDocumentSaves.count, 0)
+
+        let folder = try store.readRoots.documentStore.folderURL(writingID: "w")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("outline.md")
+        try Data("Draft".utf8).write(to: file)
+        await refused("One changed") { try await saveDocument("Words", beside: "w", nil, writings) }
+        await refused("One deleted") {
+            _ = try await WritingDocuments.delete(
+                writingID: "w", name: "outline.md", seen: Data("Draft".utf8), store: writings, beside: nil, since: since
+            )
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["outline.md"])
+        XCTAssertEqual(try Data(contentsOf: file), Data("Draft".utf8))
     }
 
     /// A save made while a pass takes that deletion in, on either side of it.
@@ -8807,7 +8756,7 @@ final class PersonalLibraryTests: XCTestCase {
             let (view, line) = try await hosting("open", writings, mode: .edit, unstored: unstored)
             defer { view.close() }
             try await view.eventually("editing") { await view.pageTakesTyping() == true }
-            try await writings.delete(id: "open", moduleId: WritingCollection.id, copySavedAt: nil, since: line.since)
+            try await writings.delete(id: "open", moduleId: WritingCollection.id, since: line.since)
             try await view.typeOnPage(9)
             if closing {
                 try await Task.sleep(for: .milliseconds(500))

@@ -91,7 +91,6 @@
 		B85B89862F19F216004B4F61 /* DevotionalBlockRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89812F19F216004B4F61 /* DevotionalBlockRenderer.swift */; };
 		B85B89872F19F216004B4F61 /* DevotionalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89842F19F216004B4F61 /* DevotionalView.swift */; };
 		B85B89882F19F216004B4F61 /* DevotionalConflictView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89822F19F216004B4F61 /* DevotionalConflictView.swift */; };
-		B85B898C2F19F230004B4F61 /* DevotionalStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B898B2F19F230004B4F61 /* DevotionalStorage.swift */; };
 		B85B898D2F19F230004B4F61 /* DevotionalImportExportManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89892F19F230004B4F61 /* DevotionalImportExportManager.swift */; };
 		A10C3B811024789EB9FF7B79 /* WritingImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78CC24D532B03155018BD70B /* WritingImporter.swift */; };
 		B85B898E2F19F230004B4F61 /* DevotionalModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B898A2F19F230004B4F61 /* DevotionalModels.swift */; };
@@ -390,7 +389,6 @@
 		B85B89892F19F230004B4F61 /* DevotionalImportExportManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalImportExportManager.swift; sourceTree = "<group>"; };
 		78CC24D532B03155018BD70B /* WritingImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritingImporter.swift; sourceTree = "<group>"; };
 		B85B898A2F19F230004B4F61 /* DevotionalModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalModels.swift; sourceTree = "<group>"; };
-		B85B898B2F19F230004B4F61 /* DevotionalStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalStorage.swift; sourceTree = "<group>"; };
 		B85B898F2F19F248004B4F61 /* MarkdownDevotionalConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownDevotionalConverter.swift; sourceTree = "<group>"; };
 		B85B89912F1C73D7004B4F61 /* SyncableEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncableEntry.swift; sourceTree = "<group>"; };
 		B85B89922F1C73D7004B4F61 /* SyncCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCoordinator.swift; sourceTree = "<group>"; };
@@ -633,7 +631,6 @@
 				B85B89892F19F230004B4F61 /* DevotionalImportExportManager.swift */,
 				78CC24D532B03155018BD70B /* WritingImporter.swift */,
 				B85B898A2F19F230004B4F61 /* DevotionalModels.swift */,
-				B85B898B2F19F230004B4F61 /* DevotionalStorage.swift */,
 				B892295C2F05FE4200A58F81 /* ModuleDatabase.swift */,
 				D00B5E022F9A10000000A001 /* PersonalWriteDoor.swift */,
 				6060335CBF95411C8F8F6827 /* PhoneLibrary.swift */,
@@ -1213,7 +1210,6 @@
 				B87B2ACF2F0081C5006DC53D /* NoteStorage.swift in Sources */,
 				B82DA2272B450DED00E8AC49 /* PlanInfoSheet.swift in Sources */,
 				B85B89A92F1F11E1004B4F61 /* WaveformView.swift in Sources */,
-				B85B898C2F19F230004B4F61 /* DevotionalStorage.swift in Sources */,
 				B85B898D2F19F230004B4F61 /* DevotionalImportExportManager.swift in Sources */,
 				A10C3B811024789EB9FF7B79 /* WritingImporter.swift in Sources */,
 				B85B898E2F19F230004B4F61 /* DevotionalModels.swift in Sources */,

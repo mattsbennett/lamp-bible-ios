@@ -3585,7 +3585,6 @@ class ModuleDatabase {
     enum ModuleCreation {
         case new                 // The user asked for a separate collection.
         case ifMissing           // An import names the collection to use.
-        case defaultCollection   // Only when there is no suitable collection.
     }
 
     /// A first pass can install the collection while we look up claimed IDs.
@@ -3593,19 +3592,10 @@ class ModuleDatabase {
     @discardableResult
     @concurrent func insertModule(_ module: Module, creation: ModuleCreation = .new) async throws -> Bool {
         try Task.checkCancellation()
-        func hasCollection(in db: Database) throws -> Bool {
-            var query = Module.filter(Column("type") == module.type.rawValue)
-            if module.type == .devotional { query = query.filter(Column("is_editable") == 1) }
-            return try query.fetchCount(db) > 0
-        }
-        // Existing notes remain readable even if the library can't be listed.
-        if creation == .defaultCollection, try read(hasCollection) { return false }
-
         let claims = claimedKinds
         let taken = try claimedModules(in: claims).contains { LampExactID.same($0.module.id, module.id) }
         try Task.checkCancellation()
         return try writePersonal(module.type) { db in
-            if creation == .defaultCollection, try hasCollection(in: db) { return false }
             let conflict = ModuleSyncError.importFailed("Another module already uses \(module.id).")
             guard !taken else { throw conflict }
             // Module's display decoder treats unknown types as notes. An
@@ -3618,11 +3608,6 @@ class ModuleDatabase {
             // A retained row of a claimed kind still blocks the insert.
             try Self.requireUnclaimedModule(module.id, in: db)
             try module.insert(db)
-            if creation == .defaultCollection {
-                // A retry must never find our new collection without its
-                // publication mark, or mistake an imported one for ours.
-                try Self.markPendingModulePublication(moduleId: module.id, type: module.type, in: db)
-            }
             return true
         }
     }

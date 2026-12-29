@@ -458,9 +458,8 @@ class DevotionalSharingManager {
         _ fileURL: URL, moduleId: String = WritingCollection.id, store: WritingStore = .shared, since: Int
     ) async throws -> [Devotional] {
         // One write: the pictures go in before their writings do.
-        let door = store.database.personalWrites
-        let write = try await door.entry(since: since)
-        return try await door.run(as: write) {
+        let write = try await store.enter(since: since)
+        return try await store.database.personalWrites.run(as: write) {
             try await importAndSave(fileURL, moduleId: moduleId, store: store, in: write)
         }
     }

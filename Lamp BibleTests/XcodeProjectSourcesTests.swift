@@ -50,7 +50,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         check("""
             .onDisappear {
                 syncPollingTask?.cancel()
-                if store.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
+                if fullScreenImageItem != nil || openDeck != nil { return }
                 saveTask?.cancel()
                 let departure = WritingSaveLine.Departure(liveEdit)
                 let closing = hasUnsavedChanges ? saveNowSync(departure) : nil
@@ -195,18 +195,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     private func writingBypasses(_ code: String) throws -> [String] {
         let patterns = [
-            #"\.\s*(?:saveDevotionalEntry|saveHeldDevotionalEntry|saveKeptCopyEntry|saveNewDevotionalEntry|deleteDevotionalEntry|getDevotionalEntry|importDevotionalEntries|getAllWritingIDs|getAllWritingTitles|noteWritingDeletedHere|recordWritingDeletion)\s*\("#,
+            #"\.\s*(?:saveDevotionalEntry|saveHeldDevotionalEntry|saveKeptCopyEntry|saveNewDevotionalEntry|deleteDevotionalEntry|getDevotionalEntry|importDevotionalEntries|noteWritingDeletedHere|recordWritingDeletion)\s*\("#,
             #"\bDevotionalEntry\s*\.\s*(?:fetch\w*|filter|all|order|select|deleteOne|deleteAll|exists|updateAll|find|matching|limit)\b"#,
             #"(?i:\b(?:FROM|JOIN|INTO|UPDATE)\s+["\x60\[]?devotional_entries\b|devotional_entries_fts)"#,
-            #"\bDevotionalStorage\s*(?:\.\s*shared\b|\()"#,
-            #"\bPhoneWritingImportStore\s*\("#,
             #"\bDevotionalMediaStorage\s*\.\s*shared\b"#,
             #"\bDevotionalMediaStorage\s*\(\s*writingDocuments\s*:"#,
-            #"\bensureDefaultDevotionalsModule\s*\("#,
             #"\b(?:removePendingModuleConflict|pendingModuleConflictExists)\s*\(\s*(?:moduleId\s*:[^,]+,\s*)?type\s*:\s*\.\s*devotional\b"#,
             #"\bfirstPendingModuleConflicts\s*\(\s*type\s*:\s*\.\s*devotional\b"#,
             #"\bDevotionalConflict\s*\.\s*self\b"#,
-            #"\b(?:saveDevotionalChoice|oldWritingConflicts|resolveOldWritingConflict)\s*\("#,
             #"\bwritePersonal\s*\(\s*\.\s*devotional\b"#,
         ]
         var matches = try capture(patterns.joined(separator: "|"), in: code).map { $0[0] }
@@ -231,24 +227,23 @@ final class XcodeProjectSourcesTests: XCTestCase {
     func testWritingGuardCatchesBypasses() throws {
         let samples = [
             ".saveDevotionalEntry(", ".saveHeldDevotionalEntry(", ".saveKeptCopyEntry(", ".saveNewDevotionalEntry(",
-            ".deleteDevotionalEntry(", ".getDevotionalEntry(", ".importDevotionalEntries(", ".getAllWritingIDs(",
-            ".getAllWritingTitles(", ".noteWritingDeletedHere(", ".recordWritingDeletion(",
+            ".deleteDevotionalEntry(", ".getDevotionalEntry(", ".importDevotionalEntries(",
+            ".noteWritingDeletedHere(", ".recordWritingDeletion(",
             "DevotionalEntry.fetchOne", "DevotionalEntry\n.filter", "DevotionalEntry.all", "DevotionalEntry.order",
             "DevotionalEntry.select", "DevotionalEntry.deleteOne", "DevotionalEntry.deleteAll", "DevotionalEntry.exists",
             "DevotionalEntry.updateAll", "DevotionalEntry.find", "DevotionalEntry.matching", "DevotionalEntry.limit",
             "removePendingModuleConflict(moduleId: id, type: .devotional",
             "pendingModuleConflictExists(moduleId: id,\n type: .devotional",
-            "DevotionalMediaStorage(writingDocuments: root)", "ensureDefaultDevotionalsModule(",
+            "DevotionalMediaStorage(writingDocuments: root)",
             "let entry = DevotionalEntry(from: item, moduleId: id)\ntry database.write { db in try entry.insert(db) }",
             "func write(_ item: DevotionalEntry) { try database.write { db in try item.save(db) } }",
             "var d: DevotionalEntry = value\ntry d.update(db)",
             "try DevotionalEntry(from: item, moduleId: id).upsert(db)",
             "let copy = DevotionalEntry()\ntry copy.delete(db)",
             "\"from\n devotional_entries\"", "JOIN devotional_entries", "INTO devotional_entries",
-            "UPDATE devotional_entries", "devotional_entries_fts", "DevotionalStorage.shared", "DevotionalStorage(",
-            "PhoneWritingImportStore(", "DevotionalMediaStorage.shared", "firstPendingModuleConflicts(type: .devotional",
-            "oldWritingConflicts(", "resolveOldWritingConflict(",
-            "DevotionalConflict.self", "saveDevotionalChoice(", "writePersonal(.devotional",
+            "UPDATE devotional_entries", "devotional_entries_fts",
+            "DevotionalMediaStorage.shared", "firstPendingModuleConflicts(type: .devotional",
+            "DevotionalConflict.self", "writePersonal(.devotional",
         ]
         for sample in samples {
             XCTAssertEqual(try writingBypasses(sample).count, 1, sample)
@@ -268,7 +263,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/WritingStore.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
         for name in [
-            "writing", "held", "heldWriting", "canEdit", "storedSecond", "titles", "modificationDates", "list", "all", "usedCategories", "ensureMyWriting",
+            "writing", "held", "heldWriting", "canEdit", "storedSecond", "titles", "modificationDates", "list", "all", "usedCategories",
             "saveHeld", "saveKeptCopy", "saveNew", "recover", "editorAccess", "delete", "publish", "reset", "importStore", "resolve", "conflicts",
         ] {
             let declaration = #"@concurrent\s+nonisolated\s+func\s+\#(name)\s*\("#
@@ -291,17 +286,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try capture(#"library\.heldWritingTitles\s*\("#, in: code).count, 1)
     }
 
-    func testOnlyWritingStoreBuildsTheImportStore() throws {
-        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
-            let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-            let calls = try capture(#"\bPhoneWritingImportStore\s*(?:\.\s*init\s*)?\("#, in: code)
-            XCTAssertEqual(calls.count, file.lastPathComponent == "WritingStore.swift" ? 1 : 0, file.path)
-        }
-    }
-
     func testWritingStaysBehindTheStore() throws {
         let allowed = Set([
-            "ModuleDatabase", "ModuleModels", "DevotionalModels", "DevotionalStorage", "DevotionalMediaStorage",
+            "ModuleDatabase", "ModuleModels", "DevotionalModels", "DevotionalMediaStorage",
             "ModuleSearch", "LibraryConversion", "PersonalConversionDryRun", "Sync/PersonalConversionPreflight",
             "Sync/LibraryConversionPreflight", "Sync/LibrarySyncPass", "Sync/SyncableEntry", "Sync/SyncTypes",
         ].map { "Lamp Bible/Data/\($0).swift" })
@@ -316,19 +303,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 code = code.replacingOccurrences(of: "SELECT id FROM devotional_entries", with: "")
             case "Lamp Bible/Data/WritingStore.swift":
                 XCTAssertEqual(try capture(#"LampSync"#, in: code).count, 0)
-                continue
-            case "Lamp Bible/Data/WritingImporter.swift":
-                code = code.replacingOccurrences(
-                    of: #"(?ms)^final class PhoneWritingImportStore\b.*?^\}"#, with: "", options: .regularExpression
-                )
+                // Where its own files go.
+                code = code.replacingOccurrences(of: "DevotionalMediaStorage(writingDocuments: database.documentsURL)", with: "")
             case "Lamp Bible/Data/ModuleSyncManager.swift":
-                let names = [
-                    "exportDevotionalModuleToSQLite",
-                    "dropSettledPendingConflicts", "saveDevotionalChoice", "exportModule",
-                    "ensureDefaultDevotionalsModule", "oldWritingConflicts", "resolveOldWritingConflict",
-                ].joined(separator: "|")
                 code = code.replacingOccurrences(
-                    of: #"(?ms)^    [^\n]*?\bfunc (?:\#(names))\s*\(.*?^    \}"#,
+                    of: #"(?ms)^    [^\n]*?\bfunc exportDevotionalModuleToSQLite\s*\(.*?^    \}"#,
                     with: "", options: .regularExpression
                 )
             default: break
@@ -368,14 +347,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             case "Lamp Bible/Data/NotesStore.swift":
                 continue
             case "Lamp Bible/Data/ModuleSyncManager.swift":
-                let names = ["exportNoteModuleToSQLite", "exportModule"].joined(separator: "|")
                 code = code.replacingOccurrences(
-                    of: #"(?ms)^    [^\n]*?\bfunc (?:\#(names))\s*\(.*?^    \}"#,
+                    of: #"(?ms)^    [^\n]*?\bfunc exportNoteModuleToSQLite\s*\(.*?^    \}"#,
                     with: "", options: .regularExpression
-                )
-            case "Lamp Bible/Data/WritingStore.swift":
-                code = code.replacingOccurrences(
-                    of: #"try\s+database\.resetPersonalModule\(moduleId: moduleId\)"#, with: "", options: .regularExpression
                 )
             default: break
             }
@@ -524,10 +498,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 XCTAssertTrue(compact.contains("guardisReady(kind)else{return[]}"))
                 XCTAssertTrue(compact.contains("default:returnpersonal[kind]??[]}"))
             case "WritingStore":
-                XCTAssertTrue(compact.contains("else{entry=trydatabase.getDevotionalEntry(id:id)"))
-                XCTAssertTrue(compact.contains("WRITINGLISTstore="))
+                XCTAssertTrue(compact.contains("WRITINGLISTms="))
             case "DevotionalPickerView":
-                XCTAssertTrue(compact.contains("WRITINGOPENstore="))
+                XCTAssertTrue(compact.contains("WRITINGOPENms="))
             default: break
             }
         }
@@ -536,19 +509,12 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "LibraryConversion": ["form": 1],
             "LibraryRecordsMove": ["inventory": 1],
             "ModuleSearch": ["getAllDevotionalTags": 1, "devotionalResults": 1],
-            "WritingStore": ["writing": 1, "held": 1, "titles": 1, "modificationDates": 1, "list": 2, "all": 1, "usedCategories": 1],
-            "DevotionalStorage": ["getAllWritingIDs": 1, "getAllWritingTitles": 1, "deleteAllDevotionals": 1,
-                                  "getAllDevotionalEntries": 1,
-                                  "getDevotionals": 1, "getDevotionalsForList": 1, "getAllTags": 1, "getUsedCategories": 1],
             "ModuleDatabase": ["migrator": 5, "requireUnclaimedModule": 1, "resetPersonalModule": 2,
                                "saveHeldDevotionalEntry": 1, "deleteDevotionalEntry": 1,
                                "saveDevotionalEntry": 1, "writingSecondStatement": 1, "getDevotionalEntry": 1,
                                "deleteDevotionalsForSubscription": 1, "deleteAllEntriesForModule": 1, "wipeAllSyncableData": 1,
                                "wipeKeepsInstalledEntries": 1],
-            "ModuleSyncManager": ["saveDevotionalChoice": 2,
-                                  "exportDevotionalModuleToSQLite": 1],
-            "WritingImporter": ["saveImportedWriting": 2, "importableWritings": 1,
-                                "writingRefusal": 1, "deleteImportedWriting": 1, "moduleID": 1],
+            "ModuleSyncManager": ["exportDevotionalModuleToSQLite": 1],
             "PersonalConversionPreflight": ["writings": 1, "conflicts": 1],
             "PersonalConversionDryRun": ["blankWritings": 2, "writingFileForImport": 1],
         ])
@@ -702,7 +668,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "LibraryConversion.swift": 1, "ModuleManagerView.swift": 3, "ModuleSyncManager.swift": 1,
             "NotesStore.swift": 2, "SplitReaderView.swift": 2,
         ])
-        for (name, ways) in [("HighlightStore", 1), ("HighlightWrites", 0), ("HighlightManager", 0), ("NotesStore", 1)] {
+        // Nor until writing has. `ModuleSearch` still looks in the old store.
+        XCTAssertEqual(try asks("devotional"), [
+            "LibraryConversion.swift": 1, "LibraryRecordsMove.swift": 1, "ModuleDatabase.swift": 1, "ModuleManagerView.swift": 3,
+            "ModuleSearch.swift": 3, "ModuleSyncManager.swift": 1, "NotesStore.swift": 1,
+        ])
+        for (name, ways) in [("HighlightStore", 1), ("HighlightWrites", 0), ("HighlightManager", 0), ("NotesStore", 1),
+                             ("WritingStore", 1), ("WritingImporter", 0)] {
             let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/\(name).swift")
             var source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
             if name == "NotesStore" {

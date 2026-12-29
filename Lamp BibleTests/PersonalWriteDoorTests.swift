@@ -198,7 +198,7 @@ final class PersonalWriteDoorTests: XCTestCase {
     /// caller must say when it began, or which write it is part of.
     private static let writers: [String: [String]] = [
         "Data/WritingStore": [
-            "ensureMediaFolder", "saveImage", "saveAudio", "sourceFolder", "ensureMyWriting", "saveNew", "saveKeptCopy",
+            "ensureMediaFolder", "saveImage", "saveAudio", "sourceFolder", "saveNew", "saveKeptCopy",
             "saveHeld", "putBack", "recover", "delete", "createModule", "updateModule", "importStore", "reset", "conflicts", "resolve",
         ],
         "Data/NotesStore": [

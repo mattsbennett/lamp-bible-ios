@@ -62,8 +62,6 @@ extension WritingStore {
         try database.personalWrites.now { try sourceFolder(for: draft, moduleId: moduleId, in: $0) }
     }
 
-    @concurrent nonisolated func ensureMyWriting() async throws { try await ensureMyWriting(since: now) }
-
     @discardableResult
     @concurrent nonisolated func saveNew(_ devotional: Devotional, moduleId: String, publishing: Bool = true) async throws -> Int {
         try await saveNew(devotional, moduleId: moduleId, publishing: publishing, since: now)
@@ -93,8 +91,8 @@ extension WritingStore {
         )
     }
 
-    @concurrent nonisolated func delete(id: String, moduleId: String, copySavedAt: Int?) async throws {
-        try await delete(id: id, moduleId: moduleId, copySavedAt: copySavedAt, since: now)
+    @concurrent nonisolated func delete(id: String, moduleId: String) async throws {
+        try await delete(id: id, moduleId: moduleId, since: now)
     }
 
     @discardableResult
@@ -104,10 +102,8 @@ extension WritingStore {
 
     @concurrent nonisolated func updateModule(_ module: Module) async throws { try await updateModule(module, since: now) }
 
-    @concurrent nonisolated func importStore(
-        newWritingsInto moduleId: String, planned: [String: Data]? = nil
-    ) async throws -> ImportStore {
-        try await importStore(newWritingsInto: moduleId, planned: planned, since: now)
+    @concurrent nonisolated func importStore(newWritingsInto moduleId: String) async throws -> ImportStore {
+        try await importStore(newWritingsInto: moduleId, since: now)
     }
 
     @concurrent nonisolated func reset(moduleId: String) async throws { try await reset(moduleId: moduleId, since: now) }
@@ -485,8 +481,8 @@ extension WritingRestoreObligations {
 }
 
 extension WritingSaveLine {
-    func addMedia(store: WritingStore = .shared, _ add: @escaping @MainActor () async -> Void) {
-        addMedia(store: store) { (_: PersonalWriteDoor.Entry) in await add() }
+    func addMedia(_ add: @escaping @MainActor () async -> Void) {
+        addMedia { (_: PersonalWriteDoor.Entry) in await add() }
     }
 
     func enqueueLeaving(

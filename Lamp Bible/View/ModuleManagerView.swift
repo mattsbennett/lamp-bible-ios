@@ -499,6 +499,7 @@ struct ModuleReset {
     func perform(in database: ModuleDatabase, manager: ModuleSyncManager) async throws {
         if module.type == .devotional {
             let store = WritingStore(database: database, manager: manager)
+            try database.requireClaimed(.devotional)
             try await database.personalWrites.write(since: since) {
                 try await store.reset(moduleId: module.id, since: since)
                 try await store.publish(moduleId: module.id)
@@ -531,6 +532,7 @@ struct ModuleMetadataEdit: Identifiable {
             await manager.scheduleLibraryPass()
         } else if module.type == .devotional {
             let store = WritingStore(database: database, manager: manager)
+            try database.requireClaimed(.devotional)
             try await database.personalWrites.write(since: since) {
                 try await store.updateModule(module, since: since)
                 try await store.publish(moduleId: module.id)
@@ -1914,6 +1916,7 @@ struct ModuleManagerView: View {
             let creation = NewModule(module: module, since: since)
             if module.type == .devotional {
                 let store = WritingStore(database: database, manager: syncManager)
+                try database.requireClaimed(.devotional)
                 try await database.personalWrites.write(since: since) {
                     let created = try await creation.perform(in: database, manager: syncManager)
                     try await store.publish(moduleId: created)

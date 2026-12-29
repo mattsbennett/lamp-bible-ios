@@ -41,18 +41,14 @@ final class WritingSaveLine {
         schedule(save)
     }
 
-    // Before the claim, media registration proceeds independently as it
-    // always has. A library save must also await any of that work still
-    // finishing. A recovery copies only the files its draft names by then.
-    private var earlierMedia: [UUID: Task<Void, Never>] = [:]
-
-    /// `turnedAway` where the door refuses it, and `add` never runs.
+    /// In line with the saves, as a recovery copies only the files its draft
+    /// names by then. `turnedAway` where the door refuses it, and `add` never runs.
     func addMedia(
-        store: WritingStore = .shared, turnedAway: @escaping @MainActor () -> Void = {},
+        turnedAway: @escaping @MainActor () -> Void = {},
         _ add: @escaping @MainActor (PersonalWriteDoor.Entry) async -> Void
     ) {
         switch enterNow() {
-        case .enter(let write): addMedia(store: store, in: write, add)
+        case .enter(let write): addMedia(in: write, add)
         case .refused(let why):
             refused(why)
             turnedAway()
@@ -61,7 +57,7 @@ final class WritingSaveLine {
             let files = holdFiles()
             Task {
                 defer { files.end() }
-                do { addMedia(store: store, in: try await enter(), add) } catch {
+                do { addMedia(in: try await enter(), add) } catch {
                     refused(error)
                     turnedAway()
                 }
@@ -70,23 +66,12 @@ final class WritingSaveLine {
     }
 
     private func addMedia(
-        store: WritingStore, in write: PersonalWriteDoor.Entry,
-        _ add: @escaping @MainActor (PersonalWriteDoor.Entry) async -> Void
+        in write: PersonalWriteDoor.Entry, _ add: @escaping @MainActor (PersonalWriteDoor.Entry) async -> Void
     ) {
         let key = hold(write)
-        if store.usesLibrary {
-            _ = schedule {
-                await add(write)
-                self.release(key)
-            }
-        } else {
-            let files = holdFiles()
-            earlierMedia[key] = Task {
-                defer { files.end() }
-                await add(write)
-                release(key)
-                earlierMedia[key] = nil
-            }
+        _ = schedule {
+            await add(write)
+            self.release(key)
         }
     }
 
@@ -119,7 +104,8 @@ final class WritingSaveLine {
     /// the page took it. Nothing is copied for a page that takes none.
     /// Turned away, there's no writing left to add it to. Every save waits
     /// behind this, and a wipe too, so the page has only `seconds` to answer
-    /// each time.
+    /// each time. Where writing isn't set up it's refused at once, and what
+    /// was to be added stays with whoever asked.
     func insertMedia(
         store: WritingStore, within seconds: Double = 5, page: @escaping @MainActor () -> TipTapEditorCoordinator?,
         listed media: Binding<[DevotionalMediaReference]?>,
@@ -127,7 +113,11 @@ final class WritingSaveLine {
         place: @escaping @MainActor (TipTapEditorCoordinator, DevotionalMediaReference, @escaping (Bool) -> Void) -> Void,
         finished: @escaping @MainActor (Inserted) -> Void
     ) {
-        addMedia(store: store, turnedAway: { finished(.placed) }) { write in
+        do { try store.database.requireClaimed(.devotional) } catch {
+            stopIfNotReady(error)
+            return finished(.refused)
+        }
+        addMedia(turnedAway: { finished(.placed) }) { write in
             guard let page = page(), await page.answers(within: seconds) else { return finished(.refused) }
             let ref: DevotionalMediaReference
             do { ref = try await save(UUID().uuidString, write) } catch {
@@ -303,20 +293,6 @@ final class WritingSaveLine {
         documentLinks = nil
         keptCopy = nil
         keptText = nil
-    }
-
-    func finishEarlierMedia() async {
-        for task in earlierMedia.values { await task.value }
-    }
-
-    /// The editor can move to a recovered ID, then register more pictures,
-    /// while a closing save waits in line. Read that editor at its turn.
-    func leavingEdit(
-        _ snapshot: Edit, store: WritingStore = .shared, live: () async -> Edit?
-    ) async -> Edit? {
-        guard store.usesLibrary else { return snapshot }
-        await finishEarlierMedia()
-        return await live()
     }
 
     private func schedule<T: Sendable>(_ save: @escaping @MainActor () async -> T) -> Task<T, Never> {
@@ -695,15 +671,12 @@ final class WritingSaveLine {
                 if let reservation { Self.reserved.remove(reservation) }
                 reservation = nil
             }
-            // The claim may have landed during the old-store write, after
-            // this turn took its snapshot. Register any last file before
-            // core saves the draft under a new ID, with copies of its files.
-            guard store.usesLibrary else { throw error }
             switch error {
             case LampLibraryError.moduleNotFound, LampLibraryError.invalidPersonalContent: break
             default: throw error
             }
-            await finishEarlierMedia()
+            // Core saves the draft under a new ID, with copies of the files
+            // it lists.
             var draft = current.writing
             if let liveMedia { draft.media = liveMedia() }
             let recovered = try await store.recover(
@@ -1054,9 +1027,7 @@ struct DevotionalView: View {
     /// The writing's module takes changes: one that came in a module
     /// doesn't, so the assistant isn't offered for it.
     private var writingIsEditable: Bool { saveLine.access.canEdit }
-    private var canType: Bool {
-        store.usesLibrary ? saveLine.access.canType : !saveLine.access.isStopped
-    }
+    private var canType: Bool { saveLine.access.canType }
     @Environment(WritingSaveLine.Unstored.self) private var unstored: WritingSaveLine.Unstored?
     private struct AccessRequest: Equatable {
         let module: LampExactID
@@ -1218,8 +1189,6 @@ struct DevotionalView: View {
 
     private var accessNotice: String? {
         if saysNotSaved { return "Your last changes aren’t saved yet." }
-        guard store.usesLibrary || saveLine.access.failure != nil || saveLine.access.stopped != nil
-        else { return nil }
         if let why = saveLine.access.notReady, saveLine.access.canAskAgain {
             return why.notice(holdingText: hasUnsavedChanges)
         }
@@ -1575,7 +1544,7 @@ struct DevotionalView: View {
         .onDisappear {
             syncPollingTask?.cancel()
             // A full-screen cover leaves the editor open.
-            if store.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
+            if fullScreenImageItem != nil || openDeck != nil { return }
             saveTask?.cancel()
             let departure = WritingSaveLine.Departure(liveEdit)
             let closing = hasUnsavedChanges ? saveNowSync(departure) : nil
@@ -2897,11 +2866,14 @@ struct DevotionalView: View {
             return baseLastModified.map { .saved($0) } ?? .failed
         }
 
-        // Before the door, which the files' own writes go through too.
-        if store.usesLibrary { await saveLine.finishEarlierMedia() }
         let write: PersonalWriteDoor.Entry
-        do { write = try await saveLine.enter() } catch {
-            if error as? PersonalWriteEnded == .unfinished { await readMarkdownBeforeStop() }
+        do {
+            try store.database.requireClaimed(.devotional)
+            write = try await saveLine.enter()
+        } catch {
+            if error is ModuleDatabase.KindNotReady || error as? PersonalWriteEnded == .unfinished {
+                await readMarkdownBeforeStop()
+            }
             saveState = .idle
             return saveLine.refused(error)
         }
@@ -2928,7 +2900,6 @@ struct DevotionalView: View {
     private func putBack(_ id: String, in write: PersonalWriteDoor.Entry) async -> WriteOutcome {
         // A recovery moved this view on to a copy with an ID of its own.
         guard !saveLine.access.isStopped, LampExactID.same(id, devotional.meta.id) else { return .ended }
-        await saveLine.finishEarlierMedia()
         // Back already: a save ahead of this one in line put it there.
         if let second = try? await store.storedSecond(id: devotional.meta.id) { return .saved(second) }
         // Typing the page has yet to report is part of what's saved.
@@ -3004,9 +2975,8 @@ struct DevotionalView: View {
         let snapshot = saveLine.takeSnapshot()
 
         if storedIsNewer {
-            await keepBesideNewer()
             // Not kept, if the copy couldn't be written: still to save.
-            return saveState == .error ? .failed : .keptCopy
+            return await keepBesideNewer() ? .keptCopy : .failed
         }
 
         do {
@@ -3047,8 +3017,7 @@ struct DevotionalView: View {
             case .newer:
                 // Newer by the time it was written: kept beside it instead.
                 carry?.reservation.giveUp()
-                await keepBesideNewer()
-                return saveState == .error ? .failed : .keptCopy
+                return await keepBesideNewer() ? .keptCopy : .failed
             case .notStored:
                 // Deleted on this device while it was open: it stays deleted.
                 // Stopped, what was typed is kept to copy.
@@ -3098,15 +3067,16 @@ struct DevotionalView: View {
 
     /// The writing as stored is newer than the copy here (another device's,
     /// or the assistant's, brought by sync): the edits here are kept as a
-    /// writing of their own beside it, never written over it.
-    private func keepBesideNewer() async {
+    /// writing of their own beside it, never written over it. False where
+    /// they weren't kept, and are still to save.
+    private func keepBesideNewer() async -> Bool {
         // Nothing here unsaved (an autosave left queued after the edits
         // were saved): there's nothing to keep, and the newer version is
         // shown once it can be.
         guard hasUnsavedChanges else {
             saveState = .idle
             Task { @MainActor in await takeInNewerStoredCopy() }
-            return
+            return true
         }
         // Editing stops first and the editor is read once more, so
         // nothing typed while the copy is saved is left out of it.
@@ -3132,11 +3102,18 @@ struct DevotionalView: View {
             kept, moduleId: moduleId, over: saveLine.keptCopy, store: store, since: saveLine.since
         ) else {
             // Not kept: the edits stay here, unsaved, for the next try.
-            saveState = .error
-            return
+            do {
+                try store.database.requireClaimed(.devotional)
+                saveState = .error
+            } catch {
+                saveState = .idle
+                saveLine.refused(error)
+            }
+            return false
         }
         saveLine.kept(copy, through: through, text: kept.markdown)
         keptEdits(as: copy.title, holding: kept)
+        return true
     }
 
     /// Nil where nothing can be saved any more.
@@ -3164,21 +3141,24 @@ struct DevotionalView: View {
         let page = mode == .edit ? tiptapCoordinator : nil
         let modId = moduleId
         // In line after a save under way (an autosave's), rather than not
-        // at all: it holds what was typed since that save took its text.
+        // at all: it holds what was typed since that save took its text. The
+        // editor can move to a recovered ID, then take in more pictures, while
+        // this waits, so it's read again as its turn comes.
         let line = saveLine
+        let live: @MainActor () async -> WritingSaveLine.Edit? = {
+            if let page, page === tiptapCoordinator,
+               let text = await Self.readPage(page, within: 1), isTyped(text) {
+                let finalText = line.pageText(text)
+                departure.received(finalText)
+                markdownContent = finalText
+            }
+            guard syncBlocksFromMarkdown() else { return nil }
+            return liveEdit
+        }
         let write = line.enqueueLeaving(over: base, text: captured.markdown, carry: { write in
             marked.map { WritingReviewMarks.reserveCarry(for: $0, in: write) }
         }) { base, keptCopy, snapshot, carry in
-            guard let edit = await line.leavingEdit(captured, live: {
-                if let page, page === tiptapCoordinator,
-                   let text = await Self.readPage(page, within: 1), isTyped(text) {
-                    let finalText = line.pageText(text)
-                    departure.received(finalText)
-                    markdownContent = finalText
-                }
-                guard syncBlocksFromMarkdown() else { return nil }
-                return liveEdit
-            }) else {
+            guard let edit = await live() else {
                 carry?.reservation.giveUp()
                 hasUnsavedChanges = true
                 return .failed
@@ -3397,7 +3377,10 @@ struct DevotionalView: View {
             carry?.reservation.giveUp()
             guard let copy = await Self.keepAsCopy(edit, moduleId: modId, over: keptCopy, store: store, since: line.since) else {
                 // Not kept: still unsaved here, for the next try.
-                await MainActor.run { failed() }
+                await MainActor.run {
+                    failed()
+                    do { try store.database.requireClaimed(.devotional) } catch { line.stopIfNotReady(error) }
+                }
                 return .failed
             }
             await MainActor.run { kept(copy) }
@@ -3795,7 +3778,8 @@ struct DevotionalView: View {
     ) async -> WritingSaveLine.KeptCopy? {
         let door = store.database.personalWrites
         var devotional = edit.writing
-        guard (try? devotional.take(edit.markdown, from: edit.opened)) != nil,
+        guard (try? store.database.requireClaimed(.devotional)) != nil,
+              (try? devotional.take(edit.markdown, from: edit.opened)) != nil,
               let write = try? await door.entry(since: since) else { return nil }
         return await door.run(as: write) { [devotional] in
             if let earlier, let copy = await keep(
