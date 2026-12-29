@@ -326,15 +326,7 @@ struct PlanView: View {
     private func destination(_ screen: AppNavigator.Screen) -> some View {
         switch screen {
         case .passage(let passage):
-            SplitReaderView(
-                date: $date,
-                openingNotesModule: passage.notesModule?.string,
-                initialVerseId: passage.verseID,
-                initialTranslationId: passage.translationID?.string,
-                initialToolbarMode: passage.planMode ? .plan : nil,
-                initialPlanId: passage.planID?.string,
-                initialReadingId: passage.readingID?.string
-            )
+            SplitReaderView(passage, today: $date)
             .background { PassageObserver(passage: passage) }
         case .search:
             SearchView()

@@ -26,6 +26,23 @@ struct WidgetPlanData: Codable {
     }
 }
 
+extension WidgetPlanData {
+    /// An older version saved the plan's ID here and not in its readings.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let planId = try values.decode(String.self, forKey: .planId)
+        self.init(
+            planId: planId, planName: try values.decode(String.self, forKey: .planName),
+            date: try values.decode(Date.self, forKey: .date),
+            readings: try values.decode([WidgetReading].self, forKey: .readings).map {
+                var reading = $0
+                reading.planId = reading.planId ?? planId
+                return reading
+            }
+        )
+    }
+}
+
 struct WidgetReading: Codable, Identifiable {
     let id: String
     let description: String
@@ -34,7 +51,8 @@ struct WidgetReading: Codable, Identifiable {
     let readingTime: Int
     let genre: String
     let isCompleted: Bool
-    /// Nil in what an older version of the app saved.
+    /// Nil in what an older version of the app saved, until it is read with
+    /// its plan.
     var planId: String?
 
     var deepLinkURL: URL? { link(external: false) }

@@ -145,12 +145,14 @@ struct ContentView: View {
         return true
     }
 
+    /// What a link opens. One from a plan is about today, whatever day the
+    /// window's Today page is on.
     static func reader(
         verseID: Int, translationID: String?, planMode: Bool, reading: PlanReadingLink? = nil
     ) -> AppNavigator.Screen {
         .passage(.init(verseID: verseID, translationID: translationID.map(LampExactID.init), planMode: planMode,
                        planID: (reading?.planID).map(LampExactID.init),
-                       readingID: (reading?.readingID).map(LampExactID.init)))
+                       readingID: (reading?.readingID).map(LampExactID.init), day: planMode ? Date() : nil))
     }
 
     var body: some View {

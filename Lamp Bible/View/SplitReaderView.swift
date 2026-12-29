@@ -41,10 +41,9 @@ struct SplitReaderView: View {
     var initialVerseId: Int? = nil
     var initialTranslationId: String? = nil  // GRDB translation ID
     var initialToolbarMode: BottomToolbarMode? = nil
-    /// The plan `initialVerseId` was chosen from, in plan mode: plans can
+    /// The reading `initialVerseId` was chosen from, in plan mode: plans can
     /// share a passage, and the reading opens in the one it was tapped in.
-    var initialPlanId: String? = nil
-    var initialReadingId: String? = nil
+    var initialReading: PlanReadingLink? = nil
 
     @State private var requestScrollToVerseId: Int? = nil
     @State private var requestScrollAnimated: Bool = true
@@ -560,8 +559,7 @@ struct SplitReaderView: View {
             readingMetaData: readingMetaData,
             translationId: initialTranslationId,
             initialVerseId: initialVerseId,
-            initialPlanId: initialPlanId,
-            initialReadingId: initialReadingId,
+            initialReading: initialReading,
             onVerseAction: handleVerseAction,
             requestScrollToVerseId: $requestScrollToVerseId,
             requestScrollAnimated: $requestScrollAnimated,
@@ -1019,6 +1017,21 @@ struct SplitDragOverlay: View {
         .accessibilityElement()
         .accessibilityLabel("Panel divider")
         .accessibilityHint("Drag to resize the panel")
+    }
+}
+
+extension SplitReaderView {
+    /// The reader a route asks for. `today`: the day Today shows, which the
+    /// reader follows unless it was asked for on a day of its own.
+    init(_ passage: AppNavigator.Passage, today: Binding<Date>) {
+        self.init(
+            date: passage.day.map { .constant($0) } ?? today,
+            openingNotesModule: passage.notesModule?.string,
+            initialVerseId: passage.verseID,
+            initialTranslationId: passage.translationID?.string,
+            initialToolbarMode: passage.planMode ? .plan : nil,
+            initialReading: passage.reading
+        )
     }
 }
 

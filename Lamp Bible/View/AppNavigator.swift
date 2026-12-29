@@ -30,8 +30,14 @@ final class AppNavigator {
         var planMode = false
         var planID: LampExactID?
         var readingID: LampExactID?
+        /// The day whose readings it is one of; nil for the one Today shows.
+        var day: Date?
         // A second link to the same verse must reopen it after scrolling.
         private let opening = UUID()
+
+        var reading: PlanReadingLink? {
+            planID.map { PlanReadingLink(planID: $0.string, readingID: readingID?.string) }
+        }
     }
 
     /// Tells an open writing's view to come forward, from under whatever it

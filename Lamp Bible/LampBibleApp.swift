@@ -109,17 +109,20 @@ class DeepLinkManager: ObservableObject {
 
     private let endedNow: () -> Int
     private let store: @Sendable () -> ModuleDatabase
+    private let externalBible: () -> String?
 
     /// `endedNow`: what this device has ended (`PersonalWriteDoor.count`).
     /// `store`: where a commentary link looks for installed commentaries.
-    /// Asking either opens the database, so neither is asked before a link
-    /// or a file needs it.
+    /// `externalBible`: the app chosen for reading a plan. Asking any opens a
+    /// database, so none is asked before a link or a file needs it.
     init(
         endedNow: @escaping () -> Int = { ModuleDatabase.shared.personalWrites.count },
-        store: @escaping @Sendable () -> ModuleDatabase = { .shared }
+        store: @escaping @Sendable () -> ModuleDatabase = { .shared },
+        externalBible: @escaping () -> String? = { UserDatabase.shared.getSettings().planExternalBible }
     ) {
         self.endedNow = endedNow
         self.store = store
+        self.externalBible = externalBible
     }
 
     /// One that no window has taken yet gives way.
@@ -387,8 +390,7 @@ class DeepLinkManager: ObservableObject {
     }
 
     private func openInExternalApp(sv: Int, ev: Int, reading: PlanReadingLink?, scene: String?) {
-        let settings = UserDatabase.shared.getSettings()
-        guard let appName = settings.planExternalBible,
+        guard let appName = externalBible(),
               appName != "None",
               let app = externalBibleApps.first(where: { $0.name == appName }),
               app.isInstalled,

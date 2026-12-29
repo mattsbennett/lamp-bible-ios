@@ -2211,6 +2211,12 @@ struct ReaderView: View {
     nonisolated static func openingTranslation(
         restored: SceneTranslation, preferred: String, opening: String? = nil, database: TranslationDatabase
     ) -> SceneTranslation {
+        // A renamed translation can be the one the choice was made of, and that
+        // installed since it was found missing.
+        let choice = [restored.waiting, restored.shown, preferred].first { !$0.isEmpty }
+        if [choice, opening].contains(where: { $0.map { !LampExactID.same(database.held($0), $0) } ?? false }) {
+            database.forgetAbsences()
+        }
         let scene = sceneTranslation(restored: restored, preferred: preferred, opening: opening, database: database)
         guard LampOfferedModule.named(scene.shown) == nil,
               let fallback = fallback(preferred: preferred, database: database, change: {
@@ -2386,8 +2392,7 @@ struct ReaderView: View {
     private let initialVerseId: Int?
     /// The plan and the reading `initialVerseId` was chosen from, in plan
     /// mode, where they are known.
-    private let initialPlanId: String?
-    private let initialReadingId: String?
+    private let initialReading: PlanReadingLink?
 
     // Initial translation to use on load (overrides SceneStorage)
     private let initialTranslationId: String?
@@ -2420,8 +2425,7 @@ struct ReaderView: View {
         readingMetaData: [ReadingMetaData]? = nil,
         translationId: String? = nil,
         initialVerseId: Int? = nil,
-        initialPlanId: String? = nil,
-        initialReadingId: String? = nil,
+        initialReading: PlanReadingLink?,
         onVerseAction: ((Int, VerseAction) -> Void)? = nil,
         requestScrollToVerseId: Binding<Int?> = .constant(nil),
         requestScrollAnimated: Binding<Bool> = .constant(true),
@@ -2454,8 +2458,7 @@ struct ReaderView: View {
         self.commentarySeries = commentarySeries
 
         self.initialVerseId = initialVerseId
-        self.initialPlanId = initialPlanId
-        self.initialReadingId = initialReadingId
+        self.initialReading = initialReading
         self.initialTranslationId = translationId
         _date = date
         _readingMetaData = State(initialValue: readingMetaData)
@@ -2736,6 +2739,14 @@ struct ReaderView: View {
         }
 
         @concurrent nonisolated func run(database: TranslationDatabase = .shared) async throws -> LoadedVerses {
+            do {
+                return try await verses(in: database)
+            } catch is TranslationIsAbsent {
+                return .absent
+            }
+        }
+
+        private nonisolated func verses(in database: TranslationDatabase) async throws -> LoadedVerses {
             func names(for verses: [TranslationVerse], translationId: String) -> [Int: String] {
                 var names: [Int: String] = [:]
                 for book in Set(verses.map(\.book)) {
@@ -2745,7 +2756,9 @@ struct ReaderView: View {
             }
             switch self {
             case let .chapter(translationId, book, chapter):
-                var content = try database.getChapter(translationId: translationId, book: book, chapter: chapter)
+                var content = try database.getChapter(
+                    translationId: translationId, book: book, chapter: chapter, tellsAbsence: true
+                )
                 #if DEBUG && targetEnvironment(simulator)
                 StudyUITestLibrary.current?.addVerseAnnotations(to: &content)
                 #endif
@@ -2754,7 +2767,9 @@ struct ReaderView: View {
                     bookNames: names(for: content.verses, translationId: translationId)
                 )
             case let .range(translationId, startRef, endRef), let .planReading(translationId, startRef, endRef):
-                let verses = try database.getVerseRange(translationId: translationId, startRef: startRef, endRef: endRef)
+                let verses = try database.getVerseRange(
+                    translationId: translationId, startRef: startRef, endRef: endRef, tellsAbsence: true
+                )
                 var headings: [TranslationHeading] = []
                 if case .planReading = self {
                     // Only the chapters the reading actually takes in.
@@ -2830,28 +2845,21 @@ struct ReaderView: View {
             var loaded: LoadedVerses
             do {
                 loaded = try await run(database: database)
+                // The library can be listed after the reader opened, and only
+                // then show that the translation isn't here. One can also
+                // have come since it was found missing, so look again.
+                if loaded.translationIsAbsent {
+                    database.forgetAbsences()
+                    loaded = try await run(database: database)
+                }
             } catch {
+                // On its way in, or not listed yet: read again once it is.
                 print("ReaderView: Error loading verses: \(error)")
                 return .unavailable
             }
-            // The library can be listed after the reader opened, and only
-            // then show that the translation isn't here. The reader waits
-            // for one Lamp offers itself (`sceneReplacement`).
-            if loaded.verses.isEmpty {
-                database.forgetAbsences()
-                do {
-                    if try database.resolvedID(place.translationId) == nil {
-                        if LampOfferedModule.named(place.translationId) == nil, let removed = removed() { return removed }
-                        loaded.translationIsAbsent = true
-                    } else {
-                        // It can have come since that read. One that is here
-                        // and still gives nothing lacks the passage.
-                        loaded = try await run(database: database)
-                    }
-                } catch {
-                    // On its way in, or not listed yet: read again once it is.
-                    return .unavailable
-                }
+            // The reader waits for one Lamp offers itself (`sceneReplacement`).
+            if loaded.translationIsAbsent, LampOfferedModule.named(place.translationId) == nil, let removed = removed() {
+                return removed
             }
             let missing = loaded.verses.isEmpty && database.covers(place.book, translationId: place.translationId) == false
             return .passage(loaded, missingBook: missing ? place.book : nil, translation: translation)
@@ -2954,6 +2962,11 @@ struct ReaderView: View {
         var translationIsAbsent = false
 
         static let empty = LoadedVerses()
+        static let absent = {
+            var none = LoadedVerses()
+            none.translationIsAbsent = true
+            return none
+        }()
 
         private init() {
             bookNames = [:]
@@ -4623,11 +4636,11 @@ struct ReaderView: View {
     /// to show first.
     private func finishAppearing() {
             let chosen = initialVerseId.flatMap {
-                Self.planReading(at: $0, planID: initialPlanId, readingID: initialReadingId, in: plansWithReadings)
+                Self.planReading(at: $0, of: initialReading, in: plansWithReadings)
             }
             // Apply initial toolbar mode if provided (must be after loadPlanReadings)
             if let mode = requestedToolbarMode {
-                if mode == .plan && !Self.opensInPlanMode(at: initialVerseId, planID: initialPlanId, in: plansWithReadings) {
+                if mode == .plan && !Self.opensInPlanMode(at: initialVerseId, of: initialReading, in: plansWithReadings) {
                     toolbarMode = .search  // Fall back to search
                 } else {
                     toolbarMode = mode
@@ -4804,25 +4817,26 @@ struct ReaderView: View {
     }
 
     /// Which of the day's readings to open for one chosen elsewhere: the very
-    /// one, where it was named, or the first that starts at the verse. Plans
-    /// can share a passage, and opening a reading marks it read, so one
-    /// chosen from a plan never opens another plan's.
+    /// one or none, where it was named, else the first that starts at the
+    /// verse. Plans can share a passage, and opening a reading marks it read,
+    /// so one chosen from a plan never opens another's in its place.
     nonisolated static func planReading(
-        at verse: Int, planID: String?, readingID: String?, in plans: [PlanWithReadings]
+        at verse: Int, of link: PlanReadingLink?, in plans: [PlanWithReadings]
     ) -> (plan: Int, reading: Int)? {
-        for (index, plan) in plans.enumerated() where planID.map({ LampExactID.same($0, plan.id) }) ?? true {
-            let starting = plan.readings.indices.filter { plan.readings[$0].sv == verse }
-            let named = starting.first { index in readingID.map { LampExactID.same($0, plan.readings[index].id) } ?? false }
-            if let reading = named ?? starting.first { return (index, reading) }
+        func isAsked(_ id: String?, _ held: String) -> Bool { id.map { LampExactID.same($0, held) } ?? true }
+        for (index, plan) in plans.enumerated() where isAsked(link?.planID, plan.id) {
+            if let reading = plan.readings.firstIndex(where: { $0.sv == verse && isAsked(link?.readingID, $0.id) }) {
+                return (index, reading)
+            }
         }
         return nil
     }
 
     /// Plan mode opens a reading, and so marks it read: only on a day with
-    /// readings, and not for one its own plan doesn't have that day.
-    nonisolated static func opensInPlanMode(at verse: Int?, planID: String?, in plans: [PlanWithReadings]) -> Bool {
-        guard let verse, let planID else { return !plans.isEmpty }
-        return planReading(at: verse, planID: planID, readingID: nil, in: plans) != nil
+    /// readings, and with a verse only where one of them was meant.
+    nonisolated static func opensInPlanMode(at verse: Int?, of link: PlanReadingLink?, in plans: [PlanWithReadings]) -> Bool {
+        guard let verse else { return !plans.isEmpty }
+        return planReading(at: verse, of: link, in: plans) != nil
     }
 
     private nonisolated static func plansWithReadings(
@@ -6683,6 +6697,7 @@ struct ReaderViewPreview: View {
             verseSource: PhoneVerseSource(),
             highlightManager: highlightManager,
             date: $date,
+            initialReading: nil,
             toolbarsHidden: $toolbarsHidden
         )
     }

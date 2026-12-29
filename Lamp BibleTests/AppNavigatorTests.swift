@@ -2553,8 +2553,10 @@ final class AppNavigatorTests: XCTestCase {
                 reading("\(second)_1_0_2026", 43_011_016), reading("\(second)_1_1_2026", 43_011_057)
             ])
         ]
-        let links = DeepLinkManager.shared
-        defer { links.clearPending() }
+        // One Lamp knows of that isn't on this device.
+        let absent = try XCTUnwrap(externalBibleApps.first { $0.application != nil && !$0.isInstalled }).name
+        var external = "None"
+        let links = DeepLinkManager(externalBible: { external })
         func opened(_ url: URL) throws -> AppNavigator.Passage {
             let nav = AppNavigator.seeing(), scene = UUID().uuidString
             nav.belongs(to: .init(scene: scene, isInFront: { true }, bringForward: { _ in true }))
@@ -2566,7 +2568,10 @@ final class AppNavigatorTests: XCTestCase {
             return passage
         }
         func chosen(_ passage: AppNavigator.Passage, in plans: [PlanWithReadings]) -> String? {
-            ReaderView.planReading(at: 43_011_001, planID: passage.planID?.string, readingID: passage.readingID?.string, in: plans)
+            let reader = SplitReaderView(passage, today: .constant(Date()))
+            XCTAssertEqual(reader.initialVerseId, passage.verseID)
+            XCTAssertEqual(reader.initialToolbarMode, .plan)
+            return ReaderView.planReading(at: 43_011_001, of: reader.initialReading, in: plans)
                 .map { plans[$0.plan].readings[$0.reading].id }
         }
         for plan in plans {
@@ -2579,7 +2584,10 @@ final class AppNavigatorTests: XCTestCase {
                 guard case .reading(43_011_001, reading.ev, true) = LampbibleURL.parse(outside) else {
                     return XCTFail("Doesn't open in another app: \(outside)")
                 }
-                XCTAssertEqual(PlanReadingLink(outside), PlanReadingLink(planID: plan.id, readingID: reading.id))
+                for app in ["None", absent] {
+                    external = app
+                    XCTAssertEqual(chosen(try opened(outside), in: plans), reading.id, app)
+                }
                 guard case .reading(_, _, false)? = kept.deepLinkURL.flatMap(LampbibleURL.parse) else { return XCTFail() }
             }
         }
@@ -2587,11 +2595,28 @@ final class AppNavigatorTests: XCTestCase {
         // The next day, or with the plan no longer followed.
         let gone = try opened(XCTUnwrap(WidgetReading(plans[1].readings[0], planID: second, isCompleted: false).deepLinkURL))
         XCTAssertNil(chosen(gone, in: [plans[0]]), "Another plan's reading stays unread")
-        XCTAssertFalse(ReaderView.opensInPlanMode(at: gone.verseID, planID: gone.planID?.string, in: [plans[0]]))
-        XCTAssertTrue(ReaderView.opensInPlanMode(at: gone.verseID, planID: gone.planID?.string, in: plans))
-        XCTAssertEqual(ReaderView.planReading(at: 43_011_001, planID: second, readingID: "\(second)_9_1_2026", in: plans)?.reading, 0)
+        XCTAssertFalse(ReaderView.opensInPlanMode(at: gone.verseID, of: gone.reading, in: [plans[0]]))
+        XCTAssertTrue(ReaderView.opensInPlanMode(at: gone.verseID, of: gone.reading, in: plans))
+        // Its plan has others at that verse, none of them the one tapped.
+        let other = PlanReadingLink(planID: second, readingID: "\(second)_9_1_2026")
+        XCTAssertNil(ReaderView.planReading(at: 43_011_001, of: other, in: plans))
+        XCTAssertFalse(ReaderView.opensInPlanMode(at: 43_011_001, of: other, in: plans))
+        let planOnly = PlanReadingLink(planID: second, readingID: nil)
+        XCTAssertEqual(ReaderView.planReading(at: 43_011_001, of: planOnly, in: plans).map { [$0.plan, $0.reading] }, [1, 0])
 
-        // What an older version saved for the widget, and its links.
+        // What an older version saved for the widget names the plan once.
+        let saved = try JSONDecoder().decode(WidgetPlanData.self, from: JSONSerialization.data(withJSONObject: [
+            "planId": second, "planName": "Second", "date": 0, "readings": plans[1].readings.map {
+                ["id": $0.id, "description": "John 11", "sv": $0.sv, "ev": $0.ev, "readingTime": 1, "genre": "", "isCompleted": false]
+            }
+        ] as [String: Any]))
+        XCTAssertEqual(saved.planName, "Second")
+        XCTAssertEqual(saved.date, Date(timeIntervalSinceReferenceDate: 0))
+        XCTAssertEqual(try saved.readings.map { chosen(try opened(XCTUnwrap($0.deepLinkURL)), in: plans) }, plans[1].readings.map(\.id))
+        let again = try JSONDecoder().decode(WidgetPlanData.self, from: JSONEncoder().encode(saved))
+        XCTAssertEqual(again.readings.map(\.deepLinkURL), saved.readings.map(\.deepLinkURL))
+
+        // The links it had already made name none.
         let old = try JSONDecoder().decode(WidgetReading.self, from: Data(
             #"{"id":"r","description":"John 11","sv":43011001,"ev":43011057,"readingTime":1,"genre":"","isCompleted":false}"#.utf8
         ))
@@ -2600,9 +2625,42 @@ final class AppNavigatorTests: XCTestCase {
         let unnamed = try opened(XCTUnwrap(old.deepLinkURL))
         XCTAssertNil(unnamed.planID)
         XCTAssertEqual(chosen(unnamed, in: plans), plans[0].readings[0].id)
-        XCTAssertTrue(ReaderView.opensInPlanMode(at: unnamed.verseID, planID: nil, in: plans))
-        XCTAssertTrue(ReaderView.opensInPlanMode(at: 1_001_001, planID: nil, in: plans))
-        XCTAssertFalse(ReaderView.opensInPlanMode(at: nil, planID: nil, in: []))
+        XCTAssertTrue(ReaderView.opensInPlanMode(at: unnamed.verseID, of: nil, in: plans))
+        XCTAssertFalse(ReaderView.opensInPlanMode(at: 1_001_001, of: nil, in: plans), "It would open, and mark, the first of the day")
+        XCTAssertTrue(ReaderView.opensInPlanMode(at: nil, of: nil, in: plans))
+        XCTAssertFalse(ReaderView.opensInPlanMode(at: nil, of: nil, in: []))
+    }
+
+    /// Today's page can be on another day, with a reading at the same verse.
+    /// A plan's link is about today all the same; a row of the page isn't.
+    func testAPlansLinkIsAboutTodayWhateverDayThePageIsOn() throws {
+        let calendar = Calendar.iso8601
+        func reading(on day: Date) -> ReadingMetaData {
+            ReadingMetaData(id: "plan_\(calendar.component(.dayOfYear, from: day))_0_2026", index: 0, readingTime: 1,
+                            description: "Psalm 1", genre: "", sv: 19_001_001, ev: 19_001_006, chapterVerseCounts: [6])
+        }
+        let today = Date(), page = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: today))
+        func shown(_ screen: AppNavigator.Screen) throws -> (day: Date, reading: String?) {
+            guard case .passage(let passage) = screen else { throw CocoaError(.featureUnsupported) }
+            let reader = SplitReaderView(passage, today: .constant(page))
+            let plans = [PlanWithReadings(id: "plan", name: "", readings: [reading(on: reader.date)])]
+            return (reader.date, ReaderView.planReading(at: 19_001_001, of: reader.initialReading, in: plans)
+                .map { plans[$0.plan].readings[$0.reading].id })
+        }
+        func link(to day: Date) -> PlanReadingLink { .init(planID: "plan", readingID: reading(on: day).id) }
+
+        let tapped = try shown(ContentView.reader(verseID: 19_001_001, translationID: nil, planMode: true, reading: link(to: today)))
+        XCTAssertTrue(Calendar.current.isDateInToday(tapped.day))
+        XCTAssertEqual(tapped.reading, reading(on: today).id)
+        // Tapped after midnight, on a widget that still shows the day before.
+        let late = try shown(ContentView.reader(verseID: 19_001_001, translationID: nil, planMode: true, reading: link(to: page)))
+        XCTAssertTrue(Calendar.current.isDateInToday(late.day))
+        XCTAssertNil(late.reading)
+
+        let row = try shown(ReadingsView.reader(at: reading(on: page), planID: "plan"))
+        XCTAssertEqual(row.day, page)
+        XCTAssertEqual(row.reading, reading(on: page).id)
+        XCTAssertEqual(try shown(ContentView.reader(verseID: 19_001_001, translationID: nil, planMode: false)).day, page)
     }
 
     func testDeepLinksCarryTheVerseTranslationAndPlanMode() {

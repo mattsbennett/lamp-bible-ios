@@ -1317,6 +1317,15 @@ extension LampOfferedModule {
     }
 }
 
+/// A read found that its translation certainly isn't here.
+struct TranslationIsAbsent: Error {
+    /// `nothing`, for a read that doesn't tell the two apart.
+    static func or<T>(_ nothing: T, tells: Bool) throws -> T {
+        if tells { throw Self() }
+        return nothing
+    }
+}
+
 /// Provides unified access to both bundled and user translations
 class TranslationDatabase {
     static let shared = TranslationDatabase()
@@ -1555,9 +1564,11 @@ class TranslationDatabase {
         return result
     }
 
-    func getChapter(translationId: String, book: Int, chapter: Int) throws -> ChapterContent {
+    /// `tellsAbsence`: throws `TranslationIsAbsent` where the translation isn't here, which
+    /// is otherwise read as one with no such verses.
+    func getChapter(translationId: String, book: Int, chapter: Int, tellsAbsence: Bool = false) throws -> ChapterContent {
         try route(translationId, reads: userDb.translations, request: .text,
-                  absent: ChapterContent(verses: [], headings: [])) { target in
+                  absent: try TranslationIsAbsent.or(ChapterContent(verses: [], headings: []), tells: tellsAbsence)) { target in
             try target.source().read {
                 try TranslationRows.getChapter($0, translationId: target.id, book: book, chapter: chapter)
             }
@@ -1575,8 +1586,12 @@ class TranslationDatabase {
         }
     }
 
-    func getVerseRange(translationId: String, startRef: Int, endRef: Int) throws -> [TranslationVerse] {
-        try route(translationId, reads: userDb.translations, request: .text, absent: []) { target in
+    /// `tellsAbsence`: as for a chapter.
+    func getVerseRange(
+        translationId: String, startRef: Int, endRef: Int, tellsAbsence: Bool = false
+    ) throws -> [TranslationVerse] {
+        try route(translationId, reads: userDb.translations, request: .text,
+                  absent: try TranslationIsAbsent.or([], tells: tellsAbsence)) { target in
             try target.source().read {
                 try TranslationRows.getVerseRange($0, translationId: target.id, startRef: startRef, endRef: endRef)
             }
