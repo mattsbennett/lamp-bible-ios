@@ -432,36 +432,42 @@ final class DictionaryReadsTests: XCTestCase {
         XCTAssertNil(try store.getHighlightSet(id: set.id))
     }
 
-    private func brokenListing() throws -> ModuleDatabase {
+    /// The installed files can't be listed. The collection of notes `study`,
+    /// which is no file, was listed before that.
+    private func brokenListing() async throws -> ModuleDatabase {
         let store = try UserModulesFixture.empty(in: self)
-        try store.write { try store.recordClaim(.dictionary, in: $0) }
-        let root = store.phone.library.rootURL
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try Data().write(to: root.appendingPathComponent("Modules"))
+        try await store.write { for kind in [ModuleType.dictionary, .notes] { try store.recordClaim(kind, in: $0) } }
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        try await store.phone.refreshEditableNotes()
+        let modules = store.phone.library.rootURL.appendingPathComponent("Modules")
+        try FileManager.default.removeItem(at: modules)
+        try Data().write(to: modules)
         return store
     }
 
     func testFailedDictionaryListingKeepsOtherModuleKinds() async throws {
-        let store = try brokenListing()
-        try store.saveModule(Module(id: "study", type: .notes, name: "Study", filePath: "study.lamp"))
-        try store.saveModule(Module(id: "daily", type: .devotional, name: "Daily", filePath: "daily.lamp"))
+        let store = try await brokenListing()
         XCTAssertThrowsError(try store.registry.getAllModules(type: .dictionary))
-        XCTAssertEqual(try store.registry.getAllModules().map(\.id).sorted(), ["daily", "study"])
+        XCTAssertEqual(try store.registry.getAllModules().map(\.id).sorted(), ["notes", "study"])
     }
 
     func testTranslationImportRequiresDictionaryIDs() async throws {
-        let store = try brokenListing()
+        let store = try await brokenListing()
         let sync = ModuleSyncManager(database: store)
         XCTAssertThrowsError(try sync.translationImportLibrary())
         // The same guard succeeds once the library can list its files.
-        try await store.phone.load { [] }
-        try store.saveModule(Module(id: "study", type: .notes, name: "Study", filePath: "study.lamp"))
+        try FileManager.default.removeItem(at: store.phone.library.rootURL.appendingPathComponent("Modules"))
+        try await store.phone.load()
         XCTAssertTrue(try sync.translationImportLibrary().otherModuleIDs.contains("study"))
     }
 
     @MainActor func testCreateModuleReportsFailedCheckAndChangedDetails() async throws {
         let draft = CreateModuleView.Draft(type: .notes, name: "Study", description: "Café")
-        let broken = try brokenListing()
+        let broken = try UserModulesFixture.empty(in: self)
+        try await broken.write { try broken.recordClaim(.dictionary, in: $0) }
+        let root = broken.phone.library.rootURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent("Modules"))
         do {
             _ = try await draft.checkedModule(database: broken) { draft }
             XCTFail("Created without checking installed IDs")

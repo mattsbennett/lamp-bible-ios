@@ -1610,6 +1610,9 @@ final class HighlightStoreTests: XCTestCase {
         await flip(database)
         let manager = ModuleSyncManager.forPass(in: database)
         let flattened = "personal-highlights-DEMO"
+        // Taken by notes still to move, too.
+        try await database.phone.library.createEditableModule(kind: .notes, name: "Group", id: "group")
+        XCTAssertFalse(database.isClaimed(.notes))
         for id in ["legacy", "group", flattened] {
             let set = HighlightSet(id: id == flattened ? id : "set-" + id,
                                    moduleId: id, name: "Study", translationId: "DEMO")
@@ -1627,7 +1630,8 @@ final class HighlightStoreTests: XCTestCase {
             let imported = try XCTUnwrap(sets.first { LampExactID.same($0.id, expected) })
             XCTAssertEqual(imported.moduleID, id == "group" ? nil : id)
         }
-        XCTAssertEqual(try database.registry.getModule(id: "group")?.type, .notes)
+        let notes = try await database.phone.library.editableModules()
+        XCTAssertEqual(notes.map(\.id), ["group"])
     }
 
     func testExactSetIDsKeepSeparateNamesCountsAndSearchResults() async throws {

@@ -5512,28 +5512,29 @@ final class WritingStoreTests: XCTestCase {
     }
 
     @concurrent func testFailedWritingListingKeepsTheSettingsCount() async throws {
-        let database = try UserModulesFixture.empty(in: self)
-        try database.write { try database.recordClaim(.devotional, in: $0) }
-        let root = database.phone.library.rootURL
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("UserData.sqlite"),
-                                                withIntermediateDirectories: true)
-        XCTAssertThrowsError(try database.registry.getAllModules())
-        let before = await SettingsView.libraryModuleCount(database: database)
-        try database.saveModule(Module(id: "study", type: .notes, name: "Study",
-                                       filePath: "study.lamp", isEditable: true))
-        let after = await SettingsView.libraryModuleCount(database: database)
-        XCTAssertEqual(after, before + 1)
+        var counts: [Int] = []
+        for dictionaries in [[], ["terms"]] {
+            let database = try await unlistedWriting(beside: dictionaries)
+            XCTAssertThrowsError(try database.registry.getAllModules())
+            counts.append(await SettingsView.libraryModuleCount(database: database))
+        }
+        XCTAssertEqual(counts[1], counts[0] + 1)
     }
 
-    @concurrent func testFailedWritingListingKeepsOtherSearchModules() async throws {
-        let moved = try await UserModulesFixture.dictionaries([("terms", nil, ["light": "Light"])], in: self)
+    /// Claimed writing whose list can't be read, in a library of `dictionaries`.
+    @concurrent private func unlistedWriting(beside dictionaries: [String]) async throws -> ModuleDatabase {
+        let moved = try await UserModulesFixture.dictionaries(dictionaries.map { ($0, nil, ["light": "Light"]) }, in: self)
         try await moved.write { try moved.recordClaim(.devotional, in: $0) }
         let data = moved.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
         for suffix in ["", "-wal", "-shm"] where FileManager.default.fileExists(atPath: data.path + suffix) {
             try FileManager.default.removeItem(atPath: data.path + suffix)
         }
         try FileManager.default.createDirectory(at: data, withIntermediateDirectories: false)
-        let store = try ModuleDatabase(at: moved.fileURL)
+        return try ModuleDatabase(at: moved.fileURL)
+    }
+
+    @concurrent func testFailedWritingListingKeepsOtherSearchModules() async throws {
+        let store = try await unlistedWriting(beside: ["terms"])
         XCTAssertThrowsError(try store.registry.getAllModules(type: .devotional))
         let mine = ModuleSearch(database: store).getSearchableModules().filter { !$0.isBundled && $0.type != .translation }
         XCTAssertEqual(mine.map(\.id), ["terms"])

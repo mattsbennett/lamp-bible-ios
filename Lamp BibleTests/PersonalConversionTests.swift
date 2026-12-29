@@ -233,7 +233,7 @@ final class PersonalConversionTests: XCTestCase {
         let path = "Notes/study.lamp"
         try store.saveModule(Module(id: "study", type: .notes, name: "Study", filePath: "study.lamp", isEditable: true))
         for note in UserModulesFixture.studyNotes() { try store.saveImportedNoteEntry(note) }
-        let studyModule = try XCTUnwrap(store.registry.getModule(id: "study"))
+        let studyModule = try XCTUnwrap(store.registry.oldModule(id: "study", excluding: []))
         let bytes = try ModuleSyncManager.forPass(in: store).exportNoteModuleToSQLite(studyModule)
         let revision = await server.seed(path, bytes)
         _ = try await LampSyncSettingsStore.update(in: pass.storage) {

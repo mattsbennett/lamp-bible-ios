@@ -27,7 +27,7 @@ struct ModuleShelf {
     /// Puts this device's export of the module on the shelf.
     mutating func publish() throws {
         let store = manager.database
-        guard let module = try store.registry.getModule(id: moduleID) else {
+        guard let module = try store.registry.oldModule(id: moduleID, excluding: []) else {
             throw ModuleSyncError.moduleNotFound(moduleID)
         }
         switch moduleType {

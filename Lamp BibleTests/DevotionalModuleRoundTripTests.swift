@@ -136,7 +136,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
             // Untitled drafts on one date: tied on everything a reader sorts by.
             try saveEntry(id: id, title: "", contentJson: body)
         }
-        let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
+        let module = try XCTUnwrap(database.registry.oldModule(id: moduleId, excluding: []))
         let digest = { (data: Data) in SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
         let export = { [self] in digest(try manager.exportDevotionalModuleToSQLite(module)) }
         let first = try export()

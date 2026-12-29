@@ -346,19 +346,20 @@ final class BookReadsTests: XCTestCase {
     func testListingFailureKeepsOtherKindsButStopsIDChecks() async throws {
         let store = try UserModulesFixture.settled(in: self, editableBook: false)
         try store.write { db in
-            for kind in [ModuleType.book, .dictionary] { try store.recordClaim(kind, in: db) }
+            for kind in [ModuleType.book, .dictionary, .notes] { try store.recordClaim(kind, in: db) }
         }
-        let root = store.phone.library.rootURL
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try Data().write(to: root.appendingPathComponent("Modules"))
+        try await store.phone.refreshEditableNotes()
+        let modules = store.phone.library.rootURL.appendingPathComponent("Modules")
+        try FileManager.default.removeItem(at: modules)
+        try Data().write(to: modules)
         XCTAssertThrowsError(try store.registry.getAllModules(type: .book))
         XCTAssertThrowsError(try store.registry.allIDs())
         XCTAssertThrowsError(try store.registry.contains(id: "new"))
-        let modules = try store.registry.getAllModules()
-        XCTAssertTrue(modules.contains { $0.type == .notes })
+        let listed = try store.registry.getAllModules()
+        XCTAssertTrue(listed.contains { $0.type == .notes })
         // One listing names every installed module.
-        XCTAssertFalse(modules.contains { $0.type == .dictionary })
-        XCTAssertFalse(modules.contains { $0.type == .book })
+        XCTAssertFalse(listed.contains { $0.type == .dictionary })
+        XCTAssertFalse(listed.contains { $0.type == .book })
     }
 
     func testBookIDReservedBeforeFirstListingAndStaleRowCannotBeReplaced() async throws {

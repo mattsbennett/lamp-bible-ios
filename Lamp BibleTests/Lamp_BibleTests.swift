@@ -1400,7 +1400,7 @@ final class Lamp_BibleTests: XCTestCase {
             setId: setID, ref: 43003016, sc: 0, ec: 3
         ))
 
-        let module = try XCTUnwrap(database.registry.getModule(id: moduleID))
+        let module = try XCTUnwrap(database.registry.oldModule(id: moduleID, excluding: []))
         let body = try manager.exportHighlightModuleToSQLite(module)
         XCTAssertEqual(try LampPortableModuleInspector.inspect(
             compressedData: body, requireImportSchema: true
@@ -3790,7 +3790,7 @@ final class ModuleDatabaseWriteTests: XCTestCase {
             try await store.insertModule(copy)
             XCTFail("A request for a new collection reused an existing one")
         } catch ModuleSyncError.importFailed {}
-        XCTAssertEqual(try store.registry.getModule(id: notes.id)?.name, notes.name)
+        XCTAssertEqual(try store.registry.oldModule(id: notes.id, excluding: [])?.name, notes.name)
 
         try store.write { try $0.execute(sql: "UPDATE modules SET type = 'unknown' WHERE id = 'notes'") }
         do {
@@ -3822,7 +3822,7 @@ final class ModuleDatabaseWriteTests: XCTestCase {
             )
             try db.execute(sql: insert, arguments: [ids[0]])
         }
-        XCTAssertNotNil(try database.registry.getModule(id: ids[0]))
+        XCTAssertNotNil(try database.registry.oldModule(id: ids[0], excluding: []))
     }
 }
 
@@ -4804,7 +4804,7 @@ extension UserModulesFixture {
             let data: Data
             if let type = LibrarySyncPass.moduleType(of: path) {
                 let id = try XCTUnwrap(LampSyncFolderLayout.remoteModuleID(of: path))
-                let module = try XCTUnwrap(store.registry.getModule(id: id))
+                let module = try XCTUnwrap(store.registry.oldModule(id: id, excluding: []))
                 switch type {
                 case .notes: data = try manager.exportNoteModuleToSQLite(module)
                 case .devotional: data = try manager.exportDevotionalModuleToSQLite(module)
@@ -5614,10 +5614,13 @@ final class PersonalLibraryTests: XCTestCase {
         try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
         // A read-only reopen loads the actual claim without racing an automatic refresh.
         let launch = try await Task.detached {
-            try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
-                                        filePath: "journal.json", isEditable: true))
+            try store.write { try store.recordClaim(.dictionary, in: $0) }
             return try ModuleDatabase(readOnlyAt: store.fileURL)
         }.value
+        let terms = store.documentsURL.appendingPathComponent("terms.lamp")
+        _ = try LampModuleCompiler().compile(data: Data(UserModulesFixture.terms.utf8), sourceFilename: "terms.json",
+                                             destinationURL: terms)
+        _ = try await launch.phone.conversionLibrary.install(from: terms)
         XCTAssertTrue(launch.isClaimed(.notes))
         var saved = "study"
         func reload() async throws {
@@ -5629,13 +5632,13 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertNil(launch.phone.editableNotes)
         try await Task.detached {
             let registry = launch.registry
-            XCTAssertEqual(try registry.getModule(id: "journal")?.name, "Journal")
-            XCTAssertEqual(try registry.getAllModules(omittingUnloadedNotes: true).map(\.id), ["journal"])
+            XCTAssertEqual(try registry.getModule(id: "terms")?.name, "Themes")
+            XCTAssertEqual(try registry.getAllModules(omittingUnloadedNotes: true).map(\.id), ["terms"])
             XCTAssertThrowsError(try registry.getAllModules(type: .notes))
             XCTAssertThrowsError(try registry.getAllModules())
             XCTAssertNil(launch.phone.editableNotes)
             XCTAssertEqual(try registry.getModule(id: "study")?.name, "Study")
-            XCTAssertTrue(try registry.contains(id: "journal"))
+            XCTAssertTrue(try registry.contains(id: "terms"))
         }.value
         await launch.refreshNotesList()
         try await reload()
@@ -16040,7 +16043,7 @@ final class ModuleImportAndPathTests: XCTestCase {
             try String.fetchAll(db, sql: "SELECT id FROM note_entries WHERE module_id = ?", arguments: [moduleId])
         }
         XCTAssertEqual(stored, [])
-        XCTAssertNotNil(try database.registry.getModule(id: moduleId), "the module itself stays")
+        XCTAssertNotNil(try database.registry.oldModule(id: moduleId, excluding: []), "the module itself stays")
         let ledger = try database.personalDeletionLedger()
         XCTAssertNotNil(ledger.entry(.note, "a")?.deletedAt)
         XCTAssertNotNil(ledger.entry(.note, "b")?.deletedAt)
@@ -16092,7 +16095,7 @@ final class ICloudLibraryMoveTests: XCTestCase {
     /// it: its notes file and settings, and no bundle.
     private func seedPhoneLibrary() throws {
         try seedPhoneNotes()
-        let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
+        let module = try XCTUnwrap(database.registry.oldModule(id: moduleId, excluding: []))
         let notes = root.appendingPathComponent("Notes", isDirectory: true)
         try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
         try ModuleSyncManager.forPass(in: database).exportNoteModuleToSQLite(module)
@@ -21531,7 +21534,7 @@ final class HighlightSetFileTests: XCTestCase {
             try database.saveHighlightSet(HighlightSet(id: setID, moduleId: moduleID, name: "Mine", translationId: "NASB"))
             try database.saveHighlight(HighlightEntry(setId: setID, ref: 43_003_016, sc: 0, ec: 3, color: HighlightColor(hex: "FFCC00")))
             try database.saveHighlightTheme(HighlightTheme(setId: setID, color: "FFCC00", style: 0, name: "Promise"))
-            let body = try manager.exportHighlightModuleToSQLite(XCTUnwrap(database.registry.getModule(id: moduleID)))
+            let body = try manager.exportHighlightModuleToSQLite(XCTUnwrap(database.registry.oldModule(id: moduleID, excluding: [])))
 
             try await ModuleSyncManager(database: taking).takeIn(body, id: moduleID, type: .highlights)
 
@@ -36228,7 +36231,7 @@ extension FinalConversionTests {
         // Its file still has the writing deleted here.
         let writings = "Writing/\(WritingCollection.id).lamp"
         let sent = try await Task.detached { [store = f.store, manager = f.manager] in
-            try manager.exportDevotionalModuleToSQLite(XCTUnwrap(store.registry.getModule(id: WritingCollection.id)))
+            try manager.exportDevotionalModuleToSQLite(XCTUnwrap(store.registry.oldModule(id: WritingCollection.id, excluding: [])))
         }.value
         let theirs = try await changing(sent, "UPDATE devotional_entries SET title = 'Theirs', last_modified = last_modified + 1 WHERE id = 'kept'")
         let revision = await f.server.seed(writings, theirs)

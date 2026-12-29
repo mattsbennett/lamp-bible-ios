@@ -1526,10 +1526,10 @@ final class LibraryConversionTests: XCTestCase {
         try store.write { db in try store.recordClaim(.quiz, in: db) }
         XCTAssertNil(store.phone.installedModuleFiles)
         XCTAssertNotNil(ModuleSyncManager.forPass(in: store).existingModuleName(id: "unknown"))
-        XCTAssertTrue(store.holdsAnotherKindOfModule(id: "unknown", than: .book))
+        XCTAssertThrowsError(try store.checkForAnotherKind(id: "unknown", than: .book, claims: [.quiz]))
         try await store.phone.load()
         XCTAssertNil(ModuleSyncManager.forPass(in: store).existingModuleName(id: "unknown"))
-        XCTAssertFalse(store.holdsAnotherKindOfModule(id: "unknown", than: .book))
+        XCTAssertFalse(try store.checkForAnotherKind(id: "unknown", than: .book, claims: [.quiz]))
     }
 
     func testClaimedIDsIncludeLibraryOnlyModulesAndIgnoreRemovedRows() async throws {
@@ -1539,14 +1539,14 @@ final class LibraryConversionTests: XCTestCase {
         try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
         let manager = ModuleSyncManager.forPass(in: store)
         XCTAssertEqual(manager.existingModuleName(id: "local"), "Local")
-        XCTAssertTrue(store.holdsAnotherKindOfModule(id: "local", than: .book))
-        XCTAssertFalse(store.holdsAnotherKindOfModule(id: "local", than: .quiz))
+        XCTAssertTrue(try store.checkForAnotherKind(id: "local", than: .book, claims: [.quiz]))
+        XCTAssertFalse(try store.checkForAnotherKind(id: "local", than: .quiz, claims: [.quiz]))
         XCTAssertTrue(try store.moduleIDs(otherThan: .book).contains("local"))
         XCTAssertFalse(try store.moduleIDs(otherThan: .quiz).contains("local"))
         try await store.phone.remove(moduleID: "review", kind: .quiz)
         XCTAssertNotNil(try oldQuiz(in: store, id: "review"))
         XCTAssertNil(manager.existingModuleName(id: "review"))
-        XCTAssertFalse(store.holdsAnotherKindOfModule(id: "review", than: .book))
+        XCTAssertFalse(try store.checkForAnotherKind(id: "review", than: .book, claims: [.quiz]))
         XCTAssertFalse(try store.moduleIDs(otherThan: .book).contains("review"))
     }
 

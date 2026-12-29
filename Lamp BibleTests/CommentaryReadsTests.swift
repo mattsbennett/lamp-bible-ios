@@ -646,10 +646,11 @@ final class CommentaryReadsTests: XCTestCase {
 
     func testListingFailureStopsIDChecks() async throws {
         let store = try UserModulesFixture.settled(in: self)
-        try store.write { try store.recordClaim(.commentary, in: $0) }
-        let root = store.phone.library.rootURL
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try Data().write(to: root.appendingPathComponent("Modules"))
+        try store.write { for kind in [ModuleType.commentary, .notes] { try store.recordClaim(kind, in: $0) } }
+        try await store.phone.refreshEditableNotes()
+        let modules = store.phone.library.rootURL.appendingPathComponent("Modules")
+        try FileManager.default.removeItem(at: modules)
+        try Data().write(to: modules)
         XCTAssertThrowsError(try store.registry.getAllModules(type: .commentary))
         XCTAssertThrowsError(try store.registry.allIDs())
         XCTAssertThrowsError(try store.commentaries.searchDatabases(filter: .default))

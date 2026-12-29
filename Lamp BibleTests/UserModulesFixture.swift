@@ -1025,7 +1025,7 @@ final class UserModulesFixtureTests: XCTestCase {
     }
 
     private func checkContents(_ store: ModuleDatabase) throws {
-        let extra = try XCTUnwrap(store.registry.getModule(id: "\u{301}study\u{200D}group\u{600}"))
+        let extra = try XCTUnwrap(store.registry.oldModule(id: "\u{301}study\u{200D}group\u{600}", excluding: []))
         XCTAssertTrue(extra.isEditable)
         XCTAssertNil(extra.fileHash)
         XCTAssertNil(extra.lastSynced)
@@ -1035,9 +1035,9 @@ final class UserModulesFixtureTests: XCTestCase {
         XCTAssertEqual(local.content, "Read together.")
         XCTAssertNil(local.mediaJson)
         XCTAssertEqual(try store.getNoteEntry(id: "personal-notes:1001003")?.mediaJson, "[]")
-        XCTAssertEqual(try store.registry.getModule(id: "class")?.isEditable, false)
+        XCTAssertEqual(try store.registry.oldModule(id: "class", excluding: [])?.isEditable, false)
         XCTAssertEqual(try store.getNoteEntry(id: "class:1001001")?.content, "Opening words.")
-        XCTAssertEqual(try store.registry.getModule(id: "daily")?.isEditable, false)
+        XCTAssertEqual(try store.registry.oldModule(id: "daily", excluding: [])?.isEditable, false)
         let imported = try XCTUnwrap(store.getDevotionalEntry(id: "morning"))
         XCTAssertEqual(imported.moduleId, "daily")
         XCTAssertFalse(imported.isFromSubscription)
