@@ -521,6 +521,7 @@ extension SyncCoordinator {
                         return file.module.name
                     }
                     if let name = try? store.registry.getModule(id: id)?.name { return name }
+                    if let set = try? await HighlightStore(database: store).existingName(moduleID: id) { return set }
                     // Its old row's, while it may be still to move.
                     guard !store.isSyncClaimed else { return nil }
                     return try? store.read { try ConversionInventory.moduleName(id: id, in: $0) }

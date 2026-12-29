@@ -1162,7 +1162,7 @@ struct ModuleManagerView: View {
     }
 
     /// Reading a whole Bible takes a second or more, so it happens off the
-    /// main actor, as does the look at what is installed that the review
+    /// main actor, as does the look at what is installed, which the review
     /// sheet decides with.
     private func handleBibleImport(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, let url = urls.first else { return }
@@ -1175,12 +1175,10 @@ struct ModuleManagerView: View {
         bibleImportProgress = "Reading the Bible…"
         Task {
             do {
-                let (translation, library) = try await Task.detached(priority: .userInitiated) {
-                    (
-                        try LampTranslationImporter().read(url, unlockKey: unlockKey),
-                        try ModuleSyncManager.shared.translationImportLibrary()
-                    )
+                let translation = try await Task.detached(priority: .userInitiated) {
+                    try LampTranslationImporter().read(url, unlockKey: unlockKey)
                 }.value
+                let library = try await syncManager.reviewTranslationImport()
                 pendingTranslationImport = PendingTranslationImport(
                     sourceName: url.lastPathComponent,
                     translation: translation,
@@ -1209,6 +1207,7 @@ struct ModuleManagerView: View {
                 try await syncManager.importTranslation(
                     pending.translation,
                     into: destination,
+                    reviewed: pending.library,
                     name: name,
                     abbreviation: abbreviation,
                     language: language

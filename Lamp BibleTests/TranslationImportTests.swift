@@ -26,10 +26,11 @@ final class TranslationImportTests: XCTestCase {
         let store = try await UserModulesFixture.claimed(in: self)
         let manager = ModuleSyncManager(database: store)
         let translations = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
-        let destination = try manager.translationImportLibrary().destination(abbreviation: abbreviation)
+        let reviewed = try await manager.reviewTranslationImport()
+        let destination = reviewed.destination(abbreviation: abbreviation)
         XCTAssertNil(destination.replacedModuleID)
         try await manager.importTranslation(
-            translation, into: destination, name: "Test Psalter", abbreviation: abbreviation, language: "en"
+            translation, into: destination, reviewed: reviewed, name: "Test Psalter", abbreviation: abbreviation, language: "en"
         )
 
         XCTAssertEqual(try translations.getTranslation(id: destination.moduleID)?.name, "Test Psalter")
@@ -51,18 +52,28 @@ final class TranslationImportTests: XCTestCase {
         // Decided before that one was here, so nobody was told it goes.
         do {
             try await manager.importTranslation(
-                translation, into: destination, name: "Another", abbreviation: abbreviation, language: "en"
+                translation, into: destination, reviewed: reviewed, name: "Another", abbreviation: abbreviation, language: "en"
             )
             XCTFail("A Bible replaced one the person wasn't told of")
         } catch ModuleSyncError.importFailed {}
         XCTAssertEqual(try translations.getTranslation(id: destination.moduleID)?.name, "Test Psalter")
 
-        let again = try manager.translationImportLibrary().destination(abbreviation: abbreviation)
+        let later = try await manager.reviewTranslationImport()
+        let again = later.destination(abbreviation: abbreviation)
         XCTAssertEqual(again.replacedModuleID, destination.moduleID)
         XCTAssertEqual(again.moduleID, destination.moduleID)
         try await manager.importTranslation(
-            translation, into: again, name: "Corrected", abbreviation: abbreviation, language: "en"
+            translation, into: again, reviewed: later, name: "Corrected", abbreviation: abbreviation, language: "en"
         )
+        XCTAssertEqual(try translations.getTranslation(id: again.moduleID)?.name, "Corrected")
+
+        // The sheet named the one before that, under the same ID.
+        do {
+            try await manager.importTranslation(
+                translation, into: again, reviewed: later, name: "Another", abbreviation: abbreviation, language: "en"
+            )
+            XCTFail("A Bible replaced another than the one named")
+        } catch ModuleSyncError.importFailed {}
         XCTAssertEqual(try translations.getTranslation(id: again.moduleID)?.name, "Corrected")
     }
 }

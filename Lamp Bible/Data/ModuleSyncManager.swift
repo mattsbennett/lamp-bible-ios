@@ -591,6 +591,8 @@ class ModuleSyncManager: ObservableObject {
         let otherModuleIDs: Set<String>
         let abbreviationsByTranslationID: [String: String]
         let namesByTranslationID: [String: String]
+        /// The file each installed module had just before the rest was read.
+        var files: [LampExactID: ModuleFileStamp] = [:]
 
         func destination(abbreviation: String) -> LampTranslationImportDestination {
             LampTranslationImporter.destination(
@@ -611,6 +613,35 @@ class ModuleSyncManager: ObservableObject {
                 except: destination
             ).flatMap { namesByTranslationID[$0] }
         }
+    }
+
+    /// Tells one installed file from another put in its place.
+    struct ModuleFileStamp: Equatable {
+        let number: Int?
+        let size: Int?
+        let modified: Date?
+    }
+
+    /// What the import sheet goes by. The files are read before the list is
+    /// made again, so a Bible that arrives in between, or later, has another
+    /// file than the one here.
+    func reviewTranslationImport() async throws -> TranslationImportLibrary {
+        let files = try await moduleFileStamps()
+        try await database.phone.load()
+        var reviewed = try await Task.detached { [self] in try translationImportLibrary() }.value
+        reviewed.files = files
+        return reviewed
+    }
+
+    private func moduleFileStamps() async throws -> [LampExactID: ModuleFileStamp] {
+        let files = try await database.phone.library.checkedModuleFiles()
+        return Dictionary(files.map { file in
+            let found = try? FileManager.default.attributesOfItem(atPath: file.fileURL.path)
+            return (LampExactID(file.module.id), ModuleFileStamp(
+                number: (found?[.systemFileNumber] as? NSNumber)?.intValue,
+                size: (found?[.size] as? NSNumber)?.intValue, modified: found?[.modificationDate] as? Date
+            ))
+        }, uniquingKeysWith: { first, _ in first })
     }
 
     func translationImportLibrary() throws -> TranslationImportLibrary {
@@ -643,6 +674,7 @@ class ModuleSyncManager: ObservableObject {
     func importTranslation(
         _ translation: LampImportedTranslation,
         into destination: LampTranslationImportDestination,
+        reviewed: TranslationImportLibrary,
         name: String,
         abbreviation: String,
         language: String
@@ -661,10 +693,8 @@ class ModuleSyncManager: ObservableObject {
         )
         // A Bible can have arrived under this ID since the person was told
         // what this one would replace.
-        let now = try await Task.detached { [self] in
-            try translationImportLibrary().destination(abbreviation: abbreviation)
-        }.value
-        guard now == destination else {
+        let id = LampExactID(destination.moduleID)
+        guard try await moduleFileStamps()[id] == reviewed.files[id] else {
             throw ModuleSyncError.importFailed("The Bibles in Lamp have changed since you opened this one. Import it again.")
         }
         try await importModuleFromFile(url: compiled.outputURL, moduleType: .translation)
