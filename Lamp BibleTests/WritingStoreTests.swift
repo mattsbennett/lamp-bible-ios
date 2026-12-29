@@ -1790,15 +1790,17 @@ final class WritingStoreTests: XCTestCase {
             50% done ![A](media/kept) ![B](media/by%20file.png) ![C](lamp-media://abc/a'b'c'd'e'f'g.png)
             ![D](media/roadmap.png "map.png, title and all") ![E](<media/e e.png>) [Talk](media/spoken)
             ![F](lamp-media://abc/caf\u{65}\u{301}.png) [Source](https://example.org/gone.png) media/prose gone.png
+            ![H](lamp-media://abc/plan.png 'public'.png) ![I](media/lamp-media://abc/block.png "Shown")
             """
         let linked = [
             ref("kept", "1.png"), ref("x1", "by file.png"), ref("lamp-media://abc/a'b'c'd'e'f'g.png", "a'b'c'd'e'f'g.png"),
             ref("x2", "roadmap.png"), ref("x3", "e e.png"), ref("spoken", "3.m4a", .audio),
             ref("lamp-media://abc/caf\u{E9}.png", "caf\u{E9}.png"), ref("noted", "2.png"),
+            ref("lamp-media://abc/plan.png 'public'.png", "plan.png 'public'.png"), ref("lamp-media://abc/block.png", "block.png"),
         ]
         let others = [
             ref("x4", "map.png"), ref("title", "x.png"), ref("x5", "gone.png"), ref("prose", "4.png"), ref("kep", "5.png"),
-            ref("heard", "6.m4a", .audio),
+            ref("heard", "6.m4a", .audio), ref("lamp-media://abc/plan.png", "plan.png"),
         ]
         var writing = draft("Held")
         writing.footnotesText = "[^1]: ![G](media/noted)"
@@ -1810,18 +1812,21 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertNil(writing.media)
     }
 
-    /// A picture set within a paragraph of a writing kept as blocks is linked
-    /// to by its page's text alone.
-    func testAPictureWithinAParagraphOfBlocksIsShared() throws {
-        let json = #"[{"type":"paragraph","content":{"text":"See Map","annotations":[{"type":"link","start":4,"end":7,"data":{"url":"media/pic"}}]}}]"#
+    /// A writing kept as blocks links to its files by its page's text alone:
+    /// a picture's block, and a link within a paragraph.
+    func testFilesOfAWritingKeptAsBlocksAreShared() throws {
+        let json = #"[{"type":"paragraph","content":{"text":"See Map","annotations":[{"type":"link","start":4,"end":7,"data":{"url":"media/pic"}}]}},{"type":"image","mediaId":"lamp-media://abc/map.png"}]"#
         var writing = draft("Held")
         writing.markdownContent = nil
         writing.content = try JSONDecoder().decode(DevotionalContent.self, from: Data(json.utf8))
-        writing.media = [.init(id: "pic", type: .image, filename: "pic.png", mimeType: "image/png")]
+        writing.media = ["pic", "lamp-media://abc/map.png", "other"].map {
+            .init(id: $0, type: .image, filename: "\($0.suffix(3)).png", mimeType: "image/png")
+        }
         let shown = Devotional.Opened(writing).text
         XCTAssertTrue(shown.contains("](media/pic)"), shown)
+        XCTAssertTrue(shown.contains("](media/lamp-media://abc/map.png)"), shown)
         writing.leaveOutMedia(notLinkedIn: shown)
-        XCTAssertEqual(writing.media?.map(\.id), ["pic"])
+        XCTAssertEqual(writing.media?.map(\.id), ["pic", "lamp-media://abc/map.png"])
     }
 
     /// The page is slow with its last report while another device's version

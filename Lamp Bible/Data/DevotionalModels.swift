@@ -785,21 +785,42 @@ extension Devotional {
     /// has it, doesn't link to. The list keeps one whose link was taken out,
     /// and whoever is sent the writing would have it still.
     mutating func leaveOutMedia(notLinkedIn text: String) {
+        let names = (media ?? []).map { ref in
+            [ref.id, ref.filename].flatMap { name in
+                [name, name.removingPercentEncoding, name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)]
+                    .compactMap { $0?.precomposedStringWithCanonicalMapping }
+            }
+        }
         let texts = [text, footnotesText, meta.title, meta.subtitle].compactMap { $0 }
             .joined(separator: "\n").precomposedStringWithCanonicalMapping
-        let linked = media?.filter { ref in [ref.id, ref.filename].contains { Self.links(in: texts, to: $0) } }
-        media = linked?.isEmpty == true ? nil : linked
+        var linked = Set<Int>()
+        for link in texts.ranges(of: "](") {
+            var address = texts[link.upperBound...].drop(while: \.isWhitespace)
+            if address.first == "<" { address.removeFirst() }
+            let isInFolder = address.hasPrefix("media/")
+            if isInFolder { address.removeFirst("media/".count) }
+            // A name can start with the whole of another, and each link is
+            // to one file, so the longest that fits is the one meant.
+            var longest = 0, meant: [Int] = []
+            for (index, spellings) in names.enumerated() {
+                for name in spellings where name.count >= longest && (isInFolder || name.hasPrefix("lamp-media://"))
+                    && address.hasPrefix(name) && Self.endsAddress(address.dropFirst(name.count)) {
+                    if name.count > longest { (longest, meant) = (name.count, []) }
+                    meant.append(index)
+                }
+            }
+            linked.formUnion(meant)
+        }
+        let kept = media?.enumerated().filter { linked.contains($0.offset) }.map(\.element)
+        media = kept?.isEmpty == true ? nil : kept
     }
 
-    /// Whether `text` has a link to the file `name`, spelled as it is or
-    /// percent-encoded, with a title after it or without.
-    private static func links(in text: String, to name: String) -> Bool {
-        let spellings = [name, name.removingPercentEncoding, name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)]
-        return spellings.compactMap { $0?.precomposedStringWithCanonicalMapping }.contains { spelling in
-            let address = spelling.hasPrefix("lamp-media://") ? spelling : "media/" + spelling
-            let link = #"\]\(\s*<?"# + NSRegularExpression.escapedPattern(for: address) + #">?(?:\)|\s+["'(]|\s+\))"#
-            return text.range(of: link, options: .regularExpression) != nil
-        }
+    /// Whether a link's address can end before `rest`: at the link's end, or
+    /// at its title.
+    private static func endsAddress(_ rest: Substring) -> Bool {
+        let rest = rest.first == ">" ? rest.dropFirst() : rest
+        guard let next = rest.first(where: { !$0.isWhitespace }) else { return false }
+        return next == ")" || (rest.first?.isWhitespace == true && "\"'(".contains(next))
     }
 
     /// The text of a writing kept as blocks. Blocks hold no definitions, so
