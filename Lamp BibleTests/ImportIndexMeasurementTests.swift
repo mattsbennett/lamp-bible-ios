@@ -170,22 +170,27 @@ final class ImportIndexMeasurementTests: XCTestCase {
         try? Data((line + "\n").utf8).write(to: file)
     }
 
+    /// The listed copy of a writing the old store held, moved into the library,
+    /// and what a reader opening it gets.
+    private func listed(_ writing: Devotional) async throws -> (listed: Devotional, opened: Devotional) {
+        let database = try UserModulesFixture.empty(in: self)
+        try database.saveModule(Module(
+            id: "writings", type: .devotional, name: "Writings", filePath: "writings.lamp", isEditable: true
+        ))
+        try database.saveDevotionalEntry(DevotionalEntry(from: writing, moduleId: "writings"))
+        try await UserModulesFixture.move([.devotional], in: database)
+        let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
+        let list = try await store.list(moduleId: "writings", sort: .titleAZ)
+        let row = try await store.writing(id: writing.id, in: "writings")
+        return (try XCTUnwrap(list.writings.first), try XCTUnwrap(row?.toDevotional()))
+    }
+
     /// Item 3b: the writing list draws the meta and an excerpt, and used to
     /// parse every writing's body twice over to get there.
     ///
     /// What this holds is the pair of claims the change rests on: a row has
     /// what it draws, and a reader opening one gets the whole writing.
     func testTheListCarriesWhatARowDrawsAndNoMore() async throws {
-        let database = ModuleDatabase.shared
-        let moduleID = "list-\(UUID().uuidString.prefix(6))"
-        try database.saveModule(Module(
-            id: moduleID, type: .devotional, name: "Writings", filePath: "writings.lamp"
-        ))
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleID)
-            try? database.deleteModule(id: moduleID)
-        }
-
         // A Markdown writing, which is the ordinary kind, with the fields a
         // list never draws.
         let id = UUID().uuidString.lowercased()
@@ -197,11 +202,7 @@ final class ImportIndexMeasurementTests: XCTestCase {
             footnotes: [DevotionalFootnote(id: "f1", content: .plain("A note"))],
             markdownContent: "# Living Hope\n\nBlessed be the God and Father of our Lord."
         )
-        try database.saveDevotionalEntry(DevotionalEntry(from: whole, moduleId: moduleID))
-
-        let listed = try XCTUnwrap(
-            try DevotionalStorage.shared.getDevotionalsForList(moduleId: moduleID).first
-        )
+        let (listed, opened) = try await listed(whole)
         // What a row draws.
         XCTAssertEqual(listed.meta.id, id)
         XCTAssertEqual(listed.meta.title, "Living Hope")
@@ -218,8 +219,6 @@ final class ImportIndexMeasurementTests: XCTestCase {
         XCTAssertNil(listed.summary)
 
         // A reader opening it gets the whole writing.
-        let row = try await WritingStore.shared.writing(id: id, in: moduleID)
-        let opened = try XCTUnwrap(row?.toDevotional())
         XCTAssertEqual(opened.footnotes?.map(\.plainText), ["A note"])
         XCTAssertEqual(opened.meta.title, "Living Hope")
     }
@@ -227,28 +226,11 @@ final class ImportIndexMeasurementTests: XCTestCase {
     /// A writing kept as blocks rather than Markdown still has something for
     /// a row to quote: those are sniffed and decoded as before, because a
     /// block schema has to be converted before it can be excerpted.
-    func testABlockSchemaWritingStillHasTextForItsRow() throws {
-        let database = ModuleDatabase.shared
-        let moduleID = "blocks-\(UUID().uuidString.prefix(6))"
-        try database.saveModule(Module(
-            id: moduleID, type: .devotional, name: "Writings", filePath: "writings.lamp"
+    func testABlockSchemaWritingStillHasTextForItsRow() async throws {
+        let (listed, _) = try await listed(Devotional(
+            meta: DevotionalMeta(id: UUID().uuidString.lowercased(), title: "As Blocks"),
+            content: .blocks([.paragraph("The opening of the writing.")])
         ))
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleID)
-            try? database.deleteModule(id: moduleID)
-        }
-        let id = UUID().uuidString.lowercased()
-        try database.saveDevotionalEntry(DevotionalEntry(
-            from: Devotional(
-                meta: DevotionalMeta(id: id, title: "As Blocks"),
-                content: .blocks([.paragraph("The opening of the writing.")])
-            ),
-            moduleId: moduleID
-        ))
-
-        let listed = try XCTUnwrap(
-            try DevotionalStorage.shared.getDevotionalsForList(moduleId: moduleID).first
-        )
         XCTAssertEqual(listed.meta.title, "As Blocks")
         let quotable = listed.markdownContent
             ?? MarkdownDevotionalConverter.contentToMarkdown(listed)

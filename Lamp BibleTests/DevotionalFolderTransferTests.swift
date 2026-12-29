@@ -16,37 +16,46 @@ import XCTest
 final class DevotionalFolderTransferTests: XCTestCase {
     private var manager: DevotionalImportExportManager!
     private var folder: URL!
-    private var moduleId: String!
+    private let moduleId = "folder-transfer"
+    private var store: WritingStore!
     private var defaults: UserDefaults!
     private var suiteName: String!
 
-    override func setUpWithError() throws {
+    private final class Quiet: ModuleSyncManager {
+        override func scheduleLibraryPass() async {}
+    }
+
+    override func setUp() async throws {
         manager = DevotionalImportExportManager.shared
         folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("devotional-folder-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         suiteName = "folder-transfer-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)
-        moduleId = "folder-transfer-\(UUID().uuidString)"
-        try ModuleDatabase.shared.saveModule(Module(
-            id: moduleId,
-            type: .devotional,
-            name: "Folder transfers",
-            filePath: "\(moduleId!).lamp",
-            isEditable: true
+        try await open()
+    }
+
+    /// A library that took these in as the app converted it.
+    private func open(_ writings: Devotional...) async throws {
+        let database = try UserModulesFixture.empty(in: self)
+        try database.saveModule(Module(
+            id: moduleId, type: .devotional, name: "Folder transfers", filePath: "\(moduleId).lamp", isEditable: true
         ))
+        for writing in writings { try database.saveDevotionalEntry(DevotionalEntry(from: writing, moduleId: moduleId)) }
+        try await UserModulesFixture.move([.devotional], in: database)
+        let manager = Quiet(database: database)
+        await manager.initialConflictLoad?.value
+        store = WritingStore(database: database, manager: manager)
     }
 
     override func tearDownWithError() throws {
         try? FileManager.default.removeItem(at: folder)
-        try? ModuleDatabase.shared.deleteAllEntriesForModule(moduleId: moduleId)
-        try? ModuleDatabase.shared.deleteModule(id: moduleId)
         defaults.removePersistentDomain(forName: suiteName)
     }
 
     /// What the folder offers now.
     private func offered() async -> PendingWritingImport? {
-        await WritingDropFolder.pendingImport(in: folder, defaults: defaults)
+        await WritingDropFolder.pendingImport(in: folder, defaults: defaults, store: store)
     }
 
     /// What the folder offers now, which a test expects there to be.
@@ -59,21 +68,19 @@ final class DevotionalFolderTransferTests: XCTestCase {
     @discardableResult
     private func importTicked(_ pending: PendingWritingImport) async throws -> LampWritingImportResult {
         try await WritingImporter.apply(
-            pending, selecting: Set(pending.plan.items.filter(\.importsByDefault).map(\.id)), into: moduleId
+            pending, selecting: Set(pending.plan.items.filter(\.importsByDefault).map(\.id)), into: moduleId, in: store
         )
     }
 
     func testPortablePictureExportsBesideTheMarkdown() throws {
         let id = UUID().uuidString
-        let source = try WritingStore.shared.mediaFolder(writingId: id, moduleId: moduleId)
-        guard !WritingStore.shared.usesLibrary else { return XCTFail("Expected an unclaimed fixture") }
-        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        let source = store.database.phone.library.rootURL.appendingPathComponent("Media/Devotionals/\(id)")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         let bytes = Data([4, 6])
         try bytes.write(to: source.appendingPathComponent("map.jpg"))
         var row = DevotionalEntry(id: id, moduleId: moduleId, title: "Map", content: "", lastModified: 1)
         row.contentJson = "![Map](lamp-media://\(id)/map.jpg)"
-        let output = try manager.exportDevotional(XCTUnwrap(row.toDevotional()), moduleId: moduleId, to: folder)
+        let output = try manager.exportDevotional(XCTUnwrap(row.toDevotional()), moduleId: moduleId, to: folder, store: store)
         XCTAssertTrue(try String(contentsOf: output, encoding: .utf8).contains("![Map](media/map.jpg)"))
         XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("media/map.jpg")), bytes)
     }
@@ -87,19 +94,20 @@ final class DevotionalFolderTransferTests: XCTestCase {
         ])
         try JSONEncoder().encode(deck).write(to: folder.appendingPathComponent("watch.lampdeck"))
 
-        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleId)
-        let plan = try await LampWritingImport.plan(LampWritingImport.files(at: folder), in: store, workspace: LampWritingImportNoWorkspace())
+        let imports = try await store.importStore(newWritingsInto: moduleId)
+        let plan = try await LampWritingImport.plan(LampWritingImport.files(at: folder), in: imports, workspace: LampWritingImportNoWorkspace())
         XCTAssertEqual(plan.items.map(\.kind), [.writing, .deck])
         XCTAssertEqual(plan.items.map(\.action), [.create, .rejected])
         XCTAssertEqual(plan.items[1].errors, ["Decks are imported on the Mac."])
-        XCTAssertFalse(store.supportsDecks)
+        XCTAssertFalse(imports.supportsDecks)
 
-        let result = try await LampWritingImport.apply(plan, selecting: Set(plan.items.map(\.id)), to: store, workspace: LampWritingImportNoWorkspace())
+        let result = try await LampWritingImport.apply(plan, selecting: Set(plan.items.map(\.id)), to: imports, workspace: LampWritingImportNoWorkspace())
         XCTAssertEqual(result.imported.map(\.kind), [.writing])
         XCTAssertTrue(result.undo.decks.isEmpty)
-        XCTAssertEqual(try storedEntries().map(\.title), ["Watch"])
+        let stored = try await storedEntries()
+        XCTAssertEqual(stored.map(\.title), ["Watch"])
         do {
-            _ = try await store.saveImportedDeck(deck, assets: [:], expecting: nil)
+            _ = try await imports.saveImportedDeck(deck, assets: [:], expecting: nil)
             XCTFail("The phone imported a deck")
         } catch {
             XCTAssertEqual(error.localizedDescription, "Decks are imported on the Mac.")
@@ -119,9 +127,9 @@ final class DevotionalFolderTransferTests: XCTestCase {
             {"writings": [{"file": "watch.md", "documents": [{"file": "outline.md"}], "sources": [{"folder": "research"}]}]}
             """, named: "lamp-import.json")
 
-        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleId)
+        let imports = try await store.importStore(newWritingsInto: moduleId)
         let plan = try await LampWritingImport.plan(
-            LampWritingImport.files(at: folder), in: store, workspace: LampWritingImportNoWorkspace()
+            LampWritingImport.files(at: folder), in: imports, workspace: LampWritingImportNoWorkspace()
         )
         XCTAssertEqual(plan.items.map(\.kind), [.writing, .workspace])
         XCTAssertEqual(plan.items.map(\.action), [.create, .rejected])
@@ -131,13 +139,14 @@ final class DevotionalFolderTransferTests: XCTestCase {
         XCTAssertEqual(WritingImportSheet.workspaceFacts(plan.items[1].workspace), "1 document, 1 source")
 
         let result = try await LampWritingImport.apply(
-            plan, selecting: Set(plan.items.map(\.id)), to: store, workspace: LampWritingImportNoWorkspace()
+            plan, selecting: Set(plan.items.map(\.id)), to: imports, workspace: LampWritingImportNoWorkspace()
         )
         XCTAssertEqual(result.imported.map(\.kind), [.writing])
         XCTAssertEqual(result.outcomes.map(\.state), [.imported, .rejected])
         XCTAssertNil(result.undo.workspaceFiles)
         XCTAssertEqual(WritingImporter.summary(of: result).title, "1 writing imported")
-        XCTAssertEqual(try storedEntries().map(\.title), ["Watch"])
+        let stored = try await storedEntries()
+        XCTAssertEqual(stored.map(\.title), ["Watch"])
     }
 
     // MARK: - Helpers
@@ -148,13 +157,20 @@ final class DevotionalFolderTransferTests: XCTestCase {
         return url
     }
 
-    private func storedEntries() throws -> [DevotionalEntry] {
-        try ModuleDatabase.shared.read { db in
-            try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .order(Column("title"))
-                .fetchAll(db)
-        }
+    /// As core reads them, by title.
+    private func storedEntries() async throws -> [LampDevotional] {
+        try await store.database.phone.library.devotionals(moduleID: moduleId).sorted { $0.title < $1.title }
+    }
+
+    /// Another device's edit of the only writing here, as a sync takes it in.
+    private func edit(content: String? = nil, summary: String? = nil) async throws {
+        let entries = try await storedEntries()
+        let held = try XCTUnwrap(entries.first)
+        try await store.database.phone.library.savePersonalDevotional(LampDevotional(
+            id: held.id, moduleID: held.moduleID, moduleName: held.moduleName, title: held.title,
+            summary: summary ?? held.summary, content: content ?? held.content, created: held.created,
+            lastModified: held.lastModified, isEditable: true
+        ), preserveLastModified: true)
     }
 
     private func makeDevotional(title: String = "Walking by Faith") -> Devotional {
@@ -186,15 +202,17 @@ final class DevotionalFolderTransferTests: XCTestCase {
         let pending = try await offeredImport()
         XCTAssertEqual(pending.plan.items.map(\.action), [.create])
         XCTAssertEqual(pending.plan.items.map(\.title), ["Dropped In"])
-        XCTAssertTrue(try storedEntries().isEmpty, "Nothing is written until the person imports")
+        let before = try await storedEntries()
+        XCTAssertEqual(before, [], "Nothing is written until the person imports")
 
         let result = try await importTicked(pending)
 
         XCTAssertEqual(result.imported.count, 1)
-        let stored = try storedEntries()
+        let stored = try await storedEntries()
         XCTAssertEqual(stored.map(\.title), ["Dropped In"])
         XCTAssertEqual(stored.first?.author, "John Smith")
-        XCTAssertEqual(stored.first?.tags, "hope")
+        XCTAssertEqual(stored.first?.tags, ["hope"])
+        XCTAssertEqual(stored.first?.content, "Hope begins here.")
         XCTAssertEqual(stored.first?.id, pending.plan.items.first?.writingID)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "The person's file is left where it is")
     }
@@ -211,9 +229,8 @@ final class DevotionalFolderTransferTests: XCTestCase {
         XCTAssertEqual(pending.plan.items.first?.changes, ["text"])
         try await importTicked(pending)
 
-        let stored = try storedEntries()
-        XCTAssertEqual(stored.count, 1)
-        XCTAssertTrue(stored[0].contentJson.contains("Second draft."))
+        let stored = try await storedEntries()
+        XCTAssertEqual(stored.map(\.content), ["Second draft."])
     }
 
     /// A folder already seen as it is isn't put in front of the person again,
@@ -245,7 +262,8 @@ final class DevotionalFolderTransferTests: XCTestCase {
         XCTAssertFalse(byTitle["Broken"]?.errors.isEmpty ?? true)
         try await importTicked(pending)
 
-        XCTAssertEqual(try storedEntries().map(\.title), ["Good"])
+        let stored = try await storedEntries()
+        XCTAssertEqual(stored.map(\.title), ["Good"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: broken.path))
     }
 
@@ -256,56 +274,63 @@ final class DevotionalFolderTransferTests: XCTestCase {
             meta: DevotionalMeta(id: "folder-blocks", title: "Grace", lastModified: 1_700_000_000),
             content: .blocks([.heading("Grace Abounds", level: 2), .paragraph("Where sin increased.")])
         )
-        try ModuleDatabase.shared.saveDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId))
-        _ = try manager.exportDevotional(devotional, moduleId: moduleId, to: folder)
+        try await open(devotional)
+        _ = try manager.exportDevotional(devotional, moduleId: moduleId, to: folder, store: store)
 
         let files = try LampWritingImport.files(at: folder)
-        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleId)
-        let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
+        let imports = try await store.importStore(newWritingsInto: moduleId)
+        let plan = try await LampWritingImport.plan(files, in: imports, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
 
         XCTAssertEqual(plan.items.map(\.action), [.unchanged], "\(plan.items.map(\.changes))")
     }
 
-    /// A change core's model can't see — a link added to the summary by
-    /// sync, its text the same — still stops an import planned before it.
-    func testAChangeOnlyTheStoredRowShowsIsKept() async throws {
+    /// A change outside its text — a link added to the summary by sync —
+    /// still stops an import planned before it.
+    func testAChangeOnlyTheSummaryShowsIsKept() async throws {
         let url = try write("---\ntitle: \"Draft\"\nsummary: \"In short.\"\nlastModified: 2026-01-01\n---\n\nFirst.", named: "draft.md")
         try await importTicked(try await offeredImport())
         try "---\ntitle: \"Draft\"\nsummary: \"In short.\"\nlastModified: 2026-02-01\n---\n\nFrom the file.".write(to: url, atomically: true, encoding: .utf8)
         let pending = try await offeredImport()
         XCTAssertEqual(pending.plan.items.map(\.action), [.update])
 
-        var edited = try XCTUnwrap(try storedEntries().first)
-        edited.summaryJson = #"{"text":"In short.","annotations":[{"type":"link","start":3,"end":8,"data":{"url":"https://example.org"}}]}"#
-        try ModuleDatabase.shared.saveDevotionalEntry(edited)
+        try await edit(summary: "In [short](https://example.org).")
         let result = try await importTicked(pending)
 
         XCTAssertEqual(result.refused.map(\.title), ["Draft"])
-        XCTAssertEqual(try storedEntries().first?.summaryJson, edited.summaryJson)
+        let stored = try await storedEntries()
+        XCTAssertEqual(stored.map(\.summary), ["In [short](https://example.org)."])
+        XCTAssertEqual(stored.map(\.content), ["First."])
     }
 
     /// A subscription's writing is someone else's: a file carrying its id
     /// never writes over it.
     func testASubscriptionsWritingIsNeverWrittenOver() async throws {
-        var entry = DevotionalEntry(from: makeDevotional(title: "Their Words"), moduleId: moduleId)
-        entry.subscriptionId = "someone-else"
-        entry.isReadOnly = 1
-        try ModuleDatabase.shared.saveDevotionalEntry(entry)
-        defer { try? ModuleDatabase.shared.deleteDevotionalEntry(id: entry.id) }
-        _ = try write("---\nid: \(entry.id)\ntitle: \"Mine Now\"\n---\n\nOverwritten.", named: "theirs.md")
+        let library = store.database.phone.library
+        let theirs = LampDevotional(
+            id: "their-words", moduleID: "daily", moduleName: "Daily", title: "Their Words", content: "As they wrote it.",
+            lastModified: Date(timeIntervalSince1970: 42)
+        )
+        let file = store.database.documentsURL.appendingPathComponent("daily.lamp")
+        try LampPersonalWritingFile.archive([theirs], moduleID: "daily", name: "Daily").write(to: file)
+        try await library.install(from: file)
+        _ = try write("---\nid: their-words\ntitle: \"Mine Now\"\n---\n\nOverwritten.", named: "theirs.md")
 
         // Planned as Writing's import would: the drop folder doesn't put a
         // sheet up for a file there's nothing to choose about.
         let offered = await offered()
         XCTAssertNil(offered)
-        let pending = try await WritingImporter.plan([folder])
+        let pending = try await WritingImporter.plan([folder], in: store)
         XCTAssertEqual(pending.plan.items.map(\.action), [.rejected])
-        XCTAssertTrue(pending.plan.items.first?.errors.first?.contains("subscription") ?? false)
-        try await WritingImporter.apply(pending, selecting: Set(pending.plan.items.map(\.id)), into: moduleId)
+        XCTAssertEqual(pending.plan.items.first?.errors, [
+            "“Their Words” belongs to a subscription or a collection you can’t edit, so an import can’t change it.",
+        ])
+        try await WritingImporter.apply(pending, selecting: Set(pending.plan.items.map(\.id)), into: moduleId, in: store)
 
-        let stored = try XCTUnwrap(try ModuleDatabase.shared.getDevotionalEntry(id: entry.id))
-        XCTAssertEqual(stored.title, "Their Words")
-        XCTAssertEqual(stored.subscriptionId, "someone-else")
+        let kept = try await library.devotional(moduleID: "daily", id: "their-words")
+        XCTAssertEqual(kept?.title, "Their Words")
+        XCTAssertEqual(kept?.content, "As they wrote it.")
+        let own = try await library.heldWritingIDs()
+        XCTAssertEqual(own, [])
     }
 
     /// An edit made after the plan, by sync or in the editor, is kept: the
@@ -317,14 +342,13 @@ final class DevotionalFolderTransferTests: XCTestCase {
         let pending = try await offeredImport()
         XCTAssertEqual(pending.plan.items.map(\.action), [.update])
 
-        var edited = try XCTUnwrap(try storedEntries().first)
-        edited.contentJson = "Edited meanwhile."
-        try ModuleDatabase.shared.saveDevotionalEntry(edited)
+        try await edit(content: "Edited meanwhile.")
         let result = try await importTicked(pending)
 
         XCTAssertEqual(result.imported.count, 0)
         XCTAssertEqual(result.refused.map(\.title), ["Draft"])
-        XCTAssertEqual(try storedEntries().first?.contentJson, "Edited meanwhile.")
+        let stored = try await storedEntries()
+        XCTAssertEqual(stored.map(\.content), ["Edited meanwhile."])
     }
 
     /// A footnote in the file stays a footnote: core keeps it in the body,
@@ -334,7 +358,10 @@ final class DevotionalFolderTransferTests: XCTestCase {
 
         try await importTicked(try await offeredImport())
 
-        let devotional = try XCTUnwrap(try storedEntries().first?.toDevotional())
+        let stored = try await storedEntries()
+        XCTAssertEqual(stored.map(\.content), ["## Grace\n\nGrace abounds.[^1]\n\n[^1]: Romans 5:20."])
+        let rows = try await store.all(moduleId: moduleId)
+        let devotional = try XCTUnwrap(rows.first?.toDevotional())
         let markdown = MarkdownDevotionalConverter.contentToMarkdown(devotional)
         XCTAssertTrue(markdown.contains("## Grace"), markdown)
         XCTAssertTrue(markdown.contains("[^1]: Romans 5:20."), markdown)
@@ -384,7 +411,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
     func testAMissingFolderIsCreatedRatherThanFailing() async throws {
         let missing = folder.appendingPathComponent("Import", isDirectory: true)
 
-        let pending = await WritingDropFolder.pendingImport(in: missing, defaults: defaults)
+        let pending = await WritingDropFolder.pendingImport(in: missing, defaults: defaults, store: store)
 
         XCTAssertNil(pending)
         var isDirectory: ObjCBool = false
@@ -407,7 +434,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
             .write(to: earlier.appendingPathComponent("moved.md"), atomically: true, encoding: .utf8)
         try Data([1]).write(to: earlier.appendingPathComponent("media/photo.png"))
 
-        let pending = await WritingDropFolder.pendingImport(in: current, earlierFolder: earlier, defaults: defaults)
+        let pending = await WritingDropFolder.pendingImport(in: current, earlierFolder: earlier, defaults: defaults, store: store)
 
         XCTAssertFalse(fileManager.fileExists(atPath: earlier.path))
         XCTAssertTrue(fileManager.fileExists(atPath: current.appendingPathComponent("moved.md").path))
@@ -475,7 +502,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
 
     func testAWritingIsWrittenOutAsMarkdownNamedAfterIt() throws {
         let url = try manager.exportDevotional(
-            makeDevotional(), moduleId: moduleId, to: folder
+            makeDevotional(), moduleId: moduleId, to: folder, store: store
         )
 
         XCTAssertEqual(url.lastPathComponent, "Walking by Faith.md")
@@ -490,7 +517,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
         }
 
         let urls = try manager.exportAllDevotionals(
-            devotionals, moduleId: moduleId, to: folder
+            devotionals, moduleId: moduleId, to: folder, store: store
         )
 
         XCTAssertEqual(
@@ -521,7 +548,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
     func testWritingOutNothingIsAnErrorRatherThanAnEmptyFile() throws {
         XCTAssertThrowsError(try manager.exportAllToSingleFile([], to: folder))
         XCTAssertThrowsError(
-            try manager.exportAllDevotionals([], moduleId: moduleId, to: folder)
+            try manager.exportAllDevotionals([], moduleId: moduleId, to: folder, store: store)
         )
         XCTAssertFalse(FileManager.default.fileExists(
             atPath: folder.appendingPathComponent("All_Writing.md").path
@@ -532,7 +559,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
     func testATitleWithPathCharactersStillNamesOneFile() throws {
         let url = try manager.exportDevotional(
             makeDevotional(title: "Psalm 23: The Lord/My Shepherd"),
-            moduleId: moduleId, to: folder
+            moduleId: moduleId, to: folder, store: store
         )
 
         XCTAssertFalse(url.lastPathComponent.contains("/"))
@@ -545,29 +572,30 @@ final class DevotionalFolderTransferTests: XCTestCase {
     /// The whole point of the folder: a writing taken out of the app and put
     /// back in is the same writing.
     func testAWritingWrittenOutAndDroppedBackInIsTheSame() async throws {
-        _ = try manager.exportDevotional(makeDevotional(), moduleId: moduleId, to: folder)
+        _ = try manager.exportDevotional(makeDevotional(), moduleId: moduleId, to: folder, store: store)
 
         try await importTicked(try await offeredImport())
 
-        let stored = try XCTUnwrap(try storedEntries().first)
+        let entries = try await storedEntries()
+        let stored = try XCTUnwrap(entries.first)
         XCTAssertEqual(stored.id, "folder-Walking-by-Faith")
         XCTAssertEqual(stored.title, "Walking by Faith")
         XCTAssertEqual(stored.author, "John Smith")
         XCTAssertEqual(stored.date, "2026-01-18")
-        XCTAssertEqual(stored.tags, "faith")
-        XCTAssertTrue(stored.contentJson.contains("The journey of faith is not always easy."))
+        XCTAssertEqual(stored.tags, ["faith"])
+        XCTAssertEqual(stored.content, "The journey of faith is not always easy.")
     }
 
     /// A writing still in Lamp, written out and dropped back unchanged, reads
     /// as unchanged: the phone's writing compares as the Mac reads it.
     func testAWritingStillInLampComesBackUnchanged() async throws {
         let devotional = makeDevotional()
-        try ModuleDatabase.shared.saveDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId))
-        _ = try manager.exportDevotional(devotional, moduleId: moduleId, to: folder)
+        try await open(devotional)
+        _ = try manager.exportDevotional(devotional, moduleId: moduleId, to: folder, store: store)
 
         let files = try LampWritingImport.files(at: folder)
-        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleId)
-        let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
+        let imports = try await store.importStore(newWritingsInto: moduleId)
+        let plan = try await LampWritingImport.plan(files, in: imports, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
 
         XCTAssertEqual(plan.items.map(\.action), [.unchanged], "\(plan.items.map(\.changes))")
     }

@@ -339,49 +339,56 @@ final class PersonalConversionDryRunTests: XCTestCase {
         }
     }
 
-    /// What this app writes before the library holds writing has to be what
-    /// the conversion takes: one refused writing holds up the collection.
+    /// The rows this app left as it took a file in, as that was edited, and as
+    /// a writing kept as blocks was given its first footnote, before the
+    /// library held writing. One refused writing holds up the collection.
     func testFootnotesTakenInBeforeTheConversionPassIt() async throws {
         let database = try settled()
         try database.write { db in
             try db.execute(sql: "UPDATE devotional_entries SET footnotes_json = NULL WHERE id = 'Café'")
         }
-        let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
-        await store.manager.initialConflictLoad?.value
-        let text = "# Imported\n\nRead.[^a] And.[^b]\n\n[^b]: Second.\n\n[^a]: First.\n\n    More."
-        let file = try scratchDirectory().appendingPathComponent("read.md")
-        try Data(text.utf8).write(to: file)
-        let imported = try await DevotionalSharingManager().importAndSave(
-            file, moduleId: "writing", store: store
-        )
         func check(_ step: String) async throws {
             let reports = await (try diagnostic(database, kind: .devotional)).run { _ in }
             let total = try XCTUnwrap(reports.first?.total)
             XCTAssertEqual(total.differences, [:], step)
             XCTAssertEqual(total.flattenedFootnotes, 0, step)
         }
+
+        let id = "E5851B78-1CD7-4721-8CCE-A08F6193707D"
+        try database.write { db in
+            try db.execute(sql: """
+                INSERT INTO devotional_entries (id, module_id, title, content_json, created, last_modified, search_text)
+                VALUES (?, 'writing', 'Imported', ?, 1798545336, 1798545336, ?);
+                INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('devotional', ?, 1798545336465);
+                """, arguments: [
+                    id, "# Imported\n\nRead.[^a] And.[^b]\n\n[^b]: Second.\n\n[^a]: First.\n\n    More.",
+                    "Imported Imported Read. And. More. Second. First.\n\nMore.", id,
+                ])
+        }
         try await check("imported")
 
-        func edit(_ id: String, _ change: (String) -> String) async throws -> DevotionalEntry {
-            var writing = try XCTUnwrap(database.getDevotionalEntry(id: id)?.toDevotional())
-            let base = writing.meta.lastModified
-            let opened = Devotional.Opened(writing)
-            try writing.take(change(opened.text), from: opened)
-            _ = try await store.saveHeld(writing, moduleId: "writing", over: base)
-            return try XCTUnwrap(database.getDevotionalEntry(id: id))
+        try database.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET content_json = ?, last_modified = 1798545337, search_text = ? WHERE id = ?;
+                UPDATE personal_sync_ledger SET present_since = 1798545337001 WHERE item_key = ?;
+                """, arguments: [
+                    "# Imported\n\nReread.[^a] And.[^b]\n\n[^b]: Second.\n\n[^a]: First.\n\n    More.",
+                    "Imported Imported Reread. And. More. Second. First.\n\nMore.", id, id,
+                ])
         }
-        let id = try XCTUnwrap(imported.first).id
-        let edited = try await edit(id) { $0.replacingOccurrences(of: "Read", with: "Reread") }
-        XCTAssertTrue(edited.contentJson.contains("Reread"))
         try await check("edited")
 
         // The first footnote of a writing kept as blocks.
-        try await store.saveNew(Devotional(
-            meta: DevotionalMeta(id: "blocks", title: "Blocks", created: 1, lastModified: 42),
-            content: .blocks([.heading("Part", level: 2), .paragraph("Words.")])
-        ), moduleId: "writing", publishing: false)
-        let blocks = try await edit("blocks") { $0 + "\n\n[^one]: Added.\n\n    More." }
-        XCTAssertEqual(blocks.footnotesJson, StoredJSON.string("[^one]: Added.\n\n    More."))
+        try database.write { db in
+            try db.execute(sql: """
+                INSERT INTO devotional_entries (id, module_id, title, content_json, footnotes_json, created, last_modified, search_text)
+                VALUES ('blocks', 'writing', 'Blocks', ?, ?, 1, 1798545337, ?);
+                INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES ('devotional', 'blocks', 1798545337001);
+                """, arguments: [
+                    #"[{"content":{"text":"Part"},"level":2,"type":"heading"},{"content":{"text":"Words."},"type":"paragraph"}]"#,
+                    #""[^one]: Added.\n\n    More.""#, "Blocks Part Words. Added.\n\nMore.",
+                ])
+        }
         try await check("first footnote")
     }
 

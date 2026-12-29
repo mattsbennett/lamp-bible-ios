@@ -4286,6 +4286,20 @@ final class NotesStoreTests: XCTestCase {
         }
     }
 
+    /// A writing in My Writing, and another device's copy of it.
+    private func setAsideWriting(_ store: NotesStore) async throws {
+        let library = store.database.phone.library, writing = LampPersonalModule.writing.id
+        func copy(_ text: String, _ second: TimeInterval) -> LampDevotional {
+            .init(id: "entry", moduleID: writing, moduleName: "My Writing", title: "Study", content: text,
+                  lastModified: Date(timeIntervalSince1970: second), isEditable: true)
+        }
+        try await library.savePersonalDevotional(copy("here", 4_000_000_000), preserveLastModified: true)
+        let file = store.database.documentsURL.appendingPathComponent("writing.lamp")
+        try LampPersonalWritingFile.archive([copy("there", 4_000_000_010)], moduleID: "writing").write(to: file)
+        let result = try await library.setAsideSyncConflicts(from: file)
+        XCTAssertEqual(result.setAside, ["entry"])
+    }
+
     private func setAside(
         _ store: NotesStore, module: String = "notes", verse: Int = 1,
         bodylessCloud: (title: String, footnote: String)? = nil
@@ -4812,20 +4826,20 @@ final class NotesStoreTests: XCTestCase {
 
     func testWritingConflictsLoadWhenClaimedNotesThrow() async throws {
         let store = try await claimedNotes()
-        let meta = DevotionalMeta(id: "entry", title: "Writing")
-        let conflict = DevotionalConflict(id: meta.id, localEntry: Devotional(meta: meta, markdownContent: "here"),
-                                          cloudEntry: Devotional(meta: meta, markdownContent: "there"))
-        try store.database.replacePendingModuleConflicts(moduleId: "writing", type: .devotional,
-                                                         conflicts: [conflict], key: { $0.id })
-        let url = store.database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
-        let queue = try DatabaseQueue(path: url.path)
-        try await queue.write { try $0.execute(sql: "ALTER TABLE sync_conflicts RENAME COLUMN detected TO hidden") }
+        try store.database.write { try store.database.recordClaim(.devotional, in: $0) }
+        try await setAside(store)
+        try await setAsideWriting(store)
+        // A column that no whole row can be read with.
+        try await file(of: store).write {
+            try $0.execute(sql: "ALTER TABLE personal_notes ADD COLUMN lost GENERATED ALWAYS AS (json('lost')) VIRTUAL")
+        }
         do {
             try await store.manager.reloadPendingModuleConflicts()
             XCTFail("Expected a failed notes read")
         } catch {
-            XCTAssertTrue(String(describing: error).contains("sync_conflicts"), "\(error)")
+            XCTAssertTrue(String(describing: error).contains("personal_notes"), "\(error)")
         }
+        XCTAssertEqual(store.manager.pendingConflicts.map(\.id), [])
         XCTAssertEqual(store.manager.devotionalConflictModuleId, "writing")
         XCTAssertEqual(store.manager.pendingDevotionalConflicts.map(\.id), ["entry"])
     }
@@ -5076,13 +5090,10 @@ final class NotesStoreTests: XCTestCase {
     func testRestoredConflictsStayQuietAndLaterConflictsOpenBothSheets() async throws {
         let store = try await claimedNotes()
         await store.manager.initialConflictLoad?.value
-        let meta = DevotionalMeta(id: "entry", title: "Study")
-        let writing = DevotionalConflict(id: meta.id, localEntry: Devotional(meta: meta, markdownContent: "here"),
-                                         cloudEntry: Devotional(meta: meta, markdownContent: "there"))
+        try store.database.write { try store.database.recordClaim(.devotional, in: $0) }
         func populate() async throws {
             try await setAside(store)
-            try store.database.replacePendingModuleConflicts(moduleId: "writing", type: .devotional,
-                                                             conflicts: [writing], key: { $0.id })
+            try await setAsideWriting(store)
         }
         try await populate()
         // Capture both values before the detached read can publish on main.
@@ -5097,7 +5108,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertFalse(manager.devotionalConflictState.shouldPresent(after: writings))
 
         try await store.database.phone.library.deleteVerseNote(id: "personal-notes:1001001")
-        _ = try store.database.removePendingModuleConflict(moduleId: "writing", type: .devotional, key: meta.id)
+        try await store.database.phone.library.deletePersonalDevotional(id: "entry")
         try await manager.reloadPendingModuleConflicts()
         let emptyNotes = manager.noteConflictState
         let emptyWritings = manager.devotionalConflictState

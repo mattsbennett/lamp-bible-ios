@@ -405,11 +405,12 @@ final class CommentaryLinkReadTests: XCTestCase {
         let database = try UserModulesFixture.empty(in: self)
         try database.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
                                        filePath: "journal.lamp", isEditable: true))
-        let manager = ModuleSyncManager(database: database)
-        await manager.initialConflictLoad?.value
         let id = "pinned-\(UUID().uuidString)"
         let row = DevotionalEntry(id: id, moduleId: "journal", title: "Pinned", content: "Words", lastModified: 42)
         try database.write { try row.insert($0) }
+        try await UserModulesFixture.move([.devotional], in: database)
+        let manager = ModuleSyncManager(database: database)
+        await manager.initialConflictLoad?.value
         let suite = TemporaryDefaults()
         defer { withExtendedLifetime(suite) {} }
         let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
@@ -430,7 +431,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         try await shown.eventually("the closed pin to let go") { !OpenFiles.writings.contains(id) }
         shown = try await show()
         defer { shown.close() }
-        try database.write { _ = try DevotionalEntry.deleteOne($0, key: id) }
+        try await database.phone.library.deleteEditableModuleWriting(moduleID: "journal", id: id)
         NotificationCenter.default.post(name: .writingsDidChange, object: nil)
         try await shown.eventually("a writing that has gone to be let go") { !OpenFiles.writings.contains(id) }
     }

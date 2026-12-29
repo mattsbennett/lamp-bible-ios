@@ -520,16 +520,16 @@ extension ModuleImportQueue {
 }
 
 extension WritingImporter {
-    static func plan(_ urls: [URL]) async throws -> PendingWritingImport {
-        try await plan(urls, since: WritingStore.shared.database.personalWrites.count)
+    static func plan(_ urls: [URL], in store: WritingStore) async throws -> PendingWritingImport {
+        try await plan(urls, in: store, since: store.database.personalWrites.count)
     }
 }
 
 extension WritingDropFolder {
     static func pendingImport(
-        in folder: URL, earlierFolder: URL? = nil, defaults: UserDefaults
+        in folder: URL, earlierFolder: URL? = nil, defaults: UserDefaults, store: WritingStore
     ) async -> PendingWritingImport? {
-        await pendingImport(in: folder, earlierFolder: earlierFolder, defaults: defaults,
-                            since: WritingStore.shared.database.personalWrites.count)
+        await pendingImport(in: folder, earlierFolder: earlierFolder, defaults: defaults, store: store,
+                            since: store.database.personalWrites.count)
     }
 }

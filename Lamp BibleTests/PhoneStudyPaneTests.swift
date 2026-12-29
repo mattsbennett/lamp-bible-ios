@@ -723,11 +723,12 @@ final class PhoneStudyPaneTests: XCTestCase {
 
     func testOpenInWritingLoadsTheExactModuleAndCompleteSavedPage() async throws {
         let db = try UserModulesFixture.empty(in: self)
+        let module = "café"
+        try db.saveModule(Module(id: module, type: .devotional, name: "Journal", filePath: "journal.lamp", isEditable: true))
+        try await UserModulesFixture.move([.devotional], in: db)
         let manager = ModuleSyncManager(database: db)
         addTeardownBlock { [load = manager.initialConflictLoad] in await load?.value }
         let store = WritingStore(database: db, manager: manager)
-        let module = "café"
-        try db.saveModule(Module(id: module, type: .devotional, name: "Journal", filePath: "journal.lamp", isEditable: true))
         let writing = Devotional(meta: .init(title: "Dawn"), markdownContent: "Saved text")
         try await store.saveNew(writing, moduleId: module, publishing: false)
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)

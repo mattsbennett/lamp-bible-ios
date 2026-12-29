@@ -7,6 +7,7 @@
 //
 
 import GRDB
+import LampCore
 import LampModuleKit
 import XCTest
 @testable import Lamp_Bible
@@ -14,12 +15,19 @@ import XCTest
 final class DevotionalSharingTests: XCTestCase {
     private var manager: DevotionalSharingManager!
     private var createdFiles: [URL] = []
-    private var createdMediaDirectories: [URL] = []
-    private var createdModules: [String] = []
+    private var store: WritingStore!
 
-    override func setUpWithError() throws {
+    private final class Quiet: ModuleSyncManager {
+        override func scheduleLibraryPass() async {}
+    }
+
+    override func setUp() async throws {
         manager = DevotionalSharingManager.shared
         createdFiles = []
+        let database = try await UserModulesFixture.claimed(in: self)
+        let syncing = Quiet(database: database)
+        await syncing.initialConflictLoad?.value
+        store = WritingStore(database: database, manager: syncing)
     }
 
     override func tearDownWithError() throws {
@@ -27,32 +35,21 @@ final class DevotionalSharingTests: XCTestCase {
             try? FileManager.default.removeItem(at: url)
         }
         createdFiles = []
-        for directory in createdMediaDirectories {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        createdMediaDirectories = []
-        for moduleId in createdModules {
-            try? ModuleDatabase.shared.deleteAllEntriesForModule(moduleId: moduleId)
-            try? ModuleDatabase.shared.deleteModule(id: moduleId)
-        }
-        createdModules = []
     }
 
-    /// Write a real attachment where the exporter will look for it, and take it
-    /// away again afterwards.
+    /// Where the library keeps a writing's files.
+    private func folder(of writing: String) -> URL {
+        store.database.phone.library.rootURL.appendingPathComponent("Media/Devotionals/\(writing)")
+    }
+
+    /// Write a real attachment where the exporter will look for it.
     private func stageMedia(
         _ reference: DevotionalMediaReference,
         devotionalId: String,
-        moduleId: String,
         bytes: Data
     ) throws {
-        try DevotionalMediaStorage.shared.ensureMediaDirectory(
-            devotionalId: devotionalId, moduleId: moduleId
-        )
-        let directory = DevotionalMediaStorage.shared.mediaDirectory(
-            devotionalId: devotionalId, moduleId: moduleId
-        )
-        createdMediaDirectories.append(directory)
+        let directory = folder(of: devotionalId)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try bytes.write(to: directory.appendingPathComponent(reference.filename))
     }
 
@@ -81,28 +78,15 @@ final class DevotionalSharingTests: XCTestCase {
         return url
     }
 
-    /// A module of this device's own to save imports into, torn down with the
-    /// test so nothing is left in the library.
-    private func makeModule() throws -> String {
-        let moduleId = "sharing-import-\(UUID().uuidString)"
-        try ModuleDatabase.shared.saveModule(Module(
-            id: moduleId,
-            type: .devotional,
-            name: "Imports",
-            filePath: "\(moduleId).lamp",
-            isEditable: true
-        ))
-        createdModules.append(moduleId)
-        return moduleId
+    /// A module of this device's own to save imports into.
+    private func makeModule() async throws -> String {
+        let library = store.database.phone.library
+        return try await library.createEditableModule(kind: .devotional, name: "Imports", id: "sharing-import").id
     }
 
-    private func storedEntries(in moduleId: String) throws -> [DevotionalEntry] {
-        try ModuleDatabase.shared.read { db in
-            try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .order(Column("title"))
-                .fetchAll(db)
-        }
+    /// As core reads them, by title.
+    private func storedEntries(in moduleId: String) async throws -> [LampDevotional] {
+        try await store.database.phone.library.devotionals(moduleID: moduleId).sorted { $0.title < $1.title }
     }
 
     /// Write a multi-entry collection file, the shape that used to lose everything
@@ -132,7 +116,7 @@ final class DevotionalSharingTests: XCTestCase {
         let original = makeDevotional()
         let exported = try track(manager.exportForSharing(original))
 
-        let imported = try XCTUnwrap(manager.importFromFile(exported).first)
+        let imported = try XCTUnwrap(manager.importFromFile(exported, store: store).first)
 
         XCTAssertEqual(imported.meta.title, original.meta.title)
         XCTAssertEqual(imported.meta.subtitle, original.meta.subtitle)
@@ -149,7 +133,7 @@ final class DevotionalSharingTests: XCTestCase {
     func testSingleDevotionalFileImportsExactlyOneEntry() throws {
         let exported = try track(manager.exportForSharing(makeDevotional()))
 
-        XCTAssertEqual(try manager.importFromFile(exported).count, 1)
+        XCTAssertEqual(try manager.importFromFile(exported, store: store).count, 1)
     }
 
     // MARK: - Collections
@@ -160,7 +144,7 @@ final class DevotionalSharingTests: XCTestCase {
         let titles = ["First Light", "Second Wind", "Third Day", "Fourth Watch"]
         let url = try writeCollection(titles: titles)
 
-        let imported = try manager.importFromFile(url)
+        let imported = try manager.importFromFile(url, store: store)
 
         XCTAssertEqual(imported.count, titles.count)
         XCTAssertEqual(imported.map(\.meta.title), titles)
@@ -169,7 +153,7 @@ final class DevotionalSharingTests: XCTestCase {
     func testCollectionEntriesEachGetDistinctIdentities() throws {
         let url = try writeCollection(titles: ["One", "Two", "Three"])
 
-        let imported = try manager.importFromFile(url)
+        let imported = try manager.importFromFile(url, store: store)
         let ids = Set(imported.map(\.meta.id))
 
         XCTAssertEqual(ids.count, imported.count, "Entries must not share an ID")
@@ -186,7 +170,7 @@ final class DevotionalSharingTests: XCTestCase {
 
         XCTAssertEqual(preview.type, .devotionalModule)
         XCTAssertEqual(preview.devotionalCount, titles.count)
-        XCTAssertEqual(try manager.importFromFile(url).count, preview.devotionalCount)
+        XCTAssertEqual(try manager.importFromFile(url, store: store).count, preview.devotionalCount)
     }
 
     /// A collection carrying a single entry is presented as a plain devotional
@@ -197,7 +181,7 @@ final class DevotionalSharingTests: XCTestCase {
 
         XCTAssertEqual(preview.type, .devotional)
         XCTAssertEqual(preview.devotionalCount, 1)
-        XCTAssertEqual(try manager.importFromFile(url).count, 1)
+        XCTAssertEqual(try manager.importFromFile(url, store: store).count, 1)
     }
 
     // MARK: - Identity
@@ -208,7 +192,7 @@ final class DevotionalSharingTests: XCTestCase {
         let original = makeDevotional()
         let exported = try track(manager.exportForSharing(original))
 
-        let imported = try XCTUnwrap(manager.importFromFile(exported).first)
+        let imported = try XCTUnwrap(manager.importFromFile(exported, store: store).first)
 
         XCTAssertNotEqual(imported.meta.id, original.meta.id)
         XCTAssertFalse(imported.meta.id.isEmpty)
@@ -219,8 +203,8 @@ final class DevotionalSharingTests: XCTestCase {
     func testImportingSameFileTwiceProducesDistinctDevotionals() throws {
         let exported = try track(manager.exportForSharing(makeDevotional()))
 
-        let first = try XCTUnwrap(manager.importFromFile(exported).first)
-        let second = try XCTUnwrap(manager.importFromFile(exported).first)
+        let first = try XCTUnwrap(manager.importFromFile(exported, store: store).first)
+        let second = try XCTUnwrap(manager.importFromFile(exported, store: store).first)
 
         XCTAssertNotEqual(first.meta.id, second.meta.id)
         XCTAssertEqual(first.meta.title, second.meta.title)
@@ -233,7 +217,7 @@ final class DevotionalSharingTests: XCTestCase {
         original.meta.lastModified = stale
 
         let exported = try track(manager.exportForSharing(original))
-        let imported = try XCTUnwrap(manager.importFromFile(exported).first)
+        let imported = try XCTUnwrap(manager.importFromFile(exported, store: store).first)
 
         XCTAssertNotEqual(imported.meta.created, stale)
         XCTAssertNotEqual(imported.meta.lastModified, stale)
@@ -318,7 +302,7 @@ final class DevotionalSharingTests: XCTestCase {
     func testWritingSharedFromAMacKeepsItsAuthoredBody() throws {
         let url = try writeMacDocument(body: Self.authoredBody)
 
-        let devotional = try XCTUnwrap(manager.importFromFile(url).first)
+        let devotional = try XCTUnwrap(manager.importFromFile(url, store: store).first)
 
         XCTAssertEqual(devotional.markdownContent, Self.authoredBody)
         let entry = DevotionalEntry(from: devotional, moduleId: WritingCollection.id)
@@ -331,7 +315,7 @@ final class DevotionalSharingTests: XCTestCase {
     func testUnwrappingAnAuthoredBodyStillAssignsAFreshIdentity() throws {
         let url = try writeMacDocument(body: Self.authoredBody)
 
-        let devotional = try XCTUnwrap(manager.importFromFile(url).first)
+        let devotional = try XCTUnwrap(manager.importFromFile(url, store: store).first)
 
         XCTAssertNotEqual(devotional.meta.id, "B7FAA5A6")
         XCTAssertNotEqual(devotional.meta.lastModified, 1_788_132_249)
@@ -362,7 +346,7 @@ final class DevotionalSharingTests: XCTestCase {
         )
         try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]).write(to: url)
 
-        let imported = try manager.importFromFile(url)
+        let imported = try manager.importFromFile(url, store: store)
 
         XCTAssertEqual(imported.compactMap(\.markdownContent), bodies)
     }
@@ -375,7 +359,7 @@ final class DevotionalSharingTests: XCTestCase {
         ])
         let exported = try track(manager.exportForSharing(devotional))
 
-        let imported = try XCTUnwrap(manager.importFromFile(exported).first)
+        let imported = try XCTUnwrap(manager.importFromFile(exported, store: store).first)
 
         XCTAssertNil(imported.markdownContent)
         XCTAssertEqual(imported.content.allBlocks.count, 2)
@@ -418,10 +402,10 @@ final class DevotionalSharingTests: XCTestCase {
         source.markdownContent = "![Map](\(link))"
         let ref = DevotionalMediaReference(id: link, type: .image, filename: "map.png", mimeType: "image/png")
         source.media = [ref]
-        try stageMedia(ref, devotionalId: source.id, moduleId: module, bytes: Data([1, 2]))
-        let archive = try track(manager.exportForSharing(source, moduleId: module))
-        let copy = try XCTUnwrap(manager.importFromFile(archive, moduleId: module).first)
-        createdMediaDirectories.append(try WritingStore.shared.mediaFolder(writingId: copy.id, moduleId: module))
+        try stageMedia(ref, devotionalId: source.id, bytes: Data([1, 2]))
+        let archive = try track(manager.exportForSharing(source, moduleId: module, store: store))
+        let copy = try XCTUnwrap(manager.importFromFile(archive, moduleId: module, store: store).first)
+        XCTAssertEqual(try Data(contentsOf: folder(of: copy.id).appendingPathComponent("map.png")), Data([1, 2]))
         let body = try XCTUnwrap(copy.markdownContent)
         let links = try LampPortableDevotionalMedia.references(in: body, devotionalID: copy.id)
         XCTAssertEqual(links.map(\.id), ["lamp-media://\(copy.id)/map.png"])
@@ -441,14 +425,14 @@ final class DevotionalSharingTests: XCTestCase {
         devotional.media = [reference]
         let bytes = Data("not really a png, but these exact bytes".utf8)
         try stageMedia(
-            reference, devotionalId: devotional.meta.id, moduleId: moduleId, bytes: bytes
+            reference, devotionalId: devotional.meta.id, bytes: bytes
         )
 
-        let exported = try track(manager.exportForSharing(devotional, moduleId: moduleId))
+        let exported = try track(manager.exportForSharing(devotional, moduleId: moduleId, store: store))
         XCTAssertEqual(manager.detectFileFormat(exported), .bundle)
 
         let imported = try XCTUnwrap(
-            manager.importFromFile(exported, moduleId: moduleId).first
+            manager.importFromFile(exported, moduleId: moduleId, store: store).first
         )
 
         XCTAssertEqual(imported.meta.title, devotional.meta.title)
@@ -456,14 +440,7 @@ final class DevotionalSharingTests: XCTestCase {
         XCTAssertEqual(imported.media?.map(\.filename), [reference.filename])
 
         // The attachment itself landed where the new writing will look for it.
-        createdMediaDirectories.append(
-            DevotionalMediaStorage.shared.mediaDirectory(
-                devotionalId: imported.meta.id, moduleId: moduleId
-            )
-        )
-        let landed = try XCTUnwrap(DevotionalMediaStorage.shared.getMediaURL(
-            for: reference, devotionalId: imported.meta.id, moduleId: moduleId
-        ))
+        let landed = folder(of: imported.meta.id).appendingPathComponent("32D89C7E.png")
         XCTAssertEqual(try Data(contentsOf: landed), bytes)
     }
 
@@ -476,10 +453,10 @@ final class DevotionalSharingTests: XCTestCase {
         )
         devotional.media = [reference]
         try stageMedia(
-            reference, devotionalId: devotional.meta.id, moduleId: moduleId,
+            reference, devotionalId: devotional.meta.id,
             bytes: Data("bytes".utf8)
         )
-        let exported = try track(manager.exportForSharing(devotional, moduleId: moduleId))
+        let exported = try track(manager.exportForSharing(devotional, moduleId: moduleId, store: store))
 
         let preview = try manager.previewFile(exported)
 
@@ -501,10 +478,10 @@ final class DevotionalSharingTests: XCTestCase {
         )
         devotional.media = [reference]
         try stageMedia(
-            reference, devotionalId: devotional.meta.id, moduleId: moduleId,
+            reference, devotionalId: devotional.meta.id,
             bytes: Data("bytes".utf8)
         )
-        let exported = try track(manager.exportForSharing(devotional, moduleId: moduleId))
+        let exported = try track(manager.exportForSharing(devotional, moduleId: moduleId, store: store))
         let data = try Data(contentsOf: exported)
 
         // Local header, then an end-of-central-directory record to find the
@@ -529,7 +506,7 @@ final class DevotionalSharingTests: XCTestCase {
         ).write(to: url)
 
         // Nothing to import, rather than something written where it was told.
-        XCTAssertThrowsError(try manager.importFromFile(url))
+        XCTAssertThrowsError(try manager.importFromFile(url, store: store))
         XCTAssertFalse(FileManager.default.fileExists(
             atPath: FileManager.default.temporaryDirectory
                 .appendingPathComponent("escaped.json").path
@@ -546,7 +523,7 @@ final class DevotionalSharingTests: XCTestCase {
             footnotes: ["[^1]: First\n[^2]: Second"]
         )
 
-        let devotional = try XCTUnwrap(manager.importFromFile(url).first)
+        let devotional = try XCTUnwrap(manager.importFromFile(url, store: store).first)
 
         XCTAssertEqual(devotional.footnotes?.map(\.id), ["1", "2"])
         XCTAssertEqual(
@@ -559,7 +536,7 @@ final class DevotionalSharingTests: XCTestCase {
     func testFootnoteTextWithoutDefinitionsIsStillKept() throws {
         let url = try writeMacDocument(body: "Body", footnotes: ["Just a remark"])
 
-        let devotional = try XCTUnwrap(manager.importFromFile(url).first)
+        let devotional = try XCTUnwrap(manager.importFromFile(url, store: store).first)
 
         XCTAssertEqual(devotional.footnotes?.map(\.content.plainText), ["Just a remark"])
     }
@@ -573,7 +550,7 @@ final class DevotionalSharingTests: XCTestCase {
         ]
         let exported = try track(manager.exportForSharing(original))
 
-        let imported = try XCTUnwrap(manager.importFromFile(exported).first)
+        let imported = try XCTUnwrap(manager.importFromFile(exported, store: store).first)
 
         XCTAssertEqual(imported.footnotes?.map(\.id), ["a", "b"])
         XCTAssertEqual(imported.footnotes?.map(\.content.plainText), ["First", "Second"])
@@ -584,7 +561,7 @@ final class DevotionalSharingTests: XCTestCase {
     func testAWritingWithoutFootnotesStaysThatWay() throws {
         let url = try writeMacDocument(body: "Body")
 
-        let devotional = try XCTUnwrap(manager.importFromFile(url).first)
+        let devotional = try XCTUnwrap(manager.importFromFile(url, store: store).first)
 
         XCTAssertNil(devotional.footnotes)
     }
@@ -655,7 +632,7 @@ final class DevotionalSharingTests: XCTestCase {
             )
         ]
 
-        let exported = try track(manager.exportForSharing(devotional, moduleId: WritingCollection.id))
+        let exported = try track(manager.exportForSharing(devotional, moduleId: WritingCollection.id, store: store))
 
         XCTAssertEqual(manager.detectFileFormat(exported), .bundle)
     }
@@ -674,7 +651,7 @@ final class DevotionalSharingTests: XCTestCase {
         XCTAssertEqual(exported.pathExtension, "lamp")
         XCTAssertTrue(FileManager.default.fileExists(atPath: exported.path))
         // The title itself is untouched; only the filename is cleaned up.
-        XCTAssertEqual(try XCTUnwrap(manager.importFromFile(exported).first).meta.title, awkward)
+        XCTAssertEqual(try XCTUnwrap(manager.importFromFile(exported, store: store).first).meta.title, awkward)
     }
 
     // MARK: - Deep links
@@ -701,51 +678,54 @@ final class DevotionalSharingTests: XCTestCase {
     /// is preparation, and nothing covered the step that writes the writing
     /// into a module.
     func testImportingAndSavingPutsTheWritingInTheChosenModule() async throws {
-        let moduleId = try makeModule()
+        let moduleId = try await makeModule()
         let exported = try track(manager.exportForSharing(makeDevotional()))
 
-        let saved = try await manager.importAndSave(exported, moduleId: moduleId)
+        let saved = try await manager.importAndSave(exported, moduleId: moduleId, store: store)
 
         XCTAssertEqual(saved.count, 1)
-        let stored = try storedEntries(in: moduleId)
+        let stored = try await storedEntries(in: moduleId)
         XCTAssertEqual(stored.map(\.title), ["Walking by Faith"])
         XCTAssertEqual(stored.map(\.id), saved.map(\.meta.id))
-        XCTAssertEqual(stored.first?.moduleId, moduleId)
+        XCTAssertEqual(stored.first?.moduleID, moduleId)
+        XCTAssertEqual(stored.first?.content, "The journey of faith is not always easy.")
+        XCTAssertEqual(stored.first?.tags, ["faith", "prayer"])
     }
 
     /// A collection saves every entry, not just the one the preview showed.
     func testImportingAndSavingACollectionWritesEveryEntry() async throws {
-        let moduleId = try makeModule()
+        let moduleId = try await makeModule()
         let url = try writeCollection(titles: ["One", "Two", "Three"])
 
-        let saved = try await manager.importAndSave(url, moduleId: moduleId)
+        let saved = try await manager.importAndSave(url, moduleId: moduleId, store: store)
 
         XCTAssertEqual(saved.count, 3)
-        XCTAssertEqual(
-            Set(try storedEntries(in: moduleId).map(\.title)), ["One", "Two", "Three"]
-        )
+        let stored = try await storedEntries(in: moduleId)
+        XCTAssertEqual(stored.map(\.title), ["One", "Three", "Two"])
     }
 
     /// Markdown goes in by the same door, and must land the same way.
     func testImportingAndSavingAMarkdownFileAlsoLands() async throws {
-        let moduleId = try makeModule()
+        let moduleId = try await makeModule()
         let exported = try track(manager.exportToMarkdown(makeDevotional()))
 
-        let saved = try await manager.importAndSave(exported, moduleId: moduleId)
+        let saved = try await manager.importAndSave(exported, moduleId: moduleId, store: store)
 
         XCTAssertEqual(saved.count, 1)
-        XCTAssertEqual(try storedEntries(in: moduleId).map(\.title), ["Walking by Faith"])
+        let stored = try await storedEntries(in: moduleId)
+        XCTAssertEqual(stored.map(\.title), ["Walking by Faith"])
     }
 
     /// A writing saved by an import must not land on top of one already there.
     func testSavingTheSameFileTwiceKeepsBothWritings() async throws {
-        let moduleId = try makeModule()
+        let moduleId = try await makeModule()
         let exported = try track(manager.exportForSharing(makeDevotional()))
 
-        _ = try await manager.importAndSave(exported, moduleId: moduleId)
-        _ = try await manager.importAndSave(exported, moduleId: moduleId)
+        _ = try await manager.importAndSave(exported, moduleId: moduleId, store: store)
+        _ = try await manager.importAndSave(exported, moduleId: moduleId, store: store)
 
-        XCTAssertEqual(try storedEntries(in: moduleId).count, 2)
+        let stored = try await storedEntries(in: moduleId)
+        XCTAssertEqual(stored.count, 2)
     }
 
     // MARK: - Staging
@@ -759,7 +739,7 @@ final class DevotionalSharingTests: XCTestCase {
         try FileManager.default.removeItem(at: exported)
         createdFiles.removeAll { $0 == exported }
 
-        let imported = try XCTUnwrap(manager.importFromFile(staged).first)
+        let imported = try XCTUnwrap(manager.importFromFile(staged, store: store).first)
         XCTAssertEqual(imported.meta.title, "Walking by Faith")
 
         manager.discardStagedImport(staged)

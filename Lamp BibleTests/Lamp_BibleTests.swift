@@ -369,13 +369,11 @@ final class Lamp_BibleTests: XCTestCase {
         let sourceID = "markdown-source-\(UUID().uuidString)"
         let targetID = "markdown-target-\(UUID().uuidString)"
         let database = try UserModulesFixture.empty(in: self)
-        let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
-        await store.manager.initialConflictLoad?.value
         try database.saveModule(Module(
-            id: sourceID, type: .devotional, name: "Writing", filePath: "writing.lamp"
+            id: sourceID, type: .devotional, name: "Writing", filePath: "writing.lamp", isEditable: true
         ))
         try database.saveModule(Module(
-            id: targetID, type: .devotional, name: "Imported", filePath: "imported.lamp"
+            id: targetID, type: .devotional, name: "Imported", filePath: "imported.lamp", isEditable: true
         ))
         let rich = Devotional(
             meta: DevotionalMeta(
@@ -394,6 +392,9 @@ final class Lamp_BibleTests: XCTestCase {
             footnotes: [DevotionalFootnote(id: "one", content: .plain("A footnote."))]
         )
         try database.saveDevotionalEntry(DevotionalEntry(from: rich, moduleId: sourceID))
+        try await UserModulesFixture.move([.devotional], in: database)
+        let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
+        await store.manager.initialConflictLoad?.value
         let markdown = try await MarkdownConverter.exportDevotionalsToMarkdown(moduleId: sourceID, store: store)
         XCTAssertTrue(markdown.contains("## A body heading"))
         let individual = MarkdownDevotionalConverter.devotionalToMarkdown(rich)
@@ -404,20 +405,18 @@ final class Lamp_BibleTests: XCTestCase {
         ).first?.footnotes, "[^one]: A footnote.")
         let count = try await MarkdownConverter.importDevotionalsFromMarkdown(markdown, moduleId: targetID, store: store)
         XCTAssertEqual(count, 1)
-        let imported = try database.read { db in
-            try DevotionalEntry.filter(Column("module_id") == targetID).fetchOne(db)
-        }
-        let restored = try XCTUnwrap(imported?.toDevotional())
-        XCTAssertEqual(restored.meta.subtitle, "Beginning well")
-        XCTAssertEqual(restored.meta.author, "A Reader")
-        XCTAssertEqual(restored.meta.tags, ["hope"])
-        XCTAssertEqual(restored.meta.category, "reflection")
-        XCTAssertEqual(restored.meta.series?.name, "Daily Hope")
-        XCTAssertEqual(restored.meta.series?.order, 1)
-        XCTAssertEqual(restored.meta.keyScriptures?.first?.sv, 43_001_001)
-        XCTAssertEqual(restored.summary?.plainText, "God gives hope.")
-        XCTAssertTrue(restored.markdownContent?.contains("## A body heading") == true)
-        XCTAssertEqual(restored.footnotes?.first?.plainText, "A footnote.")
+        let imported = try await database.phone.library.devotionals(moduleID: targetID)
+        let restored = try XCTUnwrap(imported.first)
+        XCTAssertEqual(restored.subtitle, "Beginning well")
+        XCTAssertEqual(restored.author, "A Reader")
+        XCTAssertEqual(restored.tags, ["hope"])
+        XCTAssertEqual(restored.category, "reflection")
+        XCTAssertEqual(restored.seriesName, "Daily Hope")
+        XCTAssertEqual(restored.seriesOrder, 1)
+        XCTAssertEqual(restored.keyScriptures.map(\.startReference), [43_001_001])
+        XCTAssertEqual(restored.summary, "God gives hope.")
+        XCTAssertTrue(restored.content.contains("## A body heading"), restored.content)
+        XCTAssertEqual(restored.footnotes, "[^1]: A footnote.")
     }
 
     override func setUpWithError() throws {
@@ -4470,58 +4469,6 @@ final class LibrarySyncPathTests: XCTestCase {
         XCTAssertEqual(requested, ["\u{301}x.md"])
     }
 
-    func testAWritingsPictureCanStartWithAMark() async throws {
-        let database = ModuleDatabase.shared
-        let moduleID = "\u{301}collection-\(UUID().uuidString)"
-        let writingID = UUID().uuidString
-        let source = "folder:/\(UUID().uuidString)"
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let media = "\(LampSyncFolderLayout.devotionalMediaDirectory)/\(moduleID)"
-        let folder = documents.appendingPathComponent(media, isDirectory: true)
-        defer {
-            try? FileManager.default.removeItem(at: folder)
-            try? database.saveLibraryRecords(LampSyncFileRecords(), source: source)
-            try? database.deleteModule(id: moduleID)
-            try? database.write { db in
-                try db.execute(sql: "DELETE FROM devotional_collection_changes WHERE module_id = ?", arguments: [moduleID])
-            }
-        }
-
-        // The collection is already up, so only a picture of this writing can make it wait.
-        let module = Module(
-            id: moduleID, type: .devotional, name: "Writings", filePath: "\(moduleID).lamp", isEditable: true
-        )
-        try database.saveModule(module)
-        let exported = try ModuleSyncManager.shared.exportDevotionalModuleToSQLite(module)
-        var records = LampSyncFileRecords()
-        records.recordInstall(
-            "\(ModuleType.devotional.libraryFolder)/\(moduleID).lamp", in: source,
-            revision: "r", digest: LibrarySyncPass.digest(exported)
-        )
-        try database.saveLibraryRecords(records, source: source)
-
-        let picture = Data([1])
-        func addPicture(to id: String, named name: String) throws {
-            let own = folder.appendingPathComponent(id, isDirectory: true)
-            try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
-            try picture.write(to: own.appendingPathComponent(name))
-        }
-        try addPicture(to: writingID + "-other", named: "map.png")
-        let beforePicture = await LibrarySyncPass.hasUnsentWriting(writingID, inModule: moduleID, source: source)
-        XCTAssertFalse(beforePicture)
-        try addPicture(to: writingID, named: "\u{301}map.png")
-        let afterPicture = await LibrarySyncPass.hasUnsentWriting(writingID, inModule: moduleID, source: source)
-        XCTAssertTrue(afterPicture)
-
-        records.recordInstall(
-            "\(media)/\(writingID)/\u{301}map.png", in: source,
-            revision: "p", digest: LampSyncContentRevision.digest(for: picture)
-        )
-        try database.saveLibraryRecords(records, source: source)
-        let afterUpload = await LibrarySyncPass.hasUnsentWriting(writingID, inModule: moduleID, source: source)
-        XCTAssertFalse(afterUpload)
-    }
-
     func testABookKeepsItsLibraryPathWhenInstalled() throws {
         let path = "Books/\u{301}x.lamp"
         XCTAssertEqual(LampSyncFolderLayout.remoteModuleID(of: path), "\u{301}x")
@@ -5867,6 +5814,26 @@ final class PersonalLibraryTests: XCTestCase {
         _ = try await synced(pass)
         let resynced = await waiting(at: pass.source)
         XCTAssertFalse(resynced)
+    }
+
+    func testAWritingsPictureCanStartWithAMark() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library, name = "\u{301}map.png"
+        let folder = library.rootURL.appendingPathComponent("Media/Devotionals/sketch")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([1]).write(to: folder.appendingPathComponent(name))
+        try await library.savePersonalDevotional(words(
+            "sketch", "Words", media: #"[{"id":"map","type":"image","filename":"\#(name)","mimeType":"image/png"}]"#
+        ))
+        let upload = try await synced(pass)
+        XCTAssertEqual(Set(upload.sent.filter { $0.hasPrefix("Writing") }), ["WritingMedia/writing/sketch/\(name)", "Writing/writing.lamp"])
+        let sent = await server.file("WritingMedia/writing/sketch/\(name)")?.data
+        XCTAssertEqual(sent, Data([1]))
+        let after = await unsent("sketch", store, pass)
+        XCTAssertFalse(after)
+        try Data([2]).write(to: folder.appendingPathComponent(name))
+        let changed = await unsent("sketch", store, pass)
+        XCTAssertTrue(changed)
     }
 
     func testClaimedWritingWaitsThroughFailedUploadButNotAfterRemoval() async throws {
@@ -11851,6 +11818,8 @@ final class PersonalLibraryTests: XCTestCase {
             let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true)
             try await ask(store, from: Self.fixtureProvider, to: .default)
             try await Task.detached {
+                // The library's, so that only the erase keeps it from being saved.
+                try store.write { try store.recordClaim(.devotional, in: $0) }
                 let user = try DatabaseQueue(path: store.documentsURL.appendingPathComponent("UserData/user.db").path)
                 try user.write { try $0.execute(sql: "UPDATE sync_backend_transition SET phase = ?", arguments: [phaseName]) }
                 try store.write { db in
@@ -11887,6 +11856,7 @@ final class PersonalLibraryTests: XCTestCase {
         let (store, _, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true)
         try await ask(store, from: Self.fixtureProvider, to: .default)
         try await Task.detached {
+            try store.write { try store.recordClaim(.devotional, in: $0) }
             try store.userDatabase.moveBackendTransition(to: .erasing)
             try store.write { try $0.execute(sql: "DROP TABLE sync_backend_transition") }
         }.value
@@ -14595,23 +14565,23 @@ final class PersonalLibraryTests: XCTestCase {
     private func checkANewWritingsPicture(wiped: Wiped) async throws {
         let (store, server, pass) = try await beforeTheClaims(wiped: wiped)
         let writings = await writings(store)
+        // In the old folder, as the app put them there before the claims.
+        let old = DevotionalMediaStorage(writingDocuments: store.documentsURL)
         let image = UIGraphicsImageRenderer(size: CGSize(width: 7, height: 5)).image { _ in }
-        let picture = try store.personalWrites.now {
-            try writings.saveImage(image, id: "map", writingId: "late", moduleId: WritingCollection.id, in: $0)
-        }
+        let picture = try old.saveImage(image, id: "map", devotionalId: "late", moduleId: WritingCollection.id)
         // A recording made long ago, and added now.
         let source = store.documentsURL.appendingPathComponent("memo.m4a")
         try Data("Recording".utf8).write(to: source)
         try date(source, Date(timeIntervalSince1970: 1_000_000_000))
-        let audio = try writings.saveAudio(from: source, id: "memo", writingId: "late", moduleId: WritingCollection.id)
+        let audio = try old.saveAudio(from: source, id: "memo", devotionalId: "late", moduleId: WritingCollection.id)
         let recording = DevotionalMediaReference(
             id: "memo", type: .audio, filename: audio.url.lastPathComponent, mimeType: audio.mimeType
         )
         try await claimEverything(store, server, pass)
         try await saveWriting("late", naming: picture, recording, in: writings)
         for media in [picture, recording] {
-            let url = try writings.mediaURL(for: media, writingId: "late", moduleId: WritingCollection.id)
-            XCTAssertNotNil(url, "\(media.id) \(wiped)")
+            let url = store.phone.library.rootURL.appendingPathComponent("Media/Devotionals/late/\(media.filename)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "\(media.id) \(wiped)")
         }
     }
 
@@ -18366,55 +18336,50 @@ final class DevotionalOpenCategoryTests: XCTestCase {
         XCTAssertEqual(MarkdownDevotionalConverter.parseMarkdown(markdown).meta.category, "lament")
 
         let database = try UserModulesFixture.empty(in: self)
+        try database.saveModule(Module(
+            id: "open-kinds", type: .devotional, name: "Imported", filePath: "imported.lamp", isEditable: true
+        ))
+        try await UserModulesFixture.move([.devotional], in: database)
         let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
         await store.manager.initialConflictLoad?.value
-        let moduleID = "open-kinds-\(UUID().uuidString)"
-        try database.saveModule(Module(
-            id: moduleID, type: .devotional, name: "Imported", filePath: "imported.lamp"
-        ))
-        let count = try await MarkdownConverter.importDevotionalsFromMarkdown(markdown, moduleId: moduleID, store: store)
+        let count = try await MarkdownConverter.importDevotionalsFromMarkdown(markdown, moduleId: "open-kinds", store: store)
         XCTAssertEqual(count, 1)
-        XCTAssertEqual(try DevotionalStorage(database: database).getUsedCategories(moduleId: moduleID), ["lament"])
+        let stored = try await database.phone.library.devotionals(moduleID: "open-kinds")
+        XCTAssertEqual(stored.map(\.category), ["lament"])
     }
 
     /// Filters and the offered list hold every kind in the library, each
     /// once however it was written, and filtering finds them all.
-    func testUsedKindsAreEachOneAndCanBeFilteredOn() throws {
-        let database = ModuleDatabase.shared
-        let moduleID = "open-kinds-\(UUID().uuidString)"
+    func testUsedKindsAreEachOneAndCanBeFilteredOn() async throws {
+        let database = try UserModulesFixture.empty(in: self)
         try database.saveModule(Module(
-            id: moduleID, type: .devotional, name: "Kinds", filePath: "kinds.lamp"
+            id: "open-kinds", type: .devotional, name: "Kinds", filePath: "kinds.lamp", isEditable: true
         ))
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleID)
-            try? database.deleteModule(id: moduleID)
-        }
         for (id, category) in [
             ("A", "Study"), ("B", "study"), ("C", "sermon"), ("D", "exhortation"),
             ("E", "lament"), ("F", nil), ("G", "Handout"), ("H", "handout"),
         ] {
-            var meta = DevotionalMeta(id: "\(moduleID)-\(id)", title: id)
+            var meta = DevotionalMeta(id: id, title: id)
             meta.categoryValue = category
             try database.saveDevotionalEntry(DevotionalEntry(
-                from: Devotional(meta: meta, content: .blocks([.paragraph("Body")])), moduleId: moduleID
+                from: Devotional(meta: meta, content: .blocks([.paragraph("Body")])), moduleId: "open-kinds"
             ))
         }
-        let storage = DevotionalStorage.shared
-        XCTAssertEqual(
-            try storage.getUsedCategories(moduleId: moduleID),
-            ["exhortation", "Handout", "lament", "study"]
-        )
-        XCTAssertTrue(try storage.getUsedCategories().contains("lament"), "and so does the library's list")
+        try await UserModulesFixture.move([.devotional], in: database)
+        let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
+        let list = try await store.list(moduleId: "open-kinds", sort: .titleAZ)
+        XCTAssertEqual(list.categories, ["exhortation", "Handout", "lament", "study"])
+        let used = try await store.usedCategories()
+        XCTAssertEqual(used, ["exhortation", "Handout", "lament", "study"], "and so does the library's list")
 
-        func titles(_ categories: Set<String>) throws -> [String] {
-            try storage.getDevotionals(
-                moduleId: moduleID, filter: DevotionalFilterOptions(categories: categories), sort: .titleAZ
-            ).map(\.meta.title)
+        func titles(_ categories: Set<String>) -> [String] {
+            let filter = DevotionalFilterOptions(categories: categories)
+            return list.writings.filter { filter.matchesCategory(of: $0.meta) }.map(\.meta.title)
         }
-        XCTAssertEqual(try titles(["study"]), ["A", "B"])
-        XCTAssertEqual(try titles(["exhortation"]), ["C", "D"])
-        XCTAssertEqual(try titles(["lament"]), ["E"])
-        XCTAssertEqual(try titles(["handout"]), ["G", "H"])
+        XCTAssertEqual(titles(["study"]), ["A", "B"])
+        XCTAssertEqual(titles(["exhortation"]), ["C", "D"])
+        XCTAssertEqual(titles(["lament"]), ["E"])
+        XCTAssertEqual(titles(["handout"]), ["G", "H"])
     }
 
     /// A shared or exported writing carries it too, under the same key.
@@ -22356,17 +22321,41 @@ final class WritingConditionalSaveTests: XCTestCase {
 
     private var now: Int { Int(Date().timeIntervalSince1970) }
 
+    private final class QuietManager: ModuleSyncManager {
+        override func scheduleLibraryPass() async {}
+    }
+
+    /// The writing itself, in a library of the test's own.
+    private func held(_ text: String? = nil) async throws -> WritingStore {
+        let database = try await UserModulesFixture.claimed(in: self), library = database.phone.library
+        _ = try await library.createEditableModule(kind: .devotional, name: "Writings", id: "writings")
+        if let text { try await library.savePersonalDevotional(copy("held", text, 1_700_000_000), preserveLastModified: true) }
+        let manager = QuietManager(database: database)
+        await manager.initialConflictLoad?.value
+        return WritingStore(database: database, manager: manager)
+    }
+
+    private func copy(_ id: String, title: String = "Conditional save", _ text: String, _ second: Int) -> LampDevotional {
+        LampDevotional(
+            id: id, moduleID: "writings", moduleName: "Writings", title: title, content: text,
+            created: Date(timeIntervalSince1970: 100), lastModified: Date(timeIntervalSince1970: TimeInterval(second)),
+            isEditable: true
+        )
+    }
+
     private func ledgerEntry(_ id: String) throws -> LampPersonalDeletionLedger.Entry? {
         try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }.entry(.devotional, id)
     }
 
     /// The ledger compares the copy exactly, so a deletion made after it,
     /// even by the clock alone as an older app makes one, deletes it.
-    private func assertRecordedAsItself(_ id: String, second: Int, file: StaticString = #filePath, line: UInt = #line) throws {
-        guard let presence = try ledgerEntry(id)?.presentSince
+    private func assertRecordedAsItself(
+        _ id: String, second: Int, in store: WritingStore, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        var ledger = try await store.database.phone.library.personalDeletionLedger()
+        guard let presence = ledger.entry(.devotional, id)?.presentSince
         else { return XCTFail("no presence recorded", file: file, line: line) }
         XCTAssertGreaterThanOrEqual(presence, Int64(second) * 1_000, "recorded as the second it is stored as", file: file, line: line)
-        var ledger = try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }
         ledger.recordDeletion(.devotional, id, at: max(presence, ModuleDatabase.nowMilliseconds()))
         XCTAssertTrue(ledger.isDeleted(.devotional, id, itemModified: second), file: file, line: line)
     }
@@ -22375,26 +22364,24 @@ final class WritingConditionalSaveTests: XCTestCase {
     /// now, after both copies, and recorded present at that time. Dated a
     /// second ahead with its presence at the clock, as before, a deletion
     /// made just after the choice on another device lost to it.
-    func testAConflictChoiceIsDatedNowAndRecordedAsItself() throws {
-        let (id, entry) = try writing()
-        let moduleID = entry("", nil).moduleId
-        try database.saveDevotionalEntry(entry("Written here.", 1_700_000_000))
-        func copy(_ text: String) -> Devotional {
-            Devotional(
-                meta: DevotionalMeta(id: id, title: "Conditional save", created: 100, lastModified: 1_700_000_000),
-                markdownContent: text
-            )
-        }
-        let conflict = DevotionalConflict(id: id, localEntry: copy("Written here."), cloudEntry: copy("Written there."))
+    func testAConflictChoiceIsDatedNowAndRecordedAsItself() async throws {
+        let store = try await held("Written here."), library = store.database.phone.library
+        let file = store.database.documentsURL.appendingPathComponent("theirs.lamp")
+        try LampPersonalWritingFile.archive(
+            [copy("held", "Written there.", 1_700_000_000)], moduleID: "writings", name: "Writings"
+        ).write(to: file)
+        let aside = try await library.setAsideSyncConflicts(from: file)
+        XCTAssertEqual(aside.setAside, ["held"])
+        let shown = try await store.conflicts(droppingSettled: false)
+        let conflict = try XCTUnwrap(shown?.conflicts.first)
 
-        // The choice's write alone: resolving through the manager also
-        // publishes the collection, which no test may do.
         let before = now
-        try ModuleSyncManager.shared.saveDevotionalChoice(conflict, resolution: .keepCloud, moduleId: moduleID)
+        try await store.resolve(conflict, in: "writings", keeping: .keepCloud)
         let after = now
-        let stored = try XCTUnwrap(database.getDevotionalEntry(id: id))
-        XCTAssertTrue(stored.contentJson.contains("Written there."), "the other device's copy is kept")
-        let second = try XCTUnwrap(stored.lastModified)
+        let held = try await library.heldWriting(id: "held")
+        let stored = try XCTUnwrap(held)
+        XCTAssertEqual(stored.content, "Written there.", "the other device's copy is kept")
+        let second = try Int(XCTUnwrap(stored.lastModified).timeIntervalSince1970)
         // In the second it was made, not the one after: exactly, unless the
         // clock turned a second meanwhile.
         if before == after {
@@ -22402,42 +22389,44 @@ final class WritingConditionalSaveTests: XCTestCase {
         } else {
             XCTAssertLessThanOrEqual(second, after, "dated now, not ahead of the clock")
         }
-        try assertRecordedAsItself(id, second: second)
+        try await assertRecordedAsItself("held", second: second, in: store)
     }
 
     /// A copy an import chose is dated by core as a save made here, so the
-    /// store records it present at its own time where that is ahead of the
-    /// clock: at the clock, the ledger read it as saved at the end of its
-    /// second, and a deletion made in that second lost to it.
+    /// library records it present at the second it's stored as where that is
+    /// ahead of the clock: at the clock, the ledger read it as saved at the end
+    /// of its second, and a deletion made in that second lost to it.
     func testAnImportedCopyIsRecordedAtItsOwnTime() async throws {
-        let (id, entry) = try writing()
-        let store = try await WritingStore.shared.importStore(newWritingsInto: entry("", nil).moduleId)
-        let stamp = (Int64(now) + 600) * 1_000 + 1
+        let store = try await held(), id = UUID().uuidString
+        let imports = try await store.importStore(newWritingsInto: "writings")
+        let second = now + 600
         let writing = LampDevotional(
             id: id, moduleID: "personal-devotionals", moduleName: "My Writing",
             title: "Imported", content: "From a file.",
-            lastModified: Date(timeIntervalSince1970: Double(stamp) / 1_000)
+            lastModified: Date(timeIntervalSince1970: Double(second) + 0.001)
         )
-        let imported = try await store.saveImportedWriting(writing, expecting: nil)
+        let imported = try await imports.saveImportedWriting(writing, expecting: nil)
         XCTAssertNotNil(imported)
-        XCTAssertEqual(try ledgerEntry(id)?.presentSince, stamp)
-        try assertRecordedAsItself(id, second: Int(stamp / 1_000))
+        let ledger = try await store.database.phone.library.personalDeletionLedger()
+        XCTAssertEqual(ledger.entry(.devotional, id)?.presentSince, Int64(second) * 1_000)
+        try await assertRecordedAsItself(id, second: second, in: store)
     }
 
     /// A file's time past any stamp, which front matter can give in seconds,
     /// is recorded at the latest stamp rather than trapping in the
     /// conversion to milliseconds.
     func testAnImportedCopyDatedPastAnyStampIsRecordedAtTheLatest() async throws {
-        let (id, entry) = try writing()
-        let store = try await WritingStore.shared.importStore(newWritingsInto: entry("", nil).moduleId)
+        let store = try await held(), id = UUID().uuidString
+        let imports = try await store.importStore(newWritingsInto: "writings")
         let writing = LampDevotional(
             id: id, moduleID: "personal-devotionals", moduleName: "My Writing",
             title: "Imported", content: "From a file.",
             lastModified: Date(timeIntervalSince1970: 100_000_000_000_000_000)
         )
-        let imported = try await store.saveImportedWriting(writing, expecting: nil)
+        let imported = try await imports.saveImportedWriting(writing, expecting: nil)
         XCTAssertNotNil(imported)
-        XCTAssertEqual(try ledgerEntry(id)?.presentSince, 9_000_000_000_000_000_000)
+        let ledger = try await store.database.phone.library.personalDeletionLedger()
+        XCTAssertEqual(ledger.entry(.devotional, id)?.presentSince, 9_000_000_000_000_000_000)
     }
 
     /// Edits kept beside a newer version, then kept again (typing on while
@@ -22446,49 +22435,41 @@ final class WritingConditionalSaveTests: XCTestCase {
     /// that copy is edited elsewhere, it's left, and a new one is made.
     @MainActor
     func testKeepingEditsAgainWritesOverTheCopyKeptBefore() async throws {
-        let (id, entry) = try writing()
-        let moduleID = entry("", nil).moduleId
+        let store = try await held(), id = "held", moduleID = "writings"
         func edits(_ text: String) -> Devotional {
             Devotional(
                 meta: DevotionalMeta(id: id, title: "Conditional save", created: 100, lastModified: 100),
                 markdownContent: text
             )
         }
-        func copies() throws -> [DevotionalEntry] {
-            try database.read { db in
-                try DevotionalEntry.filter(Column("module_id") == moduleID).filter(Column("id") != id).fetchAll(db)
-            }
-        }
-        addTeardownBlock {
-            for copy in (try? copies()) ?? [] { try? ModuleDatabase.shared.deleteDevotionalEntry(id: copy.id) }
+        func copies() async throws -> [String] {
+            try await store.database.phone.library.devotionals(moduleID: moduleID).map(\.content).sorted()
         }
         let line = WritingSaveLine()
 
-        let firstKept = await DevotionalView.keepAsCopy(edits("Mine."), moduleId: moduleID, over: line.keptCopy, publishing: false)
+        let firstKept = await DevotionalView.keepAsCopy(edits("Mine."), moduleId: moduleID, over: line.keptCopy, publishing: false, store: store)
         let first = try XCTUnwrap(firstKept)
         line.kept(first, through: 1, text: "Mine.")
         XCTAssertEqual(first.title, "Conditional save (your edits)")
-        let againKept = await DevotionalView.keepAsCopy(edits("Mine, and more."), moduleId: moduleID, over: line.keptCopy, publishing: false)
+        let againKept = await DevotionalView.keepAsCopy(edits("Mine, and more."), moduleId: moduleID, over: line.keptCopy, publishing: false, store: store)
         let again = try XCTUnwrap(againKept)
         line.kept(again, through: 2, text: "Mine, and more.")
         XCTAssertEqual(again.id, first.id)
         XCTAssertGreaterThan(again.second, first.second)
-        XCTAssertEqual(try copies().count, 1, "one copy, holding the later edits")
-        XCTAssertTrue(try XCTUnwrap(copies().first).contentJson.contains("Mine, and more."))
+        var stored = try await copies()
+        XCTAssertEqual(stored, ["Mine, and more."], "one copy, holding the later edits")
 
         // Edited elsewhere since: those edits stay, and the next keep is new.
-        _ = try database.saveHeldDevotionalEntry(
-            DevotionalEntry(from: Devotional(
-                meta: DevotionalMeta(id: first.id, title: first.title, created: 100, lastModified: nil),
-                markdownContent: "Edited on the Mac."
-            ), moduleId: moduleID),
-            over: again.second
+        try await store.database.phone.library.savePersonalDevotional(
+            copy(first.id, title: first.title, "Edited on the Mac.", again.second + 1), preserveLastModified: true
         )
-        let thirdKept = await DevotionalView.keepAsCopy(edits("Mine, and yet more."), moduleId: moduleID, over: line.keptCopy, publishing: false)
+        let thirdKept = await DevotionalView.keepAsCopy(edits("Mine, and yet more."), moduleId: moduleID, over: line.keptCopy, publishing: false, store: store)
         let third = try XCTUnwrap(thirdKept)
         XCTAssertNotEqual(third.id, first.id)
-        XCTAssertEqual(try copies().count, 2)
-        XCTAssertTrue(try XCTUnwrap(database.getDevotionalEntry(id: first.id)).contentJson.contains("Edited on the Mac."))
+        stored = try await copies()
+        XCTAssertEqual(stored, ["Edited on the Mac.", "Mine, and yet more."])
+        let elsewhere = try await store.database.phone.library.heldWriting(id: first.id)
+        XCTAssertEqual(elsewhere?.content, "Edited on the Mac.")
     }
 
     /// A save the view queued as it went, with text taken before a keep's
@@ -22511,46 +22492,31 @@ final class WritingConditionalSaveTests: XCTestCase {
     /// a folder whatever its writing names.
     @MainActor
     func testARefusedKeepLeavesNoPicturesInTheEarlierCopy() async throws {
-        let (id, entry) = try writing()
-        let moduleID = entry("", nil).moduleId
-        let media = DevotionalMediaStorage.shared
+        let store = try await held(), id = "held", moduleID = "writings"
         let files = FileManager.default
-        let original = media.mediaDirectory(devotionalId: id, moduleId: moduleID)
+        let media = store.database.phone.library.rootURL.appendingPathComponent("Media/Devotionals")
+        let original = media.appendingPathComponent(id)
         try files.createDirectory(at: original, withIntermediateDirectories: true)
         try Data("one".utf8).write(to: original.appendingPathComponent("one.jpg"))
-        var made: [String] = []
-        addTeardownBlock {
-            try? files.removeItem(at: original)
-            for copy in made {
-                try? files.removeItem(at: media.mediaDirectory(devotionalId: copy, moduleId: moduleID))
-                try? ModuleDatabase.shared.deleteDevotionalEntry(id: copy)
-            }
-        }
         let edits = Devotional(
             meta: DevotionalMeta(id: id, title: "Conditional save", created: 100, lastModified: 100),
             markdownContent: "Mine."
         )
-        let firstKept = await DevotionalView.keepAsCopy(edits, moduleId: moduleID, publishing: false)
+        let firstKept = await DevotionalView.keepAsCopy(edits, moduleId: moduleID, publishing: false, store: store)
         let first = try XCTUnwrap(firstKept)
-        made.append(first.id)
-        let earlier = media.mediaDirectory(devotionalId: first.id, moduleId: moduleID)
+        let earlier = media.appendingPathComponent(first.id)
         XCTAssertTrue(files.fileExists(atPath: earlier.appendingPathComponent("one.jpg").path))
 
-        _ = try database.saveHeldDevotionalEntry(
-            DevotionalEntry(from: Devotional(
-                meta: DevotionalMeta(id: first.id, title: first.title, created: 100, lastModified: nil),
-                markdownContent: "Edited on the Mac."
-            ), moduleId: moduleID),
-            over: first.second
+        try await store.database.phone.library.savePersonalDevotional(
+            copy(first.id, title: first.title, "Edited on the Mac.", first.second + 1), preserveLastModified: true
         )
         try Data("two".utf8).write(to: original.appendingPathComponent("two.jpg"))
-        let secondKept = await DevotionalView.keepAsCopy(edits, moduleId: moduleID, over: first, publishing: false)
+        let secondKept = await DevotionalView.keepAsCopy(edits, moduleId: moduleID, over: first, publishing: false, store: store)
         let second = try XCTUnwrap(secondKept)
-        made.append(second.id)
         XCTAssertNotEqual(second.id, first.id)
         XCTAssertFalse(files.fileExists(atPath: earlier.appendingPathComponent("two.jpg").path))
         XCTAssertTrue(files.fileExists(atPath: earlier.appendingPathComponent("one.jpg").path), "its own stay")
-        let new = media.mediaDirectory(devotionalId: second.id, moduleId: moduleID)
+        let new = media.appendingPathComponent(second.id)
         XCTAssertTrue(files.fileExists(atPath: new.appendingPathComponent("two.jpg").path))
     }
 
@@ -23730,29 +23696,31 @@ final class WritingDocumentTextTests: XCTestCase {
 
 @MainActor
 final class WritingDocumentMarksTests: XCTestCase {
-    private func newWriting() -> String {
-        let id = "doc-marks-\(UUID().uuidString)"
-        let store = LibrarySyncPass.documentStore
-        let reviews = LibrarySyncPass.reviewStore
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: store.folderURL(writingID: id))
-            try? reviews.remove(writingID: id, document: "outline.md")
-        }
-        return id
+    /// The writing the documents are beside is held in a library of the
+    /// test's own.
+    private var writings: WritingStore!
+    private var store: LampWritingDocumentStore { writings.database.roots.documentStore }
+    private var reviews: LampWritingReviewStore { writings.database.roots.reviewStore }
+
+    override func setUp() async throws {
+        let database = try await UserModulesFixture.claimed(in: self), manager = ModuleSyncManager.forPass(in: database)
+        await manager.initialConflictLoad?.value
+        writings = WritingStore(database: database, manager: manager)
     }
+
+    private func newWriting() -> String { "doc-marks-\(UUID().uuidString)" }
 
     func testSignedSaveAndKeptCopyKeepTheOriginalSignature() async throws {
         let id = newWriting()
-        let store = LibrarySyncPass.documentStore
         let name = "outline.md"
         let signature = Data([0xEF, 0xBB, 0xBF])
         let original = signature + Data("Outline.".utf8)
         XCTAssertTrue(try store.write(original, writingID: id, name: name, replacing: nil))
-        let files = await WritingDocuments.load(writingID: id)
+        let files = await WritingDocuments.load(writingID: id, store: writings)
         let file = try XCTUnwrap(files.first)
         let source = try XCTUnwrap(file.contents.decoded)
         XCTAssertEqual(source.text, "Outline.")
-        let saved = try await WritingDocuments.save("Outline, more.", writingID: id, name: name, opened: file.contents)
+        let saved = try await WritingDocuments.save("Outline, more.", writingID: id, name: name, opened: file.contents, store: writings)
         let url = try store.url(writingID: id, name: name)
         XCTAssertEqual(saved?.decoded?.text, "Outline, more.")
         XCTAssertEqual(saved?.bytes, signature + Data("Outline, more.".utf8))
@@ -23760,17 +23728,16 @@ final class WritingDocumentMarksTests: XCTestCase {
 
         // A different, unsigned version is now at the old name.
         XCTAssertTrue(try store.write(Data("Theirs.".utf8), writingID: id, name: name, replacing: saved?.bytes))
-        let copy = try await WritingDocuments.saveAsCopy("Mine.", writingID: id, of: name, source: source)
+        let copy = try await WritingDocuments.saveAsCopy("Mine.", writingID: id, of: name, source: source, store: writings)
         XCTAssertEqual(try Data(contentsOf: store.url(writingID: id, name: copy)), signature + Data("Mine.".utf8))
         XCTAssertEqual(try Data(contentsOf: url), Data("Theirs.".utf8))
     }
 
     func testLiteralLeadingMarkReopensOnPhoneAndMac() async throws {
         let id = newWriting()
-        let store = LibrarySyncPass.documentStore
         let name = "outline.md"
         let text = "\u{FEFF}Notes."
-        let saved = try await WritingDocuments.save(text, writingID: id, name: name, opened: nil)
+        let saved = try await WritingDocuments.save(text, writingID: id, name: name, opened: nil, store: writings)
         let file = try XCTUnwrap(store.documents(writingID: id).first)
         XCTAssertEqual(file.data, Data("\u{FEFF}\u{FEFF}Notes.".utf8))
         XCTAssertEqual(saved?.bytes, file.data)
@@ -23782,7 +23749,6 @@ final class WritingDocumentMarksTests: XCTestCase {
     }
 
     func testRefusingNonTextOrNullInAnEditLeavesExactlyTheOpenedBytes() async throws {
-        let store = LibrarySyncPass.documentStore
         let name = "outline.md"
         let cases: [(Data, String, CocoaError.Code)] = [
             (Data([0xFF, 0x41]), "Edit.", .fileReadInapplicableStringEncoding),
@@ -23794,7 +23760,7 @@ final class WritingDocumentMarksTests: XCTestCase {
             XCTAssertTrue(try store.write(bytes, writingID: id, name: name, replacing: nil))
             let opened = WritingDocumentContents(bytes)
             do {
-                _ = try await WritingDocuments.save(edit, writingID: id, name: name, opened: opened)
+                _ = try await WritingDocuments.save(edit, writingID: id, name: name, opened: opened, store: writings)
                 XCTFail("Expected a refusal for \(bytes) and \(edit.debugDescription)")
             } catch {
                 XCTAssertEqual((error as? CocoaError)?.code, code)
@@ -23805,7 +23771,6 @@ final class WritingDocumentMarksTests: XCTestCase {
 
             guard code == .fileReadInapplicableStringEncoding else { continue }
             // A valid restore plan for the earlier text must not overwrite a non-text copy.
-            let reviews = LibrarySyncPass.reviewStore
             let base = "One new word."
             let review = LampWritingReview(writingID: id, document: name)
                 .markingAssistantChange(from: "One old word.", to: base)
@@ -23816,7 +23781,7 @@ final class WritingDocumentMarksTests: XCTestCase {
             do {
                 _ = try await WritingDocuments.saveRestored(
                     plan.applied(to: base), writingID: id, name: name, opened: opened,
-                    plan: plan, base: base, known: [base]
+                    plan: plan, base: base, known: [base], store: writings
                 )
                 XCTFail("Expected restore over non-text bytes to throw")
             } catch {
@@ -23830,8 +23795,6 @@ final class WritingDocumentMarksTests: XCTestCase {
     func testSignedReviewUsesTheMacsOffsetsAndCarriesToTheSavedText() async throws {
         let id = newWriting()
         let name = "outline.md"
-        let store = LibrarySyncPass.documentStore
-        let reviews = LibrarySyncPass.reviewStore
         let bytes = Data("\u{FEFF}📖 One new word.".utf8)
         XCTAssertTrue(try store.write(bytes, writingID: id, name: name, replacing: nil))
         let url = try store.url(writingID: id, name: name)
@@ -23839,19 +23802,19 @@ final class WritingDocumentMarksTests: XCTestCase {
         let review = LampWritingReview(writingID: id, document: name)
             .markingAssistantChange(from: "📖 One old word.", to: mac)
         try reviews.save(review)
-        let files = await WritingDocuments.load(writingID: id)
+        let files = await WritingDocuments.load(writingID: id, store: writings)
         let opened = try XCTUnwrap(files.first?.contents)
         let text = try XCTUnwrap(opened.decoded?.text)
         let known = WritingReviewTexts.shared.known(for: id, document: name)
         XCTAssertEqual(known, [mac])
         let piece = try XCTUnwrap(review.marks.first?.pieces.first)
         XCTAssertEqual(piece.anchoredIn, LampWritingReview.digest(of: text))
-        let marks = try XCTUnwrap(WritingDocumentMarks.load(writingID: id, document: name, text: text, known: known))
+        let marks = try XCTUnwrap(WritingDocumentMarks.load(writingID: id, document: name, text: text, known: known, reviews: reviews))
         XCTAssertEqual(marks.ranges, review.drawing(in: mac).ranges)
         XCTAssertEqual(marks.ranges, [(mac as NSString).range(of: "new")])
 
         let edited = "First. " + text
-        let saved = try await WritingDocuments.save(edited, writingID: id, name: name, opened: opened)
+        let saved = try await WritingDocuments.save(edited, writingID: id, name: name, opened: opened, store: writings)
         XCTAssertEqual(saved?.bytes, LampWritingDocumentText.signature + Data(edited.utf8))
         XCTAssertEqual(saved?.bytes, try Data(contentsOf: url))
         let carried = try reviews.review(writingID: id, document: name)
@@ -23864,9 +23827,8 @@ final class WritingDocumentMarksTests: XCTestCase {
         let id = newWriting()
         let name = "outline.md"
         let bytes = Data([0xFF, 0x41])
-        let store = LibrarySyncPass.documentStore
         XCTAssertTrue(try store.write(bytes, writingID: id, name: name, replacing: nil))
-        let files = await WritingDocuments.load(writingID: id)
+        let files = await WritingDocuments.load(writingID: id, store: writings)
         let file = try XCTUnwrap(files.first)
         XCTAssertNil(file.contents.decoded)
         XCTAssertNil(WritingDocumentEditing(writingID: id, file: file, since: 0))
@@ -23887,19 +23849,13 @@ final class WritingDocumentMarksTests: XCTestCase {
     }
 
     func testOpenedBytesMatchDiskAfterSaveRestoreAndRollback() async throws {
-        let writingID = "doc-marks-\(UUID().uuidString)"
+        let writingID = newWriting()
         let name = "outline.md"
-        let store = LibrarySyncPass.documentStore
-        let reviews = LibrarySyncPass.reviewStore
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: store.folderURL(writingID: writingID))
-            try? reviews.remove(writingID: writingID, document: name)
-        }
         let url = try store.url(writingID: writingID, name: name)
-        let saved = try await WritingDocuments.save("\u{FEFF}One new word.", writingID: writingID, name: name, opened: nil)
+        let saved = try await WritingDocuments.save("\u{FEFF}One new word.", writingID: writingID, name: name, opened: nil, store: writings)
         let opened = try XCTUnwrap(saved)
         XCTAssertEqual(opened.bytes, try Data(contentsOf: url))
-        let refused = try await WritingDocuments.save("Other.", writingID: writingID, name: name, opened: nil)
+        let refused = try await WritingDocuments.save("Other.", writingID: writingID, name: name, opened: nil, store: writings)
         XCTAssertNil(refused)
 
         // The page has unsaved typing. If the review can't be recorded,
@@ -23913,14 +23869,14 @@ final class WritingDocumentMarksTests: XCTestCase {
         try reviews.save(review)
         try Data([0xFF]).write(to: reviews.url(writingID: writingID, document: name))
         let failed = try? await WritingDocuments.saveRestored(
-            restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: [base]
+            restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: [base], store: writings
         )
         XCTAssertNil(failed)
         XCTAssertEqual(opened.bytes, try Data(contentsOf: url))
 
         try reviews.save(review)
         let written = try await WritingDocuments.saveRestored(
-            restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: [base]
+            restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: [base], store: writings
         )
         XCTAssertEqual(written?.decoded?.text, restored)
         XCTAssertEqual(written?.bytes, try Data(contentsOf: url))
@@ -23932,40 +23888,33 @@ final class WritingDocumentMarksTests: XCTestCase {
     /// written: typed before the marked words, they're still marked, and
     /// found in the saved text as it is.
     func testASavedDocumentCarriesItsMarks() async throws {
-        let writingID = "doc-marks-\(UUID().uuidString)"
-        let store = LibrarySyncPass.documentStore
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: store.folderURL(writingID: writingID))
-            try? LibrarySyncPass.reviewStore.remove(writingID: writingID, document: "outline.md")
-        }
+        let writingID = newWriting()
         let old = "Outline."
         let body = "Outline, in three parts."
         XCTAssertTrue(try store.write(Data(body.utf8), writingID: writingID, name: "outline.md", replacing: nil))
         var review = LampWritingReview(writingID: writingID, document: "outline.md").markingAssistantChange(from: old, to: body)
         review.document = "outline.md"
-        try LibrarySyncPass.reviewStore.save(review)
+        try reviews.save(review)
         XCTAssertEqual(review.located(in: body).count, 1)
 
         let typed = "First, a word. " + body
         let opened = WritingDocumentContents(Data(body.utf8))
-        let saved = try await WritingDocuments.save(typed, writingID: writingID, name: "outline.md", opened: opened)
+        let saved = try await WritingDocuments.save(typed, writingID: writingID, name: "outline.md", opened: opened, store: writings)
         XCTAssertEqual(saved?.bytes, Data(typed.utf8))
 
-        let carried = try LibrarySyncPass.reviewStore.review(writingID: writingID, document: "outline.md")
+        let carried = try reviews.review(writingID: writingID, document: "outline.md")
         XCTAssertNotEqual(carried, review, "carried, not left anchored in the old text")
         let found = carried.highlightedRanges(in: typed).map { (typed as NSString).substring(with: $0) }
         XCTAssertEqual(found.map { $0.trimmingCharacters(in: .whitespaces) }, [", in three parts"].map { $0.trimmingCharacters(in: .whitespaces) })
-        XCTAssertNil(try? LibrarySyncPass.reviewStore.review(writingID: writingID).marks.first, "the writing's own has none")
+        XCTAssertNil(try? reviews.review(writingID: writingID).marks.first, "the writing's own has none")
     }
 
     /// A document with no marks is written as ever, and no record is made.
     func testASavedDocumentWithoutMarksMakesNoRecord() async throws {
-        let writingID = "doc-marks-\(UUID().uuidString)"
-        let store = LibrarySyncPass.documentStore
-        addTeardownBlock { try? FileManager.default.removeItem(at: store.folderURL(writingID: writingID)) }
-        let saved = try await WritingDocuments.save("Notes.", writingID: writingID, name: "notes.md", opened: nil)
+        let writingID = newWriting()
+        let saved = try await WritingDocuments.save("Notes.", writingID: writingID, name: "notes.md", opened: nil, store: writings)
         XCTAssertEqual(saved?.bytes, Data("Notes.".utf8))
-        let url = try LibrarySyncPass.reviewStore.url(writingID: writingID, document: "notes.md")
+        let url = try reviews.url(writingID: writingID, document: "notes.md")
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 }
