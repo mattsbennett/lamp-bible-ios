@@ -478,10 +478,8 @@ struct WritingStore {
         database.personalWrites.wasDeleted(writingModule: Self.libraryID(moduleId), after: deletions)
     }
 
-    /// `base` is for one deleted before the library held writing, which only
-    /// the old store's note knows of.
-    private func writingWasDeletedHere(_ id: String, over base: Int?, after deletions: Int) -> Bool {
-        database.personalWrites.wasDeleted(writing: id, after: deletions) || database.wasDeletedHere(id, over: base ?? 0)
+    private func writingWasDeletedHere(_ id: String, after deletions: Int) -> Bool {
+        database.personalWrites.wasDeleted(writing: id, after: deletions)
     }
 
     private func saveLibraryEdit(
@@ -495,7 +493,7 @@ struct WritingStore {
         case .notStored:
             // A module made again under its ID is another module.
             guard !moduleWasDeletedHere(moduleId, after: deletions),
-                  !writingWasDeletedHere(writing.id, over: base, after: deletions) else { return .notStored }
+                  !writingWasDeletedHere(writing.id, after: deletions) else { return .notStored }
             await beforePutBack()
             guard let saved = try await library.savePersonalDevotional(writing, ifNotNewerThan: revision)
             else { return .newer }
@@ -505,8 +503,7 @@ struct WritingStore {
 
     /// Puts back a writing whose row has gone, for a document the person saved
     /// beside it. Core says whether it may come back: never one deleted here,
-    /// nor one whose module was, even if a module has its ID again. One deleted
-    /// here before the library held writing, only this device's own notes know.
+    /// nor one whose module was, even if a module has its ID again.
     @concurrent nonisolated func putBack(
         _ draft: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int, since count: Int,
         stopped: @MainActor @Sendable (StopReason) async -> Void = { _ in }
@@ -520,7 +517,7 @@ struct WritingStore {
                 await stopped(.moduleDeleted)
                 throw LampLibraryError.moduleNotFound(owner)
             }
-            guard !writingWasDeletedHere(draft.id, over: base, after: deletions) else {
+            guard !writingWasDeletedHere(draft.id, after: deletions) else {
                 try await noteDeletedHere(draft, moduleId: moduleId)
                 return .notStored
             }
@@ -536,10 +533,11 @@ struct WritingStore {
         return result
     }
 
-    /// Tells core what it can't know from the ledger it was given: a writing
-    /// with no row was deleted on this device. It then answers for the next
-    /// save itself, and stops keeping the files. Asked to delete a copy that
-    /// can't be the stored one, it deletes nothing if there is a row after all.
+    /// Tells core what it may not know, where another device's deletion took
+    /// the row first: the writing was deleted here too. It then answers for
+    /// the next save itself, and stops keeping the files. Asked to delete a
+    /// copy that can't be the stored one, it deletes nothing if there is a
+    /// row after all.
     private func noteDeletedHere(_ draft: Devotional, moduleId: String) async throws {
         var none = draft
         none.meta.title = UUID().uuidString
@@ -583,7 +581,7 @@ struct WritingStore {
                 await stopped(.moduleDeleted)
                 throw error
             }
-            guard !writingWasDeletedHere(draft.id, over: base, after: deletions) else {
+            guard !writingWasDeletedHere(draft.id, after: deletions) else {
                 await stopped(.writingDeleted)
                 throw error
             }

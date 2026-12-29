@@ -195,7 +195,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     private func writingBypasses(_ code: String) throws -> [String] {
         let patterns = [
-            #"\.\s*(?:saveDevotionalEntry|saveHeldDevotionalEntry|saveKeptCopyEntry|saveNewDevotionalEntry|deleteDevotionalEntry|getDevotionalEntry|importDevotionalEntries|noteWritingDeletedHere|recordWritingDeletion)\s*\("#,
+            #"\.\s*(?:saveDevotionalEntry|saveHeldDevotionalEntry|saveKeptCopyEntry|saveNewDevotionalEntry|deleteDevotionalEntry|getDevotionalEntry|importDevotionalEntries|recordWritingDeletion)\s*\("#,
             #"\bDevotionalEntry\s*\.\s*(?:fetch\w*|filter|all|order|select|deleteOne|deleteAll|exists|updateAll|find|matching|limit)\b"#,
             #"(?i:\b(?:FROM|JOIN|INTO|UPDATE)\s+["\x60\[]?devotional_entries\b|devotional_entries_fts)"#,
             #"\bDevotionalMediaStorage\s*\.\s*shared\b"#,
@@ -228,7 +228,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let samples = [
             ".saveDevotionalEntry(", ".saveHeldDevotionalEntry(", ".saveKeptCopyEntry(", ".saveNewDevotionalEntry(",
             ".deleteDevotionalEntry(", ".getDevotionalEntry(", ".importDevotionalEntries(",
-            ".noteWritingDeletedHere(", ".recordWritingDeletion(",
+            ".recordWritingDeletion(",
             "DevotionalEntry.fetchOne", "DevotionalEntry\n.filter", "DevotionalEntry.all", "DevotionalEntry.order",
             "DevotionalEntry.select", "DevotionalEntry.deleteOne", "DevotionalEntry.deleteAll", "DevotionalEntry.exists",
             "DevotionalEntry.updateAll", "DevotionalEntry.find", "DevotionalEntry.matching", "DevotionalEntry.limit",
@@ -395,11 +395,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("settleCollectionNoteNames", 6)
                 try allow("carryPresenceToCollectionNames", 2)
                 remaining -= try capture(#"content: "note_entries"|name: "note_fts""#, in: code).count
-                // The ownership probe, the wipe and the ledger's deletions.
+                // The ownership probe and the wipe.
                 try allow("requireUnclaimedModule")
                 try allow("wipeAllSyncableData")
                 try allow("wipeKeepsInstalledEntries", requiring: "if !claims.contains(.notes),")
-                try allow("applyPersonalDeletionLedger", requiring: "where !claims.contains(Self.owner(of: kind))")
             case "Lamp Bible/Data/ModuleModels.swift":
                 // File format detection and GRDB mapping only.
                 try allow("detected")
@@ -584,7 +583,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let calls = [
             #"get(?:All)?Highlight(?:Sets?|Themes?|Count)?|getAllHighlights|getUniqueHighlightColors"#,
             #"saveHighlight(?:Set|Theme)?|renameHighlightSets|importHighlight(?:s|Themes)"#,
-            #"delete(?:All)?Highlight(?:Set|s|Themes?)?|updateHighlightSetModified|removeHighlightModulesWithoutSets"#,
+            #"delete(?:All)?Highlight(?:Set|s|Themes?)?|updateHighlightSetModified"#,
             #"moveHighlightLedgerKeys|flattenedHighlightSetNames|nameHighlightSetsAsTheMacDoes"#,
             // The manager has similarly named methods with different labels.
             #"getHighlights(?=\s*\(\s*setId:)|updateHighlight(?=\s*\(\s*id:)"#,
@@ -1583,18 +1582,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         if file == "ModuleDatabase.swift" {
             // The file manifest's own rows.
             try allow("func clearPendingManifestChanges", ["DELETE FROM sync_pending_manifest_changes"])
-            try allow("func recordSyncUpload", [").save(db", ").save(db"])
             try allow("func recordSyncLocalDeletion", ["SyncFileRecord.deleteOne(db", ").save(db"])
-            try allow("func saveLibraryRecords", ["row.delete(db", "row.save(db"])
             try allow("static func carryPendingSyncToFormatFourPaths", [
                 "SyncPendingManifestChange.deleteOne(db", "carried.save(db"
             ])
-            try allow("static func recordPersonalPresence", [
-                "LampPersonalLedgerStore.recordSave(db, kind"
-            ], after: "try requireUnclaimed(owner(of: kind), in: db)")
-            try allow("static func recordPersonalDeletion", [
-                "LampPersonalLedgerStore.recordDeletion(db, kind"
-            ], after: "try requireUnclaimed(owner(of: kind), in: db)")
             // These migrations and their helpers ran before v49 created library_claims.
             try allow("var migrator:", [
                 "UPDATE modules", "UPDATE modules", "UPDATE modules", "UPDATE modules", "UPDATE modules",
@@ -1633,14 +1624,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 "DELETE FROM highlight_themes", "DELETE FROM highlight_sets", "UPDATE modules",
                 // Frozen, with their triggers, once sync is claimed.
                 "DELETE FROM sync_pending_manifest_changes"
-            ], after: "try Self.requireUnclaimed(kind, in: db)")
-            try allow("func mergePersonalDeletionLedger", [
-                "INSERT INTO personal_sync_ledger"
-            ], after: "try Self.requireUnclaimed(Self.owner(of: kind), in: db)")
-            try allow("func applyPersonalDeletionLedger", [
-                "DELETE FROM \\(table)", "DELETE FROM highlights", "DELETE FROM highlight_themes",
-                "DELETE FROM highlight_sets", "entry.delete(db", "theme.delete(db",
-                "INSERT OR REPLACE INTO sync_pending_module_publications"
             ], after: "try Self.requireUnclaimed(kind, in: db)")
             // The dynamic targets here are search indexes.
             try allow("func installTriggers", [
@@ -1706,14 +1689,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     func testPersonalWriteGuardRejectsEqualCountSubstitution() throws {
         let original = """
-            func saveLibraryRecords() {
-                try row.delete(db)
-                try row.save(db)
+            func recordSyncLocalDeletion() {
+                try SyncFileRecord.deleteOne(db, key: key)
+                try SyncPendingManifestChange(path: path).save(db)
             }
             """
         XCTAssertEqual(try personalWriteBypasses(original, "ModuleDatabase.swift"), [])
-        let swapped = original.replacingOccurrences(of: "row.save(db)", with: "entry.insert(db)")
-        XCTAssertEqual(try personalWriteBypasses(swapped, "ModuleDatabase.swift"), ["row.delete(db", "entry.insert(db"])
+        let swapped = original.replacingOccurrences(of: "SyncPendingManifestChange(path: path).save(db)", with: "entry.insert(db)")
+        XCTAssertEqual(try personalWriteBypasses(swapped, "ModuleDatabase.swift"), ["SyncFileRecord.deleteOne(db", "entry.insert(db"])
 
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/PersonalConversionDryRun.swift")
         let staging = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
@@ -1888,7 +1871,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ]))
         for (member, users) in [
             ("frozenRead", ["ModuleDatabase", "LibraryPassController", "WipeLeftovers"]),
-            ("copyRetiredRows", ["WipeLeftovers"]), ("writePersonal", ["ModuleDatabase"]),
+            ("copyRetiredRows", ["WipeLeftovers"]), ("writePersonal", []),
             ("writeWithoutTransaction", ["ConversionInventory", "LibraryConversion", "ModuleDatabase", "ModuleRebuild",
                                          "UserDatabase", "UserSettingsSyncManager"]),
             ("storeURL", ["LibraryConversion", "LibraryRecordsMove", "ModuleDatabase", "ModuleRebuild"]),

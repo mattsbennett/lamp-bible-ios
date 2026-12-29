@@ -751,13 +751,6 @@ class ModuleDatabase {
         }
     }
 
-    func writePersonal<T>(_ kind: ModuleType, _ body: (Database) throws -> T) throws -> T {
-        try write { db in
-            try Self.requireUnclaimed(kind, in: db)
-            return try body(db)
-        }
-    }
-
     /// Replacing a module can erase its previous owner's rows by cascade.
     /// Bulk removal also targets the children directly, and outstanding
     /// publications and conflicts can outlive their module.
@@ -795,31 +788,11 @@ class ModuleDatabase {
         }
     }
 
-    /// Writings deleted on this device since it launched, as the person
-    /// deleted them, not as sync took them away, each with the second of the
-    /// copy the deletion removed: a save from an editor holding that copy, or
-    /// an older one, is not put back. One holding a later copy (the writing
-    /// brought back since, by an import) is. Legacy writes take turns in
-    /// SQLite. Library writes take turns across calls on the same line.
-    /// Keyed by the id's exact bytes: two imported ids that differ only in
-    /// their Unicode form are two writings to SQLite.
-    private let writingsDeletedHere = OSAllocatedUnfairLock(initialState: [LampExactID: Int]())
     let writingChanges = WritingChangeLine()
     /// The way in for every write of notes, writing and highlights outside a pass.
     let personalWrites = PersonalWriteDoor()
     let unrecordedDocumentSaves = UnrecordedDocumentSaves()
     let lostPictures = LostPictures()
-
-    func wasDeletedHere(_ id: String, over second: Int) -> Bool {
-        writingsDeletedHere.withLock { $0[LampExactID(id)].map { second <= $0 } ?? false }
-    }
-
-    func noteWritingDeletedHere(_ id: String, second: Int) {
-        writingsDeletedHere.withLock { notes in
-            let key = LampExactID(id)
-            notes[key] = max(notes[key] ?? .min, second)
-        }
-    }
 
     /// Which database this is. Changed whenever the file behind it is made
     /// again — first open, a recovery, a reset from Settings — so that
@@ -3101,17 +3074,6 @@ class ModuleDatabase {
         }
     }
 
-    /// A note's ledger key as the Mac names the note. An entry for the
-    /// reader's collection under its old name, `notes:<verse>`, can still
-    /// arrive from the server after this device moved to the new one, and
-    /// would match nothing: a note deleted under the old name would come
-    /// back. v42 moved the entries already here; this moves those arriving.
-    static func canonicalNoteKey(_ key: String) -> String {
-        let prefix = "\(LampSyncLocalDeletion.notesCollectionID):"
-        guard key.hasPrefix(prefix), let verse = Int(key.dropFirst(prefix.count)) else { return key }
-        return NoteEntry.panelID(moduleId: LampSyncLocalDeletion.notesCollectionID, verseId: verse)
-    }
-
     /// Finishes moving the reader's notes to the Mac's names.
     ///
     /// A verse with a note under both names holds one note twice, which the
@@ -3246,38 +3208,6 @@ class ModuleDatabase {
                 """, arguments: arguments)
             try db.execute(sql: "DELETE FROM personal_sync_ledger WHERE kind = :kind AND \(move.match)", arguments: arguments)
         }
-    }
-
-    /// The flattened names an older file gave the Mac's default sets that,
-    /// here, can mean only one set: `personal-highlights-<translation>`
-    /// where this device holds `personal-highlights:<translation>` and
-    /// nothing by the flattened name. A ledger key names a set and no
-    /// module, so on its own it can't tell the Mac's default set from one
-    /// the reader called that; the sets held here can. Flattened to the
-    /// Mac's name. Read as core reads them (5a9ff64).
-    static func flattenedHighlightSetNames(in db: Database) throws -> [String: String] {
-        guard try db.tableExists("highlight_sets") else { return [:] }
-        let held = Set(try String.fetchAll(db, sql: "SELECT id FROM highlight_sets"))
-        let prefix = "personal-highlights:"
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
-        var names: [String: String] = [:]
-        for id in held where id.hasPrefix(prefix) {
-            let translation = String(id.dropFirst(prefix.count))
-            let safe = String(translation.unicodeScalars.map { allowed.contains($0) ? Character(String($0)) : "-" })
-            let flattened = "personal-highlights-\(safe.isEmpty ? "study-data" : safe)"
-            // Core's own guess confirms the pairing, so the two can't drift.
-            guard LampLibrary.canonicalHighlightSetID(flattened, translationID: translation) == id,
-                  !held.contains(flattened) else { continue }
-            names[flattened] = id
-            // Its translation's other spellings across the rename of the IDs
-            // ending in "s" name the same set: one set per translation.
-            for spelling in LampTranslationID.equivalents(of: translation) where spelling != translation {
-                let safeSpelling = String(spelling.unicodeScalars.map { allowed.contains($0) ? Character(String($0)) : "-" })
-                let alias = "personal-highlights-\(safeSpelling)"
-                if !held.contains(alias), names[alias] == nil { names[alias] = id }
-            }
-        }
-        return names
     }
 
     /// Renames the sets this device holds under a module's id where the Mac
@@ -3868,44 +3798,6 @@ extension ModuleDatabase {
         try syncFileRecords(source: source).filter { $0.isFor(moduleID, type: type) }
     }
 
-    /// After uploading this device's export: recorded here, and queued for
-    /// the pass's settings bundle.
-    func recordSyncUpload(
-        source: String, path: String, digest: String?, revision: String?, replacing: String?,
-        at time: Date = Date()
-    ) throws {
-        let now = Self.nowMilliseconds(time)
-        try write { db in
-            let previous = try SyncFileRecord.fetchOne(db, key: ["source": source, "path": path])
-            try SyncFileRecord(
-                source: source, path: path, lastRevision: revision,
-                uploadedDigest: digest, updatedAt: now, offered: previous?.offered
-            ).save(db)
-            try SyncPendingManifestChange(
-                source: source, path: path, change: .write,
-                revision: revision, replacing: replacing, at: now
-            ).save(db)
-        }
-    }
-
-    /// Highlights modules left with no set, as a set deleted on another
-    /// device leaves them: removed, with any publication pending for them.
-    /// Such a module has nothing to export, and kept would stop every pass.
-    func removeHighlightModulesWithoutSets() throws -> [String] {
-        try writePersonal(.highlights) { db in
-            let ids = try String.fetchAll(db, sql: """
-                SELECT id FROM modules WHERE type = ?
-                  AND id NOT IN (SELECT module_id FROM highlight_sets)
-                """, arguments: [ModuleType.highlights.rawValue])
-            for id in ids {
-                try Self.requireUnclaimedModule(id, in: db)
-                try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE module_id = ?", arguments: [id])
-                try db.execute(sql: "DELETE FROM modules WHERE id = ?", arguments: [id])
-            }
-            return ids
-        }
-    }
-
     /// The endpoints this device has a record of a file at: where it was
     /// sent or taken.
     func syncSources(recording path: String) throws -> [String] {
@@ -4050,12 +3942,6 @@ extension ModuleDatabase {
         }
     }
 
-    /// Writes made outside a pass, as importing a module file makes one,
-    /// still to reach a bundle.
-    func pendingManifestWrites(source: String) throws -> [SyncPendingManifestChange] {
-        try pendingManifestChanges(source: source).filter { $0.change == .write }
-    }
-
     // MARK: Core's records
 
     private static let reportedUnreadableOffers = OSAllocatedUnfairLock(initialState: Set<LampExactID>())
@@ -4107,59 +3993,6 @@ extension ModuleDatabase {
         return encoder
     }
 
-    /// What a pass left in `records` for this endpoint, replacing what was
-    /// kept for it before: a path the pass forgot is forgotten here too.
-    func saveLibraryRecords(
-        _ records: LampSyncFileRecords, source: String, at time: Date = Date(),
-        settledRejections: [SyncPendingManifestChange] = []
-    ) throws {
-        let files = records.sources[source]?.files ?? [:]
-        let now = Self.nowMilliseconds(time)
-        try write { db in
-            // Read pending deletions inside this write transaction. Reading
-            // them before it let the pass put back a record deleted in
-            // between. Suppress only the exact path. A document keeps its
-            // record so the next pass can date its deletion after the upload.
-            let deletions = try SyncPendingManifestChange.filter(Column("source") == source)
-                .filter(Column("change") == "delete").fetchAll(db)
-            let settled = Dictionary(uniqueKeysWithValues: settledRejections.map { (LampExactID($0.path), $0) })
-            let deleted = Set(deletions.compactMap { change -> LampExactID? in
-                let path = LampExactID(change.path)
-                // Only the exact deletion settled by a later highlights
-                // upload can be ignored. A new deletion still wins here.
-                if settled[path] == change { return nil }
-                return LampSyncFolderLayout.kind(of: change.path) == .writingDocument ? nil : path
-            })
-            let kept = try SyncFileRecord.filter(Column("source") == source).fetchAll(db)
-            let before = Dictionary(uniqueKeysWithValues: kept.map { (LampExactID($0.path), $0) })
-            // Absence from core forgets the whole group. While it is
-            // present, update only the spelling core returned and leave
-            // the other SQLite rows intact.
-            // A blank one was never core's to forget.
-            for row in kept where !row.isBlank && files[row.path] == nil || deleted.contains(LampExactID(row.path)) {
-                _ = try row.delete(db)
-            }
-            // Compare stable bytes so dictionary order doesn't trigger a write,
-            // but a change of Unicode spelling in a key or mark does.
-            let encoder = Self.makeOfferEncoder()
-            for (path, record) in files where !deleted.contains(LampExactID(path)) {
-                let previous = before[LampExactID(path)]
-                var row = previous ?? SyncFileRecord(source: source, path: path, updatedAt: now)
-                let offered = try record.offered.map { try encoder.encode($0) }
-                let changed = row.lastRevision != record.installedRevision
-                    || row.uploadedDigest != record.uploadedDigest
-                    || row.pendingRevision != record.pendingRevision
-                    || row.offered != offered
-                guard changed || previous == nil else { continue }
-                row.lastRevision = record.installedRevision
-                row.uploadedDigest = record.uploadedDigest
-                row.pendingRevision = record.pendingRevision
-                row.offered = offered
-                row.updatedAt = now
-                try row.save(db)
-            }
-        }
-    }
 }
 
 // MARK: - Personal Deletion Ledger
@@ -4167,24 +4000,6 @@ extension ModuleDatabase {
 extension ModuleDatabase {
     static func nowMilliseconds(_ date: Date = Date()) -> Int64 {
         Int64((date.timeIntervalSince1970 * 1_000).rounded(.down))
-    }
-
-    /// Records a save of the item, as core records it (`stampSet`).
-    static func recordPersonalPresence(
-        _ db: Database, _ kind: LampPersonalItemKind, _ key: String,
-        at time: Int64 = nowMilliseconds()
-    ) throws {
-        try requireUnclaimed(owner(of: kind), in: db)
-        try LampPersonalLedgerStore.recordSave(db, kind, key, at: time)
-    }
-
-    /// Records a deletion of the item, as core records it (`stampCleared`).
-    static func recordPersonalDeletion(
-        _ db: Database, _ kind: LampPersonalItemKind, _ key: String,
-        at time: Int64 = nowMilliseconds()
-    ) throws {
-        try requireUnclaimed(owner(of: kind), in: db)
-        try LampPersonalLedgerStore.recordDeletion(db, kind, key, at: time)
     }
 
     static func personalDeletionLedger(in db: Database) throws -> LampPersonalDeletionLedger {
@@ -4205,123 +4020,11 @@ extension ModuleDatabase {
         try read { try Self.personalDeletionLedger(in: $0) }
     }
 
-    static func owner(of item: LampPersonalItemKind) -> ModuleType {
-        switch item {
-        case .note: .notes
-        case .devotional: .devotional
-        case .highlight, .highlightSet, .highlightTheme: .highlights
-        }
-    }
-
-    private static func personalClaims(in db: Database) throws -> Set<ModuleType> {
+    static func personalClaims(in db: Database) throws -> Set<ModuleType> {
         let rows = try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
         return Set(rows.compactMap(ModuleType.init(rawValue:))).intersection(PersonalConversionPreflight.kinds)
     }
 
-    /// Takes in another device's record: per item, the later save and the
-    /// later deletion.
-    func mergePersonalDeletionLedger(_ incoming: LampPersonalDeletionLedger) throws {
-        try write { db in
-            for (kind, entries) in incoming.entries {
-                try Self.requireUnclaimed(Self.owner(of: kind), in: db)
-                for (stated, entry) in entries {
-                    let key = kind == .note ? Self.canonicalNoteKey(stated) : stated
-                    try db.execute(sql: """
-                        INSERT INTO personal_sync_ledger (kind, item_key, present_since, deleted_at)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(kind, item_key) DO UPDATE SET
-                            present_since = CASE
-                                WHEN present_since IS NULL THEN excluded.present_since
-                                WHEN excluded.present_since IS NULL THEN present_since
-                                ELSE MAX(present_since, excluded.present_since) END,
-                            deleted_at = CASE
-                                WHEN deleted_at IS NULL THEN excluded.deleted_at
-                                WHEN excluded.deleted_at IS NULL THEN deleted_at
-                                ELSE MAX(deleted_at, excluded.deleted_at) END
-                        """, arguments: [kind.rawValue, key, entry.presentSince, entry.deletedAt])
-                }
-            }
-            guard try !Self.personalClaims(in: db).contains(.highlights) else { return }
-            // Entries under a flattened set name, which the server still
-            // holds from devices that didn't know the set's own, taken under
-            // the set's name where only one set here can be meant.
-            for (flattened, name) in try Self.flattenedHighlightSetNames(in: db) {
-                try Self.moveHighlightLedgerKeys(db, from: flattened, to: name)
-            }
-        }
-    }
-
-    /// Removes notes, writings, highlight sets, highlights and themes the
-    /// ledger records as deleted since this device's copy was saved, and
-    /// returns the modules they were in, which now need publishing without
-    /// them. Nothing new is recorded.
-    @discardableResult
-    func applyPersonalDeletionLedger() throws -> [String] {
-        try write { db in
-            let ledger = try Self.personalDeletionLedger(in: db)
-            guard ledger.hasDeletions else { return [] }
-            // Old tombstones can outlive their items. Only a deletion
-            // that still has a row to remove writes that kind.
-            let claims = try Self.personalClaims(in: db)
-            var checked = Set<ModuleType>()
-            func check(_ kind: ModuleType) throws {
-                if checked.insert(kind).inserted { try Self.requireUnclaimed(kind, in: db) }
-            }
-            // An orphan used to publish as notes. Once notes have moved,
-            // leave it untouched until its owner can be identified.
-            let registered = claims.contains(.notes) ? " WHERE module_id IN (SELECT id FROM modules)" : ""
-            var touched = Set<LampExactID>()
-            for (table, kind) in [("note_entries", LampPersonalItemKind.note),
-                                  ("devotional_entries", .devotional)] where !claims.contains(Self.owner(of: kind)) {
-                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM \(table)\(registered)") {
-                    let id: String = row["id"]
-                    guard ledger.isDeleted(kind, id, itemModified: row["last_modified"]) else { continue }
-                    try check(Self.owner(of: kind))
-                    try db.execute(sql: "DELETE FROM \(table) WHERE id = ?", arguments: [id])
-                    touched.insert(LampExactID(row["module_id"]))
-                }
-            }
-            if !claims.contains(.highlights) {
-                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM highlight_sets\(registered)") {
-                    let id: String = row["id"]
-                    guard ledger.isDeleted(.highlightSet, id, itemModified: row["last_modified"]) else { continue }
-                    try check(.highlights)
-                    try db.execute(sql: "DELETE FROM highlights WHERE set_id = ?", arguments: [id])
-                    try db.execute(sql: "DELETE FROM highlight_themes WHERE set_id = ?", arguments: [id])
-                    try db.execute(sql: "DELETE FROM highlight_sets WHERE id = ?", arguments: [id])
-                    touched.insert(LampExactID(row["module_id"]))
-                }
-                let setModules = Dictionary(uniqueKeysWithValues: try Row.fetchAll(
-                    db, sql: "SELECT id, module_id FROM highlight_sets\(registered)"
-                ).map { (LampExactID($0["id"]), LampExactID($0["module_id"])) })
-                for entry in try HighlightEntry.fetchAll(db)
-                where ledger.isDeleted(.highlight, Self.ledgerKey(entry), itemModified: nil) {
-                    if claims.contains(.notes), setModules[LampExactID(entry.setId)] == nil { continue }
-                    try check(.highlights)
-                    _ = try entry.delete(db)
-                    if let module = setModules[LampExactID(entry.setId)] { touched.insert(module) }
-                }
-                for theme in try HighlightTheme.fetchAll(db)
-                where ledger.isDeleted(.highlightTheme, Self.ledgerKey(theme), itemModified: nil) {
-                    if claims.contains(.notes), setModules[LampExactID(theme.setId)] == nil { continue }
-                    try check(.highlights)
-                    _ = try theme.delete(db)
-                    if let module = setModules[LampExactID(theme.setId)] { touched.insert(module) }
-                }
-            }
-            for module in touched {
-                let moduleId = module.string
-                let type = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [moduleId])
-                try Self.requireUnclaimedModule(moduleId, in: db)
-                if type == nil { try check(.notes) }
-                try db.execute(sql: """
-                    INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type)
-                    VALUES (?, ?)
-                    """, arguments: [moduleId, type ?? ModuleType.notes.rawValue])
-            }
-            return touched.sorted().map(\.string)
-        }
-    }
 }
 
 // MARK: - Search Index Maintenance

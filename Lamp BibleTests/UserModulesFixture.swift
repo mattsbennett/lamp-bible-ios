@@ -767,10 +767,10 @@ enum UserModulesFixture {
                 + String(repeating: "Read the first verse again.\n\n", count: 4096) + "End of study."
         )
         _ = try store.saveNewDevotionalEntry(DevotionalEntry(from: followUp, moduleId: module))
-        let savedAt = try store.saveNewDevotionalEntry(DevotionalEntry(
+        _ = try store.saveNewDevotionalEntry(DevotionalEntry(
             id: "forgotten", moduleId: module, title: "Draft", content: "A first attempt."
         ))
-        try store.deleteDevotionalEntry(id: "forgotten", copySavedAt: savedAt)
+        try store.deleteDevotionalEntry(id: "forgotten")
     }
 
     private static func highlights(in store: ModuleDatabase) throws {

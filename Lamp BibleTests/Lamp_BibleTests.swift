@@ -2049,175 +2049,98 @@ final class ReaderScrollSpyTests: XCTestCase {
 
 // MARK: - Comparing editable entries
 
-/// Notes and devotionals cross between this device and the Mac, which stores
-/// the same values in a different spelling. Only a difference in what an entry
-/// says may make two copies a conflict.
+/// Notes and writings cross between this device and others, which can spell
+/// the same values another way. Only a difference in what an entry says may
+/// make two copies saved in the same second a conflict. Each copy is taken in
+/// as a sync pass takes it in, by core.
 final class EditableEntryComparisonTests: XCTestCase {
-    private func note(footnotesJson: String?, verseRefsJson: String?) -> NoteEntry {
-        var entry = NoteEntry(
-            id: "personal-notes:1001000", moduleId: "notes", verseId: 1001000,
-            title: "General Notes", content: "General note test with asdfkey[^1]",
-            lastModified: 1768701506
+    private let second = 1_756_000_000
+    private var moment: Date { Date(timeIntervalSince1970: TimeInterval(second)) }
+
+    func testANoteSpelledAnotherWayIsNoConflict() async throws {
+        let database = try await UserModulesFixture.claimed(in: self), library = database.phone.library
+        let verse = 1_001_001
+        let id = LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: verse)
+        try await library.saveVerseNote(LampVerseNote(
+            id: id, reference: verse, title: "Notes", content: "A note[^1]",
+            footnotes: [.init(id: "1", content: "Jer 4:30")],
+            mediaJSON: #"[{"filename":"map.png","id":"map","type":"image"}]"#, lastModified: moment
+        ), preserveLastModified: true)
+        let mine = try await library.verseNotes(reference: verse)
+        let same = LampPersonalNotesFile.Row(
+            id: id, moduleID: "notes", reference: verse, title: "Notes", content: "A note[^1]",
+            verseReferencesJSON: "[]", footnotesJSON: #"[{"content":"Jer 4:30","id":"1"}]"#,
+            mediaJSON: #"[{"filename":"map.png","id":"map","type":"image"}]"#, lastModified: second
         )
-        entry.footnotesJson = footnotesJson
-        entry.verseRefsJson = verseRefsJson
-        return entry
-    }
-
-    /// As the device's log found them: identical notes, identical timestamps,
-    /// keys in a different order and an empty list written out on one side.
-    func testTheMacsSpellingOfANoteIsTheSameNote() {
-        let phone = note(footnotesJson: #"[{"id":"1","content":"Jer 4:30"}]"#, verseRefsJson: nil)
-        let mac = note(footnotesJson: #"[{"content":"Jer 4:30","id":"1"}]"#, verseRefsJson: "[]")
-        XCTAssertTrue(ModuleSyncManager.sameNoteContent(phone, mac))
-    }
-
-    func testADifferentFootnoteIsStillADifference() {
-        let phone = note(footnotesJson: #"[{"id":"1","content":"Jer 4:30"}]"#, verseRefsJson: nil)
-        let mac = note(footnotesJson: #"[{"content":"Jer 4:31","id":"1"}]"#, verseRefsJson: "[]")
-        XCTAssertFalse(ModuleSyncManager.sameNoteContent(phone, mac))
-    }
-
-    /// A copy that only spells the same note differently changes nothing: no
-    /// conflict, and nothing left to publish. Counted as a local change, each
-    /// device would re-upload its own spelling on every pass, and the other
-    /// would fetch it back.
-    func testAMatchingCopyLeavesNothingToPublish() {
-        let phone = note(footnotesJson: #"[{"id":"1","content":"Jer 4:30"}]"#, verseRefsJson: nil)
-        let mac = note(footnotesJson: #"[{"content":"Jer 4:30","id":"1"}]"#, verseRefsJson: "[]")
-        let merged = LampSyncMerge.records(
-            local: [phone], incoming: [mac],
-            key: { $0.verseId }, modified: { $0.lastModified },
-            sameContent: ModuleSyncManager.sameNoteContent
-        )
-        XCTAssertTrue(merged.conflicts.isEmpty)
-        XCTAssertEqual(merged.localCount, 0, "a matching copy must not make the module pending")
-        XCTAssertEqual(merged.incomingCount, 0)
-    }
-
-    private func writing(mediaJson: String?, footnotesJson: String?, body: String) throws -> DevotionalEntry {
-        var row: [String: Any] = [
-            "id": "beta-writing", "module_id": WritingCollection.id, "title": "Beta Writing",
-            "content_json": body, "created": 1756000000, "last_modified": 1756000000
+        let copies: [(String, Bool, (inout LampPersonalNotesFile.Row) -> Void)] = [
+            ("no references", false, { $0.verseReferencesJSON = nil }),
+            ("a footnote's keys", false, { $0.footnotesJSON = #"[{"id":"1","content":"Jer 4:30"}]"# }),
+            ("a picture's keys", false, { $0.mediaJSON = #"[{"type":"image","id":"map","filename":"map.png"}]"# }),
+            ("another footnote", true, { $0.footnotesJSON = #"[{"content":"Jer 4:31","id":"1"}]"# }),
+            ("another picture", true, { $0.mediaJSON = #"[{"filename":"sea.png","id":"map","type":"image"}]"# })
         ]
-        if let mediaJson { row["media_json"] = mediaJson }
-        if let footnotesJson { row["footnotes_json"] = footnotesJson }
-        return try JSONDecoder().decode(
-            DevotionalEntry.self, from: JSONSerialization.data(withJSONObject: row)
-        )
+        for (name, differs, change) in copies {
+            var theirs = same
+            change(&theirs)
+            let file = database.documentsURL.appendingPathComponent("notes.lamp")
+            try LampPersonalNotesFile.archive(rows: [theirs], moduleID: "notes").write(to: file)
+            let revision = try await library.importNotesForSync(from: file)
+            XCTAssertEqual(revision.before, revision.after, "\(name) leaves nothing to publish")
+            let conflicts = try await library.pendingSyncConflicts(kind: .note)
+            XCTAssertEqual(conflicts.count, differs ? 1 : 0, name)
+            let held = try await library.verseNotes(reference: verse)
+            XCTAssertEqual(held, mine, name)
+            for conflict in conflicts { try await library.discardSyncConflict(id: conflict.id) }
+        }
     }
 
-    /// Writings merge separately from notes, so the same must hold for them:
-    /// the Mac's spelling of an unchanged writing is no conflict and no change.
-    func testTheMacsSpellingOfAWritingIsTheSameWriting() throws {
-        let phone = try writing(mediaJson: nil, footnotesJson: nil, body: "In the beginning")
-        let mac = try writing(mediaJson: "[]", footnotesJson: "[]", body: "In the beginning")
-        let merged = LampSyncMerge.records(
-            local: [phone], incoming: [mac],
-            key: { $0.id }, modified: { $0.lastModified },
-            sameContent: ModuleSyncManager.sameDevotionalContent
-        )
-        XCTAssertTrue(merged.conflicts.isEmpty)
-        XCTAssertEqual(merged.localCount, 0, "a matching copy must not make the module pending")
-        XCTAssertEqual(merged.incomingCount, 0)
-    }
-
-    func testWritingComparisonOnlyAcceptsTheConvertedSpellings() throws {
-        let body = "Read.[^1]\n\n[^1]: First"
-        let old = try writing(mediaJson: #"[{"id":"map","filename":"a.png"}]"#,
-                              footnotesJson: #"[{"id":"1","content":"First"}]"#, body: body)
-        var converted = old
-        converted.mediaJson = #"[{"filename":"a.png","id":"map"}]"#
-        converted.footnotesJson = nil
-        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(old, converted))
-        converted.tags = ""
-        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(converted, old))
-        converted.footnotesJson = #""[^1]: First""#
-        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(old, converted))
-        for tag in [" ", ","] {
-            converted.tags = tag
-            XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(old, converted), tag)
+    func testAWritingSpelledAnotherWayIsNoConflict() async throws {
+        let database = try await UserModulesFixture.claimed(in: self), library = database.phone.library
+        let owner = LampPersonalModule.writing
+        func writing(_ id: String, tags: [String] = [], summary: String? = nil, media: String? = nil) -> LampDevotional {
+            LampDevotional(
+                id: id, moduleID: owner.id, moduleName: owner.name, title: "Creation", tags: tags, summary: summary,
+                content: "Read.[^1]\n\n[^1]: First", mediaJSON: media, created: moment, lastModified: moment
+            )
         }
-        for tag in ["[]", "study"] {
-            converted.tags = tag
-            XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(old, converted), tag)
+        let full = writing("full", tags: ["a", "b"], summary: "Light.",
+                           media: #"[{"filename":"map.png","id":"map","type":"image"}]"#)
+        let bare = writing("bare")
+        for mine in [full, bare] { try await library.savePersonalDevotional(mine, preserveLastModified: true) }
+        let copies: [(String, LampDevotional, Bool, (inout LampPersonalWritingFile.Row) -> Void)] = [
+            ("a picture's keys", full, false, { $0.mediaJSON = #"[{"type":"image","id":"map","filename":"map.png"}]"# }),
+            ("no list of pictures", full, false, { $0.mediaJSON = nil }),
+            ("spaces around tags", full, false, { $0.tags = " a ,, b " }),
+            ("a summary with its marks", full, false, { $0.summaryJSON = #"{"text":"Light.","annotations":[]}"# }),
+            ("footnotes said twice", full, false, { $0.footnotesJSON = #"[{"id":"1","content":"First"}]"# }),
+            ("empty lists", bare, false, { $0.mediaJSON = "[]"; $0.footnotesJSON = "[]"; $0.tags = nil }),
+            ("another picture", full, true, { $0.mediaJSON = #"[{"filename":"sea.png","id":"map","type":"image"}]"# }),
+            ("a picture's caption", full, true, {
+                $0.mediaJSON = #"[{"caption":"Eden","filename":"map.png","id":"map","type":"image"}]"#
+            }),
+            ("tags in another order", full, true, { $0.tags = "b,a" }),
+            ("another summary", full, true, { $0.summaryJSON = #""Dark.""# }),
+            ("another footnote", full, true, { $0.footnotesJSON = #"[{"id":"1","content":"Second"}]"# }),
+            ("another body", bare, true, { $0.contentJSON = "Read on.[^1]\n\n[^1]: First" })
+        ]
+        for (name, mine, differs, change) in copies {
+            var theirs = try LampPersonalWritingFile.row(for: mine)
+            // As a sync file carries a body that has no blocks.
+            theirs.contentJSON = mine.content
+            change(&theirs)
+            let file = database.documentsURL.appendingPathComponent("writing.lamp")
+            try LampPersonalWritingFile.archive(rows: [theirs]).write(to: file)
+            let before = try await library.heldWriting(id: mine.id)
+            var expected = try XCTUnwrap(before)
+            // A list of pictures it lacks is filled in, under its own second.
+            expected.mediaJSON = expected.mediaJSON ?? theirs.mediaJSON
+            _ = try await library.importWritingsForSync(from: file)
+            let conflicts = try await library.pendingSyncConflicts(kind: .devotional)
+            XCTAssertEqual(conflicts.count, differs ? 1 : 0, name)
+            let held = try await library.heldWriting(id: mine.id)
+            XCTAssertEqual(held, expected, name)
+            for conflict in conflicts { try await library.discardSyncConflict(id: conflict.id) }
         }
-
-        var tagged = old
-        converted.tags = "a,b"
-        for tags in ["a, b", " a ,, b ", "a, \n ,\tb\n"] {
-            tagged.tags = tags
-            XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(tagged, converted), tags)
-        }
-        tagged.tags = "a,b"
-        for tags in ["b,a", "a,c", "a,a,b", "A,b"] {
-            converted.tags = tags
-            XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(tagged, converted), tags)
-        }
-
-        tagged.tags = "caf\u{e9}"
-        converted.tags = "cafe\u{301}"
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(tagged, converted))
-
-        var blank = old
-        var titled = old
-        for title in ["", "  \n\t"] {
-            blank.title = title
-            titled.title = "Untitled"
-            XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(blank, titled))
-            XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(titled, blank))
-            titled.title = " Untitled "
-            XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(blank, titled))
-        }
-        titled.title = "Untitled"
-        titled.lastModified = 1756000001
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(blank, titled))
-
-        var markdown = old
-        markdown.contentJson = "Read."
-        var paragraph = markdown
-        paragraph.contentJson = #"[{"type":"paragraph","content":{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}}]"#
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(paragraph, markdown))
-        paragraph.contentJson = #"[{"type":"paragraph","content":{"text":"Other."}}]"#
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(paragraph, markdown))
-
-        var picture = try writing(mediaJson: nil, footnotesJson: nil, body: "![Map](lamp-media://beta-writing/map.png)")
-        var exported = picture
-        exported.mediaJson = #"[{"id":"lamp-media://beta-writing/map.png","type":"image","filename":"map.png","mimeType":"image/png"}]"#
-        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(picture, exported))
-        picture.mediaJson = "[]"
-        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(exported, picture))
-        var different = exported
-        different.lastModified = 1756000001
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(picture, different))
-        different = exported
-        different.mediaJson = exported.mediaJson?.replacingOccurrences(of: "image/png", with: "image/jpeg")
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(picture, different))
-        different.mediaJson = exported.mediaJson?.replacingOccurrences(of: "{", with: #"{"alt":"Map","#)
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(picture, different))
-
-        var plain = old
-        plain.seriesName = "Morning"
-        plain.summaryJson = #""Read.""#
-        var changed = plain
-        changed.seriesId = "different"
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
-        changed = plain
-        changed.summaryJson = #"{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}"#
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
-        changed = plain
-        changed.relatedIds = "other"
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
-        changed = plain
-        changed.mediaJson = #"[{"filename":"b.png","id":"map"}]"#
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
-    }
-
-    /// A plain-text body isn't JSON; a change in what it says is still a change.
-    func testADifferentWritingBodyIsStillADifference() throws {
-        let phone = try writing(mediaJson: nil, footnotesJson: nil, body: "In the beginning")
-        let mac = try writing(mediaJson: "[]", footnotesJson: "[]", body: "In the end")
-        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(phone, mac))
     }
 }
 
@@ -20640,14 +20563,6 @@ final class NoteMediaTests: XCTestCase {
         XCTAssertEqual(NoteEntry(moduleId: moduleId, verseId: 1, content: "", mediaJson: combined).media.map(\.id), ["pic", "other"])
         XCTAssertEqual(ModuleSyncManager.combinedMedia(nil, local), local)
         XCTAssertNil(ModuleSyncManager.combinedMedia(nil, nil))
-    }
-
-    /// Attaching or removing a picture is an edit to the note.
-    func testNotesThatDifferOnlyInTheirPicturesDiffer() throws {
-        let plain = NoteEntry(id: "a", moduleId: moduleId, verseId: 1, content: "Note", lastModified: 1)
-        var pictured = plain
-        pictured.mediaJson = try NoteMedia.appending(picture, to: nil)
-        XCTAssertFalse(ModuleSyncManager.sameNoteContent(plain, pictured))
     }
 
     /// The reader's own notes keep a picture by its note's verse; a notes

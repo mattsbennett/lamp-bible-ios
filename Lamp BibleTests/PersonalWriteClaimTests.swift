@@ -40,12 +40,6 @@ final class PersonalWriteClaimTests: XCTestCase {
         }
     }
 
-    func testHighlightModulesWithoutSetsStayOnceClaimed() throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
-        try claim(.highlights, in: store)
-        refused(.highlights, try store.removeHighlightModulesWithoutSets())
-    }
-
     func testCollectionRenameRetriedAtLaunchAndSync() throws {
         let store = try UserModulesFixture.empty(in: self)
         try store.saveModule(Module(id: "devotionals", type: .devotional, name: "Old",

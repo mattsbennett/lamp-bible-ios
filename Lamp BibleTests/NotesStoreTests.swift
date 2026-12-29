@@ -1932,6 +1932,59 @@ final class NotesStoreTests: XCTestCase {
         await fulfillment(of: [changed], timeout: 3)
     }
 
+    /// The pane's copy of a note nobody typed in isn't written over what a
+    /// sync has since brought to it, as another note is saved.
+    @MainActor func testSavingANoteLeavesTheChangeASyncBroughtToAnother() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        for (verse, words) in [(3, "Three"), (5, "Five")] {
+            try await library.setPersonalVerseNote(reference: scope.verseId(verse), content: words)
+        }
+        let pane = try await pane(on: store)
+        XCTAssertEqual(pane.sections.map(\.content), ["Three", "Five"])
+        let synced = LampVerseNote(
+            id: "personal-notes:1001005", reference: 1_001_005, content: "Changed elsewhere",
+            footnotes: [.init(id: "1", content: "Added")], lastModified: Date(timeIntervalSince1970: 4_000_000_000)
+        )
+        let file = store.database.documentsURL.appendingPathComponent("notes.lamp")
+        try LampPersonalNotesFile.archive([synced], moduleID: "notes").write(to: file)
+        _ = try await library.importNotesForSync(from: file)
+        let arrived = try await library.verseNotes(reference: 1_001_005)
+        XCTAssertEqual(arrived.map(\.content), ["Changed elsewhere"])
+
+        pane.sections[0].content = "Three, edited"
+        await save(pane, to: store)
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.content), ["Three, edited", "Changed elsewhere"])
+        XCTAssertEqual(rows.last, arrived.first)
+    }
+
+    /// The Mac allows a note with only footnotes. It stays while other notes
+    /// are saved, and goes when it is taken out.
+    @MainActor func testTakingOutANoteWithOnlyFootnotesDeletesAndRecordsIt() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: scope.verseId(3), content: "Words")
+        try await library.setPersonalVerseNote(
+            reference: scope.verseId(5), content: "", footnotes: [.init(id: "1", content: "Chrysostom.")]
+        )
+        let pane = try await pane(on: store)
+        XCTAssertEqual(pane.sections.map(\.id), ["v3", "v5"])
+        pane.sections[0].content = "Words, edited"
+        await save(pane, to: store)
+        var rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.id), ["personal-notes:1001003", "personal-notes:1001005"])
+        var recorded = try await deleted(in: store)
+        XCTAssertEqual(recorded, [])
+
+        pane.sections.removeLast()
+        await save(pane, to: store)
+        rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.id), ["personal-notes:1001003"])
+        recorded = try await deleted(in: store)
+        XCTAssertEqual(recorded, ["personal-notes:1001005"])
+    }
+
     func testChapterOnlySavesEditsAndRecordsOneDeletion() async throws {
         let store = try await moved(rows: [row("foreign"), row("removed", verse: 2), row("untouched", verse: 3)])
         let base = try await store.chapter(scope)

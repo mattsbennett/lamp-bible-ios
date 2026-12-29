@@ -1384,7 +1384,7 @@ class ModuleSyncManager: ObservableObject {
 /// What this database keeps of each table a compiled module holds: core's
 /// `LampModuleCompiledSchema` declares what arrives, and this where it goes.
 /// Old rows are read back by it, and tests fill old stores through it
-/// (`copyCompiled`, in the tests). `CompiledModuleLandingTests` holds it
+/// (OldStoreWriters.swift, in the tests). `CompiledModuleLandingTests` holds it
 /// to core's declaration and to this database's tables, so a column a
 /// compiler adds fails a test here until it has somewhere to go or is left
 /// behind on purpose.

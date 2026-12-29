@@ -7,6 +7,13 @@ import LampModuleKit
 // What tests fill an old store with. The app no longer calls any of it.
 
 extension ModuleDatabase {
+    func writePersonal<T>(_ kind: ModuleType, _ body: (Database) throws -> T) throws -> T {
+        try write { db in
+            try Self.requireUnclaimed(kind, in: db)
+            return try body(db)
+        }
+    }
+
     func replacePendingModuleConflicts<T: Encodable>(
         moduleId: String,
         type: ModuleType,
@@ -81,36 +88,6 @@ extension ModuleDatabase {
                 sql: "DELETE FROM sync_pending_module_publications WHERE module_id = ?",
                 arguments: [moduleId]
             )
-        }
-    }
-
-    enum ModuleCreation {
-        case new                 // The user asked for a separate collection.
-        case ifMissing           // An import names the collection to use.
-    }
-
-    /// A first pass can install the collection while we look up claimed IDs.
-    /// Only the writer that creates it should publish it as new.
-    @discardableResult
-    @concurrent func insertModule(_ module: Module, creation: ModuleCreation = .new) async throws -> Bool {
-        try Task.checkCancellation()
-        let claims = claimedKinds
-        let taken = try claimedModules(in: claims).contains { LampExactID.same($0.module.id, module.id) }
-        try Task.checkCancellation()
-        return try writePersonal(module.type) { db in
-            let conflict = ModuleSyncError.importFailed("Another module already uses \(module.id).")
-            guard !taken else { throw conflict }
-            // Module's display decoder treats unknown types as notes. An
-            // import may reuse only the exact type recorded in the registry.
-            if let type = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [module.id]),
-               !claims.contains(where: { $0.rawValue == type }) {
-                guard creation == .ifMissing, type == module.type.rawValue else { throw conflict }
-                return false
-            }
-            // A retained row of a claimed kind still blocks the insert.
-            try Self.requireUnclaimedModule(module.id, in: db)
-            try module.insert(db)
-            return true
         }
     }
 
@@ -302,17 +279,10 @@ extension ModuleDatabase {
         return second
     }
 
-    /// Deletes a writing the person deleted here. `copySavedAt` is the second
-    /// of the copy they deleted, as their list showed it: noted even when sync
-    /// took the row away first, so a save still on its way doesn't put back
-    /// what they deleted.
-    func deleteDevotionalEntry(id: String, copySavedAt: Int? = nil) throws {
+    /// Deletes a writing the person deleted here, and records it.
+    func deleteDevotionalEntry(id: String) throws {
         try writePersonal(.devotional) { db in
-            guard try DevotionalEntry.exists(db, key: id) else {
-                if let copySavedAt { noteWritingDeletedHere(db, id, second: copySavedAt) }
-                return
-            }
-            try noteWritingDeletedHere(db, id)
+            guard try DevotionalEntry.exists(db, key: id) else { return }
             try Self.recordWritingDeletion(db, id)
             try DevotionalEntry.deleteOne(db, key: id)
         }
@@ -325,23 +295,6 @@ extension ModuleDatabase {
         try LampPersonalLedgerStore.recordDeletion(
             db, .devotional, id, storedSecondStatement: writingSecondStatement, now: nowMilliseconds()
         )
-    }
-
-    /// A writing the person is deleting on this device, noted with the
-    /// second of the copy going, inside the write that deletes it. An undated
-    /// copy is noted as of now: an editor holding it was given the time it
-    /// opened it.
-    func noteWritingDeletedHere(_ db: Database, _ id: String) throws {
-        let second: Int? = try Row.fetchOne(db, sql: Self.writingSecondStatement, arguments: [id])?[0]
-        noteWritingDeletedHere(db, id, second: second ?? Int(Date().timeIntervalSince1970))
-    }
-
-    /// Noted once the write commits, so a deletion rolled back leaves no
-    /// note; still before any later write, so saves are judged in turn.
-    private func noteWritingDeletedHere(_ db: Database, _ id: String, second: Int) {
-        db.afterNextTransaction(onCommit: { [weak self] _ in
-            self?.noteWritingDeletedHere(id, second: second)
-        })
     }
 
     func getDevotionalEntry(id: String) throws -> DevotionalEntry? {
@@ -489,6 +442,260 @@ extension ModuleDatabase {
             try Self.recordPersonalPresence(db, .highlightTheme, Self.ledgerKey(theme))
         }
     }
+
+    /// After uploading this device's export: recorded here, and queued for
+    /// the pass's settings bundle.
+    func recordSyncUpload(
+        source: String, path: String, digest: String?, revision: String?, replacing: String?,
+        at time: Date = Date()
+    ) throws {
+        let now = Self.nowMilliseconds(time)
+        try write { db in
+            let previous = try SyncFileRecord.fetchOne(db, key: ["source": source, "path": path])
+            try SyncFileRecord(
+                source: source, path: path, lastRevision: revision,
+                uploadedDigest: digest, updatedAt: now, offered: previous?.offered
+            ).save(db)
+            try SyncPendingManifestChange(
+                source: source, path: path, change: .write,
+                revision: revision, replacing: replacing, at: now
+            ).save(db)
+        }
+    }
+
+    /// Writes made outside a pass, as importing a module file makes one,
+    /// still to reach a bundle.
+    func pendingManifestWrites(source: String) throws -> [SyncPendingManifestChange] {
+        try pendingManifestChanges(source: source).filter { $0.change == .write }
+    }
+
+    /// What a pass left in `records` for this endpoint, replacing what was
+    /// kept for it before: a path the pass forgot is forgotten here too.
+    func saveLibraryRecords(
+        _ records: LampSyncFileRecords, source: String, at time: Date = Date(),
+        settledRejections: [SyncPendingManifestChange] = []
+    ) throws {
+        let files = records.sources[source]?.files ?? [:]
+        let now = Self.nowMilliseconds(time)
+        try write { db in
+            // Read pending deletions inside this write transaction. Reading
+            // them before it let the pass put back a record deleted in
+            // between. Suppress only the exact path. A document keeps its
+            // record so the next pass can date its deletion after the upload.
+            let deletions = try SyncPendingManifestChange.filter(Column("source") == source)
+                .filter(Column("change") == "delete").fetchAll(db)
+            let settled = Dictionary(uniqueKeysWithValues: settledRejections.map { (LampExactID($0.path), $0) })
+            let deleted = Set(deletions.compactMap { change -> LampExactID? in
+                let path = LampExactID(change.path)
+                // Only the exact deletion settled by a later highlights
+                // upload can be ignored. A new deletion still wins here.
+                if settled[path] == change { return nil }
+                return LampSyncFolderLayout.kind(of: change.path) == .writingDocument ? nil : path
+            })
+            let kept = try SyncFileRecord.filter(Column("source") == source).fetchAll(db)
+            let before = Dictionary(uniqueKeysWithValues: kept.map { (LampExactID($0.path), $0) })
+            // Absence from core forgets the whole group. While it is
+            // present, update only the spelling core returned and leave
+            // the other SQLite rows intact.
+            // A blank one was never core's to forget.
+            for row in kept where !row.isBlank && files[row.path] == nil || deleted.contains(LampExactID(row.path)) {
+                _ = try row.delete(db)
+            }
+            // Compare stable bytes so dictionary order doesn't trigger a write,
+            // but a change of Unicode spelling in a key or mark does.
+            let encoder = Self.makeOfferEncoder()
+            for (path, record) in files where !deleted.contains(LampExactID(path)) {
+                let previous = before[LampExactID(path)]
+                var row = previous ?? SyncFileRecord(source: source, path: path, updatedAt: now)
+                let offered = try record.offered.map { try encoder.encode($0) }
+                let changed = row.lastRevision != record.installedRevision
+                    || row.uploadedDigest != record.uploadedDigest
+                    || row.pendingRevision != record.pendingRevision
+                    || row.offered != offered
+                guard changed || previous == nil else { continue }
+                row.lastRevision = record.installedRevision
+                row.uploadedDigest = record.uploadedDigest
+                row.pendingRevision = record.pendingRevision
+                row.offered = offered
+                row.updatedAt = now
+                try row.save(db)
+            }
+        }
+    }
+
+    /// Records a save of the item, as core records it (`stampSet`).
+    static func recordPersonalPresence(
+        _ db: Database, _ kind: LampPersonalItemKind, _ key: String,
+        at time: Int64 = nowMilliseconds()
+    ) throws {
+        try requireUnclaimed(owner(of: kind), in: db)
+        try LampPersonalLedgerStore.recordSave(db, kind, key, at: time)
+    }
+
+    /// Records a deletion of the item, as core records it (`stampCleared`).
+    static func recordPersonalDeletion(
+        _ db: Database, _ kind: LampPersonalItemKind, _ key: String,
+        at time: Int64 = nowMilliseconds()
+    ) throws {
+        try requireUnclaimed(owner(of: kind), in: db)
+        try LampPersonalLedgerStore.recordDeletion(db, kind, key, at: time)
+    }
+
+    static func owner(of item: LampPersonalItemKind) -> ModuleType {
+        switch item {
+        case .note: .notes
+        case .devotional: .devotional
+        case .highlight, .highlightSet, .highlightTheme: .highlights
+        }
+    }
+
+    /// A note's ledger key as the Mac names the note. An entry for the
+    /// reader's collection under its old name, `notes:<verse>`, can still
+    /// arrive from the server after this device moved to the new one, and
+    /// would match nothing: a note deleted under the old name would come
+    /// back. v42 moved the entries already here; this moves those arriving.
+    static func canonicalNoteKey(_ key: String) -> String {
+        let prefix = "\(LampSyncLocalDeletion.notesCollectionID):"
+        guard key.hasPrefix(prefix), let verse = Int(key.dropFirst(prefix.count)) else { return key }
+        return NoteEntry.panelID(moduleId: LampSyncLocalDeletion.notesCollectionID, verseId: verse)
+    }
+
+    /// The flattened names an older file gave the Mac's default sets that,
+    /// here, can mean only one set: `personal-highlights-<translation>`
+    /// where this device holds `personal-highlights:<translation>` and
+    /// nothing by the flattened name. A ledger key names a set and no
+    /// module, so on its own it can't tell the Mac's default set from one
+    /// the reader called that; the sets held here can. Flattened to the
+    /// Mac's name. Read as core reads them (5a9ff64).
+    static func flattenedHighlightSetNames(in db: Database) throws -> [String: String] {
+        guard try db.tableExists("highlight_sets") else { return [:] }
+        let held = Set(try String.fetchAll(db, sql: "SELECT id FROM highlight_sets"))
+        let prefix = "personal-highlights:"
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        var names: [String: String] = [:]
+        for id in held where id.hasPrefix(prefix) {
+            let translation = String(id.dropFirst(prefix.count))
+            let safe = String(translation.unicodeScalars.map { allowed.contains($0) ? Character(String($0)) : "-" })
+            let flattened = "personal-highlights-\(safe.isEmpty ? "study-data" : safe)"
+            // Core's own guess confirms the pairing, so the two can't drift.
+            guard LampLibrary.canonicalHighlightSetID(flattened, translationID: translation) == id,
+                  !held.contains(flattened) else { continue }
+            names[flattened] = id
+            // Its translation's other spellings across the rename of the IDs
+            // ending in "s" name the same set: one set per translation.
+            for spelling in LampTranslationID.equivalents(of: translation) where spelling != translation {
+                let safeSpelling = String(spelling.unicodeScalars.map { allowed.contains($0) ? Character(String($0)) : "-" })
+                let alias = "personal-highlights-\(safeSpelling)"
+                if !held.contains(alias), names[alias] == nil { names[alias] = id }
+            }
+        }
+        return names
+    }
+
+    /// Takes in another device's record: per item, the later save and the
+    /// later deletion.
+    func mergePersonalDeletionLedger(_ incoming: LampPersonalDeletionLedger) throws {
+        try write { db in
+            for (kind, entries) in incoming.entries {
+                try Self.requireUnclaimed(Self.owner(of: kind), in: db)
+                for (stated, entry) in entries {
+                    let key = kind == .note ? Self.canonicalNoteKey(stated) : stated
+                    try db.execute(sql: """
+                        INSERT INTO personal_sync_ledger (kind, item_key, present_since, deleted_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(kind, item_key) DO UPDATE SET
+                            present_since = CASE
+                                WHEN present_since IS NULL THEN excluded.present_since
+                                WHEN excluded.present_since IS NULL THEN present_since
+                                ELSE MAX(present_since, excluded.present_since) END,
+                            deleted_at = CASE
+                                WHEN deleted_at IS NULL THEN excluded.deleted_at
+                                WHEN excluded.deleted_at IS NULL THEN deleted_at
+                                ELSE MAX(deleted_at, excluded.deleted_at) END
+                        """, arguments: [kind.rawValue, key, entry.presentSince, entry.deletedAt])
+                }
+            }
+            guard try !Self.personalClaims(in: db).contains(.highlights) else { return }
+            // Entries under a flattened set name, which the server still
+            // holds from devices that didn't know the set's own, taken under
+            // the set's name where only one set here can be meant.
+            for (flattened, name) in try Self.flattenedHighlightSetNames(in: db) {
+                try Self.moveHighlightLedgerKeys(db, from: flattened, to: name)
+            }
+        }
+    }
+
+    /// Removes notes, writings, highlight sets, highlights and themes the
+    /// ledger records as deleted since this device's copy was saved, and
+    /// returns the modules they were in, which now need publishing without
+    /// them. Nothing new is recorded.
+    @discardableResult
+    func applyPersonalDeletionLedger() throws -> [String] {
+        try write { db in
+            let ledger = try Self.personalDeletionLedger(in: db)
+            guard ledger.hasDeletions else { return [] }
+            // Old tombstones can outlive their items. Only a deletion
+            // that still has a row to remove writes that kind.
+            let claims = try Self.personalClaims(in: db)
+            var checked = Set<ModuleType>()
+            func check(_ kind: ModuleType) throws {
+                if checked.insert(kind).inserted { try Self.requireUnclaimed(kind, in: db) }
+            }
+            // An orphan used to publish as notes. Once notes have moved,
+            // leave it untouched until its owner can be identified.
+            let registered = claims.contains(.notes) ? " WHERE module_id IN (SELECT id FROM modules)" : ""
+            var touched = Set<LampExactID>()
+            for (table, kind) in [("note_entries", LampPersonalItemKind.note),
+                                  ("devotional_entries", .devotional)] where !claims.contains(Self.owner(of: kind)) {
+                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM \(table)\(registered)") {
+                    let id: String = row["id"]
+                    guard ledger.isDeleted(kind, id, itemModified: row["last_modified"]) else { continue }
+                    try check(Self.owner(of: kind))
+                    try db.execute(sql: "DELETE FROM \(table) WHERE id = ?", arguments: [id])
+                    touched.insert(LampExactID(row["module_id"]))
+                }
+            }
+            if !claims.contains(.highlights) {
+                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM highlight_sets\(registered)") {
+                    let id: String = row["id"]
+                    guard ledger.isDeleted(.highlightSet, id, itemModified: row["last_modified"]) else { continue }
+                    try check(.highlights)
+                    try db.execute(sql: "DELETE FROM highlights WHERE set_id = ?", arguments: [id])
+                    try db.execute(sql: "DELETE FROM highlight_themes WHERE set_id = ?", arguments: [id])
+                    try db.execute(sql: "DELETE FROM highlight_sets WHERE id = ?", arguments: [id])
+                    touched.insert(LampExactID(row["module_id"]))
+                }
+                let setModules = Dictionary(uniqueKeysWithValues: try Row.fetchAll(
+                    db, sql: "SELECT id, module_id FROM highlight_sets\(registered)"
+                ).map { (LampExactID($0["id"]), LampExactID($0["module_id"])) })
+                for entry in try HighlightEntry.fetchAll(db)
+                where ledger.isDeleted(.highlight, Self.ledgerKey(entry), itemModified: nil) {
+                    if claims.contains(.notes), setModules[LampExactID(entry.setId)] == nil { continue }
+                    try check(.highlights)
+                    _ = try entry.delete(db)
+                    if let module = setModules[LampExactID(entry.setId)] { touched.insert(module) }
+                }
+                for theme in try HighlightTheme.fetchAll(db)
+                where ledger.isDeleted(.highlightTheme, Self.ledgerKey(theme), itemModified: nil) {
+                    if claims.contains(.notes), setModules[LampExactID(theme.setId)] == nil { continue }
+                    try check(.highlights)
+                    _ = try theme.delete(db)
+                    if let module = setModules[LampExactID(theme.setId)] { touched.insert(module) }
+                }
+            }
+            for module in touched {
+                let moduleId = module.string
+                let type = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [moduleId])
+                try Self.requireUnclaimedModule(moduleId, in: db)
+                if type == nil { try check(.notes) }
+                try db.execute(sql: """
+                    INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type)
+                    VALUES (?, ?)
+                    """, arguments: [moduleId, type ?? ModuleType.notes.rawValue])
+            }
+            return touched.sorted().map(\.string)
+        }
+    }
 }
 
 extension ModuleSyncManager {
@@ -616,106 +823,6 @@ extension ModuleSyncManager {
             excluding: Set(landing.notKept.keys), filling: filling, filter: filter, order: order,
             arguments: arguments, in: db
         )
-    }
-
-    /// Whether two copies of a note say the same thing.
-    static func sameNoteContent(_ local: NoteEntry, _ cloud: NoteEntry) -> Bool {
-        local.title == cloud.title
-            && local.content == cloud.content
-            && LampSyncJSONComparison.sameValue(local.verseRefsJson, cloud.verseRefsJson)
-            && LampSyncJSONComparison.sameValue(local.footnotesJson, cloud.footnotesJson)
-            && LampSyncJSONComparison.sameValue(local.mediaJson, cloud.mediaJson)
-    }
-
-    /// A peer may already have converted this writing. Compare the two
-    /// spellings here so an equal-time match keeps the exact local row.
-    static func sameDevotionalContent(_ local: DevotionalEntry, _ cloud: DevotionalEntry) -> Bool {
-        func storedTags(_ tags: String?) -> [String] {
-            LampDevotional.storedTags((tags ?? "").split(separator: ",").map(String.init))
-        }
-        // The library has no separate series ID. It writes the name in
-        // both columns. A distinct ID on the phone still matters.
-        func independentSeriesID(_ entry: DevotionalEntry) -> String? {
-            LampExactID.same(entry.seriesId, entry.seriesName) ? nil : entry.seriesId
-        }
-        func emptyOrRepeated(_ entry: DevotionalEntry) -> Bool {
-            guard let field = entry.footnotesJson else { return true }
-            if LampSyncJSONComparison.sameValue(field, nil) { return true }
-            if let text = try? JSONDecoder().decode(String.self, from: Data(field.utf8)),
-               text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-            return LampPersonalWritingFile.Row.footnotesRepeatBody(field, content: entry.contentJson)
-        }
-        let sameSecond = (local.lastModified ?? 0) == (cloud.lastModified ?? 0)
-        func sameMedia() -> Bool {
-            if LampSyncJSONComparison.sameValue(local.mediaJson, cloud.mediaJson) { return true }
-            guard sameSecond else { return false }
-            if let rebuilt = local.rebuiltMediaJSON {
-                return LampSyncJSONComparison.sameValue(rebuilt, cloud.mediaJson)
-            }
-            if let rebuilt = cloud.rebuiltMediaJSON {
-                return LampSyncJSONComparison.sameValue(rebuilt, local.mediaJson)
-            }
-            return false
-        }
-        // A save can supply a title for a blank. A real edit advances lastModified.
-        let sameTitle = sameWritingField(local.title, cloud.title)
-            || (sameSecond && (LampExactID.same(LampDevotional.storedTitle(local.title), cloud.title)
-                || LampExactID.same(local.title, LampDevotional.storedTitle(cloud.title))))
-        return sameTitle
-            && sameWritingField(local.subtitle, cloud.subtitle)
-            && sameWritingField(local.author, cloud.author)
-            && sameWritingField(local.date, cloud.date)
-            && storedTags(local.tags).elementsEqual(storedTags(cloud.tags)) { LampExactID.same($0, $1) }
-            && sameWritingField(local.category, cloud.category)
-            && LampExactID.same(independentSeriesID(local), independentSeriesID(cloud))
-            && sameWritingField(local.seriesName, cloud.seriesName)
-            && local.seriesOrder == cloud.seriesOrder
-            && LampSyncJSONComparison.sameValue(local.keyScripturesJson, cloud.keyScripturesJson)
-            && sameWritingSummary(local.summaryJson, cloud.summaryJson)
-            && (LampSyncJSONComparison.sameValue(local.contentJson, cloud.contentJson)
-                || LampExactID.same(LampPortableDevotionalMedia.plainMarkdown(from: local.contentJson), cloud.contentJson)
-                || LampExactID.same(LampPortableDevotionalMedia.plainMarkdown(from: cloud.contentJson), local.contentJson))
-            && (LampSyncJSONComparison.sameValue(local.footnotesJson, cloud.footnotesJson)
-                || (emptyOrRepeated(local) && emptyOrRepeated(cloud)))
-            && sameMedia()
-            && LampExactID.same(local.relatedIds ?? "", cloud.relatedIds ?? "")
-    }
-
-    /// Only accept a difference if one side is exactly what
-    /// writePersonalDevotional would store for the other.
-    private static func sameWritingField(_ a: String?, _ b: String?) -> Bool {
-        func stored(_ value: String?) -> String? {
-            guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !text.isEmpty else { return nil }
-            return text
-        }
-        return LampExactID.same(a, b) || LampExactID.same(stored(a), b) || LampExactID.same(a, stored(b))
-    }
-
-    /// A summary can arrive as a JSON string for the phone's plain text
-    /// object. Never discard annotations, references or unknown fields.
-    private static func sameWritingSummary(_ a: String?, _ b: String?) -> Bool {
-        if LampSyncJSONComparison.sameValue(a, b) { return true }
-        func exports(_ original: String?, as other: String?) -> Bool {
-            guard let original, let value = try? JSONSerialization.jsonObject(
-                with: Data(original.utf8), options: .fragmentsAllowed
-            ) else { return false }
-            let text: String
-            if let string = value as? String {
-                text = string
-            } else if let object = value as? [String: Any], let string = object["text"] as? String,
-                      object.allSatisfy({ key, value in
-                          key == "text" || (["annotations", "footnote_refs"].contains(key) && (value as? [Any])?.isEmpty == true)
-                      }) {
-                text = string
-            } else { return false }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let other else { return trimmed.isEmpty }
-            guard !trimmed.isEmpty, let plain = try? JSONDecoder().decode(String.self, from: Data(other.utf8))
-            else { return false }
-            return LampExactID.same(trimmed, plain)
-        }
-        return exports(a, as: b) || exports(b, as: a)
     }
 }
 

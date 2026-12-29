@@ -3477,32 +3477,10 @@ final class WritingStoreTests: XCTestCase {
         guard case .putBack = later else { return XCTFail("\(later)") }
     }
 
-    /// Core has no record of who deleted a writing before the library held it.
-    func testAWritingDeletedHereBeforeTheClaimIsNotPutBackAfterIt() async throws {
-        let store = try fixture()
-        await store.manager.initialConflictLoad?.value
-        try insert("abc", in: store)
-        try store.database.deleteDevotionalEntry(id: "abc", copySavedAt: 42)
-        let ledger = try store.database.personalDeletionLedger()
-        try store.database.write { try store.database.recordClaim(.devotional, in: $0) }
-        // As the conversion carries it over.
-        try await store.database.phone.library.mergePersonalDeletionLedger(ledger)
-        let count = store.database.personalWrites.count
-        let edited = try await store.saveHeld(draft(), moduleId: WritingCollection.id, over: 42)
-        XCTAssertEqual(edited, .notStored)
-        // What a document saved beside it, in another window, asks for.
-        let asked = try await store.putBack(draft(), moduleId: WritingCollection.id, over: 42, openedAfter: 0, since: count)
-        XCTAssertEqual(asked, .notStored)
-        let second = try await store.storedSecond(id: "abc")
-        XCTAssertNil(second)
-    }
-
-    /// Its module has its ID again by then. Core hears of a deletion before the
-    /// claim only from what the phone noted.
-    @MainActor func testADocumentSavedAfterADeletionBeforeTheClaimKeepsNoFiles() async throws {
-        let store = try await Task.detached { try self.fixture() }.value
-        await store.manager.initialConflictLoad?.value
-        _ = try insert("abc", in: store)
+    /// Its module has its ID again by then, and core has it as deleted
+    /// elsewhere. Core hears of the deletion here only from what the phone noted.
+    @MainActor func testADocumentSavedAfterADeletionOnlyThePhoneKnowsOfKeepsNoFiles() async throws {
+        let store = try await claimedStore()
         let database = store.database, library = database.phone.library
         let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store, since: database.personalWrites.count)
         var asked = 0
@@ -3514,11 +3492,9 @@ final class WritingStoreTests: XCTestCase {
             )
             return .ended
         }
-        try await Task.detached { try database.deleteDevotionalEntry(id: "abc", copySavedAt: 42) }.value
-        let ledger = try database.personalDeletionLedger()
-        try database.write { try database.recordClaim(.devotional, in: $0) }
+        try await deleteHere(.writing, in: store)
         _ = try await library.createEditableModule(kind: .devotional, name: "Journal", id: "journal")
-        try await library.mergePersonalDeletionLedger(ledger)
+        try await forgetWhoDeleted(store)
 
         for text in ["One", "Two"] {
             do {
@@ -3750,7 +3726,7 @@ final class WritingStoreTests: XCTestCase {
     /// Telling core of a deletion must not make one.
     func testARefusedPutBackLeavesAWritingThatIsThere() async throws {
         let store = try await claimedStore()
-        store.database.noteWritingDeletedHere("abc", second: 42)
+        store.database.personalWrites.deleted(writing: "abc")
         let asked = try await store.putBack(
             draft("Held"), moduleId: "journal", over: 42, openedAfter: 0, since: store.database.personalWrites.count
         )
@@ -3775,7 +3751,7 @@ final class WritingStoreTests: XCTestCase {
         }
         let before = try await absent()
         XCTAssertEqual(before, ["journal 0"])
-        store.database.noteWritingDeletedHere("abc", second: 42)
+        store.database.personalWrites.deleted(writing: "abc")
         let asked = try await store.putBack(
             draft("Held"), moduleId: "journal", over: 42, openedAfter: 0, since: store.database.personalWrites.count
         )
@@ -5970,7 +5946,7 @@ final class WritingStoreTests: XCTestCase {
 
     @MainActor func testRecoveryRefusalNamesTheDeletedWriting() async throws {
         let store = try await claimedStore()
-        store.database.noteWritingDeletedHere("abc", second: 42)
+        store.database.personalWrites.deleted(writing: "abc")
         let access = WritingSaveLine.Access()
         do {
             _ = try await store.recover(draft(), moduleId: "missing", over: 42, openedAfter: 0,
@@ -6014,7 +5990,6 @@ final class WritingStoreTests: XCTestCase {
         let owner = store.database.personalWrites
         XCTAssertEqual(owner.wasDeleted(writingModule: "journal", after: 0), way == .module)
         XCTAssertEqual(owner.wasDeleted(writing: "abc", after: 0), way == .writing)
-        XCTAssertFalse(store.database.wasDeletedHere("abc", over: 42))
     }
 
     @MainActor func testASaveAfterADeletionOnlyCoreKnowsOfSaysSo() async throws {
@@ -6240,8 +6215,6 @@ final class WritingStoreTests: XCTestCase {
         )
         for (id, module, displayed) in [("mine", WritingCollection.id, 10), ("abc", "journal", 99)] {
             try await store.delete(id: id, moduleId: module)
-            // The old store's note isn't this one's to write.
-            XCTAssertFalse(store.database.wasDeletedHere(id, over: 0))
             let owner = store.database.personalWrites
             XCTAssertTrue(owner.wasDeleted(writing: id, after: owner.deletions - 1))
             XCTAssertFalse(owner.wasDeleted(writing: id, after: owner.deletions))
