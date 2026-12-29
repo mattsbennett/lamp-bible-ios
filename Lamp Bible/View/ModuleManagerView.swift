@@ -370,6 +370,8 @@ struct ModuleLibrarySnapshot {
     var bundledQuizzes: [QuizModule] = []
     var userQuizzes: [QuizModule] = []
     var missing: [String: MissingModule] = [:]
+    /// Says which kinds aren't listed, if any.
+    var notice: String?
     /// What this device had ended before it was read. What is chosen from it
     /// keeps this from then on, since the list is read again behind a sheet
     /// or a question.
@@ -1335,6 +1337,14 @@ struct ModuleManagerView: View {
                 }
             }
 
+            if let notice = library.notice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+            }
         }
         .padding(.top, 4)
         .padding(.bottom, 10)
@@ -1570,6 +1580,7 @@ struct ModuleManagerView: View {
 
     nonisolated static func readLibrary(database: ModuleDatabase) async -> ModuleLibrarySnapshot {
         var snapshot = ModuleLibrarySnapshot()
+        snapshot.notice = database.unlistedNotice
         var allModules: [DisplayModule] = []
 
         // Load translations from GRDB (bundled + user-imported)

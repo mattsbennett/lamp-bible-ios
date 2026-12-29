@@ -684,9 +684,20 @@ class ModuleDatabase {
         /// What an open editor says. Words typed in it are kept nowhere else,
         /// so they are to be copied before Lamp is closed.
         func notice(holdingText: Bool) -> String {
-            "Lamp hasn’t finished setting up your \(kind.things). "
+            Self.notice(kind.things, holdingText: holdingText)
+        }
+
+        static func notice(_ things: String, holdingText: Bool = false) -> String {
+            "Lamp hasn’t finished setting up your \(things). "
                 + (holdingText ? "Copy your text, then close Lamp and open it again." : "Close Lamp and open it again.")
         }
+    }
+
+    /// What a list of modules says of the kinds it leaves out as they are
+    /// still unclaimed.
+    var unlistedNotice: String? {
+        let kinds = ModuleType.allCases.filter { !claimedKinds.contains($0) }
+        return kinds.isEmpty ? nil : KindNotReady.notice(ModuleType.list(kinds))
     }
 
     /// What to say of `error` over words typed that it kept from being saved.

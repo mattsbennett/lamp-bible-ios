@@ -681,6 +681,21 @@ final class LibraryLaunchGateTests: XCTestCase {
         })
     }
 
+    /// Module Manager lists nothing of such a kind, and says so.
+    func testTheModuleListNamesTheKindsLeftOut() async throws {
+        let device = try await opened(leaving: .book), store = device.store
+        let left = await ModuleManagerView.readLibrary(database: store).notice
+        XCTAssertEqual(left, "Lamp hasn’t finished setting up your books. Close Lamp and open it again.")
+        device.job.hook = { _ in }
+        try await device.job.recoverClaims(source: nil, orEmpty: true)
+        let after = await ModuleManagerView.readLibrary(database: store).notice
+        XCTAssertNil(after)
+        let none = try await ModuleManagerView.readLibrary(database: UserModulesFixture.empty(in: self)).notice
+        let things = ["notes", "writing", "highlights", "quizzes", "reading plans", "dictionaries", "books", "commentaries",
+                      "translations"].formatted(.list(type: .and))
+        XCTAssertEqual(none, "Lamp hasn’t finished setting up your \(things). Close Lamp and open it again.")
+    }
+
     /// `beginEdit` in the store asks for the claim, where the conversion's
     /// gate doesn't. Each way a module is put in or taken out asks it.
     func testEveryImportAndDeletionAsksTheStoreFirst() throws {
