@@ -2004,7 +2004,7 @@ final class HighlightStoreTests: XCTestCase {
             search.moduleSearchResults = [hit]
             search.moduleTotalResultCount = 1
             do {
-                _ = try await search.removeHighlight(hit, through: writes)
+                try await search.removeHighlight(hit, through: writes)
                 XCTFail("Removed with \(what)")
             } catch { XCTAssertEqual(error.localizedDescription, sentence, what) }
             XCTAssertEqual(search.moduleSearchResults.map(\.id), ["hit"], what)
@@ -2017,14 +2017,19 @@ final class HighlightStoreTests: XCTestCase {
         let writes = HighlightWrites(database: database), search = SearchStateManager()
         let found = try await writes.store.marks(setId: "a", refs: [1001001])[1001001] ?? []
         XCTAssertEqual(found.map(\.sc), [2, 6])
-        search.moduleSearchResults = found.map { shown($0, id: "\($0.sc)") }
-        search.moduleTotalResultCount = 2
-        let removed = try await search.removeHighlight(search.moduleSearchResults[0], through: writes)
-        XCTAssertTrue(removed)
+        // The first is there twice, as a set holding it twice shows it.
+        search.moduleSearchResults = (found + found.prefix(1)).map { shown($0, id: "\($0.sc)") }
+        search.moduleTotalResultCount = 3
+        try await search.removeHighlight(search.moduleSearchResults[0], through: writes)
         XCTAssertEqual(search.moduleSearchResults.map(\.id), ["6"])
         XCTAssertEqual(search.moduleTotalResultCount, 1)
         let left = try await writes.store.marks(setId: "a", refs: [1001001])
         XCTAssertEqual(left[1001001]?.map(\.sc), [6])
+        // "1+" stays so until the page is read again.
+        search.moduleTotalResultCount = -1
+        try await search.removeHighlight(search.moduleSearchResults[0], through: writes)
+        XCTAssertEqual(search.moduleSearchResults.map(\.id), [])
+        XCTAssertEqual(search.moduleTotalResultCount, -1)
     }
 
     /// A search given no highlights reads them itself, and says where it can't.

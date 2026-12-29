@@ -221,8 +221,8 @@ final class ModuleRebuildTests: XCTestCase {
         }
     }
 
-    /// The old store may not have a row's search text yet. The file gets what
-    /// the search upkeep would write, and the store is left to the upkeep.
+    /// The old store may not have a row's search text. The file gets it, and
+    /// the store is left as it is.
     func testSearchTextNotYetWrittenIsFilledInOnlyInTheFile() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { db in

@@ -5757,14 +5757,12 @@ struct ExternalContentSearchIndex: Equatable {
     }
 }
 
-/// Rebuilds the search indexes once, now that their triggers keep them exact,
-/// and gives back the space the stale entries held.
+/// Rebuilds the search indexes, and gives back the space stale entries held.
+/// The app no longer runs it: nothing searches the old store.
 ///
-/// It works on its own connection, because the app reads this database on the
-/// main thread and a long write there would freeze it. An index far larger
-/// than its content is rebuilt into a fresh table in batches and swapped in,
-/// so search keeps working throughout; only dropping the old one is a single
-/// long write. The rest are small enough for SQLite's own `'rebuild'`.
+/// An index far larger than its content is rebuilt into a fresh table in
+/// batches and swapped in, so only dropping the old one is a single long
+/// write. The rest are small enough for SQLite's own `'rebuild'`.
 ///
 /// A run cut short leaves `<index>_rebuild` or `<index>_stale` behind, and the
 /// next run clears them before anything else.
@@ -5904,8 +5902,7 @@ enum SearchIndexRepair {
     ///
     /// The one long write in the repair, for the index that grew: freeing its
     /// pages cannot be split up, because iOS's SQLite refuses writes to an
-    /// index's own tables. The app's reads carry on meanwhile, sync is waiting
-    /// on this, and it happens once.
+    /// index's own tables.
     private static func drainStale(
         _ index: ExternalContentSearchIndex,
         in queue: DatabaseQueue,
@@ -5930,9 +5927,8 @@ enum SearchIndexRepair {
 /// The words of each of the phone's full-text indexes, for a search for part
 /// of a word (`*faith`), kept as core keeps a module's (`LampSearchWords`):
 /// read with nothing held, then kept in a write as short as the inserts, and
-/// only for an index still as it was read. An index written since, as the
-/// notes' is whenever one is edited, is read as text by such a search until
-/// its list is made again.
+/// only for an index still as it was read. The app no longer makes them:
+/// nothing searches the old store.
 enum SearchWordLists {
     /// Makes the list of each index without one as it now is; how many.
     @discardableResult

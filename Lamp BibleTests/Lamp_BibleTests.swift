@@ -35005,7 +35005,9 @@ extension FinalConversionTests {
         let f = try await reopened(first), other = f.atOtherSource(server)
         XCTAssertTrue(f.store.isRetired)
         try await other.seed(.init().recordingWrite(elsewhere, revision: revision, replacing: nil, at: when - 1))
-        ModuleDatabase.storeOpens.withLock { $0 = [] }
+        // This store's only: another test asks how often the app's was opened.
+        let path = f.store.fileURL.path
+        ModuleDatabase.storeOpens.withLock { $0.removeAll { $0.path == path } }
         return (f, other, copies)
     }
 

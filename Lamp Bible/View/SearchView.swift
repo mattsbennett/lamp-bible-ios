@@ -229,20 +229,20 @@ class SearchStateManager: ObservableObject {
         moduleScrollToId = nil
     }
 
-    /// Takes a highlight found away, then its result. One that can't be
-    /// removed throws, and its result stays. Whether the result was still
-    /// shown.
-    @MainActor func removeHighlight(_ result: ModuleSearchResult, through writes: HighlightWrites) async throws -> Bool {
+    /// Takes a highlight found away, then its results: its set can hold the
+    /// same mark twice, and both go. One that can't be removed throws, and
+    /// its result stays.
+    @MainActor func removeHighlight(_ result: ModuleSearchResult, through writes: HighlightWrites) async throws {
         guard let entry = result.highlight, try await writes.removeSearchHit(entry, setId: result.moduleId) else {
             throw HighlightError.highlightNotFound
         }
         // A refresh can have given the same mark another row number.
-        guard let index = moduleSearchResults.firstIndex(where: { $0.highlight?.key == entry.key }) else { return false }
+        let left = moduleSearchResults.filter { $0.highlight?.key != entry.key }
         withAnimation {
-            moduleSearchResults.remove(at: index)
-            if moduleTotalResultCount > 0 { moduleTotalResultCount -= 1 }
+            // Below 0 it says that more were found than shown.
+            if moduleTotalResultCount > 0 { moduleTotalResultCount -= moduleSearchResults.count - left.count }
+            moduleSearchResults = left
         }
-        return true
     }
 }
 
@@ -1837,12 +1837,13 @@ struct SearchView: View {
     private func deleteHighlight(_ result: ModuleSearchResult) {
         Task {
             do {
-                // More were found than shown: the page is read again, so those
-                // not shown yet stay within reach.
-                if try await stateManager.removeHighlight(result, through: .shared), moduleMoreIn.contains(.highlights) {
-                    searchTask?.cancel()
-                    searchTask = Task { await performSearchAsync(showLoadingState: false) }
-                }
+                try await stateManager.removeHighlight(result, through: .shared)
+                // The page is read again: a search under way may have read the
+                // mark before it went, and others may have been found than shown.
+                guard searchScope == .modules, stateManager.moduleResultsVisible || isSearching else { return }
+                let isLoading = isSearching
+                searchTask?.cancel()
+                searchTask = Task { await performSearchAsync(showLoadingState: isLoading) }
             } catch {
                 removalFailure = error.localizedDescription
             }

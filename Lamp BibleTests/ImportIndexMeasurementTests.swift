@@ -269,10 +269,9 @@ final class ImportIndexMeasurementTests: XCTestCase {
     /// content table — and an import that touches no indexed rows leaves
     /// every trigger in place.
     ///
-    /// The corruption that `0014` fixes was caught only because the import
-    /// happened to throw afterwards; nothing asserted the index was exact on
-    /// the success path. `'integrity-check'` with rank 1 compares the index
-    /// against its content table, which is the assertion that was missing.
+    /// An import that succeeds says nothing of an index it left stale.
+    /// `'integrity-check'` with rank 1 compares the index against its content
+    /// table.
     func testAnImportLeavesEveryIndexAgreeingWithItsContent() throws {
         let database = ModuleDatabase.shared
         for index in ExternalContentSearchIndex.all {
