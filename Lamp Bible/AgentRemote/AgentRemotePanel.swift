@@ -599,6 +599,10 @@ struct AgentRemotePanel: View {
 
     // MARK: - Chats
 
+    /// The reader's list leaves out the writings' chats, which open from
+    /// their writings.
+    private var readerChats: [LampAgentRemoteChatSummary] { ReaderChatList.readers(client.chats) }
+
     private var chatList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
@@ -615,7 +619,7 @@ struct AgentRemotePanel: View {
                         .padding(.bottom, 8)
                 }
 
-                if client.chats.isEmpty {
+                if readerChats.isEmpty {
                     Text("No reader chats on your Mac yet. Ask something below to start one about \(referenceLabel).")
                         .font(.subheadline)
                         .foregroundStyle(Color(uiColor: .secondaryLabel))
@@ -629,7 +633,7 @@ struct AgentRemotePanel: View {
                         .padding(.bottom, 8)
                 }
 
-                ForEach(client.chats) { summary in
+                ForEach(readerChats) { summary in
                     Button {
                         client.open(summary.id)
                     } label: {

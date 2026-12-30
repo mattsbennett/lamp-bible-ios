@@ -698,6 +698,26 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertFalse(study.app.buttons["Writing"].exists)
     }
 
+    /// The reader's Chat panel lists the Mac's reader chats, not its
+    /// writings' chats, which open from their writings.
+    @MainActor
+    func testReaderChatListLeavesOutWritingChats() {
+        let study = StudyReaderUI()
+        study.launch(ai: true)
+        study.openMore()
+        study.tap("Chat")
+        let chats = study.app.buttons["Chats"].firstMatch
+        XCTAssertTrue(chats.waitForExistence(timeout: 8), "The Chat panel didn't open its chat")
+        chats.tap()
+        func row(_ title: String) -> XCUIElement {
+            study.app.buttons.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        }
+        XCTAssertTrue(row("Romans 5").waitForExistence(timeout: 8), "The list of chats didn't show")
+        // Isaiah 53 comes after the writing's chat, so the list has reached past it.
+        XCTAssertTrue(row("Isaiah 53").exists)
+        XCTAssertFalse(row("Notes for Sunday").exists, "A writing's chat is listed in the reader")
+    }
+
     @MainActor
     func testMoreChatCoversAndReturnsToScrolledPin() {
         let study = StudyReaderUI()

@@ -11,7 +11,7 @@ struct ReaderChatList {
     let query: String
 
     init(chats: [Chat], phase: AgentRemoteClient.Phase, paired: Bool, current: Bool, search: String) {
-        let readers = chats.filter { $0.kind == Chat.reader }
+        let readers = Self.readers(chats)
         switch phase {
         case .connected: status = current ? .current : .refreshing
         case .needsCode: status = .unpaired
@@ -24,6 +24,12 @@ struct ReaderChatList {
         rows = readers.filter {
             term.isEmpty || $0.title.localizedStandardContains(term) || $0.subtitle?.localizedStandardContains(term) == true
         }
+    }
+
+    /// The Mac's reader chats, without its writings' chats: what a list of
+    /// chats about passages shows, here and in the reader's Chat panel.
+    static func readers(_ chats: [Chat]) -> [Chat] {
+        chats.filter { $0.kind == Chat.reader }
     }
 
     @MainActor static func open(

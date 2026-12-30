@@ -2265,7 +2265,13 @@ final class AgentRemoteClient: ObservableObject {
             phase = .needsCode(host: "Study Mac", notice: nil)
         case "chat":
             phase = .connected("Study Mac")
-            chats = summaries
+            // A writing's chat among the reader chats, as a Mac lists them:
+            // between them, so a list that shows the second has passed it.
+            chats = [summaries[0], LampAgentRemoteChatSummary(
+                id: "demo-elsewhere", title: "Notes for Sunday", subtitle: "Psalm 23: The Lord Is My Shepherd",
+                kind: LampAgentRemoteChatSummary.writing, writingID: "demo-elsewhere", provider: "claude", providerName: "Claude",
+                updatedAt: now.addingTimeInterval(-1_200), acceptsMessages: true
+            ), summaries[1]]
             openChatID = "demo-1"
             chat = AgentRemoteChat(LampAgentRemoteChatSnapshot(
                 summary: summaries[0],
