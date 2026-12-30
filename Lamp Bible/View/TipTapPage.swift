@@ -714,7 +714,9 @@ final class NoteEditorHostView: UIView {
     /// The controls it was opened with.
     private weak var handle: NoteEditorHandle?
     /// SwiftUI has taken this down for good.
-    fileprivate var isDropped = false
+    fileprivate private(set) var isDropped = false
+    /// Those taken down with the focus in them, still to let go of it.
+    private static var leaving: [NoteEditorHostView] = []
 
     var onContent: ((String) -> Void)?
     /// On the files of the note this edits, until its last words are handed
@@ -867,6 +869,26 @@ final class NoteEditorHostView: UIView {
         page.webView.removeFromSuperview()
         TipTapPagePool.shared.giveBack(page)
         self.page = nil
+    }
+
+    /// SwiftUI is taking this down, in the middle of its own update. A web
+    /// view taken away with the focus makes UIKit look for the next view to
+    /// have it, and that asks the SwiftUI views around, which could go round
+    /// in the update for ever. So the page is then handed back in the next
+    /// turn of the main loop, or as another editor asks for one.
+    @MainActor
+    fileprivate func drop() {
+        isDropped = true
+        guard focusedView != nil else { return detach() }
+        Self.leaving.append(self)
+        DispatchQueue.main.async { Self.finishLeaving() }
+    }
+
+    @MainActor
+    fileprivate static func finishLeaving() {
+        let left = leaving
+        leaving = []
+        for view in left { view.detach() }
     }
 
     /// The section's text changed from outside the editor, as when a footnote
@@ -1102,6 +1124,7 @@ struct PooledNoteEditor: UIViewRepresentable {
         // the page nor the caret's place, which are the other's.
         // Nor the note as it was then: an update may have brought it newer.
         DispatchQueue.main.async { [key, fontSize, handle] in
+            NoteEditorHostView.finishLeaving()
             guard !view.isDropped else { return }
             takeHandle(view)
             let point = handle.focusOnOpen
@@ -1127,8 +1150,7 @@ struct PooledNoteEditor: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: NoteEditorHostView, coordinator: Coordinator) {
-        view.isDropped = true
-        view.detach()
+        view.drop()
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(fontSize: fontSize, toolText: TipTapPagePool.shared.toolText()) }

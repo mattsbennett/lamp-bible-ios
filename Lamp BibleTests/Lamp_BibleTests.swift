@@ -16700,6 +16700,54 @@ final class NoteEditorPageTests: XCTestCase {
         await eventually("the next note to let go") { !NoteEditorFocus.shared.isEditing }
     }
 
+    private struct OneOpening: View {
+        let opened: Opened
+        var body: some View {
+            if opened.isNextOpen { Opening(opened: opened, key: "next") } else { Opening(opened: opened, key: "first") }
+        }
+    }
+
+    /// Going from one note to another takes the first's editor down with the
+    /// focus in it. Let go of inside SwiftUI's update, the focus could have
+    /// it go round there for ever.
+    func testAnEditorTakenDownLetsTheFocusGoAfterTheUpdate() async throws {
+        let method = try XCTUnwrap(class_getInstanceMethod(EditorWebView.self, #selector(UIResponder.resignFirstResponder)))
+        typealias Resign = @convention(c) (AnyObject, Selector) -> Bool
+        let own = method_getImplementation(method), resign = unsafeBitCast(own, to: Resign.self)
+        var stacks: [[String]] = []
+        let watching: @convention(block) (AnyObject) -> Bool = { view in
+            stacks.append(Thread.callStackSymbols)
+            return resign(view, #selector(UIResponder.resignFirstResponder))
+        }
+        method_setImplementation(method, imp_implementationWithBlock(watching))
+        defer { method_setImplementation(method, own) }
+
+        let opened = Opened()
+        opened.handle.focusOnOpen = .zero
+        let shown = Hosted(OneOpening(opened: opened))
+        defer {
+            shown.window.endEditing(true)
+            shown.close()
+        }
+        await eventually("the first note's focus") { shown.find(NoteEditorHostView.self).map(isEditing) == true }
+        let first = try XCTUnwrap(shown.find(NoteEditorHostView.self)), page = try XCTUnwrap(shown.find(WKWebView.self))
+        opened.handle.run("insertScriptureQuote('Genesis 1:3', 'Just typed')")
+        stacks = []
+        opened.handle.focusOnOpen = .zero
+        opened.isNextOpen = true
+        await eventually("the next note's focus") {
+            shown.find(NoteEditorHostView.self).map { $0 !== first && isEditing($0) } == true
+        }
+        XCTAssertFalse(stacks.isEmpty, "the first never let the focus go")
+        for stack in stacks {
+            XCTAssertFalse(stack.contains { $0.contains("AttributeGraph") }, stack.joined(separator: "\n"))
+        }
+        XCTAssertTrue(shown.find(WKWebView.self) === page, "the next note must take the page the first gave back")
+        XCTAssertNil(first.page)
+        await eventually("the words") { opened.typed["first"]?.contains("Just typed") == true }
+        XCTAssertNil(opened.typed["next"])
+    }
+
     func testAMessageAboutTheLastSectionNeverReachesTheNext() async {
         let first = host()
         var firstContents: [String] = []
