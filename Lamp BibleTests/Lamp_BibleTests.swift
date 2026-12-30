@@ -16357,6 +16357,40 @@ final class NoteMarkdownTests: XCTestCase {
 /// section to section, in WebKit itself.
 @MainActor
 final class NoteEditorPageTests: XCTestCase {
+    /// Where every editor's page is asked to let the focus go.
+    @MainActor
+    final class FocusWatch {
+        var stacks: [[String]] = []
+        /// Those inside an update of SwiftUI's graph.
+        var insideUpdates: [String] {
+            stacks.filter { $0.contains { $0.contains("AttributeGraph") } }.map { $0.joined(separator: "\n") }
+        }
+        private let method: Method, own: IMP
+        private var watching: IMP?
+
+        init() throws {
+            let resigning = #selector(UIResponder.resignFirstResponder)
+            method = try XCTUnwrap(class_getInstanceMethod(EditorWebView.self, resigning))
+            own = method_getImplementation(method)
+            typealias Resign = @convention(c) (AnyObject, Selector) -> Bool
+            let resign = unsafeBitCast(own, to: Resign.self)
+            let block: @convention(block) (AnyObject) -> Bool = { [weak self] view in
+                self?.stacks.append(Thread.callStackSymbols)
+                return resign(view, resigning)
+            }
+            let imp = imp_implementationWithBlock(block)
+            watching = imp
+            method_setImplementation(method, imp)
+        }
+
+        func end() {
+            guard let watching else { return }
+            method_setImplementation(method, own)
+            imp_removeBlock(watching)
+            self.watching = nil
+        }
+    }
+
     private var window: UIWindow!
     private var readerTranslation: (() -> String)!
     private var verseCatalog: ((String) async -> String?)!
@@ -16711,17 +16745,8 @@ final class NoteEditorPageTests: XCTestCase {
     /// focus in it. Let go of inside SwiftUI's update, the focus could have
     /// it go round there for ever.
     func testAnEditorTakenDownLetsTheFocusGoAfterTheUpdate() async throws {
-        let method = try XCTUnwrap(class_getInstanceMethod(EditorWebView.self, #selector(UIResponder.resignFirstResponder)))
-        typealias Resign = @convention(c) (AnyObject, Selector) -> Bool
-        let own = method_getImplementation(method), resign = unsafeBitCast(own, to: Resign.self)
-        var stacks: [[String]] = []
-        let watching: @convention(block) (AnyObject) -> Bool = { view in
-            stacks.append(Thread.callStackSymbols)
-            return resign(view, #selector(UIResponder.resignFirstResponder))
-        }
-        method_setImplementation(method, imp_implementationWithBlock(watching))
-        defer { method_setImplementation(method, own) }
-
+        let watch = try FocusWatch()
+        defer { watch.end() }
         let opened = Opened()
         opened.handle.focusOnOpen = .zero
         let shown = Hosted(OneOpening(opened: opened))
@@ -16732,16 +16757,14 @@ final class NoteEditorPageTests: XCTestCase {
         await eventually("the first note's focus") { shown.find(NoteEditorHostView.self).map(isEditing) == true }
         let first = try XCTUnwrap(shown.find(NoteEditorHostView.self)), page = try XCTUnwrap(shown.find(WKWebView.self))
         opened.handle.run("insertScriptureQuote('Genesis 1:3', 'Just typed')")
-        stacks = []
+        watch.stacks = []
         opened.handle.focusOnOpen = .zero
         opened.isNextOpen = true
         await eventually("the next note's focus") {
             shown.find(NoteEditorHostView.self).map { $0 !== first && isEditing($0) } == true
         }
-        XCTAssertFalse(stacks.isEmpty, "the first never let the focus go")
-        for stack in stacks {
-            XCTAssertFalse(stack.contains { $0.contains("AttributeGraph") }, stack.joined(separator: "\n"))
-        }
+        XCTAssertFalse(watch.stacks.isEmpty, "the first never let the focus go")
+        XCTAssertEqual(watch.insideUpdates, [])
         XCTAssertTrue(shown.find(WKWebView.self) === page, "the next note must take the page the first gave back")
         XCTAssertNil(first.page)
         await eventually("the words") { opened.typed["first"]?.contains("Just typed") == true }

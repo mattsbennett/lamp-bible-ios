@@ -1491,8 +1491,11 @@ final class VerseListFocusTests: XCTestCase {
         let tools = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
         tools.mode = .notes
         let watchdog = Watchdog()
+        let focus = try NoteEditorPageTests.FocusWatch()
+        defer { focus.end() }
         for round in 1...rounds {
             watchdog.now("\(name), round \(round) of \(rounds)")
+            focus.stacks = []
             TipTapPagePool.shared.forgetDocuments { [chapter] in $0.hasPrefix(chapter.editorKeyPrefix) }
             let database = try UserModulesFixture.empty(in: self)
             try database.saveModule(Module(id: "notes", type: .notes, name: "Study", filePath: "notes.lamp", isEditable: true))
@@ -1512,6 +1515,8 @@ final class VerseListFocusTests: XCTestCase {
             }
             try await change(shown, notes)
             try await shown.eventually("the editor to go, \(name)") { seen(NoteEditorHostView.self, in: shown.window).isEmpty }
+            XCTAssertFalse(focus.stacks.isEmpty, "\(name): no focus was let go of")
+            XCTAssertEqual(focus.insideUpdates, [], name)
             func stored() async throws -> Int {
                 notes.pane.flushNotes(store: store)
                 await notes.pane.waitForSaves()

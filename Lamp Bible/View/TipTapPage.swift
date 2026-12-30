@@ -879,6 +879,8 @@ final class NoteEditorHostView: UIView {
     @MainActor
     fileprivate func drop() {
         isDropped = true
+        // Nothing is to be typed in it any more.
+        if handle?.host === self { handle?.host = nil }
         guard focusedView != nil else { return detach() }
         Self.leaving.append(self)
         DispatchQueue.main.async { Self.finishLeaving() }
@@ -1029,6 +1031,7 @@ final class NoteEditorHostView: UIView {
         case "terminated":
             // The page's process was ended, by the system most likely. A new
             // page takes the text the person last had.
+            guard !isDropped else { break }
             let text = lastReported
             page?.webView.removeFromSuperview()
             page = nil
