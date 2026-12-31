@@ -56,7 +56,7 @@ struct AgentRemoteQuestion: Equatable, Identifiable {
         return mayHaveArrived && problem != Self.unanswered ? "\(problem) \(Self.unanswered)" : problem
     }
 
-    static let unanswered = "The connection ended before your Mac answered, so it may have it. Check the chats before trying again."
+    static let unanswered = "Not confirmed. Your Mac may have this question. Check the chats before trying again."
     static let unsent = "The connection ended before it was sent."
 }
 

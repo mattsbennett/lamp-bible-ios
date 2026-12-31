@@ -1371,7 +1371,7 @@ struct AgentRemotePanel: View {
             VStack(alignment: .trailing, spacing: 6) {
                 userBubble(question.words)
                     .opacity(0.6)
-                problemText("Not sent. \(problem)")
+                problemText(question.mayHaveArrived ? problem : "Not sent. \(problem)")
                 HStack(spacing: 16) {
                     Button("Edit") {
                         guard let question = client.takeBack(question.id) else { return }

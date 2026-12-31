@@ -63,8 +63,15 @@ final class AgentRemoteClient: ObservableObject {
     /// The chat asked for, which `chat` becomes when its snapshot comes.
     /// Turns waited for in other chats are followed by the list.
     @Published private(set) var openChatID: String? {
-        didSet { if openChatID != oldValue { followAwaited() } }
+        didSet {
+            guard openChatID != oldValue else { return }
+            followAwaited()
+            leaveUnbegunChats()
+        }
     }
+    /// The chats opened on this Mac for a first question from here, with
+    /// nothing said in them yet, and whether the Mac refused the last asked.
+    private var unbegun: [String: Bool] = [:]
     /// A new chat's first question is with the Mac: over once it answers that
     /// in any way, a chat it had open already going on with it included.
     var isStartingChat: Bool { questions.all.contains { $0.startsChat && $0.progress == .sent } }
@@ -1291,6 +1298,7 @@ final class AgentRemoteClient: ObservableObject {
         connection = nil
         session = nil
         questions.connectionEnded()
+        leaveUnbegunChats()
         openRequest = nil
         // A pairing ended unfinished: its code's addresses aren't another's.
         pairingAddresses = []
@@ -1392,10 +1400,11 @@ final class AgentRemoteClient: ObservableObject {
                             // Another Mac's turns, which this one can't tell of.
                             awaited = [:]
                             followAwaited()
-                            chatWritings = [:]
-                            chats = []
                             chat = nil
                             openChatID = nil
+                            unbegun = [:]
+                            chatWritings = [:]
+                            chats = []
                             listProblem = nil
                             // Another Mac's providers.
                             setup = nil
@@ -1521,6 +1530,9 @@ final class AgentRemoteClient: ObservableObject {
             // whether it was still on its way or kept when a connection ended.
             let named = (snapshot.askedBy ?? []).filter { questions[$0.requestID] != nil }
             questions.arrived(Set(named.map(\.requestID)))
+            // The messages are one provider's; the date is of anything said.
+            let isUnbegun = snapshot.messages.isEmpty && snapshot.summary.updatedAt == nil
+            if !isUnbegun { unbegun[snapshot.summary.id] = nil }
             guard started != nil || snapshot.summary.id == openChatID else { return }
             // The new chat comes before its first turn: the question is still on
             // its way, as any asked in it would be. Words typed meanwhile
@@ -1528,6 +1540,7 @@ final class AgentRemoteClient: ObservableObject {
             if let started {
                 moveDraft(from: started.place, to: snapshot.summary.id)
                 questions.move(started.id, to: snapshot.summary.id)
+                if isUnbegun { unbegun[snapshot.summary.id] = false }
             }
             openChatID = snapshot.summary.id
             // The list knows the chat too, a new one included, so its
@@ -1578,6 +1591,7 @@ final class AgentRemoteClient: ObservableObject {
         case .event:
             guard let event = message.event else { return }
             chat?.apply(event)
+            if event.message != nil { unbegun[event.chatID] = nil }
             if event.kind == LampAgentRemoteChatEvent.turnEnded
                 || (event.kind == LampAgentRemoteChatEvent.approvals && (event.approvals ?? []).isEmpty) {
                 AgentTurnPush.sweepWaitsSoon()
@@ -1758,6 +1772,8 @@ final class AgentRemoteClient: ObservableObject {
             } else {
                 questions.keep(requestID, text)
             }
+            unbegun[question.place]? = true
+            leaveUnbegunChats()
             return
         }
         if message.errorCode == LampAgentRemoteFailure.notFound, let openChatID, message.chatID == openChatID {
@@ -1784,24 +1800,37 @@ final class AgentRemoteClient: ObservableObject {
         questions.move(question.id, to: writingID.map(Self.newChatKey(writing:)) ?? Self.newChatKey, startsChat: true, writingID: writingID)
     }
 
+    /// A chat whose first question the Mac refused never began. Once it's
+    /// left, the question is a new chat's again: not while it's being tried
+    /// again, nor while another chat is started, which would take its words.
+    private func leaveUnbegunChats() {
+        guard !isStartingChat else { return }
+        for (chatID, isRefused) in unbegun where isRefused && chatID != openChatID && !isAsking(in: chatID) {
+            unbegun[chatID] = nil
+            beginAnew(from: chatID)
+        }
+    }
+
+    /// Moves what's kept for a chat to where a new one of its kind begins.
+    private func beginAnew(from chatID: String) {
+        for question in asked(in: [chatID]) { beginAnew(question) }
+        moveDraft(from: chatID, to: writingID(ofChat: chatID).map(Self.newChatKey(writing:)) ?? Self.newChatKey)
+    }
+
     static let macTooOldForWritings = "Your Mac didn’t take this. If Lamp Bible there hasn’t been updated lately, update it to ask about writings from here."
 
     /// Back to the list, saying why: the open chat has gone from the Mac.
     private func leaveChat(saying text: String) {
-        let writingID = openChatID.flatMap(writingID(ofChat:))
-        let key = writingID.map(Self.newChatKey(writing:)) ?? Self.newChatKey
         // What was asked in it. One sent may still be answered: refused the
         // chat, this device can have asked for it before its first turn began.
-        for question in openChatID.map({ questions.asked(on: chatsHostSecret ?? "", in: [$0]) }) ?? [] {
+        for question in asked(in: [openChatID].compactMap { $0 }) {
             if question.progress == .sent {
                 questions.leaveUnanswered(question.id)
             } else if question.problem == nil {
                 questions.keep(question.id, text)
             }
-            beginAnew(question)
         }
-        // And what was being written in it, to the new chat's composer.
-        if let openChatID { moveDraft(from: openChatID, to: key) }
+        if let openChatID { beginAnew(from: openChatID) }
         openRequest = nil
         chat = nil
         openChatID = nil
@@ -1970,6 +1999,7 @@ final class AgentRemoteClient: ObservableObject {
             // This try ended meanwhile, with its connection or as the
             // question arrived after all: another's reading is its own.
             guard questions[question.id]?.progress == .preparing(attempt) else { return }
+            defer { leaveUnbegunChats() }
             // Without a revision the Mac would take it as from an older
             // phone, and not check its own copy.
             guard let stamp else { return questions.keep(question.id, AgentRemoteWritingStamp.unreadable) }
@@ -2019,6 +2049,7 @@ final class AgentRemoteClient: ObservableObject {
         }
         guard sealAndSend(request) else { return questions.keep(id, Self.unsealable) }
         questions.sent(id)
+        if let open { unbegun[open.id]? = false }
     }
 
     static let startingAnother = "Another chat was being started. Try again."

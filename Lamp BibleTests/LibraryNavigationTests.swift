@@ -1420,9 +1420,10 @@ final class LoopbackMac {
         XCTAssertEqual(asked, questions)
     }
 
-    func refuse(_ code: String = LampAgentRemoteFailure.busy) {
-        for id in unanswered { send(.failed(code, "Busy", requestID: id)) }
-        unanswered = []
+    /// Refuses one question, or all it hasn't answered.
+    func refuse(_ code: String = LampAgentRemoteFailure.busy, only request: UUID? = nil) {
+        for id in unanswered where request == nil || id == request { send(.failed(code, "Busy", requestID: id)) }
+        unanswered.removeAll { request == nil || $0 == request }
     }
 
     /// Says a chat isn't there: on being asked for it, or as it's deleted.
@@ -1438,6 +1439,12 @@ final class LoopbackMac {
         guard followed == chatID, let id = unanswered.popLast(), let words = asked.last else { return }
         let question = LampAgentRemoteChatMessage(role: LampAgentRemoteChatMessage.user, text: words, date: Date(timeIntervalSince1970: 2))
         send(.event(.init(chatID: chatID, kind: LampAgentRemoteChatEvent.turnStarted, turnID: question.id, message: question, requestID: id)))
+    }
+
+    /// Begins a turn with a question asked elsewhere.
+    func hear(in chatID: String) {
+        let question = LampAgentRemoteChatMessage(role: LampAgentRemoteChatMessage.user, text: "Elsewhere", date: Date(timeIntervalSince1970: 2))
+        send(.event(.init(chatID: chatID, kind: LampAgentRemoteChatEvent.turnStarted, turnID: question.id, message: question)))
     }
 
     /// Opens the new chat last asked for, which it doesn't list yet.

@@ -3168,6 +3168,8 @@ final class WritingStoreTests: XCTestCase {
             XCTAssertEqual(client.questions.all.map(\.words), ["First", "Second"], ends)
             XCTAssertEqual(client.questions[first.id], first, ends)
             XCTAssertEqual(client.questions.all[1].mayHaveArrived, ends == "disconnected")
+            try await hosted.eventually("why") { hosted.says(ends == "disconnected" ? "Not confirmed. Your Mac may" : "Not sent. A reply") }
+            XCTAssertFalse(hosted.says("Not sent. Not confirmed"))
             // Each can be reached by more than one way through the screen.
             func buttons(_ title: String) -> [NSObject] {
                 var frames: Set<String> = []
@@ -3301,6 +3303,172 @@ final class WritingStoreTests: XCTestCase {
             XCTAssertEqual(client.draft(for: begins), "Sooner\n\nLater")
             client.stop()
         }
+    }
+
+    private enum Leaving: CaseIterable {
+        case closedThenRefused, closedThenGone, refusedThenClosed, triedAgain, edited, anotherOpened, anotherMac
+    }
+
+    /// The Mac opens a new chat and then refuses its first question: the chat
+    /// never began. Once it's left, the question and any draft are a new
+    /// chat's again.
+    @MainActor func testAFirstQuestionRefusedInItsChatIsANewChatsAgain() async throws {
+        for writingID in [nil, "abc"] as [String?] {
+            for leaving in Leaving.allCases {
+                let of = "\(writingID ?? "reader"), \(leaving)"
+                let mac = try await LoopbackMac("Study", chats: [readerSummary]), kitchen = try await LoopbackMac("Kitchen", chats: [])
+                let client = try client(pairedWith: mac, kitchen), store = try await storeWithInstalledWriting()
+                let begins = writingID.map(AgentRemoteClient.newChatKey(writing:)) ?? AgentRemoteClient.newChatKey
+                await connect(client, to: mac)
+                let (id, place) = try await begun(about: writingID, client, mac, store)
+                func refused(_ code: String = LampAgentRemoteFailure.needsSetup) async {
+                    mac.refuse(code)
+                    await wait(for: client) { $0.questions[id]?.problem != nil }
+                }
+                switch leaving {
+                case .closedThenRefused, .closedThenGone:
+                    client.closeChat()
+                    XCTAssertEqual(client.questions[id]?.place, place, of)
+                    await refused(leaving == .closedThenGone ? LampAgentRemoteFailure.notFound : LampAgentRemoteFailure.needsSetup)
+                case .triedAgain:
+                    await refused()
+                    client.tryAgain(id, store: store)
+                    try await mac.has(["Why?", "Why?"])
+                    client.closeChat()
+                    XCTAssertEqual(client.questions[id]?.place, place, of)
+                    await refused()
+                case .edited:
+                    await refused()
+                    client.setDraft(try XCTUnwrap(client.takeBack(id)).words, for: place)
+                    client.closeChat()
+                case .refusedThenClosed, .anotherOpened, .anotherMac:
+                    await refused()
+                    XCTAssertEqual(client.questions[id]?.place, place, of)
+                    if leaving == .refusedThenClosed { client.closeChat() }
+                    if leaving == .anotherOpened { client.open("reader") }
+                    if leaving == .anotherMac {
+                        await connect(client, to: kitchen)
+                        await connect(client, to: mac)
+                    }
+                }
+                XCTAssertEqual(client.draft(for: place), "", of)
+                XCTAssertEqual(client.draft(for: begins), leaving == .edited ? "Why?" : "Later", of)
+                if leaving != .edited {
+                    XCTAssertEqual(client.questions[id]?.place, begins, of)
+                    XCTAssertEqual(client.questions[id]?.startsChat, true, of)
+                }
+                client.stop()
+            }
+        }
+    }
+
+    /// Asks a new chat's first question, whose chat the Mac opens with
+    /// nothing said in it, and writes more there.
+    @MainActor private func begun(
+        about writingID: String?, _ client: AgentRemoteClient, _ mac: LoopbackMac, _ store: WritingStore
+    ) async throws -> (question: UUID, chat: String) {
+        let key = writingID.map(AgentRemoteClient.newChatKey(writing:)) ?? AgentRemoteClient.newChatKey
+        client.setDraft("Why?", for: key)
+        client.ask(in: key, about: writingID, reading: writingID == nil ? .init() : nil, store: store)
+        try await mac.has(["Why?"])
+        var new = writingID.map { summary(about: $0, "Held") } ?? readerSummary
+        if writingID == nil { new.id = "begun" }
+        mac.start(new)
+        await wait(for: client) { $0.chat?.id == new.id }
+        client.setDraft("Later", for: new.id)
+        return (try XCTUnwrap(client.questions.all.first?.id), new.id)
+    }
+
+    /// With anything else said in the chat, or the question not refused but
+    /// unanswered, what's kept for it stays.
+    @MainActor func testAChatThatMayHaveBegunKeepsItsQuestion() async throws {
+        for what in ["a snapshot", "another provider's", "an event", "no answer"] {
+            let mac = try await LoopbackMac("Study", chats: []), client = try client(pairedWith: mac)
+            await connect(client, to: mac)
+            let (id, place) = try await begun(about: nil, client, mac, try await storeWithInstalledWriting())
+            switch what {
+            case "a snapshot":
+                var new = readerSummary
+                new.id = place
+                mac.chats = [new]
+                mac.show(place)
+            case "another provider's":
+                // Nothing said with the provider it is with now.
+                var new = readerSummary
+                (new.id, new.updatedAt) = (place, Date(timeIntervalSince1970: 1))
+                mac.start(new)
+            case "an event": mac.hear(in: place)
+            default: mac.cut()
+            }
+            if what == "no answer" {
+                await wait(for: client) { $0.questions[id]?.mayHaveArrived == true }
+            } else {
+                await wait(for: client) { $0.chat?.messages.isEmpty == false || $0.chat?.summary.updatedAt != nil }
+                mac.refuse()
+                await wait(for: client) { $0.questions[id]?.problem == Self.busy }
+            }
+            client.closeChat()
+            XCTAssertEqual(client.questions[id]?.place, place, what)
+            XCTAssertEqual(client.draft(for: place), "Later", what)
+            client.stop()
+        }
+    }
+
+    /// A chat refused while another is being started keeps its words, which
+    /// that one would take, until the start is over in any way.
+    @MainActor func testARefusedChatsWordsAreNotTakenByAnotherStart() async throws {
+        for ends in ["opened", "refused", "disconnected"] {
+            let mac = try await LoopbackMac("Study", chats: []), client = try client(pairedWith: mac)
+            let new = AgentRemoteClient.newChatKey
+            await connect(client, to: mac)
+            let (id, place) = try await begun(about: nil, client, mac, try await storeWithInstalledWriting())
+            client.closeChat()
+            client.setDraft("Second", for: new)
+            client.ask(in: new, reading: .init())
+            try await mac.has(["Why?", "Second"])
+            let second = try XCTUnwrap(client.questions.all.last?.id)
+            mac.refuse(only: id)
+            await wait(for: client) { $0.questions[id]?.problem != nil }
+            XCTAssertEqual(client.questions[id]?.place, place, ends)
+            XCTAssertEqual(client.draft(for: place), "Later", ends)
+            switch ends {
+            case "opened":
+                mac.start(readerSummary)
+                await wait(for: client) { $0.chat?.id == "reader" }
+                XCTAssertEqual(client.draft(for: "reader"), "", "Another chat's words")
+            case "refused":
+                mac.refuse()
+                await wait(for: client) { $0.questions[second]?.problem != nil }
+            default:
+                mac.cut()
+                await wait(for: client) { $0.questions[second]?.mayHaveArrived == true }
+            }
+            XCTAssertEqual(client.questions[id]?.place, new, ends)
+            XCTAssertEqual(client.draft(for: new), "Later", ends)
+            client.stop()
+        }
+    }
+
+    /// Tried again, and its chat left as its writing was read: it isn't sent
+    /// as another chat's first, but kept, where a new chat begins.
+    @MainActor func testAQuestionTriedAgainInAChatThatNeverBeganIsNotSentElsewhere() async throws {
+        let mac = try await LoopbackMac("Study", chats: [readerSummary]), client = try client(pairedWith: mac), gate = Gate()
+        var store = try await storeWithInstalledWriting()
+        await connect(client, to: mac)
+        let (id, place) = try await begun(about: "abc", client, mac, store)
+        mac.refuse()
+        await wait(for: client) { $0.questions[id]?.problem != nil }
+        store.afterRead = { await gate.pass() }
+        client.tryAgain(id, store: store)
+        client.open("reader")
+        XCTAssertEqual(client.questions[id]?.place, place)
+        gate.open()
+        await wait(for: client) { $0.questions[id]?.problem != nil || mac.asked.count > 1 }
+        XCTAssertEqual(client.questions[id]?.problem, AgentRemoteClient.chatClosed)
+        XCTAssertEqual(client.questions[id]?.place, Self.startKey)
+        XCTAssertEqual(client.draft(for: Self.startKey), "Later")
+        XCTAssertEqual(mac.asked, ["Why?"])
+        client.stop()
     }
 
     /// A new chat left and asked for again before its first turn began, when
