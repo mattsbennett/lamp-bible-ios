@@ -432,6 +432,9 @@ class ModuleSyncManager: ObservableObject {
                 )
             }
 
+            // Never left to the unpacker, to which "{", a line break and a
+            // space are a whole compressed stream. No packed database starts with "{".
+            guard try !startsAsJSON(snapshot) else { throw ModuleDocumentError.notAModule(url.lastPathComponent) }
             let databaseURL = folder.appendingPathComponent("module.sqlite")
             do {
                 try LampZlib.decompress(
@@ -454,6 +457,12 @@ class ModuleSyncManager: ObservableObject {
             try? FileManager.default.removeItem(at: folder)
             throw error
         }
+    }
+
+    nonisolated private static func startsAsJSON(_ file: URL) throws -> Bool {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        return try handle.read(upToCount: 1) == Data("{".utf8)
     }
 
     /// The module an unpacked `.lamp` holds, by core's identity rules

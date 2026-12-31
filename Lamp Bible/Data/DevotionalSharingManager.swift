@@ -68,7 +68,9 @@ class DevotionalSharingManager {
         )
 
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        // On one line: Lamp Bible 2.0.0 takes a "{" with a line break after it
+        // for a module, and refuses the file.
+        encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(shareData)
         try data.write(to: fileURL)
 

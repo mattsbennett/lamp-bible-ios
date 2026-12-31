@@ -136,6 +136,33 @@ final class DevotionalSharingTests: XCTestCase {
         XCTAssertEqual(try manager.importFromFile(exported, store: store).count, 1)
     }
 
+    /// To the unpacker, "{", a line break and a space are a whole stream, so
+    /// a shared writing laid out in lines, as 2.0.0 writes one, looks unpacked.
+    func testASharedWritingLaidOutInLinesIsNotTakenForAModule() async throws {
+        let exported = try track(manager.exportForSharing(makeDevotional()))
+        let laidOut = try track(FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).lamp"))
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: exported))
+        try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]).write(to: laidOut)
+
+        do {
+            _ = try await ModuleSyncManager.readDocument(at: laidOut)
+            XCTFail("Read as a module")
+        } catch {
+            XCTAssertEqual(error as? ModuleDocumentError, .notAModule(laidOut.lastPathComponent))
+        }
+        XCTAssertEqual(try manager.previewFile(laidOut).devotional?.meta.title, "Walking by Faith")
+    }
+
+    /// 2.0.0 tries the unpacker first, and opens a writing only once it fails.
+    func testASharedWritingIsWrittenSoThatTheUnpackerRefusesIt() throws {
+        let exported = try track(manager.exportForSharing(makeDevotional()))
+        let unpacked = try track(FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+
+        XCTAssertThrowsError(try LampZlib.decompress(fileAt: exported, to: unpacked, maximumBytes: 1 << 20)) {
+            guard case LampZlib.DecompressionError.invalidData = $0 else { return XCTFail("\($0)") }
+        }
+    }
+
     // MARK: - Collections
 
     /// Importing a collection used to keep only `entries.first` and silently drop the
