@@ -1,6 +1,7 @@
 import GRDB
 import LampCore
 import LampModuleKit
+import Network
 import SwiftUI
 import XCTest
 @testable import Lamp_Bible
@@ -967,44 +968,185 @@ final class ReaderChatListTests: XCTestCase {
         return chat
     }
 
-    private func list(_ query: String = "", phase: AgentRemoteClient.Phase = .connected("Mac"),
-                      current: Bool = true) -> ReaderChatList {
-        var second = first
-        second.id = "a"
-        second.title = "A question"
-        second.subtitle = nil
-        second.updatedAt = Date(timeIntervalSince1970: 1)
-        var draft = first
-        draft.kind = LampAgentRemoteChatSummary.writing
-        draft.id = "writing"
-        var other = draft
+    private var second: LampAgentRemoteChatSummary {
+        var chat = first
+        chat.id = "a"
+        chat.title = "A question"
+        chat.subtitle = nil
+        chat.updatedAt = Date(timeIntervalSince1970: 1)
+        return chat
+    }
+
+    /// A writing's chat, its summary titled by what was first asked.
+    private func writing(_ id: String, _ title: String?, asked: String = "Tighten the question") -> LampAgentRemoteChatSummary {
+        .init(id: "writing:" + id, title: asked, subtitle: title, kind: LampAgentRemoteChatSummary.writing, writingID: id,
+              provider: "claude", providerName: "Claude", acceptsMessages: true)
+    }
+
+    private var everyChat: [LampAgentRemoteChatSummary] {
+        var other = writing("x", "Unknown")
         other.kind = "other"
-        other.id = "unknown"
-        return ReaderChatList(chats: [first, draft, other, second], phase: phase, paired: true,
-                              current: current, search: query)
+        var nameless = writing("y", "Of no writing")
+        nameless.writingID = nil
+        return [first, writing("sunday", "Grace for Sunday"), other, nameless, second]
     }
 
-    func testOnlyReadersInHostOrder() {
-        XCTAssertEqual(list().rows.map(\.id), ["z", "a"])
+    private func list(
+        _ query: String = "", _ filter: ChatFilter = .all, chats: [LampAgentRemoteChatSummary]? = nil,
+        phase: AgentRemoteClient.Phase = .connected("Mac"), current: Bool = true
+    ) -> ChatList {
+        ChatList(chats: chats ?? everyChat, phase: phase, paired: true, current: current, search: query, filter: filter)
     }
 
-    func testSearchTitleAndPassage() {
-        XCTAssertEqual(list("  grace ").rows.map(\.id), ["z"])
-        XCTAssertEqual(list("ROMANS 5").rows.map(\.id), ["z"])
-        XCTAssertEqual(list("question").rows.map(\.id), ["a"])
+    private func ids(_ list: ChatList) -> [String] { list.rows.map(\.summary.id) }
+
+    func testListsBothKindsInHostOrderUnderEachFilter() {
+        XCTAssertEqual(ids(list()), ["z", "writing:sunday", "a"])
+        XCTAssertEqual(ids(list("", .reader)), ["z", "a"])
+        XCTAssertEqual(ids(list("", .writing)), ["writing:sunday"])
+        XCTAssertEqual(ChatFilter.allCases.map(\.title), ["All", "Reader", "Writing"])
+    }
+
+    func testTheReadersPanelListsReaderChatsAlone() {
+        XCTAssertEqual(ReaderChatList.readers(everyChat).map(\.id), ["z", "a"])
+    }
+
+    func testAWritingsChatIsNamedByItsWriting() throws {
+        let row = try XCTUnwrap(ListedChat(writing("sunday", "Grace for Sunday")))
+        XCTAssertEqual(row.title, "Grace for Sunday")
+        XCTAssertNil(row.passage)
+        XCTAssertEqual(ListedChat(writing("sunday", ""))?.title, "Tighten the question")
+        XCTAssertEqual(ListedChat(first)?.passage, "Romans 5:20")
+    }
+
+    func testSearchesTheNamesOfBothKinds() {
+        XCTAssertEqual(ids(list("  grace ")), ["z", "writing:sunday"])
+        XCTAssertEqual(ids(list("grace", .writing)), ["writing:sunday"])
+        XCTAssertEqual(ids(list("ROMANS 5")), ["z"])
+        XCTAssertEqual(ids(list("question")), ["a"], "What was first asked of a writing isn't on its row")
         XCTAssertTrue(list("Claude").rows.isEmpty)
     }
 
     func testDisconnectKeepsLastListUntilRefresh() {
-        let stale = list(phase: .unavailable("Lost"), current: false)
-        XCTAssertEqual(stale.status, .stale)
-        XCTAssertEqual(stale.rows, list().rows)
-        XCTAssertEqual(list("nothing", phase: .searching, current: false).status, .stale)
-        XCTAssertEqual(list(current: false).status, .refreshing)
-        XCTAssertEqual(list().status, .current)
-        for paired in [false, true] {
-            let empty = ReaderChatList(chats: [], phase: .searching, paired: paired, current: false, search: "")
-            XCTAssertEqual(empty.status, paired ? .offline : .unpaired)
+        for filter in ChatFilter.allCases {
+            let stale = list("", filter, phase: .unavailable("Lost"), current: false)
+            XCTAssertEqual(stale.status, .stale)
+            XCTAssertEqual(stale.rows, list("", filter).rows)
+            XCTAssertEqual(list("nothing", filter, phase: .searching, current: false).status, .stale)
+            XCTAssertEqual(list("", filter, current: false).status, .refreshing)
+            XCTAssertEqual(list("", filter).status, .current)
+            XCTAssertEqual(list("", filter, phase: .needsCode(host: "Mac", notice: nil)).status, .unpaired)
+            // The last list is still one with only the other kind in it.
+            for only in [first, writing("sunday", "Sunday")] {
+                XCTAssertEqual(list("", filter, chats: [only], phase: .searching, current: false).status, .stale)
+            }
+            for paired in [false, true] {
+                let empty = ChatList(chats: [], phase: .searching, paired: paired, current: false, search: "", filter: filter)
+                XCTAssertEqual(empty.status, paired ? .offline : .unpaired)
+            }
+        }
+    }
+
+    func testSaysWhatThereIsNoneOf() {
+        XCTAssertNil(list().nothing)
+        for filter in ChatFilter.allCases {
+            XCTAssertEqual(list("", filter, chats: []).nothing, .chats(.all))
+            XCTAssertEqual(list("Leviticus", filter).nothing, .matches)
+            XCTAssertEqual(list("", filter, chats: [], current: false).nothing, .yet, "The Mac's list is still to come")
+        }
+        let readers = [first, second], writings = [writing("sunday", "Sunday")]
+        XCTAssertEqual(list("", .writing, chats: readers).nothing, .chats(.writing))
+        XCTAssertEqual(list("", .reader, chats: writings).nothing, .chats(.reader))
+        XCTAssertEqual(list("Romans", .writing, chats: readers).nothing, .chats(.writing), "None to search")
+        XCTAssertEqual(list("", .writing, chats: readers, phase: .searching, current: false).nothing, .chats(.writing))
+        XCTAssertEqual(list("", .writing, chats: readers, current: false).nothing, .yet)
+    }
+
+    /// As a Mac lists a person's own writing beside a copy of it in a module.
+    func testAWritingsChatListedTwiceIsThePersonsOwn() {
+        var copy = writing("abc", "Copy")
+        copy.acceptsMessages = false
+        let own = writing("abc", "Own")
+        for chats in [[first, copy, own, second], [first, own, copy, second]] {
+            XCTAssertEqual(list(chats: chats).rows.map(\.title), ["Grâce", "Own", "A question"])
+            XCTAssertEqual(list(chats: chats).rows.map(\.summary.acceptsMessages), [true, true, true])
+            XCTAssertTrue(list("Copy", chats: chats).rows.isEmpty, "The row left out isn't found")
+        }
+    }
+
+    func testWritingsWhoseIDsDifferByCaseAreTwoRows() {
+        var sameName = first
+        sameName.id = "abc"
+        let rows = list(chats: [writing("abc", "Lower"), writing("ABC", "Upper"), sameName]).rows
+        XCTAssertEqual(rows.map(\.title), ["Lower", "Upper", "Grâce"])
+        XCTAssertEqual(Set(rows.map(\.id)).count, 3)
+    }
+
+    /// Runs with AI features on, as a demo turns them, whatever the setting:
+    /// turned off, they close a client's chat.
+    private func withDemo(_ demo: String, _ body: (AgentRemoteClient) -> Void) {
+        func set(_ name: String?) {
+            UserDefaults.standard.set(name, forKey: "AgentRemoteDemo")
+            NotificationCenter.default.post(name: .userDatabaseDidChange, object: nil)
+        }
+        let before = UserDefaults.standard.string(forKey: "AgentRemoteDemo")
+        set(demo)
+        defer { set(before) }
+        let client = AgentRemoteClient(memory: AgentRemoteMemory(storage: AgentRemoteTests.InMemorySecrets()),
+                                       addressBook: AgentRemoteAddressBook(defaults: suite.defaults))
+        client.start()
+        body(client)
+    }
+
+    /// The ids of two writings can differ only by case, or only in how a
+    /// letter is composed. Neither has the other's chat, draft or question.
+    func testAWritingsChatIsMatchedByItsExactID() {
+        var composed = writing("é", nil)
+        XCTAssertTrue(composed.isAbout(writing: "é"))
+        XCTAssertFalse(composed.isAbout(writing: "e\u{301}"))
+        composed.writingID = nil
+        XCTAssertFalse(composed.isAbout(writing: "é"))
+
+        XCTAssertNotEqual(AgentRemoteClient.newChatKey(writing: "abc"), AgentRemoteClient.newChatKey(writing: "ABC"))
+
+        withDemo("chat") { client in
+            XCTAssertEqual(client.chatSummary(forWriting: "demo-elsewhere")?.id, "demo-elsewhere")
+            XCTAssertNil(client.chatSummary(forWriting: "DEMO-ELSEWHERE"))
+            client.show(chatID: "demo-elsewhere")
+            XCTAssertTrue(client.isChatOpen(aboutWriting: "demo-elsewhere"))
+            XCTAssertFalse(client.isChatOpen(aboutWriting: "DEMO-ELSEWHERE"))
+        }
+        for (id, isOpen) in [("demo", true), ("DEMO", false)] {
+            withDemo("writing-chat") { client in
+                XCTAssertEqual(client.chat?.summary.isAbout(writing: id), isOpen)
+                let key = AgentRemoteClient.newChatKey(writing: id)
+                XCTAssertEqual(client.places(with: key), isOpen ? [key, "demo-w"] : [key])
+                XCTAssertEqual(client.places(with: "demo-w").contains(key), isOpen)
+            }
+        }
+    }
+
+    /// AI features turned off over a writing opened from Chats, as in another
+    /// window: no way back from it leads to Chats.
+    func testAIOffUnderAWritingLeavesNoWayBackToChats() {
+        let ways: [(String, (AppNavigator) -> Void)] = [
+            ("swiping", { $0.stack = [.chats] }), ("Back", { $0.pop() }),
+            ("the Back menu", { $0.pop(to: $0.backList[0]) }),
+            ("a wipe", { _ in NotificationCenter.default.post(name: .personalDataWiped, object: nil) }),
+        ]
+        let writing = Devotional(meta: .init(id: "a", title: "A", created: 1, lastModified: 1))
+        for (name, goBack) in ways {
+            for isOn in [true, false] {
+                var aiEnabled = true
+                let navigator = AppNavigator(aiEnabled: { aiEnabled })
+                navigator.open(.chats)
+                navigator.open(.writing(.init(linked: LinkedWriting(devotional: writing, moduleId: "m"))))
+                aiEnabled = isOn
+                navigator.redirectDisabledChats()
+                XCTAssertEqual(navigator.path.map(\.place), [.chats, .writing], "The writing stays")
+                goBack(navigator)
+                XCTAssertEqual(navigator.path, isOn ? [.chats] : [], name)
+            }
         }
     }
 
@@ -1187,5 +1329,187 @@ final class PhoneCommentaryOpenTests: XCTestCase {
             return XCTFail("Missing front matter")
         }
         XCTAssertEqual(place, .init(moduleID: "volume", bookNumber: 2, sectionID: nil))
+    }
+}
+
+/// A Mac on this device's own loopback, which knows this device by a key and
+/// lists these chats. Each holds one reply, "From" and the Mac's name. It
+/// answers no question asked of it, until told to refuse them.
+@MainActor
+final class LoopbackMac {
+    let host: AgentRemoteClient.Host
+    let address: String
+    let remembered: LampAgentRemoteRememberedHost
+    private let listener: NWListener
+    var chats: [LampAgentRemoteChatSummary]
+    /// The questions asked, in a chat or to begin one.
+    var asked: [String] { sent.map { $0.text ?? $0.newChat?.firstMessage ?? "" } }
+    /// The messages they came in, whole.
+    private(set) var sent: [LampAgentRemoteMessage] = []
+    var requests: [UUID] { sent.compactMap(\.requestID) }
+    /// Where each was to go and what with: the chat, or the writing a new
+    /// one is about; the words chosen in it; and which copy it is.
+    var targets: [String] {
+        sent.map { message in
+            let new = message.newChat
+            let parts: [String?] = [message.chatID ?? new?.writingID ?? "reader's", message.selection ?? new?.selection,
+                         (message.writingRevision ?? new?.writingRevision).map(String.init), message.writingDigest ?? new?.writingDigest]
+            return parts.map { $0 ?? "-" }.joined(separator: " ")
+        }
+    }
+    /// Who each new chat was to be with.
+    var choices: [String] {
+        sent.map { "\($0.newChat?.provider ?? "-") \($0.newChat?.model ?? "-") \($0.newChat?.effort ?? "-")" }
+    }
+    /// Who answers each: the chat's own provider, where there is one.
+    private(set) var answering: [String?] = []
+    /// The requests the snapshots name.
+    var named: Set<UUID> = []
+    var setup: LampAgentRemoteSetup?
+    /// It says nothing on being asked to open a chat.
+    var holdsOpening = false
+    /// The chat the device follows, whose events alone it's sent.
+    private(set) var followed: String?
+    private var unanswered: [UUID] = []
+    private let arrived: AsyncStream<NWConnection>.Continuation
+    private var serving: Task<Void, Never>?
+    private var links: [(host: LampAgentRemoteHostConnection, connection: NWConnection)] = []
+
+    init(_ name: String, chats: [LampAgentRemoteChatSummary]) async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        self.listener = listener
+        self.chats = chats
+        let key = LampAgentRemoteDeviceCredential.generate()
+        remembered = .init(id: name, name: name, deviceID: key.deviceID, deviceKey: key.deviceKey,
+                           hostSecret: LampAgentRemoteHandshake.generateHostSecret(), pairedAt: Date(timeIntervalSince1970: 1))
+        let (connections, arrived) = AsyncStream<NWConnection>.makeStream()
+        self.arrived = arrived
+        listener.newConnectionHandler = { arrived.yield($0) }
+        try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
+            listener.stateUpdateHandler = { [weak listener] state in
+                switch state {
+                case .ready: ready.resume()
+                case .failed(let error): ready.resume(throwing: error)
+                default: return
+                }
+                listener?.stateUpdateHandler = nil
+            }
+            listener.start(queue: .main)
+        }
+        let port = try XCTUnwrap(listener.port)
+        host = .init(id: name, name: name, endpoint: .hostPort(host: "127.0.0.1", port: port))
+        address = "127.0.0.1:\(port.rawValue)"
+        serving = Task { [weak self] in
+            for await connection in connections { self?.serve(connection) }
+        }
+    }
+
+    func stop() {
+        listener.cancel()
+        arrived.finish()
+        serving?.cancel()
+        links.forEach { $0.connection.cancel() }
+    }
+
+    /// Waits until these are the questions it has been asked.
+    func has(_ questions: [String]) async throws {
+        let deadline = Date().addingTimeInterval(60)
+        while asked != questions, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(asked, questions)
+    }
+
+    func refuse(_ code: String = LampAgentRemoteFailure.busy) {
+        for id in unanswered { send(.failed(code, "Busy", requestID: id)) }
+        unanswered = []
+    }
+
+    /// Says a chat isn't there: on being asked for it, or as it's deleted.
+    func lose(_ chatID: String, for request: UUID? = nil) {
+        send(.failed(LampAgentRemoteFailure.notFound, "Gone", requestID: request, chatID: chatID))
+    }
+
+    /// The network goes, with nothing said.
+    func cut() { links.last?.connection.cancel() }
+
+    /// Begins a turn with the question last asked, in a chat open already.
+    func begin(in chatID: String) {
+        guard followed == chatID, let id = unanswered.popLast(), let words = asked.last else { return }
+        let question = LampAgentRemoteChatMessage(role: LampAgentRemoteChatMessage.user, text: words, date: Date(timeIntervalSince1970: 2))
+        send(.event(.init(chatID: chatID, kind: LampAgentRemoteChatEvent.turnStarted, turnID: question.id, message: question, requestID: id)))
+    }
+
+    /// Opens the new chat last asked for, which it doesn't list yet.
+    func start(_ summary: LampAgentRemoteChatSummary) {
+        followed = summary.id
+        send(.snapshot(.init(summary: summary, messages: []), requestID: unanswered.last))
+    }
+
+    /// Opens a chat afresh on the device, as it is listed now.
+    func show(_ chatID: String, for request: UUID? = nil) {
+        guard let summary = chats.first(where: { $0.id == chatID }) else { return }
+        let reply = LampAgentRemoteChatMessage(role: LampAgentRemoteChatMessage.assistant, text: "From \(host.name)",
+                                               date: Date(timeIntervalSince1970: 1))
+        send(.snapshot(.init(summary: summary, messages: [reply], askedBy: named.map { .init(messageID: UUID(), requestID: $0) }), requestID: request))
+    }
+
+    private func send(_ message: LampAgentRemoteMessage) {
+        guard let last = links.indices.last else { return }
+        perform(links[last].host.seal(message), last)
+    }
+
+    private func perform(_ effects: [LampAgentRemoteHostConnection.Effect], _ link: Int) {
+        let connection = links[link].connection
+        for effect in effects {
+            switch effect {
+            case .send(let data): connection.send(content: data, completion: .contentProcessed { _ in })
+            case .received(let message): answer(message, link)
+            case .close: connection.cancel()
+            default: break
+            }
+        }
+    }
+
+    private func answer(_ message: LampAgentRemoteMessage, _ link: Int) {
+        switch message.kind {
+        case .listChats: perform(links[link].host.seal(.chats(chats)), link)
+        case .getSetup: if let setup { perform(links[link].host.seal(.setup(setup)), link) }
+        case .openChat:
+            followed = message.chatID
+            guard let id = message.chatID, !holdsOpening else { return }
+            if chats.contains(where: { $0.id == id }) { show(id, for: message.requestID) } else { lose(id, for: message.requestID) }
+        case .setChoices:
+            guard let index = chats.firstIndex(where: { $0.id == message.chatID }) else { return }
+            chats[index].provider = message.choices?.provider ?? chats[index].provider
+            show(chats[index].id, for: message.requestID)
+        case .closeChat: followed = nil
+        case .send, .startChat:
+            if let new = message.newChat { followed = new.writingID.map { "writing:" + $0 } ?? "new" }
+            sent.append(message)
+            let chat = chats.first { $0.id == message.chatID || $0.writingID != nil && $0.writingID == message.newChat?.writingID }
+            answering.append(chat?.provider ?? message.newChat?.provider)
+            if let id = message.requestID { unanswered.append(id) }
+        default: break
+        }
+    }
+
+    private func serve(_ connection: NWConnection) {
+        links.append((.init(hostSecret: remembered.hostSecret), connection))
+        connection.start(queue: .main)
+        connection.send(content: links[links.count - 1].host.opening, completion: .contentProcessed { _ in })
+        receive(on: connection, links.count - 1)
+    }
+
+    private func receive(on connection: NWConnection, _ link: Int) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
+            MainActor.assumeIsolated {
+                guard let self, let data, error == nil else { return connection.cancel() }
+                let known = LampAgentRemoteCredential.device(.init(deviceID: self.remembered.deviceID, deviceKey: self.remembered.deviceKey))
+                var pairing: LampAgentRemotePairingWindow?
+                self.perform(self.links[link].host.receive(data, trusted: [known].compactMap { $0 }, pairing: &pairing), link)
+                if isComplete { connection.cancel() } else { self.receive(on: connection, link) }
+            }
+        }
     }
 }

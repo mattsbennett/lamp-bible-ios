@@ -46,6 +46,8 @@ final class AppNavigator {
     struct Return: Equatable {
         let writing: OpenWriting
         let asksAssistant: Bool
+        /// Which of the assistant's chats, where it was chosen in a list.
+        var chosen = AgentRemoteChosenChat()
         private let request = UUID()
     }
 
@@ -196,6 +198,7 @@ final class AppNavigator {
         let request: Request
         var writing: OpenWriting?
         var opensAssistant = false
+        var chosen = AgentRemoteChosenChat()
         /// Whether the writing is open here, and its assistant is waited for.
         var isOpen = false
         /// The looks running that found something over it, and nothing sliding.
@@ -212,7 +215,7 @@ final class AppNavigator {
         func hash(into hasher: inout Hasher) { hasher.combine(depth) }
     }
 
-    private let aiEnabled: @MainActor () -> Bool
+    let aiEnabled: @MainActor () -> Bool
 
     init(aiEnabled: @escaping @MainActor () -> Bool = { AIFeatures.shared.isEnabled }) {
         self.aiEnabled = aiEnabled
@@ -235,8 +238,11 @@ final class AppNavigator {
         if case .writing = held?.request.wanted { held = nil }
         path.removeAll { if case .writing = $0 { true } else { false } }
         sheets.removeAll { $0.item.writing != nil }
+        redirectDisabledChats()
     }
 
+    /// Chats can be under a writing opened from it as AI features are turned
+    /// off, so each way back asks too.
     func redirectDisabledChats() {
         if path.last == .chats && !aiEnabled() { path.removeLast() }
     }
@@ -563,8 +569,8 @@ final class AppNavigator {
         switch levels(over: place) {
         case nil: held?.covered = 0
         case 0?:
+            returned = Return(writing: writing, asksAssistant: true, chosen: held?.chosen ?? .init())
             held = nil
-            returned = Return(writing: writing, asksAssistant: true)
         default:
             held?.covered += 1
             if held?.covered == 2 { held = nil }
@@ -640,6 +646,7 @@ final class AppNavigator {
     }
 
     private func followHeld(_ held: Held) {
+        if held.opensAssistant, !aiEnabled() { self.held = nil; return }
         if held.isOpen, let writing = held.writing { return followOpen(writing) }
         if isDismissed(held.request.origin) { self.held = nil; return }
         switch held.request.wanted {
@@ -659,7 +666,8 @@ final class AppNavigator {
     }
 
     private func hold(_ request: Request, _ writing: LinkedWriting? = nil, isOpen: Bool = false) {
-        held = Held(request: request, writing: writing?.open, opensAssistant: writing?.opensAssistant ?? false, isOpen: isOpen)
+        held = Held(request: request, writing: writing?.open, opensAssistant: writing?.opensAssistant ?? false,
+                    chosen: writing?.chosen ?? .init(), isOpen: isOpen)
         for (form, _) in liveForms { form.save?() }
         keepLooking()
     }
@@ -669,7 +677,7 @@ final class AppNavigator {
     @ObservationIgnored private var linkElsewhere: UUID?
 
     /// Going anywhere gives up what is still on its way.
-    private func giveUpLink() {
+    func giveUpLink() {
         // A host's weak reference goes nil before its deinit task can run.
         for registration in coverHosts where registration.host == nil { coverRemoved(registration.id) }
         writingLoad?.cancel()
@@ -737,6 +745,7 @@ final class AppNavigator {
             if path.starts(with: newValue) {
                 giveUpLink()
                 path = newValue
+                redirectDisabledChats()
             } else if let screen = newValue.last {
                 open(screen)
             }
@@ -853,6 +862,8 @@ final class AppNavigator {
 
     private func take(_ step: Step, _ writing: Writing, for request: Request) {
         let linked = writing.linked
+        // One asked for with its assistant is nothing without it.
+        guard !linked.opensAssistant || aiEnabled() else { return }
         switch step {
         case .none: return
         case .wait: return hold(request, linked)

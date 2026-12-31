@@ -1040,10 +1040,17 @@ struct StudyUITestLibrary {
             provider: "claude", providerName: "Claude", model: "opus", updatedAt: .now, acceptsMessages: true
         )
         first.reading = .init(verse: 1_001_003, translationID: "BSB")
+        func writing(_ id: String, _ title: String, asked: String, hoursAgo: Double, own: Bool = true) -> LampAgentRemoteChatSummary {
+            .init(id: "writing:" + id, title: asked, subtitle: title, kind: LampAgentRemoteChatSummary.writing, writingID: id,
+                  provider: "claude", providerName: "Claude", model: "opus",
+                  updatedAt: .now.addingTimeInterval(-3600 * hoursAgo), acceptsMessages: own)
+        }
         return [
             first,
-            .init(id: "draft", title: "Edit my draft", kind: LampAgentRemoteChatSummary.writing, writingID: "draft",
-                  provider: "codex", providerName: "Codex", acceptsMessages: true),
+            writing("garden", "In the garden", asked: "Shorten the opening", hoursAgo: 1),
+            // This device holds no such writing.
+            writing("draft", "Psalm 23: The Lord Is My Shepherd", asked: "Edit my draft", hoursAgo: 2),
+            writing("published", "Morning by Morning", asked: "What is this about?", hoursAgo: 3, own: false),
             .init(id: "parables", title: "Parables of the kingdom", kind: LampAgentRemoteChatSummary.reader,
                   provider: "codex", providerName: "Codex", updatedAt: .now.addingTimeInterval(-86400), acceptsMessages: true)
         ]
@@ -1222,6 +1229,17 @@ struct StudyUITestLibrary {
         if marked {
             try LibrarySyncPass.reviewStore.save(LampWritingReview(writingID: writing.id)
                 .markingAssistantChange(from: paragraphs("stream"), to: paragraphs("river")))
+        }
+
+        if ProcessInfo.processInfo.arguments.contains("-lamp-installed-writing") {
+            let page = Devotional(meta: DevotionalMeta(id: "published", title: "Morning by Morning"),
+                                  markdownContent: "New mercies I see.")
+            let file = root.appendingPathComponent("daily.lamp")
+            try LampPersonalWritingFile.archive(
+                [WritingStore.libraryWriting(page, moduleId: "daily", moduleName: "Daily")], moduleID: "daily", name: "Daily"
+            ).write(to: file)
+            _ = try await store.phone.conversionLibrary.install(from: file)
+            try await store.phone.load()
         }
 
         let marks = ProcessInfo.processInfo.environment["LAMP_TEST_MARKS"]

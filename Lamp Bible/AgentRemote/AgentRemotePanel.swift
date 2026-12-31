@@ -13,6 +13,8 @@ struct AgentRemoteWriting: Equatable, Identifiable {
     var syncFirst = false
     /// Saved here on asking, so what's sent is this device's own edit.
     var savedHere = false
+    /// The chat it was opened for. No other is shown, nor sent to.
+    var chosen = AgentRemoteChosenChat()
 }
 
 /// What the writing's chat says while it holds sending for sync.
@@ -85,7 +87,10 @@ struct WritingKeptBackLine: View {
 struct AskAssistantSheet: View {
     let writing: AgentRemoteWriting
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var client = AgentRemoteClient.shared
+    @ObservedObject var client = AgentRemoteClient.shared
+    var store = WritingStore.shared
+    /// The person's own choice of a Mac here stands, whichever the chat was on.
+    @State private var choseMac = false
     @ObservedObject private var sync = SyncCoordinator.shared
     /// Why sending waits, while the writing's sync is waited on.
     @State private var syncHeld: String?
@@ -101,9 +106,12 @@ struct AskAssistantSheet: View {
                 reading: LampAgentRemoteReading(),
                 referenceLabel: writing.title,
                 toolText: .current,
-                writing: writing,
+                writing: asked,
                 sendingHeld: keptBack == nil ? syncHeld : nil,
-                keptBack: keptBack
+                keptBack: keptBack,
+                onChoseMac: { choseMac = true },
+                client: client,
+                store: store
             )
             .task {
                 guard writing.syncFirst else { return }
@@ -127,10 +135,16 @@ struct AskAssistantSheet: View {
         .presentationDetents([.medium, .large])
     }
 
+    private var asked: AgentRemoteWriting {
+        var asked = writing
+        if choseMac { asked.chosen.mac = nil }
+        return asked
+    }
+
     /// The assistant answering in the writing's chat, once it's open.
     private var answeringName: String? {
-        guard let chat = client.chat,
-              chat.summary.writingID?.caseInsensitiveCompare(writing.id) == .orderedSame else { return nil }
+        guard !client.isOnAnotherMac(than: asked.chosen.mac), let chat = client.chat,
+              chat.summary.isAbout(writing: writing.id, isInstalled: writing.chosen.isInstalled) else { return nil }
         return chat.summary.providerName
     }
 
@@ -246,8 +260,13 @@ struct AgentRemotePanel: View {
     var keptBack: String?
     /// Tries again what holds sending, when it failed.
     var onRetryHeld: (() -> Void)?
+    /// The person chose which Mac to use.
+    var onChoseMac: () -> Void = {}
 
-    @ObservedObject private var client = AgentRemoteClient.shared
+    @ObservedObject var client = AgentRemoteClient.shared
+    var store = WritingStore.shared
+    /// The writing has taken the place of what the Mac had open.
+    @State private var isBegun = false
     /// The writing's chat has been found and opened once: after that, list
     /// changes don't open it again over a chat opened elsewhere.
     @State private var openedWritingChat = false
@@ -259,9 +278,6 @@ struct AgentRemotePanel: View {
     @State private var scannerError: String?
     @FocusState private var composerFocused: Bool
     @FocusState private var codeFocused: Bool
-    /// A writing's message between Send and its stamp being read: it's
-    /// already this chat's, on the provider it has, so who answers is held.
-    @State private var stampingSend = false
     /// The panel's height, which the opened setup takes at most a part of.
     @State private var panelHeight: CGFloat = 0
     /// The room a waiting request's card has.
@@ -294,20 +310,20 @@ struct AgentRemotePanel: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
         }
         .onAppear {
-            if writing != nil { selection = writing?.selection }
-            // Another chat left open isn't this writing's: its draft and
-            // composer would be that chat's.
-            if writing != nil, client.openChatID != nil, !showsWritingChat { client.closeChat() }
+            begin()
             client.panelAppeared()
             openWritingChat()
         }
         // The writing's chat, once the Mac's list says it has one, or
         // once connected with a list kept from before.
         .onChange(of: client.chats) { openWritingChat() }
+        // Refused while another chat was being started, which may change
+        // nothing else.
+        .onChange(of: client.isStartingChat) { openWritingChat() }
         .onChange(of: client.phase) { _, phase in
             // Connected again, perhaps to another Mac: its copy of the
             // writing's chat is looked for afresh.
-            if case .connected = phase {} else { openedWritingChat = false }
+            if case .connected = phase { begin() } else { openedWritingChat = false }
             openWritingChat()
         }
         .onDisappear {
@@ -341,15 +357,35 @@ struct AgentRemotePanel: View {
         case let .needsCode(host, notice):
             pairing(host: host, notice: notice)
         case .connected:
-            if writing != nil {
-                if showsWritingChat { chatView } else { writingStart }
+            if isOnAnotherMac {
+                unavailable("The Mac this chat is on wasn’t found. Choose the Mac to use.", retry: nil)
+            } else if let writing {
+                if showsWritingChat {
+                    chatView
+                } else if !writing.chosen.isInstalled {
+                    writingStart
+                } else if client.hasCurrentList, !client.isStartingChat {
+                    // One chat is open at a time, for every window: another's
+                    // isn't taken from it without being asked.
+                    let isListed = client.chatSummary(forWriting: writing.id, isInstalled: true) != nil
+                    unavailable(
+                        isListed ? "Another chat was opened in place of this one." : "This chat isn’t on \(hostName ?? "your Mac").",
+                        action: isListed ? "Open This Chat" : "Try Again"
+                    ) {
+                        openedWritingChat = false
+                        client.refreshChats()
+                        openWritingChat()
+                    }
+                } else {
+                    waiting("Opening the chat…")
+                }
             } else if client.openChatID != nil {
                 chatView
             } else {
                 chatList
             }
         case let .unavailable(message):
-            unavailable(message)
+            unavailable(message) { client.retry() }
         }
     }
 
@@ -432,6 +468,7 @@ struct AgentRemotePanel: View {
 
     private func pairWithTypedCode() {
         guard LampPresentationRemotePairing.normalizedCode(code) != nil else { return }
+        onChoseMac()
         client.pair(code: code)
         code = ""
     }
@@ -445,6 +482,7 @@ struct AgentRemotePanel: View {
                     onCode: { payload in
                         showingScanner = false
                         guard let scanned = LampAgentRemoteHandshake.code(fromQRPayload: payload) else { return }
+                        onChoseMac()
                         client.pair(code: scanned, addresses: LampAgentRemoteHandshake.addresses(fromQRPayload: payload))
                     },
                     onFailure: { message in
@@ -480,7 +518,7 @@ struct AgentRemotePanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func unavailable(_ message: String) -> some View {
+    private func unavailable(_ message: String, action: String = "Try Again", retry: (() -> Void)?) -> some View {
         ScrollView {
             VStack(spacing: 14) {
                 Image(systemName: "desktopcomputer.trianglebadge.exclamationmark")
@@ -491,8 +529,10 @@ struct AgentRemotePanel: View {
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Try Again") { client.retry() }
-                    .buttonStyle(.borderedProminent)
+                if let retry {
+                    Button(action, action: retry)
+                        .buttonStyle(.borderedProminent)
+                }
                 Button("Choose Another Mac") { client.chooseAnotherHost() }
                     .font(.footnote)
                 // Bonjour blocked or empty, the Macs at an address are still
@@ -516,6 +556,7 @@ struct AgentRemotePanel: View {
         VStack(spacing: 0) {
             ForEach(hosts) { host in
                 Button {
+                    onChoseMac()
                     client.connect(to: host)
                 } label: {
                     HStack {
@@ -574,7 +615,7 @@ struct AgentRemotePanel: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("Connect") {
-                if !client.connect(toAddress: typedAddress) { addressRefused = true }
+                if client.connect(toAddress: typedAddress) { onChoseMac() } else { addressRefused = true }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -627,8 +668,8 @@ struct AgentRemotePanel: View {
                         .padding(.vertical, 12)
                 }
 
-                if let unsent = client.unsent[AgentRemoteClient.newChatKey] {
-                    unsentView(unsent, key: AgentRemoteClient.newChatKey)
+                ForEach(client.asked(in: [AgentRemoteClient.newChatKey])) { question in
+                    questionView(question)
                         .padding(.horizontal, 16)
                         .padding(.bottom, 8)
                 }
@@ -657,15 +698,15 @@ struct AgentRemotePanel: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 AgentChatSetupBar(
-                    client: client, kind: LampAgentRemoteChatSummary.reader, summary: nil,
+                    client: client, kind: LampAgentRemoteChatSummary.reader, summary: nil, place: AgentRemoteClient.newChatKey,
                     about: referenceLabel, translation: reading.translationID,
                     maxExpandedHeight: setupRoom
                 )
                 composer(
                 prompt: "Ask about \(referenceLabel)…",
                 isRunning: client.isStartingChat,
-                canSend: !client.isStartingChat && client.unsent[AgentRemoteClient.newChatKey] == nil,
-                onSend: { if client.startChat(draft, reading: reading) { draft = "" } },
+                canSend: client.canAsk(in: AgentRemoteClient.newChatKey),
+                onSend: { client.ask(in: AgentRemoteClient.newChatKey, reading: reading) },
                 onStop: nil
                 )
             }
@@ -755,7 +796,8 @@ struct AgentRemotePanel: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        if chat.summary.writingID != nil {
+                        // A writing from a module takes no change.
+                        if chat.summary.writingID != nil, chat.summary.acceptsMessages {
                             Text("What the assistant changes in the writing arrives with your library’s next sync.")
                                 .font(.footnote)
                                 .foregroundStyle(LampTheme.caption)
@@ -763,18 +805,7 @@ struct AgentRemotePanel: View {
                         ForEach(chat.messages) { message in
                             messageView(message)
                         }
-                        if let sending = chat.sending {
-                            userBubble(sending)
-                                .opacity(0.6)
-                        }
-                        if let unsent = client.unsent[chat.id] {
-                            unsentView(unsent, key: chat.id)
-                        }
-                        // A first message for this writing that didn't go:
-                        // sent again, it goes on in this chat.
-                        if let writing, let unsent = client.unsent[AgentRemoteClient.newChatKey(writing: writing.id)] {
-                            unsentView(unsent, key: AgentRemoteClient.newChatKey(writing: writing.id))
-                        }
+                        ForEach(questions(in: chat)) { questionView($0) }
                         if let partial = chat.partialReply, !partial.isEmpty {
                             assistantText(partial)
                         }
@@ -806,7 +837,7 @@ struct AgentRemotePanel: View {
                 .onAppear { proxy.scrollTo(Self.chatEnd, anchor: .bottom) }
                 .onChange(of: chat.messages.count) { proxy.scrollTo(Self.chatEnd, anchor: .bottom) }
                 .onChange(of: chat.partialReply) { proxy.scrollTo(Self.chatEnd, anchor: .bottom) }
-                .onChange(of: chat.sending) { proxy.scrollTo(Self.chatEnd, anchor: .bottom) }
+                .onChange(of: questions(in: chat)) { proxy.scrollTo(Self.chatEnd, anchor: .bottom) }
                 // Said once the card has gone: in view, or a vanished card
                 // could pass for an answer taken.
                 .onChange(of: chat.approvalNotice) { proxy.scrollTo(Self.chatEnd, anchor: .bottom) }
@@ -832,24 +863,35 @@ struct AgentRemotePanel: View {
                     // sent while a turn runs, and the card has Stop.
                     if chat.approvals.isEmpty {
                     AgentChatSetupBar(
-                        client: client, kind: chat.summary.kind, summary: chat.summary,
+                        client: client, kind: chat.summary.kind, summary: chat.summary, place: chat.id,
                         about: chat.summary.writingID != nil ? (writing?.title ?? chat.summary.subtitle ?? "This writing") : referenceLabel,
                         translation: chat.summary.writingID != nil ? nil : reading.translationID,
                         // A message on its way holds the chat's provider too:
                         // the Mac may still be preparing its turn.
-                        isRunning: chat.isRunning || chat.sending != nil || stampingSend,
+                        isRunning: chat.isRunning || client.isAsking(in: chat.id),
                         maxExpandedHeight: setupRoom
                     )
+                    if isFromModule(chat.summary) {
+                        Text("A writing from a module can’t be changed")
+                            .font(.footnote)
+                            .foregroundStyle(LampTheme.caption)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .background(.bar)
+                    } else {
                     if chat.summary.writingID != nil { selectionLine }
                     composer(
                         prompt: composerPrompt(for: chat.summary),
                         isRunning: chat.isRunning,
-                        canSend: chat.summary.acceptsMessages && !chat.isRunning && chat.sending == nil
-                            && !client.isChangingChoices
-                            && client.unsent[chat.id] == nil && sendingHeld == nil,
-                        onSend: { sendInOpenChat(chat.summary) },
+                        canSend: client.canAsk(in: chat.id) && sendingHeld == nil,
+                        onSend: {
+                            let writingID = chat.summary.writingID
+                            client.ask(in: chat.id, about: writingID, reading: writingID == nil ? reading : nil, store: store)
+                        },
                         onStop: { client.cancel() }
                     )
+                    }
                     }
                 }
             }
@@ -1017,21 +1059,32 @@ struct AgentRemotePanel: View {
 
     // MARK: - A writing's chat
 
-    /// Whether the chat open is this writing's: the one the Mac's list gives
-    /// it, or the one a first message just began.
+    private var isOnAnotherMac: Bool { client.isOnAnotherMac(than: writing?.chosen.mac) }
     private var showsWritingChat: Bool {
-        guard let writing, let openChatID = client.openChatID else { return false }
-        if client.chat?.summary.writingID?.caseInsensitiveCompare(writing.id) == .orderedSame { return true }
-        return client.chatSummary(forWriting: writing.id)?.id == openChatID
+        guard let writing, !isOnAnotherMac else { return false }
+        return client.isChatOpen(aboutWriting: writing.id, isInstalled: writing.chosen.isInstalled)
+    }
+
+    /// Takes the place of what is open, once on the Mac the writing's chat is
+    /// on: another's draft, and the chat open there, stay as they are.
+    private func begin() {
+        guard let writing, !isBegun,
+              writing.chosen.mac == nil || client.chatsHostSecret == writing.chosen.mac else { return }
+        isBegun = true
+        // Nothing is asked about a writing that can only be read.
+        if !writing.chosen.isInstalled { selection = writing.selection }
+        // Another chat left open isn't this writing's: its draft and
+        // composer would be that chat's.
+        if client.openChatID != nil, !showsWritingChat { client.closeChat() }
     }
 
     /// Opens the writing's chat on the Mac when the list shows it has one.
     private func openWritingChat() {
-        guard let writing, !openedWritingChat, client.phase == .connected(hostName ?? ""), !client.isStartingChat,
-              let summary = client.chatSummary(forWriting: writing.id) else { return }
+        guard let writing, !openedWritingChat, !isOnAnotherMac, client.phase == .connected(hostName ?? ""), !client.isStartingChat,
+              let summary = client.chatSummary(forWriting: writing.id, isInstalled: writing.chosen.isInstalled) else { return }
         openedWritingChat = true
         guard client.openChatID != summary.id else { return }
-        client.open(summary.id, carryingDraftFrom: AgentRemoteClient.newChatKey(writing: writing.id))
+        client.open(summary.id, carryingDraftFrom: writing.chosen.isInstalled ? nil : AgentRemoteClient.newChatKey(writing: writing.id))
     }
 
     /// Asking about a writing that has no chat yet: the first message begins
@@ -1048,9 +1101,7 @@ struct AgentRemotePanel: View {
                 if let problem = client.listProblem {
                     problemText(problem)
                 }
-                if let writing, let unsent = client.unsent[AgentRemoteClient.newChatKey(writing: writing.id)] {
-                    unsentView(unsent, key: AgentRemoteClient.newChatKey(writing: writing.id))
-                }
+                ForEach(client.asked(in: [newChatKey])) { questionView($0) }
             }
             .padding(.horizontal, 16)
             .padding(.top, 16)
@@ -1059,40 +1110,16 @@ struct AgentRemotePanel: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 AgentChatSetupBar(
-                    client: client, kind: LampAgentRemoteChatSummary.writing, summary: nil,
+                    client: client, kind: LampAgentRemoteChatSummary.writing, summary: nil, place: newChatKey,
                     about: writing?.title ?? "This writing",
-                    isRunning: stampingSend,
                     maxExpandedHeight: setupRoom
                 )
                 selectionLine
                 composer(
                     prompt: "Ask about this writing…",
                     isRunning: client.isStartingChat,
-                    canSend: !client.isStartingChat && sendingHeld == nil
-                        && writing.map { client.unsent[AgentRemoteClient.newChatKey(writing: $0.id)] == nil } == true,
-                    onSend: {
-                        guard let writing else { return }
-                        let words = draft
-                        let chosen = selection
-                        let destination = draftDestination
-                        stampingSend = true
-                        Task {
-                            defer { stampingSend = false }
-                            guard let stamp = await AgentRemoteWritingStamp.current(writingID: writing.id) else {
-                                client.keepUnstamped(
-                                    words, selection: chosen, writingID: writing.id, key: destination, startsChat: true
-                                )
-                                clearSent(words, chosen: chosen, from: destination)
-                                return
-                            }
-                            if client.startWritingChat(
-                                words, writingID: writing.id, selection: chosen,
-                                writingRevision: stamp.revision, writingDigest: stamp.digest
-                            ) {
-                                clearSent(words, chosen: chosen, from: destination)
-                            }
-                        }
-                    },
+                    canSend: client.canAsk(in: newChatKey) && sendingHeld == nil,
+                    onSend: { client.ask(in: newChatKey, about: writing?.id, store: store) },
                     onStop: nil
                 )
             }
@@ -1152,51 +1179,22 @@ struct AgentRemotePanel: View {
         }
     }
 
+    /// A writing's chat that takes no messages. What was asked about one of
+    /// the person's own with its ID isn't its.
+    private func isFromModule(_ summary: LampAgentRemoteChatSummary) -> Bool {
+        summary.writingID != nil && !summary.acceptsMessages
+    }
+
+    private func questions(in chat: AgentRemoteChat) -> [AgentRemoteQuestion] {
+        isFromModule(chat.summary) ? [] : client.asked(in: client.places(with: chat.id))
+    }
+
     private func composerPrompt(for summary: LampAgentRemoteChatSummary) -> String {
         if summary.acceptsMessages {
             return summary.writingID != nil ? "Ask about this writing…" : "Ask about \(referenceLabel)…"
         }
-        // A writing that came in a module, or a chat the Mac keeps to itself.
-        return summary.writingID != nil ? "A writing from a module can’t be changed" : "Continue this chat on your Mac"
-    }
-
-    /// A message in the open chat: with the reader's place for a reader
-    /// chat, with the chosen words for a writing's.
-    private func sendInOpenChat(_ summary: LampAgentRemoteChatSummary) {
-        guard let writingID = summary.writingID else {
-            if client.send(draft, reading: reading) { draft = "" }
-            return
-        }
-        // About a writing: with its revision and digest as stored now.
-        let words = draft
-        let chosen = selection
-        let destination = draftDestination
-        let known = Set(client.chat?.id == summary.id ? client.chat?.messages.map(\.id) ?? [] : [])
-        stampingSend = true
-        Task {
-            defer { stampingSend = false }
-            let sent = await AgentRemoteWritingStamp.sendIfReadable(writingID: writingID) { revision, digest in
-                client.send(
-                    words, reading: nil, selection: chosen,
-                    writingRevision: revision, writingDigest: digest, inChat: summary.id
-                )
-            }
-            if sent == nil {
-                client.keepUnstamped(words, selection: chosen, writingID: writingID, key: summary.id, startsChat: false, known: known)
-            }
-            if sent != false { clearSent(words, chosen: chosen, from: destination) }
-        }
-    }
-
-    /// Takes words that went (or were kept as not sent) out of the composer:
-    /// where they were written, and where they've moved since, as when the
-    /// writing's chat turned up while they were on their way. Words written
-    /// meanwhile stay.
-    private func clearSent(_ words: String, chosen: String?, from destination: String) {
-        for place in Set([destination, draftDestination]) {
-            if client.draft(for: place) == words { client.setDraft("", for: place) }
-            if client.selection(for: place) == chosen { client.setSelection(nil, for: place) }
-        }
+        // A chat the Mac keeps to itself.
+        return "Continue this chat on your Mac"
     }
 
     private func chatHeader(_ chat: AgentRemoteChat) -> some View {
@@ -1365,42 +1363,32 @@ struct AgentRemotePanel: View {
         return cache
     }()
 
-    /// A message that didn't go, with what went wrong and the two ways on.
-    private func unsentView(_ unsent: AgentRemoteClient.Unsent, key: String) -> some View {
-        VStack(alignment: .trailing, spacing: 6) {
-            userBubble(unsent.words)
-                .opacity(0.6)
-            problemText("Not sent. \(unsent.problem)")
-            HStack(spacing: 16) {
-                Button("Edit") {
-                    if let kept = client.takeUnsent(key) {
-                        draft = draft.isEmpty ? kept.words : draft + "\n" + kept.words
-                        if let chosen = kept.selection { selection = chosen }
+    /// A question on its way, or one that didn't go, with what went wrong and
+    /// the two ways on.
+    @ViewBuilder
+    private func questionView(_ question: AgentRemoteQuestion) -> some View {
+        if let problem = question.problem {
+            VStack(alignment: .trailing, spacing: 6) {
+                userBubble(question.words)
+                    .opacity(0.6)
+                problemText("Not sent. \(problem)")
+                HStack(spacing: 16) {
+                    Button("Edit") {
+                        guard let question = client.takeBack(question.id) else { return }
+                        draft = draft.isEmpty ? question.words : draft + "\n" + question.words
+                        if let chosen = question.selection { selection = chosen }
                     }
+                    Button("Try Again") { client.tryAgain(question.id, store: store) }
+                        .disabled(!client.canTryAgain(question) || sendingHeld != nil)
                 }
-                Button("Try Again") {
-                    let writingID = unsent.writingID ?? client.chat?.summary.writingID
-                    Task {
-                        var stamp: (revision: Int?, digest: String?) = (nil, nil)
-                        if let writingID {
-                            guard let read = await AgentRemoteWritingStamp.current(writingID: writingID) else {
-                                client.keepProblem(AgentRemoteWritingStamp.unreadable, forUnsent: key)
-                                return
-                            }
-                            stamp = (read.revision, read.digest)
-                        }
-                        client.resend(
-                            key, reading: writingID == nil ? reading : nil,
-                            writingRevision: stamp.revision, writingDigest: stamp.digest
-                        )
-                    }
-                }
-                    .disabled(client.chat?.isRunning == true || client.isStartingChat || sendingHeld != nil)
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.borderless)
             }
-            .font(.footnote.weight(.semibold))
-            .buttonStyle(.borderless)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+            userBubble(question.words)
+                .opacity(0.6)
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     private func problemText(_ text: String) -> some View {
@@ -1536,6 +1524,8 @@ struct AgentChatSetupBar: View {
     let kind: String
     /// The open chat, or nil for the chat the composer begins.
     let summary: LampAgentRemoteChatSummary?
+    /// The chat's id, or the key of the new chat.
+    let place: String
     /// What the chat is about: the passage, or the writing.
     let about: String
     /// The translation a reader chat's passage is read in.
@@ -1605,7 +1595,7 @@ struct AgentChatSetupBar: View {
     // MARK: What it runs with
 
     private var chosenForNewChat: LampAgentRemoteChoices {
-        client.newChatChoices[kind] ?? LampAgentRemoteChoices()
+        client.newChatChosen(kind: kind, at: place)
     }
 
     private var providerID: String? {
@@ -1645,13 +1635,7 @@ struct AgentChatSetupBar: View {
         client.setup?.provider(providerID)?.shortName ?? summary?.providerName ?? "Your Mac"
     }
 
-    /// An open chat can't be moved while it replies, or while a move is on
-    /// its way.
-    private var canChoose: Bool {
-        guard let summary else { return !client.isStartingChat && !isRunning }
-        return !isRunning && !client.isChangingChoices && summary.acceptsMessages
-            && client.unsent[summary.id] == nil
-    }
+    private var canChoose: Bool { client.canChoose(in: place) }
 
     private func apply(_ change: LampAgentRemoteChoices) {
         if summary != nil {
@@ -1661,7 +1645,7 @@ struct AgentChatSetupBar: View {
             if change.provider == nil { change.provider = providerID }
             client.setChoices(change)
         } else {
-            client.chooseForNewChat(change, kind: kind)
+            client.chooseForNewChat(change, kind: kind, at: place)
         }
     }
 

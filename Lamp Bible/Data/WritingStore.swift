@@ -280,7 +280,22 @@ struct WritingStore {
         return entry
     }
 
-    // A link or a Mac chat can spell a UUID differently.
+    @concurrent nonisolated func heldWriting(id: String) async throws -> LampDevotional? {
+        try await library.heldWriting(id: id)
+    }
+
+    /// The writing with exactly this id: one of the person's own or, where
+    /// `isInstalled`, one in a module that can only be read. Neither stands in
+    /// for the other.
+    @concurrent nonisolated func writing(id: String, isInstalled: Bool) async throws -> DevotionalEntry? {
+        let library = try library
+        let found = isInstalled ? try await library.installedWriting(id: id) : try await library.heldWriting(id: id)
+        let entry = try found.map { try Self.entry($0) }
+        await afterRead()
+        return entry
+    }
+
+    // A link can spell a UUID differently.
     @concurrent nonisolated func heldWriting(spelled id: String) async throws -> LampDevotional? {
         for spelling in [id, id.uppercased(), id.lowercased()] {
             if let writing = try await library.heldWriting(id: spelling) { return writing }

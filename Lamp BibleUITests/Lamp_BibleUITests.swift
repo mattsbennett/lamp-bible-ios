@@ -524,11 +524,52 @@ final class Lamp_BibleUITests: XCTestCase {
     func testLibraryOpensReaderChat() {
         let study = StudyReaderUI()
         study.openChats()
-        XCTAssertFalse(study.app.buttons["lamp.chats.draft"].exists)
         study.tap("lamp.chats.light")
         XCTAssertTrue(study.app.buttons["lamp.study.chatBack"].firstMatch.waitForExistence(timeout: 15),
                       "Chat did not cover the pane")
         XCTAssertTrue(study.app.staticTexts["The first day"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    /// A writing's chat opens over its writing, one in an installed module
+    /// too, and Back from there is Chats as it was left. One this device
+    /// hasn't got says so.
+    @MainActor
+    func testLibraryOpensWritingChatsAndComesBack() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments.append("-lamp-installed-writing")
+        study.openChats()
+        func row(_ id: String) -> XCUIElement { app.buttons["lamp.chats." + id].firstMatch }
+        XCTAssertTrue(row("writing:garden").exists, "All leaves the writing chats out")
+        app.segmentedControls.buttons["Writing"].firstMatch.tap()
+        XCTAssertTrue(row("light").waitForNonExistence(timeout: 8), "A reader chat is listed with the writing chats")
+
+        for (id, title) in [("garden", "In the garden"), ("published", "Morning by Morning")] {
+            row("writing:" + id).tap()
+            let chat = app.navigationBars.matching(NSPredicate(format: "identifier CONTAINS %@", title)).firstMatch
+            XCTAssertTrue(chat.waitForExistence(timeout: 20), "\(title) didn't open with its chat")
+            XCTAssertTrue(chat.staticTexts["Claude"].waitForExistence(timeout: 10), "The chat over \(title) isn't its own")
+            XCTAssertEqual(app.staticTexts["What the assistant changes in the writing arrives with your library’s next sync."].exists,
+                           id == "garden", "Only a writing the assistant can change says how its changes arrive")
+            keepScreenshot("writing-chat-" + id)
+            app.navigationBars.buttons["Close"].firstMatch.tap()
+            XCTAssertTrue(chat.waitForNonExistence(timeout: 10))
+            study.tap("lamp.header.back")
+            XCTAssertTrue(row("writing:" + id).wait(for: \.isHittable, toEqual: true, timeout: 15), "Back isn't Chats")
+            XCTAssertFalse(row("light").exists, "Chats forgot its filter")
+        }
+
+        row("writing:draft").tap()
+        let alert = app.alerts["Can’t Open Writing"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 15), "Nothing says the writing isn't here")
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Psalm 23'")).firstMatch.exists)
+        keepScreenshot("writing-chat-missing")
+        alert.buttons["OK"].tap()
+        XCTAssertTrue(row("writing:draft").wait(for: \.isHittable, toEqual: true, timeout: 10))
+
+        study.chooseLibraryPlace("chats", title: "Chats")
+        XCTAssertTrue(row("writing:draft").waitForExistence(timeout: 10))
+        XCTAssertFalse(row("light").exists, "Opened again, Chats forgot its filter")
     }
 
     @MainActor

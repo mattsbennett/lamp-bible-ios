@@ -870,6 +870,8 @@ struct LinkedWriting: Identifiable {
     var open: AppNavigator.OpenWriting { .init(id: id, module: moduleId) }
     /// Opened with its assistant's chat over it, from a turn's notification.
     var opensAssistant = false
+    /// Which chat that is, where it was chosen in a list.
+    var chosen = AgentRemoteChosenChat()
     /// Taken before the writing was read, for the view that shows it to end
     /// once it holds the files itself.
     var files: OpenFiles.Hold?
@@ -879,7 +881,7 @@ struct LinkedWriting: Identifiable {
     let since: Int
 
     /// The writing of this id, read off the main thread; nil if it's gone.
-    /// A Mac's chat may name it in another case than it's kept in here.
+    /// A link may name it in another case than it's kept in here.
     static func load(
         id: String, opensAssistant: Bool = false, store: WritingStore = .shared
     ) async -> LinkedWriting? {
@@ -889,6 +891,20 @@ struct LinkedWriting: Identifiable {
               let devotional = entry.toDevotional() else { return nil }
         return LinkedWriting(devotional: devotional, moduleId: entry.moduleId, opensAssistant: opensAssistant, files: files,
                              openedAfter: openedAfter, since: since)
+    }
+
+    /// The writing one of the Mac's chats is about, with that chat to open
+    /// over it; nil if this device hasn't got it. One whose id differs, if
+    /// only by case, is another writing.
+    static func load(
+        chatOf id: String, isInstalled: Bool, on mac: String?, store: WritingStore = .shared
+    ) async throws -> LinkedWriting? {
+        let files = OpenFiles.Hold(writing: id)
+        let since = store.database.personalWrites.count, openedAfter = store.database.personalWrites.deletions
+        guard let entry = try await store.writing(id: id, isInstalled: isInstalled) else { return nil }
+        guard let devotional = entry.toDevotional() else { throw CocoaError(.fileReadCorruptFile) }
+        return LinkedWriting(devotional: devotional, moduleId: entry.moduleId, opensAssistant: true,
+                             chosen: .init(mac: mac, isInstalled: isInstalled), files: files, openedAfter: openedAfter, since: since)
     }
 
     /// The writing a link in another names; nil where that is the one it is
@@ -951,6 +967,8 @@ struct DevotionalView: View {
     @State private var moduleId: String
     @State private var countedID: LampExactID?
     var onBack: (() -> Void)?
+    /// What the assistant is reached by; nil is this device's own.
+    var assistantClient: AgentRemoteClient?
     let initialMode: DevotionalViewMode
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @State private var pinTask: Task<Void, Never>?
@@ -1342,7 +1360,8 @@ struct DevotionalView: View {
         .lampSheet(item: $askingAssistant, onDismiss: {
             Task { await takeInNewerStoredCopy() }
         }) { opening in
-            AskAssistantSheet(writing: opening.writing).background { Marker(mark: assistantMark) }
+            AskAssistantSheet(writing: opening.writing, client: assistantClient ?? .shared, store: store)
+                .background { Marker(mark: assistantMark) }
         }
         // A sync, however it ran, can bring a newer copy of this writing: the
         // assistant's change, or another device's.
@@ -2233,7 +2252,7 @@ struct DevotionalView: View {
         let writing: AgentRemoteWriting
     }
 
-    private func askAssistant() {
+    private func askAssistant(for chat: AgentRemoteChosenChat = .init()) {
         // One on its way goes on, and opens it.
         guard assistantRequest == nil else { return }
         let request = UUID(), pin = pinTask, earlier = assistantTask
@@ -2249,6 +2268,7 @@ struct DevotionalView: View {
             var asked = AgentRemoteWriting(id: devotional.meta.id, moduleID: moduleId, title: devotional.meta.title)
             let words = chosen.trimmingCharacters(in: .whitespacesAndNewlines)
             asked.selection = words.isEmpty ? nil : words
+            asked.chosen = chat
             // The Mac works on its own copy: a sync pass sends what's saved,
             // and each message carries the writing's revision as stored, so
             // the Mac can check it has caught up (AgentRemoteWritingStamp).
@@ -4033,7 +4053,7 @@ struct DevotionalView: View {
     private func comeBack(_ request: AppNavigator.Return?) {
         guard let request, request.writing == saveLine.current(openedAs) else { return }
         if request.asksAssistant {
-            if aiFeatures.isEnabled { askAssistant() }
+            if aiFeatures.isEnabled { askAssistant(for: request.chosen) }
             return
         }
         commentaryLinkPage = nil

@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import LampCore
+import LampModuleKit
 import Network
 import UIKit
 import UserNotifications
@@ -64,7 +65,9 @@ final class AgentRemoteClient: ObservableObject {
     @Published private(set) var openChatID: String? {
         didSet { if openChatID != oldValue { followAwaited() } }
     }
-    @Published private(set) var isStartingChat = false
+    /// A new chat's first question is with the Mac: over once it answers that
+    /// in any way, a chat it had open already going on with it included.
+    var isStartingChat: Bool { questions.all.contains { $0.startsChat && $0.progress == .sent } }
     /// What the Mac's chats can run with: its providers, their models and
     /// efforts, and whether each is signed in there. Nil until it says, and
     /// from a Mac older than setup on devices, which offers no choices.
@@ -111,46 +114,16 @@ final class AgentRemoteClient: ObservableObject {
     /// Set when someone asks to choose another Mac, so a single one found
     /// isn't connected to again on its own.
     @Published private(set) var choosingHost = false
-    /// A message that didn't go: refused by the Mac, or caught by the
-    /// connection ending. Kept with the chat it was for, so it can be sent
-    /// again or edited rather than typed again.
-    struct Unsent: Equatable {
-        let words: String
-        var problem: String
-        /// The chat's messages when it was sent, so the same words asked
-        /// before aren't taken for it.
-        var known: Set<UUID> = []
-        /// Where the reader was when it was asked, so Try Again asks about
-        /// the same passage, wherever the reader is now.
-        var reading: LampAgentRemoteReading?
-        /// The request it went in, when the connection ended before the Mac
-        /// answered: the Mac names it on the question's events if it had it.
-        var requestID: UUID?
-        /// The words chosen in the writing it was asked about, sent with it.
-        var selection: String?
-        /// The writing a new chat's first message was about.
-        var writingID: String?
-        /// It begins a new chat when sent again, rather than going on in the
-        /// chat it's kept under: said outright, since a chat's id can look
-        /// like anything.
-        var startsChat = false
-        /// The writing's revision it was sent with, which a retry keeps as
-        /// the least the Mac's copy must be.
-        var writingRevision: Int?
-        /// The writing's body digest that went with that revision.
-        var writingDigest: String?
-    }
-
-    /// Messages not sent, by chat id; a new chat's first message under its
-    /// new-chat key ("" for the reader's, one per writing).
-    @Published private(set) var unsent: [String: Unsent] = [:]
+    /// What was asked here and isn't known to have reached its Mac. A new
+    /// chat's first question is under its new-chat key ("" for the reader's,
+    /// one per writing).
+    @Published private(set) var questions = AgentRemoteQuestions()
     static let newChatKey = ""
 
-    /// Where a new chat about a writing keeps its draft and a first message
-    /// that didn't go.
+    /// Where a new chat about a writing keeps its draft and first question.
     /// Its own form, which no chat id the Mac gives takes (the Mac's writing
     /// chats are `writing:<id>`).
-    static func newChatKey(writing writingID: String) -> String { "new-writing|\(writingID.uppercased())" }
+    static func newChatKey(writing writingID: String) -> String { "new-writing|\(writingID)" }
 
     /// What's being written, for each Mac (by its secret, whatever it's
     /// called) and chat: kept here, so a panel closed or switched away from
@@ -240,32 +213,6 @@ final class AgentRemoteClient: ObservableObject {
     private var host: Host?
     /// Said on the pairing screen when it next opens.
     private var pendingNotice: String?
-    /// The new chat asked for, and its first message.
-    private var startRequest: StartRequest?
-
-    private struct StartRequest {
-        let id: UUID
-        let words: String
-        let known: Set<UUID>
-        let reading: LampAgentRemoteReading?
-        /// Where the new chat's draft and a first message that didn't go are kept.
-        let key: String
-        let writingID: String?
-        let selection: String?
-    }
-    /// Sends not yet answered, with the chat each was for and its words.
-    private var sendRequests: [UUID: (chatID: String, words: String, known: Set<UUID>, reading: LampAgentRemoteReading?, selection: String?)] = [:]
-
-    /// The writing revision each request about a writing went with.
-    private var requestRevisions: [UUID: Int] = [:]
-    /// And the body digest that went with it.
-    private var requestDigests: [UUID: String] = [:]
-
-    /// Whether `messages` holds this question as a message the chat didn't
-    /// have when it was sent: the same words asked before are not it.
-    private static func holds(_ messages: [LampAgentRemoteChatMessage], _ words: String, known: Set<UUID>) -> Bool {
-        messages.contains { $0.role == LampAgentRemoteChatMessage.user && $0.text == words && !known.contains($0.id) }
-    }
     private var aiObserver: AnyCancellable?
     /// The Chat panels showing, one per reader window: the connection stays
     /// while any of them does.
@@ -275,22 +222,16 @@ final class AgentRemoteClient: ObservableObject {
     private var closingReason: String?
     /// The secret of the Mac the chats shown are from, to tell when a
     /// connection reaches another Mac, whatever either is called.
-    private var chatsHostSecret: String?
+    private(set) var chatsHostSecret: String?
     /// Remembered keys a connection had turned away, not offered again until
     /// pairing replaces them. Not forgotten: a replayed hello from something
     /// that isn't the Mac, or a slow network, would otherwise undo a real
     /// pairing. Forgetting a Mac is the person's choice.
     private var refusedKeys: Set<String> = []
-    /// Not-sent messages for Macs other than the one connected, by secret,
-    /// kept for when it's back.
-    private var parkedUnsent: [String: [String: Unsent]] = [:]
-    /// The last chat asked for, so only its failure abandons the chat being
-    /// opened.
+    /// The chat asked for and not yet come, so only its failure abandons the
+    /// chat being opened.
     private var openRequest: UUID?
     private var choicesRequest: UUID?
-    /// The connected Mac names a question's request on its events, so a
-    /// question without one was asked elsewhere, whatever its words.
-    private var hostNamesRequests = false
 
     /// A turn this device asked for, still running on the Mac, to tell the
     /// person of when it ends out of their sight (`AgentTurnNotifications`).
@@ -389,7 +330,7 @@ final class AgentRemoteClient: ObservableObject {
             }
             return
         }
-        let asking = startRequest != nil || !sendRequests.isEmpty
+        let asking = isAsking
         if asking, AgentTurnNotifications.isEnabledNow, Date().timeIntervalSince(lastNeeded) < Self.askingWait {
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                 MainActor.assumeIsolated { self?.stopIfUnneeded() }
@@ -641,7 +582,7 @@ final class AgentRemoteClient: ObservableObject {
         probe = nil
         dropStaleAwaited()
         // A question still on its way may begin a turn to wait for.
-        let asking = AgentTurnNotifications.isEnabledNow && (startRequest != nil || !sendRequests.isEmpty)
+        let asking = AgentTurnNotifications.isEnabledNow && (isAsking)
         // And an answer to a request, until the Mac's word on it, whatever
         // the notifications: suspended, it would never be heard of.
         if !awaited.isEmpty || asking || approvalAnswer != nil { holdForAwaited() }
@@ -847,7 +788,7 @@ final class AgentRemoteClient: ObservableObject {
     /// no turn waited for, no question on its way that may begin one (as
     /// `enteredBackground` holds it for), no answer to a request unheard of.
     private func releaseBackgroundTimeIfUnneeded() {
-        let asking = AgentTurnNotifications.isEnabledNow && (startRequest != nil || !sendRequests.isEmpty)
+        let asking = AgentTurnNotifications.isEnabledNow && (isAsking)
         if awaited.isEmpty && approvalAnswer == nil && !asking { releaseBackgroundTime() }
     }
 
@@ -870,11 +811,9 @@ final class AgentRemoteClient: ObservableObject {
                 }
                 phase = .connected("Study Mac")
                 hasCurrentList = true
-                chats = fixture.chatSummaries
+                if chats.isEmpty { chats = fixture.chatSummaries }
                 if demo == "library-stale" { phase = .unavailable("Offline") }
-                if let summary = chats.first(where: { $0.id == openChatID }) {
-                    chat = AgentRemoteChat(.init(summary: summary, messages: []))
-                }
+                showFixtureChat()
                 return
             }
             #endif
@@ -988,8 +927,7 @@ final class AgentRemoteClient: ObservableObject {
         chat = nil
         openChatID = nil
         // What was written for this Mac goes with it; other Macs' stays.
-        unsent = [:]
-        parkedUnsent[secret] = nil
+        questions.forget(mac: secret)
         drafts = drafts.filter { !$0.key.hasPrefix(secret + "|") }
         selections = selections.filter { !$0.key.hasPrefix(secret + "|") }
         // Its providers, and what was chosen among them.
@@ -1242,7 +1180,6 @@ final class AgentRemoteClient: ObservableObject {
             if chosen, lastConnected?.hostID != host.id { lastConnected = nil }
         }
         closingReason = nil
-        hostNamesRequests = false
         // This connection's own limit, if it has one, is armed below.
         connectDeadlineArmed = false
         browser?.cancel()
@@ -1346,36 +1283,17 @@ final class AgentRemoteClient: ObservableObject {
         perform(effects)
     }
 
-    /// Ends the connection. Anything still waiting on an answer is kept as
-    /// not sent, since whether the Mac had it can't be known.
+    /// Ends the connection, and with it whatever was on its way.
     private func teardown() {
         // A ping on this connection is no question of the next one's.
         probe = nil
         connection?.cancel()
         connection = nil
         session = nil
-        let problem = "The connection ended before your Mac answered, so it may have it. Check the chats before trying again."
-        if let startRequest {
-            keepForNewChat(Unsent(
-                words: startRequest.words, problem: problem, known: startRequest.known,
-                reading: startRequest.reading, requestID: startRequest.id,
-                selection: startRequest.selection, writingID: startRequest.writingID,
-                writingRevision: requestRevisions[startRequest.id], writingDigest: requestDigests[startRequest.id]
-            ), key: startRequest.key)
-        }
-        for (requestID, request) in sendRequests {
-            unsent[request.chatID] = Unsent(
-                words: request.words, problem: problem, known: request.known,
-                reading: request.reading, requestID: requestID, selection: request.selection,
-                writingRevision: requestRevisions[requestID], writingDigest: requestDigests[requestID]
-            )
-        }
-        isStartingChat = false
-        startRequest = nil
-        sendRequests = [:]
+        questions.connectionEnded()
+        openRequest = nil
         // A pairing ended unfinished: its code's addresses aren't another's.
         pairingAddresses = []
-        chat?.sending = nil
         // A change of who answers that wasn't heard back about: the chat is
         // opened afresh on coming back, under whatever the Mac kept.
         choicesRequest = nil
@@ -1468,11 +1386,9 @@ final class AgentRemoteClient: ObservableObject {
                 // taken for the one that was lost, nor its chats dropped.
                 if let secret = session?.hostSecret {
                     if chatsHostSecret != secret {
-                        // Another Mac's chats aren't this one's. What wasn't
-                        // sent to it waits for it; drafts are kept by Mac.
-                        if let earlier = chatsHostSecret {
-                            parkedUnsent[earlier] = unsent
-                            unsent = [:]
+                        // Another Mac's chats aren't this one's. Drafts and
+                        // questions are kept by Mac.
+                        if chatsHostSecret != nil {
                             // Another Mac's turns, which this one can't tell of.
                             awaited = [:]
                             followAwaited()
@@ -1485,9 +1401,6 @@ final class AgentRemoteClient: ObservableObject {
                             setup = nil
                             newChatChoices = [:]
                             choicesProblem = nil
-                        }
-                        if let parked = parkedUnsent.removeValue(forKey: secret) {
-                            unsent.merge(parked) { current, _ in current }
                         }
                         // Written before any Mac was known (the first opening
                         // after launch): this Mac's, as the first one reached.
@@ -1596,25 +1509,25 @@ final class AgentRemoteClient: ObservableObject {
             if chats.contains(where: { !$0.isRunning }) { AgentTurnPush.sweepWaitsSoon() }
         case .snapshot:
             guard let snapshot = message.snapshot else { return }
-            let started = message.requestID != nil && message.requestID == startRequest?.id
-            // The chat under another provider is that provider's side of the
-            // conversation: what it holds says nothing of this device's
-            // questions, which were asked of the other, so none is settled by
-            // it. Nor is a snapshot sent because a window changed the chat.
-            let movedProvider = chat?.id == snapshot.summary.id && chat?.summary.provider != snapshot.summary.provider
+            if message.requestID == openRequest { openRequest = nil }
+            let started = message.requestID.flatMap { questions[$0] }.flatMap { $0.startsChat && $0.progress == .sent ? $0 : nil }
             if let requestID = message.requestID, requestID == choicesRequest {
                 choicesRequest = nil
                 isChangingChoices = false
                 // The Mac now remembers this choice for new chats too.
                 seal(.getSetup())
             }
-            guard started || snapshot.summary.id == openChatID else { return }
-            // This device's requests, before what the snapshot settles of them
-            // takes them out below.
-            let ours = Set(sendRequests.keys).union(unsent.values.compactMap(\.requestID))
-            // Words typed while the new chat was on its way belong to it.
-            if started, let startKey = startRequest?.key {
-                moveDraft(from: startKey, to: snapshot.summary.id)
+            // What the Mac names has arrived, whichever chat is showing, and
+            // whether it was still on its way or kept when a connection ended.
+            let named = (snapshot.askedBy ?? []).filter { questions[$0.requestID] != nil }
+            questions.arrived(Set(named.map(\.requestID)))
+            guard started != nil || snapshot.summary.id == openChatID else { return }
+            // The new chat comes before its first turn: the question is still on
+            // its way, as any asked in it would be. Words typed meanwhile
+            // belong to it too.
+            if let started {
+                moveDraft(from: started.place, to: snapshot.summary.id)
+                questions.move(started.id, to: snapshot.summary.id)
             }
             openChatID = snapshot.summary.id
             // The list knows the chat too, a new one included, so its
@@ -1654,56 +1567,13 @@ final class AgentRemoteClient: ObservableObject {
                !snapshot.summary.isRunning || Self.isSuperseded(turn.turnID, in: snapshot.messages) {
                 awaitedTurnEnded(in: snapshot.summary.id)
             }
-            if started, let start = startRequest {
-                // The new chat comes before its first turn: the question is
-                // still on its way, as any message sent in it would be.
-                startRequest = nil
-                isStartingChat = false
-                // What the snapshot already holds came before this question:
-                // a writing's chat goes on from what was said in it.
-                sendRequests[start.id] = (
-                    snapshot.summary.id, start.words, Set(snapshot.messages.map(\.id)), start.reading, start.selection
-                )
-                chat?.sending = start.words
-            }
-            // A question the snapshot already holds has arrived, whether it
-            // was still on its way or kept as not sent when a connection ended.
             let id = snapshot.summary.id
-            // By its words only on the same provider's side; what the Mac
-            // names by request (`askedBy`, below) settles it on any.
-            if !movedProvider {
-                sendRequests = sendRequests.filter {
-                    $0.value.chatID != id || !Self.holds(snapshot.messages, $0.value.words, known: $0.value.known)
-                }
-                if let kept = unsent[id], Self.holds(snapshot.messages, kept.words, known: kept.known) {
-                    unsent[id] = nil
-                }
-            }
-            // A Mac that names the request each question came with settles
-            // what the connection ending left unsure: named, it went. Older
-            // Macs say nothing, and the note stays.
-            if let askedBy = snapshot.askedBy {
-                let went = Set(askedBy.map(\.requestID))
-                // This device's question, its turn still running, its start
-                // missed while the connection was down: waited for now.
-                if snapshot.summary.isRunning, awaited[id] == nil,
-                   let last = snapshot.messages.last(where: { $0.role == LampAgentRemoteChatMessage.user }),
-                   let asked = askedBy.first(where: { $0.messageID == last.id }), ours.contains(asked.requestID) {
-                    awaitTurn(in: id, turnID: last.id)
-                }
-                for (key, kept) in unsent where kept.requestID.map(went.contains) == true {
-                    unsent[key] = nil
-                }
-                for requestID in went {
-                    if let request = sendRequests.removeValue(forKey: requestID), chat?.id == request.chatID {
-                        chat?.sending = nil
-                    }
-                }
-            }
-            // The bubble for a message on its way stays while its request
-            // does, a chat opened again included, and goes with it.
-            if chat?.id == id {
-                chat?.sending = sendRequests.values.first(where: { $0.chatID == id })?.words
+            // This device's question, its turn still running, its start
+            // missed while the connection was down: waited for now.
+            if snapshot.summary.isRunning, awaited[id] == nil,
+               let last = snapshot.messages.last(where: { $0.role == LampAgentRemoteChatMessage.user }),
+               named.contains(where: { $0.messageID == last.id }) {
+                awaitTurn(in: id, turnID: last.id)
             }
         case .event:
             guard let event = message.event else { return }
@@ -1721,33 +1591,10 @@ final class AgentRemoteClient: ObservableObject {
             // A turn stopped before it showed anything brings its question
             // as a `reply`.
             if event.kind == LampAgentRemoteChatEvent.turnStarted || event.kind == LampAgentRemoteChatEvent.reply,
-               let asked = event.message, asked.role == LampAgentRemoteChatMessage.user {
-                if event.requestID != nil { hostNamesRequests = true }
-                let pending = sendRequests.map {
-                    AgentRemoteAcknowledgement.Pending(id: $0.key, chatID: $0.value.chatID, words: $0.value.words, known: $0.value.known)
-                }
-                let arrived = AgentRemoteAcknowledgement.arrived(
-                    asked, in: event.chatID, requestID: event.requestID,
-                    hostNamesRequests: hostNamesRequests, pending: pending
-                )
-                for requestID in arrived {
-                    if let request = sendRequests.removeValue(forKey: requestID), chat?.id == request.chatID {
-                        chat?.sending = nil
-                    }
-                }
-                if event.kind == LampAgentRemoteChatEvent.turnStarted, !arrived.isEmpty {
-                    awaitTurn(in: event.chatID, turnID: event.turnID ?? asked.id)
-                }
-                let kept = unsent.compactMap { key, value in
-                    value.requestID.map { AgentRemoteAcknowledgement.Pending(id: $0, chatID: key, words: value.words, known: value.known) }
-                }
-                let arrivedKept = AgentRemoteAcknowledgement.arrived(
-                    asked, in: event.chatID, requestID: event.requestID,
-                    hostNamesRequests: hostNamesRequests, pending: kept
-                )
-                for (key, value) in unsent where value.requestID.map(arrivedKept.contains) == true {
-                    unsent[key] = nil
-                }
+               let asked = event.message, asked.role == LampAgentRemoteChatMessage.user,
+               let requestID = event.requestID, questions.arrived([requestID]),
+               event.kind == LampAgentRemoteChatEvent.turnStarted {
+                awaitTurn(in: event.chatID, turnID: event.turnID ?? asked.id)
             }
             if let turn = awaited[event.chatID], Self.isSameTurn(turn.turnID, event.turnID) {
                 if event.kind == LampAgentRemoteChatEvent.reply, let said = event.message,
@@ -1898,35 +1745,18 @@ final class AgentRemoteClient: ObservableObject {
             closingReason = AgentRemoteProblemText.refused
             return
         }
-        if let requestID = message.requestID, let start = startRequest, requestID == start.id {
-            startRequest = nil
-            isStartingChat = false
-            // A Mac from before writing chats refuses one as not allowed.
-            let problem = start.writingID != nil && message.errorCode == LampAgentRemoteFailure.notAllowed
-                ? Self.macTooOldForWritings : text
-            keepForNewChat(Unsent(
-                words: start.words, problem: problem, known: start.known, reading: start.reading,
-                selection: start.selection, writingID: start.writingID,
-                writingRevision: requestRevisions[start.id], writingDigest: requestDigests[start.id]
-            ), key: start.key)
-            return
-        }
-        if let requestID = message.requestID, let request = sendRequests.removeValue(forKey: requestID) {
-            if chat?.id == request.chatID { chat?.sending = nil }
-            if message.errorCode == LampAgentRemoteFailure.notFound {
+        if let requestID = message.requestID, let question = questions[requestID], question.progress == .sent {
+            if question.startsChat {
+                // A Mac from before writing chats refuses one as not allowed.
+                let isTooOld = question.writingID != nil && message.errorCode == LampAgentRemoteFailure.notAllowed
+                questions.keep(requestID, isTooOld ? Self.macTooOldForWritings : text)
+            } else if message.errorCode == LampAgentRemoteFailure.notFound {
                 // The chat has gone: the question can begin a new one.
-                let writingID = writingID(ofChat: request.chatID)
-                keepForNewChat(Unsent(
-                    words: request.words, problem: text, known: request.known, reading: request.reading,
-                    selection: request.selection, writingID: writingID,
-                    writingRevision: requestRevisions[requestID], writingDigest: requestDigests[requestID]
-                ), key: writingID.map(Self.newChatKey(writing:)) ?? Self.newChatKey)
-                if openChatID == request.chatID { leaveChat(saying: text) }
+                questions.keep(requestID, text)
+                beginAnew(question)
+                if openChatID == question.place { leaveChat(saying: text) }
             } else {
-                unsent[request.chatID] = Unsent(
-                    words: request.words, problem: text, known: request.known, reading: request.reading,
-                    selection: request.selection, writingRevision: requestRevisions[requestID], writingDigest: requestDigests[requestID]
-                )
+                questions.keep(requestID, text)
             }
             return
         }
@@ -1947,74 +1777,32 @@ final class AgentRemoteClient: ObservableObject {
         }
     }
 
-    /// Keeps a question for a new chat. One already waiting there is kept too,
-    /// the two joined, so neither is lost: Edit brings both back.
-    private func keepForNewChat(_ kept: Unsent, key: String = AgentRemoteClient.newChatKey) {
-        var kept = kept
-        kept.startsChat = true
-        if let waiting = unsent[key], waiting.words != kept.words {
-            unsent[key] = Unsent(
-                words: waiting.words + "\n\n" + kept.words, problem: kept.problem,
-                reading: kept.reading ?? waiting.reading, selection: kept.selection ?? waiting.selection,
-                writingID: kept.writingID ?? waiting.writingID, startsChat: true,
-                writingRevision: [kept.writingRevision, waiting.writingRevision].compactMap { $0 }.max()
-            )
-        } else {
-            unsent[key] = kept
-        }
-    }
-
-    /// A message about a writing kept as not sent before it went: its
-    /// revision couldn't be read here, and the Mac would take one without it
-    /// as from an older phone and not check its own copy.
-    /// `known` is the chat's messages when it was asked, taken before the
-    /// stamp was looked for.
-    func keepUnstamped(_ words: String, selection: String?, writingID: String, key: String, startsChat: Bool, known: Set<UUID> = []) {
-        var kept = Unsent(words: words, problem: AgentRemoteWritingStamp.unreadable, selection: selection, writingID: writingID)
-        if startsChat {
-            keepForNewChat(kept, key: key)
-            return
-        }
-        kept.known = known
-        if let waiting = unsent[key] {
-            kept = Unsent(
-                words: waiting.words + "\n\n" + words, problem: kept.problem, known: waiting.known,
-                reading: waiting.reading, selection: selection ?? waiting.selection, writingID: writingID,
-                writingRevision: waiting.writingRevision, writingDigest: waiting.writingDigest
-            )
-        }
-        unsent[key] = kept
-    }
-
-    /// Says why a message kept as not sent still hasn't gone.
-    func keepProblem(_ problem: String, forUnsent key: String) {
-        unsent[key]?.problem = problem
+    /// Has a question whose chat has gone begin a new one, about the same
+    /// writing if the chat was one's.
+    private func beginAnew(_ question: AgentRemoteQuestion) {
+        let writingID = writingID(ofChat: question.place)
+        questions.move(question.id, to: writingID.map(Self.newChatKey(writing:)) ?? Self.newChatKey, startsChat: true, writingID: writingID)
     }
 
     static let macTooOldForWritings = "Your Mac didn’t take this. If Lamp Bible there hasn’t been updated lately, update it to ask about writings from here."
 
-
     /// Back to the list, saying why: the open chat has gone from the Mac.
     private func leaveChat(saying text: String) {
-        // A question kept for the chat that's gone can begin a new one, about
-        // the same writing if the chat was one's.
         let writingID = openChatID.flatMap(writingID(ofChat:))
         let key = writingID.map(Self.newChatKey(writing:)) ?? Self.newChatKey
-        if let openChatID, var kept = unsent.removeValue(forKey: openChatID) {
-            kept.writingID = writingID
-            keepForNewChat(kept, key: key)
-        }
-        // And one still on its way to it, which now never will arrive.
-        for (requestID, request) in sendRequests where request.chatID == openChatID {
-            sendRequests[requestID] = nil
-            keepForNewChat(Unsent(
-                words: request.words, problem: text, reading: request.reading,
-                selection: request.selection, writingID: writingID,
-                writingRevision: requestRevisions[requestID], writingDigest: requestDigests[requestID]
-            ), key: key)
+        // What was asked in it. One sent may still be answered: refused the
+        // chat, this device can have asked for it before its first turn began.
+        for question in openChatID.map({ questions.asked(on: chatsHostSecret ?? "", in: [$0]) }) ?? [] {
+            if question.progress == .sent {
+                questions.leaveUnanswered(question.id)
+            } else if question.problem == nil {
+                questions.keep(question.id, text)
+            }
+            beginAnew(question)
         }
         // And what was being written in it, to the new chat's composer.
         if let openChatID { moveDraft(from: openChatID, to: key) }
+        openRequest = nil
         chat = nil
         openChatID = nil
         listProblem = text
@@ -2056,14 +1844,25 @@ final class AgentRemoteClient: ObservableObject {
             lockedApprovals[digest] = (chatID, request.requestID)
         }
         seal(request)
+        #if DEBUG && targetEnvironment(simulator)
+        if StudyUITestLibrary.current != nil { showFixtureChat() }
+        #endif
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// The screen tests' library has no Mac to send the chat asked for.
+    private func showFixtureChat() {
+        guard UserDefaults.standard.string(forKey: "AgentRemoteDemo")?.hasPrefix("library-") == true,
+              let summary = chats.first(where: { $0.id == openChatID }) else { return }
+        chat = AgentRemoteChat(.init(summary: summary, messages: []))
+    }
+    #endif
 
     func closeChat() {
         // A chat with a question on its way, or a turn waited for, stays
         // followed on the Mac, so its turn is heard beginning and ending;
         // opening another chat replaces it there.
-        if let openChatID, awaited[openChatID] == nil,
-           !sendRequests.values.contains(where: { $0.chatID == openChatID }) {
+        if let openChatID, awaited[openChatID] == nil, !isAsking(in: openChatID) {
             seal(.closeChat(openChatID))
         }
         chat = nil
@@ -2072,89 +1871,158 @@ final class AgentRemoteClient: ObservableObject {
         seal(.listChats())
     }
 
-    /// Sends a message in the open chat. Returns whether the words were
-    /// taken, sent or kept as not sent, so the composer clears only then.
-    @discardableResult
-    func send(
-        _ text: String,
-        reading: LampAgentRemoteReading?,
-        selection: String? = nil,
-        writingRevision: Int? = nil,
-        writingDigest: String? = nil,
-        inChat chatID: String? = nil
-    ) -> Bool {
-        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Meant for one chat, after a pause: not sent to another opened since.
-        if let chatID, chat?.id != chatID { return false }
-        // One at a time: until the Mac starts the turn, or refuses it, the
-        // last message is still on its way.
-        // A message that didn't go is sent again or edited first, so one
-        // refused can't be lost under the next.
-        guard let chat, !words.isEmpty, !chat.isRunning, chat.sending == nil, unsent[chat.id] == nil,
-              !sendRequests.values.contains(where: { $0.chatID == chat.id }) else { return false }
-        let request = LampAgentRemoteMessage.send(
-            words, to: chat.id, reading: reading, selection: selection,
-            writingRevision: writingRevision, writingDigest: writingDigest
+    /// What was asked here of the Mac connected and hasn't reached it, in any
+    /// of these places, in the order asked.
+    func asked(in places: [String]) -> [AgentRemoteQuestion] {
+        questions.asked(on: chatsHostSecret ?? "", in: places)
+    }
+
+    /// Where the questions of one conversation are: a writing's first can
+    /// still be under its new-chat key once its chat is found.
+    func places(with place: String) -> [String] {
+        if let writingID = writingID(ofChat: place) { return [place, Self.newChatKey(writing: writingID)] }
+        let chat = chats.first { $0.acceptsMessages && $0.writingID != nil && LampExactID.same($0.writingID.map(Self.newChatKey(writing:)), place) }
+        return [place] + [chat?.id].compactMap { $0 }
+    }
+
+    /// Whether a question is on its way in this conversation. One at a time:
+    /// until the Mac starts the turn, or refuses it, the last still is.
+    func isAsking(in place: String) -> Bool {
+        asked(in: places(with: place)).contains { $0.problem == nil }
+    }
+
+    /// Whether a question is on its way to the Mac at all.
+    private var isAsking: Bool { questions.all.contains { $0.problem == nil } }
+
+    /// Whether another can be asked: one that didn't go is sent again or
+    /// edited first.
+    func canAsk(in place: String) -> Bool {
+        guard case .connected = phase, !isAsking(in: place), asked(in: [place]).isEmpty else { return false }
+        guard place == openChatID else { return !isStartingChat }
+        guard let chat else { return false }
+        return chat.summary.acceptsMessages && !chat.isRunning && !isChangingChoices
+    }
+
+    /// Sends what's written for a chat, or for a new one. The words leave the
+    /// composer for a question of their own at once, so what's typed, opened,
+    /// closed or connected from then on can't touch them.
+    ///
+    /// About a writing, it goes with the revision stored here as it's sent,
+    /// so a copy sync brought since counts.
+    func ask(in place: String, about writingID: String? = nil, reading: LampAgentRemoteReading? = nil, store: WritingStore = .shared) {
+        let words = draft(for: place).trimmingCharacters(in: .whitespacesAndNewlines)
+        let startsChat = place == Self.newChatKey || place == writingID.map(Self.newChatKey(writing:))
+        guard !words.isEmpty, startsChat || place == openChatID, canAsk(in: place) else { return }
+        let attempt = UUID()
+        let question = AgentRemoteQuestion(
+            mac: chatsHostSecret ?? "", place: place, startsChat: startsChat, words: words,
+            reading: reading, writingID: writingID, selection: selection(for: place),
+            choices: startsChat ? newChatShown(kind: Self.kind(about: writingID), at: place) : nil, progress: .preparing(attempt)
         )
-        let known = Set(chat.messages.map(\.id))
-        guard sealAndSend(request) else {
-            unsent[chat.id] = Unsent(
-                words: words, problem: Self.unsealable, known: known, reading: reading,
-                selection: selection, writingRevision: writingRevision, writingDigest: writingDigest
+        questions.ask(question)
+        setDraft("", for: place)
+        setSelection(nil, for: place)
+        prepare(question, attempt, store)
+    }
+
+    /// Whether a question that didn't go can be tried now. One the Mac may
+    /// have waits for what would say so: the chat it's for, or the list.
+    func canTryAgain(_ question: AgentRemoteQuestion) -> Bool {
+        guard case .connected = phase, isHere(question), question.problem != nil,
+              !isStartingChat, !isChangingChoices, chat?.isRunning != true,
+              question.startsChat || chat?.id == question.place, chat?.summary.acceptsMessages != false,
+              !isAsking(in: question.place) else { return false }
+        return !question.mayHaveArrived || openRequest == nil && (!question.startsChat || hasCurrentList)
+    }
+
+    /// Sends a question that didn't go, again: in its chat, which must be the
+    /// one open, or as a new chat's first. Pressed twice, it goes once.
+    func tryAgain(_ id: UUID, store: WritingStore = .shared) {
+        guard let question = questions[id], canTryAgain(question) else { return }
+        // Its writing has a chat, which may have it: that says.
+        if question.mayHaveArrived, question.startsChat, let writingID = question.writingID,
+           !isChatOpen(aboutWriting: writingID), let summary = chatSummary(forWriting: writingID) {
+            open(summary.id, carryingDraftFrom: question.place)
+            return
+        }
+        if question.startsChat {
+            let shown = openChat(for: question).map { Self.choices(of: $0.summary) }
+            questions.choose(id, shown ?? newChatShown(kind: Self.kind(about: question.writingID), at: question.place))
+        }
+        guard let attempt = questions.attempt(id) else { return }
+        prepare(question, attempt, store)
+    }
+
+    /// Takes a question that didn't go back out, to be edited.
+    func takeBack(_ id: UUID) -> AgentRemoteQuestion? {
+        questions[id].map(isHere) == true ? questions.take(id) : nil
+    }
+
+    /// Whether a question was asked of the Mac connected: a button for one
+    /// can outlast the Mac it was shown with.
+    private func isHere(_ question: AgentRemoteQuestion) -> Bool { question.mac == chatsHostSecret ?? "" }
+
+    /// Reads the writing a question is about, then sends it.
+    private func prepare(_ question: AgentRemoteQuestion, _ attempt: UUID, _ store: WritingStore) {
+        guard let writingID = question.writingID else { return go(question.id) }
+        Task {
+            let stamp = await AgentRemoteWritingStamp.current(writingID: writingID, store: store)
+            // This try ended meanwhile, with its connection or as the
+            // question arrived after all: another's reading is its own.
+            guard questions[question.id]?.progress == .preparing(attempt) else { return }
+            // Without a revision the Mac would take it as from an older
+            // phone, and not check its own copy.
+            guard let stamp else { return questions.keep(question.id, AgentRemoteWritingStamp.unreadable) }
+            questions.stamp(question.id, revision: stamp.revision, digest: stamp.digest)
+            go(question.id)
+        }
+    }
+
+    /// The chat open, if a question goes in it: its own, or its writing's,
+    /// found since it was asked as the first about it.
+    private func openChat(for question: AgentRemoteQuestion) -> AgentRemoteChat? {
+        guard let chat else { return nil }
+        let isIts = question.startsChat
+            ? question.writingID.map { chat.summary.isAbout(writing: $0) } ?? false
+            : chat.id == question.place && chat.summary.acceptsMessages
+        return isIts ? chat : nil
+    }
+
+    private static func choices(of summary: LampAgentRemoteChatSummary) -> LampAgentRemoteChoices {
+        .init(provider: summary.provider, model: summary.model, effort: summary.effort)
+    }
+
+    /// Sends a question ready to go.
+    private func go(_ id: UUID) {
+        guard let question = questions[id] else { return }
+        let request: LampAgentRemoteMessage, open = openChat(for: question)
+        // Its writing has a chat after all, which would answer with its own
+        // provider: said first, and shown in the setup row.
+        if question.startsChat, let writingID = question.writingID, let chosen = question.choices?.provider,
+           let found = open?.summary ?? chatSummary(forWriting: writingID), found.provider != chosen {
+            questions.choose(id, Self.choices(of: found))
+            return questions.keep(id, "This writing already has a chat with \(found.providerName).")
+        }
+        if let chat = open {
+            questions.move(id, to: chat.id)
+            self.chat?.requestProblem = nil
+            request = .send(
+                question.words, to: chat.id, reading: question.reading, selection: question.selection,
+                writingRevision: question.writingRevision, writingDigest: question.writingDigest, requestID: id
             )
-            return true
-        }
-        if let requestID = request.requestID {
-            sendRequests[requestID] = (chat.id, words, known, reading, selection)
-            requestRevisions[requestID] = writingRevision
-            requestDigests[requestID] = writingDigest
-        }
-        self.chat?.sending = words
-        self.chat?.requestProblem = nil
-        return true
-    }
-
-    /// Sends a message that didn't go, again: in its chat, which must be the
-    /// one open, or as a new chat's first message.
-    /// `writingRevision` is the writing's revision now, for a message about
-    /// one: the Mac checks its copy is as new before working on it.
-    func resend(_ key: String, reading: LampAgentRemoteReading?, writingRevision: Int? = nil, writingDigest: String? = nil) {
-        guard let kept = unsent[key], kept.startsChat || chat?.id == key else { return }
-        // At least the revision it was first sent with, whichever panel
-        // retries, with the digest that goes with the one used.
-        let useKept = (kept.writingRevision ?? .min) > (writingRevision ?? .min)
-        let writingDigest = useKept ? kept.writingDigest : (writingDigest ?? kept.writingDigest)
-        let writingRevision = [writingRevision, kept.writingRevision].compactMap { $0 }.max()
-        let isNewChat = kept.startsChat
-        // Taken out first, as sending needs; put back if it fails again.
-        unsent[key] = nil
-        if isNewChat, let writingID = kept.writingID, let chat,
-           chat.summary.writingID?.caseInsensitiveCompare(writingID) == .orderedSame {
-            // The writing's chat is open now: the question goes on in it.
-            // Refused here (another message is on its way, or waits), the
-            // question stays where it was.
-            if !send(kept.words, reading: nil, selection: kept.selection, writingRevision: writingRevision, writingDigest: writingDigest), unsent[key] == nil {
-                unsent[key] = kept
-            }
-        } else if isNewChat {
-            if let writingID = kept.writingID {
-                startWritingChat(kept.words, writingID: writingID, selection: kept.selection, writingRevision: writingRevision, writingDigest: writingDigest)
-            } else {
-                startChat(kept.words, reading: kept.reading ?? reading ?? LampAgentRemoteReading())
-            }
-            if startRequest == nil, unsent[key] == nil { unsent[key] = kept }
+        } else if question.startsChat {
+            guard !isStartingChat else { return questions.keep(id, Self.startingAnother) }
+            listProblem = nil
+            request = .startChat(newChat(for: question), requestID: id)
         } else {
-            send(kept.words, reading: kept.reading ?? reading, selection: kept.selection, writingRevision: writingRevision, writingDigest: writingDigest)
-            if sendRequests.values.contains(where: { $0.chatID == key }) == false, unsent[key] == nil { unsent[key] = kept }
+            return questions.keep(id, Self.chatClosed)
         }
+        guard sealAndSend(request) else { return questions.keep(id, Self.unsealable) }
+        questions.sent(id)
     }
 
-    /// Takes a message that didn't go out of the chat, to be edited, with the
-    /// words chosen in the writing that went with it.
-    func takeUnsent(_ key: String) -> Unsent? {
-        defer { unsent[key] = nil }
-        return unsent[key]
-    }
+    static let startingAnother = "Another chat was being started. Try again."
+    static let chatClosed = "Its chat was closed before it was sent."
 
     /// Answers the request a turn waits on, as shown: `shown` is its digest
     /// when its card was drawn (`AgentRemoteChat.digest`), so a card left
@@ -2349,10 +2217,10 @@ final class AgentRemoteClient: ObservableObject {
                     LampAgentRemoteChatMessage(role: LampAgentRemoteChatMessage.assistant, text: "Isaiah leaves the servant unnamed in 53; the New Testament reads him as *Jesus* (Acts 8:35).", date: now.addingTimeInterval(-880)),
                 ]
             ))
-            unsent["demo-2"] = Unsent(
-                words: "And what does “by his wounds” mean?",
-                problem: AgentRemoteFailureText.text(code: LampAgentRemoteFailure.needsSetup, message: nil)
-            )
+            questions.ask(.init(
+                mac: "", place: "demo-2", startsChat: false, words: "And what does “by his wounds” mean?",
+                progress: .kept(AgentRemoteFailureText.text(code: LampAgentRemoteFailure.needsSetup, message: nil))
+            ))
         default:
             phase = .connected("Study Mac")
             chats = summaries
@@ -2372,10 +2240,7 @@ final class AgentRemoteClient: ObservableObject {
     /// Moves the open chat to another provider, model or effort. The Mac
     /// answers with the chat under its new choices, or says why not.
     func setChoices(_ choices: LampAgentRemoteChoices) {
-        guard !choices.isEmpty, let openChatID, !isChangingChoices,
-              // A question not yet taken is the provider's it was asked of.
-              unsent[openChatID] == nil, !sendRequests.values.contains(where: { $0.chatID == openChatID })
-        else { return }
+        guard !choices.isEmpty, let openChatID, canChoose(in: openChatID) else { return }
         choicesProblem = nil
         let request = LampAgentRemoteMessage.setChoices(choices, for: openChatID)
         guard sealAndSend(request) else {
@@ -2387,12 +2252,31 @@ final class AgentRemoteClient: ObservableObject {
         isChangingChoices = true
     }
 
+    /// Whether who answers can be changed: not while a question is on its way
+    /// or a reply is running. One that was refused can go to another.
+    func canChoose(in place: String) -> Bool {
+        guard !isAsking(in: place) else { return false }
+        guard place == openChatID else { return true }
+        guard let chat else { return false }
+        return chat.summary.acceptsMessages && !chat.isRunning && !isChangingChoices
+    }
+
+    private static func kind(about writingID: String?) -> String {
+        writingID == nil ? LampAgentRemoteChatSummary.reader : LampAgentRemoteChatSummary.writing
+    }
+
+    /// What's chosen for the new chat a place begins: a question's waiting
+    /// there, else what was last chosen for one of its kind.
+    func newChatChosen(kind: String, at place: String) -> LampAgentRemoteChoices {
+        asked(in: [place]).compactMap(\.choices).first ?? newChatChoices[kind] ?? LampAgentRemoteChoices()
+    }
+
     /// What a new chat of this kind begins with, as the setup row shows it:
     /// what was chosen here, else the Mac's defaults for its provider. Nil
     /// throughout from a Mac that sends no setup.
-    func newChatShown(kind: String) -> LampAgentRemoteChoices {
+    func newChatShown(kind: String, at place: String) -> LampAgentRemoteChoices {
         guard let setup else { return LampAgentRemoteChoices() }
-        let chosen = newChatChoices[kind] ?? LampAgentRemoteChoices()
+        let chosen = newChatChosen(kind: kind, at: place)
         let providerID = chosen.provider ?? setup.defaultProvider(forKind: kind)
         guard let provider = setup.provider(providerID) else { return chosen }
         let model = chosen.model ?? provider.defaultModel
@@ -2413,11 +2297,11 @@ final class AgentRemoteClient: ObservableObject {
     /// What a new chat of this kind starts with, as far as it's chosen here:
     /// a provider chosen anew starts on that provider's defaults. A model or
     /// effort is kept with the provider it was chosen for, so the Mac's
-    /// default moving on doesn't pair it with another.
-    func chooseForNewChat(_ change: LampAgentRemoteChoices, kind: String) {
-        // The request already went with what was shown.
-        guard !isStartingChat else { return }
-        var chosen = newChatChoices[kind] ?? LampAgentRemoteChoices()
+    /// default moving on doesn't pair it with another. A question waiting at
+    /// this place goes with it.
+    func chooseForNewChat(_ change: LampAgentRemoteChoices, kind: String, at place: String) {
+        guard canChoose(in: place) else { return }
+        var chosen = newChatChosen(kind: kind, at: place)
         if let provider = change.provider, provider != chosen.provider {
             chosen = LampAgentRemoteChoices(provider: provider)
         }
@@ -2439,66 +2323,25 @@ final class AgentRemoteClient: ObservableObject {
             }
         }
         newChatChoices[kind] = chosen
+        for question in asked(in: [place]) { questions.choose(question.id, chosen) }
     }
 
-    /// Starts a chat with its first message. Returns whether the words were
-    /// taken, as `send` does.
-    @discardableResult
-    func startChat(_ text: String, reading: LampAgentRemoteReading) -> Bool {
-        start(text, key: Self.newChatKey, reading: reading, writingID: nil, selection: nil) { words in
-            LampAgentRemoteNewChat(reading: reading, firstMessage: words)
+    /// The chat a question begins. The Mac goes on in a writing's chat if it
+    /// has one, and its snapshot shows what was said before.
+    private func newChat(for question: AgentRemoteQuestion) -> LampAgentRemoteNewChat {
+        var begun: LampAgentRemoteNewChat = if let writingID = question.writingID {
+            .writing(writingID, firstMessage: question.words, selection: question.selection,
+                     writingRevision: question.writingRevision, writingDigest: question.writingDigest)
+        } else {
+            .init(reading: question.reading ?? .init(), firstMessage: question.words)
         }
-    }
-
-    /// Asks the assistant about a writing, with the words chosen in it. The
-    /// Mac goes on in the writing's chat if it has one, and its snapshot
-    /// shows what was said before.
-    @discardableResult
-    func startWritingChat(_ text: String, writingID: String, selection: String?, writingRevision: Int? = nil, writingDigest: String? = nil) -> Bool {
-        start(text, key: Self.newChatKey(writing: writingID), reading: nil, writingID: writingID, selection: selection, writingRevision: writingRevision, writingDigest: writingDigest) { words in
-            .writing(writingID, firstMessage: words, selection: selection, writingRevision: writingRevision, writingDigest: writingDigest)
-        }
-    }
-
-    private func start(
-        _ text: String,
-        key: String,
-        reading: LampAgentRemoteReading?,
-        writingID: String?,
-        selection: String?,
-        writingRevision: Int? = nil,
-        writingDigest: String? = nil,
-        newChat: (String) -> LampAgentRemoteNewChat
-    ) -> Bool {
-        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty, !isStartingChat, unsent[key] == nil else { return false }
-        var begun = newChat(words)
         // What the setup row showed, named whole, so the chat begins on just
         // that: a Mac keeps a writing on whatever its pane pinned unless the
         // provider, model and effort are named.
-        let shown = newChatShown(kind: begun.kind)
-        begun.provider = shown.provider ?? begun.provider
-        begun.model = shown.model ?? begun.model
-        begun.effort = shown.effort ?? begun.effort
-        let request = LampAgentRemoteMessage.startChat(begun)
-        guard sealAndSend(request) else {
-            keepForNewChat(Unsent(
-                words: words, problem: Self.unsealable, reading: reading, selection: selection,
-                writingID: writingID, writingRevision: writingRevision, writingDigest: writingDigest
-            ), key: key)
-            return true
-        }
-        if let requestID = request.requestID {
-            requestRevisions[requestID] = writingRevision
-            requestDigests[requestID] = writingDigest
-            startRequest = StartRequest(
-                id: requestID, words: words, known: [], reading: reading,
-                key: key, writingID: writingID, selection: selection
-            )
-        }
-        isStartingChat = true
-        listProblem = nil
-        return true
+        begun.provider = question.choices?.provider ?? begun.provider
+        begun.model = question.choices?.model ?? begun.model
+        begun.effort = question.choices?.effort ?? begun.effort
+        return begun
     }
 
     /// The writing each chat seen on this Mac is about, kept when a list
@@ -2518,12 +2361,29 @@ final class AgentRemoteClient: ObservableObject {
     }
 
     /// The writing's chat on the Mac, if it has one.
-    func chatSummary(forWriting writingID: String) -> LampAgentRemoteChatSummary? {
+    func chatSummary(forWriting writingID: String, isInstalled: Bool = false) -> LampAgentRemoteChatSummary? {
         #if DEBUG
         // The demo's writing chat stands for whichever writing is open.
         if demoWritingChat, let demo = chats.first(where: { $0.id == "demo-w" }) { return demo }
         #endif
-        return chats.first { $0.writingID?.caseInsensitiveCompare(writingID) == .orderedSame }
+        return chats.first { $0.isAbout(writing: writingID, isInstalled: isInstalled) }
+    }
+
+    /// Whether this is connected to a Mac other than `mac`, the one a chat was
+    /// chosen on (by its secret). With none given, any will do.
+    func isOnAnotherMac(than mac: String?) -> Bool {
+        guard let mac, case .connected = phase else { return false }
+        return chatsHostSecret != mac
+    }
+
+    /// Whether the chat open is this writing's: the one the Mac's list gives
+    /// it, or the one a first message just began.
+    func isChatOpen(aboutWriting writingID: String, isInstalled: Bool = false) -> Bool {
+        guard let openChatID else { return false }
+        if chat?.summary.isAbout(writing: writingID, isInstalled: isInstalled) == true { return true }
+        // What the chat itself says is newer than the list.
+        if chat?.summary.isAbout(writing: writingID, isInstalled: !isInstalled) == true { return false }
+        return chatSummary(forWriting: writingID, isInstalled: isInstalled)?.id == openChatID
     }
 
     #if DEBUG

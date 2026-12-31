@@ -249,6 +249,7 @@
 		CD479F6450094BECA0B60B84 /* TipTapEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A95873C478D642C9B5444C02 /* TipTapEditorView.swift */; };
 		C1A160012FE1000000000056 /* AgentRemoteMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A160022FE1000000000056 /* AgentRemoteMemory.swift */; };
 		C1A160112FE1000000000056 /* AgentRemoteChat.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A160122FE1000000000056 /* AgentRemoteChat.swift */; };
+		C1A160112FE1000000000057 /* AgentRemoteQuestions.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A160122FE1000000000057 /* AgentRemoteQuestions.swift */; };
 		C1A16F012FE1000000000056 /* AgentTurnNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A16F022FE1000000000056 /* AgentTurnNotifications.swift */; };
 		C1A16F032FE1000000000056 /* AgentTurnPush.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A16F042FE1000000000056 /* AgentTurnPush.swift */; };
 		C1A160212FE1000000000056 /* AgentRemoteClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A160222FE1000000000056 /* AgentRemoteClient.swift */; };
@@ -545,6 +546,7 @@
 		C1A100172FE1000000000001 /* DeckViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeckViewerView.swift; sourceTree = "<group>"; };
 		C1A160022FE1000000000056 /* AgentRemoteMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentRemoteMemory.swift; sourceTree = "<group>"; };
 		C1A160122FE1000000000056 /* AgentRemoteChat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentRemoteChat.swift; sourceTree = "<group>"; };
+		C1A160122FE1000000000057 /* AgentRemoteQuestions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentRemoteQuestions.swift; sourceTree = "<group>"; };
 		C1A16F022FE1000000000056 /* AgentTurnNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentTurnNotifications.swift; sourceTree = "<group>"; };
 		C1A16F042FE1000000000056 /* AgentTurnPush.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentTurnPush.swift; sourceTree = "<group>"; };
 		C1A160222FE1000000000056 /* AgentRemoteClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentRemoteClient.swift; sourceTree = "<group>"; };
@@ -702,6 +704,7 @@
 			children = (
 				C1A160022FE1000000000056 /* AgentRemoteMemory.swift */,
 				C1A160122FE1000000000056 /* AgentRemoteChat.swift */,
+				C1A160122FE1000000000057 /* AgentRemoteQuestions.swift */,
 				C1A16F022FE1000000000056 /* AgentTurnNotifications.swift */,
 				C1A16F042FE1000000000056 /* AgentTurnPush.swift */,
 				C1A160222FE1000000000056 /* AgentRemoteClient.swift */,
@@ -1159,6 +1162,7 @@
 				C1A100042FE1000000000001 /* PresentationPairingScanner.swift in Sources */,
 				C1A160012FE1000000000056 /* AgentRemoteMemory.swift in Sources */,
 				C1A160112FE1000000000056 /* AgentRemoteChat.swift in Sources */,
+				C1A160112FE1000000000057 /* AgentRemoteQuestions.swift in Sources */,
 				C1A16F012FE1000000000056 /* AgentTurnNotifications.swift in Sources */,
 				C1A16F032FE1000000000056 /* AgentTurnPush.swift in Sources */,
 				C1A160212FE1000000000056 /* AgentRemoteClient.swift in Sources */,

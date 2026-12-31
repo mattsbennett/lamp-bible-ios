@@ -459,37 +459,85 @@ final class AgentRemoteTests: XCTestCase {
 
     // MARK: - Which message arrived
 
-    private let asked = LampAgentRemoteChatMessage(role: LampAgentRemoteChatMessage.user, text: "And grace?", date: Date())
-
-    private func pending(_ id: UUID = UUID(), words: String = "And grace?", known: Set<UUID> = []) -> AgentRemoteAcknowledgement.Pending {
-        AgentRemoteAcknowledgement.Pending(id: id, chatID: "chat", words: words, known: known)
+    private func question(_ words: String = "Why?", on mac: String = "Study", in place: String = "chat") -> AgentRemoteQuestion {
+        .init(mac: mac, place: place, startsChat: false, words: words, progress: .sent)
     }
 
-    func testTheRequestTheMacNamesIsTheOneThatArrived() {
-        let mine = pending()
-        let other = pending(words: "And grace?")
-        let arrived = AgentRemoteAcknowledgement.arrived(
-            asked, in: "chat", requestID: mine.id, hostNamesRequests: true, pending: [mine, other]
-        )
-        XCTAssertEqual(arrived, [mine.id])
+    /// A question leaves only when the Mac names it, when it's taken back, or
+    /// with its Mac. Others of the same words, in the same place, stay.
+    func testEachWayAQuestionEnds() throws {
+        let first = question(), same = question(), other = question("How?"), kitchens = question(on: "Kitchen")
+        var questions = AgentRemoteQuestions()
+        [first, same, other, kitchens].forEach { questions.ask($0) }
+        XCTAssertEqual(questions.asked(on: "Study", in: ["chat"]).map(\.id), [first.id, same.id, other.id])
+        XCTAssertEqual(questions.asked(on: "Study", in: ["Chat"]), [])
+
+        XCTAssertFalse(questions.arrived([UUID()]))
+        XCTAssertTrue(questions.arrived([same.id]))
+        XCTAssertEqual(questions.all.map(\.id), [first.id, other.id, kitchens.id])
+
+        XCTAssertNil(questions.take(first.id), "It is on its way")
+        questions.keep(first.id, "Busy")
+        XCTAssertEqual(questions.all.map(\.id), [first.id, other.id, kitchens.id])
+        XCTAssertEqual(questions.take(first.id)?.words, "Why?")
+        XCTAssertNil(questions.take(first.id))
+
+        questions.forget(mac: "Study")
+        XCTAssertEqual(questions.all.map(\.id), [kitchens.id])
     }
 
-    /// From a Mac that names requests, the same words asked on the Mac are
-    /// someone else's question.
-    func testTheSameWordsAskedElsewhereArentThisDevicesMessage() {
-        let arrived = AgentRemoteAcknowledgement.arrived(
-            asked, in: "chat", requestID: nil, hostNamesRequests: true, pending: [pending()]
-        )
-        XCTAssertTrue(arrived.isEmpty)
+    func testAQuestionIsTriedOnceAtATime() throws {
+        var questions = AgentRemoteQuestions()
+        let id = question().id
+        questions.ask(.init(id: id, mac: "Study", place: "chat", startsChat: false, words: "Why?", progress: .kept("Busy")))
+        let attempt = try XCTUnwrap(questions.attempt(id))
+        XCTAssertNil(questions.attempt(id))
+        questions.sent(id)
+        XCTAssertNil(questions.attempt(id))
+        questions.keep(id, "Busy")
+        XCTAssertNotEqual(try XCTUnwrap(questions.attempt(id)), attempt, "An earlier try would send it")
+        XCTAssertEqual(questions.all.map(\.id), [id])
     }
 
-    func testAMacFromBeforeRequestIDsIsMatchedByWords() {
-        let mine = pending()
-        let earlier = pending(known: [asked.id])
-        let arrived = AgentRemoteAcknowledgement.arrived(
-            asked, in: "chat", requestID: nil, hostNamesRequests: false, pending: [mine, earlier]
-        )
-        XCTAssertEqual(arrived, [mine.id])
+    /// Only one that was sent may have arrived, which is said until it's
+    /// known, whatever a later try comes to.
+    func testWhatAConnectionEndingLeavesOfAQuestion() throws {
+        let sent = question(), kept = question(), preparing = question()
+        var questions = AgentRemoteQuestions()
+        [sent, kept, preparing].forEach { questions.ask($0) }
+        questions.keep(kept.id, "Busy")
+        questions.keep(preparing.id, "Busy")
+        _ = questions.attempt(preparing.id)
+        questions.connectionEnded()
+        XCTAssertEqual(questions.all.map(\.problem), [AgentRemoteQuestion.unanswered, "Busy", AgentRemoteQuestion.unsent])
+        XCTAssertEqual(questions.all.map(\.mayHaveArrived), [true, false, false])
+        _ = questions.attempt(sent.id)
+        questions.keep(sent.id, "Busy")
+        XCTAssertEqual(questions[sent.id]?.problem, "Busy " + AgentRemoteQuestion.unanswered)
+    }
+
+    /// Tried again after an older copy came, it still asks for the one it was
+    /// asked about, with that one's digest.
+    func testAQuestionNeverAsksForAnOlderWriting() {
+        var questions = AgentRemoteQuestions()
+        let id = question().id
+        questions.ask(.init(id: id, mac: "Study", place: "chat", startsChat: false, words: "Why?", progress: .sent))
+        for (revision, digest, expected) in [(3, "three", "3 three"), (2, "two", "3 three"), (3, "changed", "3 changed"), (4, "four", "4 four")] {
+            questions.stamp(id, revision: revision, digest: digest)
+            XCTAssertEqual("\(questions[id]?.writingRevision ?? 0) \(questions[id]?.writingDigest ?? "")", expected)
+        }
+    }
+
+    func testAQuestionIsMovedWithoutTakingAnothersPlace() {
+        var questions = AgentRemoteQuestions()
+        let first = question("First", in: "new"), second = question("Second")
+        questions.ask(first)
+        questions.ask(second)
+        questions.move(first.id, to: "chat")
+        XCTAssertEqual(questions.asked(on: "Study", in: ["chat"]).map(\.words), ["First", "Second"])
+        questions.move(second.id, to: "new", startsChat: true, writingID: "abc")
+        XCTAssertEqual(questions[second.id]?.startsChat, true)
+        XCTAssertEqual(questions[second.id]?.writingID, "abc")
     }
 
     func testTheProblemLineIsTheDevicesRequestOrElseTheLastTurns() {

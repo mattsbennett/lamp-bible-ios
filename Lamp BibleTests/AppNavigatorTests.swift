@@ -65,8 +65,11 @@ final class ScriptedLevels {
 extension AppNavigator {
     /// One that sees what `levels` shows, and looks only when told to. The
     /// notice of a wait is answered at once: it still opens.
-    static func seeing(_ levels: ScriptedLevels? = nil) -> AppNavigator {
-        let levels = levels ?? ScriptedLevels(), nav = AppNavigator(), (turns, _) = AsyncStream<Void>.makeStream()
+    static func seeing(
+        _ levels: ScriptedLevels? = nil, aiEnabled: @escaping @MainActor () -> Bool = { true }
+    ) -> AppNavigator {
+        let levels = levels ?? ScriptedLevels(), nav = AppNavigator(aiEnabled: aiEnabled)
+        let (turns, _) = AsyncStream<Void>.makeStream()
         nav.seen = { [weak nav] marks in nav.map { levels.seen(marks, in: $0) } }
         nav.pause = { for await _ in turns {} }
         nav.tell = { answered in answered(true) }
@@ -1508,6 +1511,46 @@ final class AppNavigatorTests: XCTestCase {
             here.settle()
             XCTAssertEqual(here.returned?.asksAssistant, fails ? true : nil)
             withExtendedLifetime((host, over, copy)) {}
+        }
+    }
+
+    /// AI features turned off as an assistant is waited for, in the window it
+    /// was asked for in or another that has the writing, or as its writing is.
+    func testAnAssistantIsNotOpenedWithAIOff() async throws {
+        let a = linked("a")
+        for isElsewhere in [false, true] {
+            for turnsOff in [true, false] {
+                var aiEnabled = true
+                let levels = ScriptedLevels(), there = AppNavigator.seeing(levels, aiEnabled: { aiEnabled })
+                let here = isElsewhere ? AppNavigator.seeing(aiEnabled: { aiEnabled }) : there
+                there.belongs { _ in true }
+                await there.openWriting { a }.value
+                let host = show(a, in: there), over = showOver(host, in: there, levels)
+                var asked = asking(a)
+                asked.chosen = .init(mac: "Study", isInstalled: true)
+                await here.openWriting(asScreen: true) { asked }.value
+                aiEnabled = !turnsOff
+                levels.own = []
+                there.settle()
+                aiEnabled = true
+                there.settle()
+                XCTAssertEqual(there.returned?.asksAssistant, !turnsOff)
+                XCTAssertEqual(there.returned?.chosen, turnsOff ? .init() : asked.chosen)
+                withExtendedLifetime((host, over)) {}
+            }
+        }
+
+        for isHeld in [false, true] {
+            var aiEnabled = isHeld
+            let levels = ScriptedLevels(), nav = AppNavigator.seeing(levels, aiEnabled: { aiEnabled })
+            levels.isCovered = isHeld
+            await nav.openWriting(asScreen: true) { self.asking(a) }.value
+            aiEnabled = false
+            levels.isCovered = false
+            await nav.looksAgain(2)
+            XCTAssertTrue(nav.path.isEmpty, "It opened")
+            await nav.openWriting(asScreen: true) { a }.value
+            XCTAssertEqual(nav.path.map(\.place), [.writing], "Asked for by itself, a writing opens")
         }
     }
 
