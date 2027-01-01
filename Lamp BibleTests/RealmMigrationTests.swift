@@ -206,6 +206,7 @@ final class RealmMigrationTests: XCTestCase {
         ] as [(LampSyncPlanProgress?, [String])] {
             _ = try UserSettingsSyncManager.shared.mergeRemoteRows(
                 remote, readings: [], planLedger: ledger,
+                lastExport: .distantPast,
                 base: .init(source: "test", token: nil, readingIDs: [], settings: agreed), into: database
             )
             XCTAssertEqual(try database.syncSnapshot().settings.planIds, expected)
@@ -499,7 +500,8 @@ final class RealmMigrationTests: XCTestCase {
             var remote = agreed
             remote.readerTranslationId = id
             _ = try UserSettingsSyncManager.shared.mergeRemoteRows(
-                remote, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: agreed), into: database
+                remote, readings: [], lastExport: .distantPast,
+                base: .init(source: "test", token: nil, readingIDs: [], settings: agreed), into: database
             )
             XCTAssertEqual(try database.syncSnapshot().settings.readerTranslationId, id)
         }

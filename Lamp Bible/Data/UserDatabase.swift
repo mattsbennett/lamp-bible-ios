@@ -59,8 +59,12 @@ class UserDatabase {
     }
 
     static func hasUnsyncedChanges(in settings: UserSettings, defaults: UserDefaults = .standard) -> Bool {
-        let lastExported = defaults.object(forKey: lastExportedAtKey) as? Date ?? .distantPast
-        return settings.updatedAt > lastExported
+        settings.updatedAt > lastExport(in: defaults)
+    }
+
+    /// The time of the settings row this device last exported.
+    static func lastExport(in defaults: UserDefaults = .standard) -> Date {
+        defaults.object(forKey: lastExportedAtKey) as? Date ?? .distantPast
     }
 
     init(directory: URL? = nil, notifies: Bool = true) {
@@ -747,7 +751,8 @@ class UserDatabase {
 
     /// Takes in new readings and changed completion dates, and records them in
     /// the plan ledger. A reading the rows lack stays: only the ledger removes
-    /// one (`applyPlanProgress`). Returns true if anything changed.
+    /// one (`applyPlanProgress`). The settings keep their time: a reading
+    /// taken in is no edit made here. Returns true if anything changed.
     @discardableResult
     static func syncCompletedReadings(with remoteReadings: [CompletedReading], in db: Database) throws -> Bool {
         let localRows = CompletedReading.indexed(try CompletedReading.fetchAll(db))
@@ -780,9 +785,6 @@ class UserDatabase {
             progress.recordHeld(completed: Self.completionTimes(changed.values), selected: [:])
             try Self.save(progress, in: db)
         }
-
-        // Bump updated_at so observers know data changed
-        try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [Date()])
         return true
     }
 
@@ -790,7 +792,8 @@ class UserDatabase {
     /// write so a later edit can't land between the snapshot and the merge.
     /// `planLedger` is the plan ledger that came with the other row, if any,
     /// and is applied in the same write, so that what the row has and the
-    /// ledger cleared is never seen here.
+    /// ledger cleared is never seen here. The settings end with the plan's
+    /// time, whatever else changed.
     func mergeSettings(
         planLedger: LampSyncPlanProgress? = nil,
         _ makePlan: @Sendable (UserSettings, [CompletedReading]) throws -> UserSettingsSyncManager.SettingsMergePlan
@@ -832,8 +835,7 @@ class UserDatabase {
                         ai_enabled = COALESCE(?, ai_enabled),
                         default_commentary_series = COALESCE(?, default_commentary_series),
                         review_marks_enabled = COALESCE(?, review_marks_enabled),
-                        continue_keeps = COALESCE(?, continue_keeps),
-                        updated_at = ?
+                        continue_keeps = COALESCE(?, continue_keeps)
                     WHERE id = 1
                     """, arguments: [
                         remote.selectedPlanIds,
@@ -862,26 +864,24 @@ class UserDatabase {
                         remote.aiEnabled,
                         remote.defaultCommentarySeries,
                         remote.reviewMarksEnabled,
-                        remote.continueKeeps,
-                        remote.updatedAt
+                        remote.continueKeeps
                     ])
                 if remote.continueKeeps != nil { try Self.clearContinueUpgrade(in: db) }
             }
             try Self.syncCompletedReadings(with: plan.readings, in: db)
             try Self.applyPlanProgress(joining: planLedger.map { [$0] } ?? [], in: db)
 
-            // What a row brought and the ledger took away again is no edit.
+            // What a row brought and the ledger took away again is no change.
             var merged = try UserSettings.fetchOne(db, key: 1)
-            let isStamped = merged?.updatedAt != local.updatedAt
             merged?.updatedAt = local.updatedAt
-            guard merged == local, try CompletedReading.indexed(CompletedReading.fetchAll(db))
-                    == CompletedReading.indexed(readings) else { return true }
-            if isStamped {
-                try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [local.updatedAt])
+            let changed = try merged != local || CompletedReading.indexed(CompletedReading.fetchAll(db))
+                != CompletedReading.indexed(readings)
+            if plan.updatedAt != local.updatedAt {
+                try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [plan.updatedAt])
             }
-            return false
+            return changed
         }
-        if changed { notifySyncChange() }
+        if changed { notifySyncChange() } else { invalidateSettingsCache() }
     }
 
     /// Makes a scratch copy hold what one copy of the library's settings does.
@@ -891,27 +891,15 @@ class UserDatabase {
         try dbQueue.write { db in
             try settings.update(db)
             _ = try Self.syncCompletedReadings(with: readings, in: db)
-            try Self.dateSettings(settings.updatedAt, in: db)
         }
-    }
-
-    /// Says when a scratch copy's settings were last changed, for a merge
-    /// that goes by that time.
-    func dateSettings(_ date: Date) throws {
-        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
-        defer { invalidateSettingsCache() }
-        try dbQueue.write { try Self.dateSettings(date, in: $0) }
-    }
-
-    private static func dateSettings(_ date: Date, in db: Database) throws {
-        try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [date])
     }
 
     // MARK: - Plan Progress
 
-    /// When a plan was chosen, where nobody knows: before any recorded choice
-    /// or drop. Not 0, which an iPhone on 2.0.1 or earlier takes for no time
-    /// at all, and records as a choice made when the plan reached it.
+    /// When a plan was chosen, where nobody knows: 1 ms, earlier than any
+    /// ordinary choice or drop. Not 0, which an iPhone on 2.0.1 or earlier
+    /// that has synced before takes for no time at all, and records as a
+    /// choice made when the plan reached it.
     static let unknownTime: Int64 = 1
 
     /// The plan ledger's time: milliseconds since 1970, as GRDB stores a date
@@ -977,7 +965,10 @@ class UserDatabase {
     /// What this device holds goes into its ledger first, every time: a
     /// finished reading at its own time, a chosen plan at `unknownTime`, since
     /// none was kept for it. That seeds the first ledger, and only ever sets, so
-    /// a plan or reading cleared since stays cleared.
+    /// a plan or reading cleared since stays cleared. A plan followed at 0 in
+    /// the join is raised to `unknownTime`, so that this device never sends a 0.
+    ///
+    /// The settings keep their time: nothing here is an edit made on this device.
     ///
     /// Where this device's ledger can't be read, the others' marks are still
     /// applied, or it would go on sending back what they cleared.
@@ -1002,6 +993,9 @@ class UserDatabase {
         let selected = settings.planIds.reduce(into: [String: Int64]()) { $0[$1] = Self.unknownTime }
         progress.recordHeld(completed: completed, selected: selected)
         for other in others { progress.merge(other) }
+        progress.recordHeld(completed: [:], selected: progress.selections.compactMapValues {
+            $0.presentSince == 0 && LampSyncPlanProgress.isSet($0) ? Self.unknownTime : nil
+        })
         if own != nil { try Self.save(progress, in: db) }
 
         let changes = progress.changes(toApplyTo: completed, selected: selected)
@@ -1020,9 +1014,8 @@ class UserDatabase {
             var ids = settings.planIds.filter { !changes.deselect.contains($0) }
             ids += changes.select.subtracting(ids).sorted()
             settings.selectedPlanIds = ids.joined(separator: ",")
+            try settings.save(db)
         }
-        settings.updatedAt = Date()
-        try settings.save(db)
         return true
     }
 

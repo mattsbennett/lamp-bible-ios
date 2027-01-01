@@ -1101,7 +1101,7 @@ final class Lamp_BibleTests: XCTestCase {
             localReadings: ["kept", "missing-remotely", "added-locally"].map { CompletedReading(id: $0) },
             remoteSettings: remoteSettings,
             remoteReadings: remoteReadings,
-            base: base
+            lastExport: .distantPast, base: base
         )
         XCTAssertEqual(plan.settings, remoteSettings)
         // Neither row removes a reading: one it lacks can be newer than it.
@@ -1135,7 +1135,7 @@ final class Lamp_BibleTests: XCTestCase {
             localReadings: [],
             remoteSettings: remoteSettings,
             remoteReadings: [],
-            base: base
+            lastExport: .distantPast, base: base
         )
         let merged = try XCTUnwrap(plan.settings)
         XCTAssertEqual(merged.readerFontSize, 22)
@@ -1229,7 +1229,7 @@ final class Lamp_BibleTests: XCTestCase {
                 localReadings: [],
                 remoteSettings: remoteSettings,
                 remoteReadings: [],
-                base: base
+                lastExport: .distantPast, base: base
             ).settings
         }
 
@@ -1261,14 +1261,14 @@ final class Lamp_BibleTests: XCTestCase {
         )
         let localWins = try UserSettingsSyncManager.shared.planSettingsMerge(
             localSettings: settings, localReadings: [newer],
-            remoteSettings: settings, remoteReadings: [older], base: base
+            remoteSettings: settings, remoteReadings: [older], lastExport: .distantPast, base: base
         )
         XCTAssertEqual(localWins.readings, [newer])
         XCTAssertTrue(UserSettingsSyncManager.shared.sends(localWins, for: settings, to: settings, readings: [older]))
 
         let remoteWins = try UserSettingsSyncManager.shared.planSettingsMerge(
             localSettings: settings, localReadings: [older],
-            remoteSettings: settings, remoteReadings: [newer], base: base
+            remoteSettings: settings, remoteReadings: [newer], lastExport: .distantPast, base: base
         )
         XCTAssertEqual(remoteWins.readings, [newer])
         XCTAssertFalse(UserSettingsSyncManager.shared.sends(remoteWins, for: settings, to: settings, readings: [newer]))
@@ -1289,7 +1289,7 @@ final class Lamp_BibleTests: XCTestCase {
         do {
             _ = try UserSettingsSyncManager.shared.planSettingsMerge(
                 localSettings: settings, localReadings: [local],
-                remoteSettings: settings, remoteReadings: [remote], base: base
+                remoteSettings: settings, remoteReadings: [remote], lastExport: .distantPast, base: base
             )
             XCTFail("Equal completion times with different rows must conflict")
         } catch SyncError.conflictDetected {
@@ -1315,7 +1315,7 @@ final class Lamp_BibleTests: XCTestCase {
             localReadings: [CompletedReading(id: "local-reading")],
             remoteSettings: remoteSettings,
             remoteReadings: [remoteReading],
-            base: nil
+            lastExport: .distantPast, base: nil
         )
         XCTAssertEqual(
             Set(bootstrapped.readings.map(\.id)), ["local-reading", "remote-reading"]
@@ -1329,7 +1329,7 @@ final class Lamp_BibleTests: XCTestCase {
             localReadings: [remoteReading],
             remoteSettings: remoteSettings,
             remoteReadings: [remoteReading],
-            base: nil
+            lastExport: .distantPast, base: nil
         )
         XCTAssertNil(plan.settings)
         XCTAssertEqual(plan.readings, [remoteReading])
@@ -1352,7 +1352,7 @@ final class Lamp_BibleTests: XCTestCase {
         func join(_ local: UserSettings) throws -> UserSettingsSyncManager.SettingsMergePlan {
             try UserSettingsSyncManager.shared.planSettingsMerge(
                 localSettings: local, localReadings: [],
-                remoteSettings: library, remoteReadings: [], base: nil
+                remoteSettings: library, remoteReadings: [], lastExport: .distantPast, base: nil
             )
         }
         // Where readings open is each device's own: nothing to take or send.
@@ -3878,10 +3878,10 @@ final class CanonicalModuleIDTests: XCTestCase {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: folder) }
             let database = UserDatabase(directory: folder)
-            try database.mergeSettings { _, _ in .init(settings: nil, readings: rows) }
+            try database.mergeSettings { own, _ in .init(settings: nil, updatedAt: own.updatedAt, readings: rows) }
             XCTAssertEqual(try database.syncSnapshot().readings.count, 2)
             try database.removeCompletedReading(dropped.id)
-            try database.mergeSettings { _, _ in .init(settings: nil, readings: rows) }
+            try database.mergeSettings { own, _ in .init(settings: nil, updatedAt: own.updatedAt, readings: rows) }
             XCTAssertEqual(try database.syncSnapshot().readings, [])
         }
     }
@@ -3898,7 +3898,8 @@ final class CanonicalModuleIDTests: XCTestCase {
         for local in [[], [readings[0]], readings] {
             let plan = try UserSettingsSyncManager.shared.planSettingsMerge(
                 localSettings: settings, localReadings: local,
-                remoteSettings: settings, remoteReadings: local.count == 1 ? [readings[1]] : readings, base: base
+                remoteSettings: settings, remoteReadings: local.count == 1 ? [readings[1]] : readings, lastExport: .distantPast,
+                base: base
             )
             XCTAssertEqual(plan.readings.map { LampExactID($0.id) }, readings.map { LampExactID($0.id) })
         }

@@ -328,6 +328,8 @@ class UserSettingsSyncManager {
         /// devices' edits merged. Nil when its own stand. The two
         /// about where a plan's readings open are never taken.
         let settings: UserSettings?
+        /// The time this device's row has after the merge.
+        let updatedAt: Date
         let readings: [CompletedReading]
     }
 
@@ -387,11 +389,17 @@ class UserSettingsSyncManager {
     /// can be older than the last one merged here, so what it lacks was not
     /// removed, and what it has was not chosen again: only the plan ledger's
     /// dates say either (`applyPlanProgress`).
+    ///
+    /// The row's time is that of the settings taken: the library's when its
+    /// row is taken whole, the later of the two when fields are merged, this
+    /// device's when its own stand. One past `lastExport` has an edit still
+    /// to send, if only to a plan or a reading, and is never moved back.
     nonisolated func planSettingsMerge(
         localSettings ownSettings: UserSettings,
         localReadings: [CompletedReading],
         remoteSettings librarySettings: UserSettings,
         remoteReadings: [CompletedReading],
+        lastExport: Date,
         base: SettingsSyncBase?
     ) throws -> SettingsMergePlan {
         // In the library's order, then this device's. Every row below has
@@ -466,23 +474,23 @@ class UserSettingsSyncManager {
         } catch LampSyncSettingsPlanner.MergeError.concurrentReading {
             throw settingsSyncConflict("a reading position moved on another device at the same time")
         }
-        var result = merged ?? (corePlan.settingsDecision == .remote ? remoteSettings : localSettings)
-        // A plan the library lacks is still to be sent, and the row's time says so.
-        if followed.planIds != librarySettings.planIds { result.updatedAt = max(result.updatedAt, ownSettings.updatedAt) }
+        let result = merged ?? (corePlan.settingsDecision == .remote ? remoteSettings : localSettings)
         return SettingsMergePlan(
             settings: comparableSettings(result) == comparableSettings(ownSettings) ? nil : result,
+            updatedAt: ownSettings.updatedAt > lastExport
+                ? max(result.updatedAt, ownSettings.updatedAt) : result.updatedAt,
             readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] }
         )
     }
 
     private nonisolated func mergeRemoteData(
         _ remoteData: Data, planLedger: LampSyncPlanProgress?, leaving: @Sendable (UserSettings) -> Set<String>,
-        base: SettingsSyncBase?, into database: UserDatabase
+        lastExport: Date, base: SettingsSyncBase?, into database: UserDatabase
     ) throws -> MergeResult {
         let remote = try libraryRows(in: remoteData)
         return try mergeRemoteRows(
             remote.settings, readings: remote.readings, planLedger: planLedger, leaving: leaving,
-            base: base, into: database
+            lastExport: lastExport, base: base, into: database
         )
     }
 
@@ -519,14 +527,14 @@ class UserSettingsSyncManager {
     nonisolated func mergeRemoteRows(
         _ remoteSettings: UserSettings, readings remoteReadings: [CompletedReading],
         planLedger: LampSyncPlanProgress? = nil, leaving: @Sendable (UserSettings) -> Set<String> = { _ in [] },
-        base: SettingsSyncBase?, into database: UserDatabase
+        lastExport: Date, base: SettingsSyncBase?, into database: UserDatabase
     ) throws -> MergeResult {
         try database.mergeSettings(planLedger: planLedger) { local, readings in
             var remote = remoteSettings
             SharedPreferenceArchiveSync.copy(leaving(local), from: local, to: &remote)
             return try self.planSettingsMerge(
                 localSettings: local, localReadings: readings,
-                remoteSettings: remote, remoteReadings: remoteReadings, base: base
+                remoteSettings: remote, remoteReadings: remoteReadings, lastExport: lastExport, base: base
             )
         }
         return MergeResult(remoteSettings: remoteSettings, remoteReadings: remoteReadings)
@@ -832,11 +840,13 @@ extension UserSettingsSyncManager {
     /// preferences' own merge.
     fileprivate nonisolated func prepareSettings(
         for bundle: LampSyncSettingsBundle, leaving: @Sendable (UserSettings) -> Set<String>,
-        base: SettingsSyncBase?, database: UserDatabase
+        lastExport: Date, base: SettingsSyncBase?, database: UserDatabase
     ) throws -> BundleSettingsParticipant {
         let ledger = LampSyncBundleLedgers.planProgress(in: bundle)
         let merged = try bundle.userSettings.map {
-            try mergeRemoteData($0, planLedger: ledger, leaving: leaving, base: base, into: database)
+            try mergeRemoteData(
+                $0, planLedger: ledger, leaving: leaving, lastExport: lastExport, base: base, into: database
+            )
         }
         // A merged row had its ledger applied with it. This is for a bundle
         // with no row, and comes before the database is copied to publish, so
@@ -892,12 +902,12 @@ extension UserSettingsSyncManager {
         for (_, copy) in rows.dropFirst() {
             try Task.checkCancellation()
             // Its ledger goes in with the others', after the last row.
-            _ = try mergeRemoteRows(copy.settings, readings: copy.readings, base: nil, into: scratch)
-            // Taking a reading dates the settings now.
-            try scratch.dateSettings(copy.settings.updatedAt)
+            // A scratch copy has no edit of its own to send.
+            _ = try mergeRemoteRows(
+                copy.settings, readings: copy.readings, lastExport: .distantFuture, base: nil, into: scratch
+            )
         }
         try scratch.applyPlanProgress(joining: copies.compactMap(LampSyncBundleLedgers.planProgress(in:)))
-        try scratch.dateSettings(latest.updatedAt)
         try scratch.checkpointForSync()
         let portable = try portableSettingsData(from: scratch.databaseURL, replacing: latest) {
             SharedPreferenceArchiveSync.overwrite(&$0, with: joined)
@@ -1021,7 +1031,7 @@ final class PhoneSettingsPart: LampSyncLibraryPass.SettingsPart {
             guard let agreed else { return [] }
             let now = SharedPreferenceArchiveSync.projectedValues(from: own, base: agreed)
             return Set(remote.fields.keys.filter { now[$0] != agreed.fields[$0]?.value })
-        }, base: base, database: database)
+        }, lastExport: UserDatabase.lastExport(in: defaults), base: base, database: database)
         let preferences = try LampSharedPreferenceLedger.merge(
             local: SharedPreferenceArchiveSync.projectedValues(from: settings.settings, base: comparison),
             base: comparison, remote: remote
