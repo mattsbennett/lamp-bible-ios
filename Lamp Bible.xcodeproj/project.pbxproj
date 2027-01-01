@@ -200,6 +200,7 @@
 		C30500000000000000000004 /* HighlightStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30500000000000000000003 /* HighlightStoreTests.swift */; };
 		C70500000000000000000004 /* NotesStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C70500000000000000000003 /* NotesStoreTests.swift */; };
 		CA1000000000000000000004 /* WritingStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA1000000000000000000003 /* WritingStoreTests.swift */; };
+		5E77A62E0000000000000002 /* SettingsAgreementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E77A62E0000000000000001 /* SettingsAgreementTests.swift */; };
 		C30500000000000000000006 /* PersonalWriteClaimTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30500000000000000000005 /* PersonalWriteClaimTests.swift */; };
 		C30500000000000000000106 /* OldStoreWriters.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30500000000000000000105 /* OldStoreWriters.swift */; };
 		ACBB12BA0000000000000002 /* BookReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACBB12BA0000000000000003 /* BookReadsTests.swift */; };
@@ -501,6 +502,7 @@
 		C30500000000000000000003 /* HighlightStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightStoreTests.swift; sourceTree = "<group>"; };
 		C70500000000000000000003 /* NotesStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesStoreTests.swift; sourceTree = "<group>"; };
 		CA1000000000000000000003 /* WritingStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritingStoreTests.swift; sourceTree = "<group>"; };
+		5E77A62E0000000000000001 /* SettingsAgreementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsAgreementTests.swift; sourceTree = "<group>"; };
 		C30500000000000000000005 /* PersonalWriteClaimTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalWriteClaimTests.swift; sourceTree = "<group>"; };
 		C30500000000000000000105 /* OldStoreWriters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OldStoreWriters.swift; sourceTree = "<group>"; };
 		ACBB12BA0000000000000003 /* BookReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookReadsTests.swift; sourceTree = "<group>"; };
@@ -911,6 +913,7 @@
 				C30500000000000000000003 /* HighlightStoreTests.swift */,
 				C70500000000000000000003 /* NotesStoreTests.swift */,
 				CA1000000000000000000003 /* WritingStoreTests.swift */,
+				5E77A62E0000000000000001 /* SettingsAgreementTests.swift */,
 				C30500000000000000000005 /* PersonalWriteClaimTests.swift */,
 				C30500000000000000000105 /* OldStoreWriters.swift */,
 				ACBB12BA0000000000000003 /* BookReadsTests.swift */,
@@ -1350,6 +1353,7 @@
 				C30500000000000000000004 /* HighlightStoreTests.swift in Sources */,
 				C70500000000000000000004 /* NotesStoreTests.swift in Sources */,
 				CA1000000000000000000004 /* WritingStoreTests.swift in Sources */,
+				5E77A62E0000000000000002 /* SettingsAgreementTests.swift in Sources */,
 				C30500000000000000000006 /* PersonalWriteClaimTests.swift in Sources */,
 				C30500000000000000000106 /* OldStoreWriters.swift in Sources */,
 				ACBB12BA0000000000000002 /* BookReadsTests.swift in Sources */,

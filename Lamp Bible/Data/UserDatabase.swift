@@ -28,6 +28,8 @@ class UserDatabase {
     private var dbQueue: DatabaseQueue?
     private let localURL: URL
     let databaseExistedAtLaunch: Bool
+    /// False for a scratch copy, whose changes are nobody's to hear of.
+    private let notifies: Bool
     private var fileMonitorSource: DispatchSourceFileSystemObject?
     private var fileDescriptor: Int32 = -1
     private var debounceWorkItem: DispatchWorkItem?
@@ -61,7 +63,8 @@ class UserDatabase {
         return settings.updatedAt > lastExported
     }
 
-    init(directory: URL? = nil) {
+    init(directory: URL? = nil, notifies: Bool = true) {
+        self.notifies = notifies
         // Always use local storage - sync happens via ModuleSyncManager
         localURL = directory ?? Self.appDirectory
         databaseExistedAtLaunch = FileManager.default.fileExists(
@@ -187,6 +190,7 @@ class UserDatabase {
     }
 
     private func notifyDatabaseChange() {
+        guard notifies else { return }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .userDatabaseDidChange, object: nil)
         }
@@ -913,6 +917,54 @@ class UserDatabase {
         return plan
     }
 
+    /// Makes a scratch copy hold what one copy of the library's settings does.
+    func replaceSettings(with settings: UserSettings, readings: [CompletedReading]) throws {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        defer { invalidateSettingsCache() }
+        try dbQueue.write { db in
+            try settings.update(db)
+            _ = try Self.syncCompletedReadings(with: readings, in: db)
+            try Self.dateSettings(settings.updatedAt, in: db)
+        }
+    }
+
+    /// Says when a scratch copy's settings were last changed, for a merge
+    /// that goes by that time.
+    func dateSettings(_ date: Date) throws {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        defer { invalidateSettingsCache() }
+        try dbQueue.write { try Self.dateSettings(date, in: $0) }
+    }
+
+    private static func dateSettings(_ date: Date, in db: Database) throws {
+        try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [date])
+    }
+
+    /// What a pass took from the library, put in place at once: the settings
+    /// `change` makes, and the plan progress joined. Neither is kept if the
+    /// other can't be saved, since what was taken is then agreed as one.
+    func applyTaken(_ change: (inout UserSettings) -> Void, joining progress: LampSyncPlanProgress?) throws {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        defer { invalidateSettingsCache() }
+        let changed = try dbQueue.write { db -> Bool in
+            guard let original = try UserSettings.fetchOne(db, key: 1) else {
+                throw DatabaseError(message: "User settings are missing")
+            }
+            var settings = original
+            change(&settings)
+            let changed = settings != original
+            if changed {
+                settings.updatedAt = Date()
+                try settings.update(db)
+            }
+            guard let progress else { return changed }
+            return try Self.applyPlanProgress(joining: [progress], in: db) || changed
+        }
+        guard changed else { return }
+        markLocalWrite()
+        notifyDatabaseChange()
+    }
+
     // MARK: - Plan Progress
 
     /// The plan ledger's time: milliseconds since 1970, as GRDB stores a date
@@ -995,38 +1047,40 @@ class UserDatabase {
 
         defer { invalidateSettingsCache() }
 
-        let changed = try dbQueue.write { db -> Bool in
-            guard var progress = try Self.planProgress(in: db),
-                  var settings = try UserSettings.fetchOne(db, key: 1) else { return false }
-            let completed = try CompletedReading.fetchAll(db).reduce(into: [String: Int64]()) {
-                $0[$1.id] = Self.milliseconds($1.completedAt)
-            }
-            let selected = settings.planIds.reduce(into: [String: Int64]()) { $0[$1] = 0 }
-            progress.recordHeld(completed: completed, selected: selected)
-            for other in others { progress.merge(other) }
-            try Self.save(progress, in: db)
-
-            let changes = progress.changes(toApplyTo: completed, selected: selected)
-            guard !changes.isEmpty else { return false }
-            // Built as every phone builds a row, so one made here matches
-            // a copy an older phone made of the same tick.
-            for (id, at) in changes.complete {
-                try CompletedReading(id: id, completedAt: Self.date(milliseconds: at)).save(db)
-            }
-            if !changes.uncomplete.isEmpty {
-                _ = try CompletedReading.deleteAll(db, keys: Array(changes.uncomplete))
-            }
-            if !changes.select.isEmpty || !changes.deselect.isEmpty {
-                var ids = settings.planIds.filter { !changes.deselect.contains($0) }
-                ids += changes.select.subtracting(ids).sorted()
-                settings.selectedPlanIds = ids.joined(separator: ",")
-            }
-            settings.updatedAt = Date()
-            try settings.save(db)
-            return true
-        }
+        let changed = try dbQueue.write { try Self.applyPlanProgress(joining: others, in: $0) }
         if changed { notifyDatabaseChange() }
         return changed
+    }
+
+    private static func applyPlanProgress(joining others: [LampSyncPlanProgress], in db: Database) throws -> Bool {
+        guard var progress = try planProgress(in: db),
+              var settings = try UserSettings.fetchOne(db, key: 1) else { return false }
+        let completed = try CompletedReading.fetchAll(db).reduce(into: [String: Int64]()) {
+            $0[$1.id] = milliseconds($1.completedAt)
+        }
+        let selected = settings.planIds.reduce(into: [String: Int64]()) { $0[$1] = 0 }
+        progress.recordHeld(completed: completed, selected: selected)
+        for other in others { progress.merge(other) }
+        try save(progress, in: db)
+
+        let changes = progress.changes(toApplyTo: completed, selected: selected)
+        guard !changes.isEmpty else { return false }
+        // Built as every phone builds a row, so one made here matches
+        // a copy an older phone made of the same tick.
+        for (id, at) in changes.complete {
+            try CompletedReading(id: id, completedAt: date(milliseconds: at)).save(db)
+        }
+        if !changes.uncomplete.isEmpty {
+            _ = try CompletedReading.deleteAll(db, keys: Array(changes.uncomplete))
+        }
+        if !changes.select.isEmpty || !changes.deselect.isEmpty {
+            var ids = settings.planIds.filter { !changes.deselect.contains($0) }
+            ids += changes.select.subtracting(ids).sorted()
+            settings.selectedPlanIds = ids.joined(separator: ",")
+        }
+        settings.updatedAt = Date()
+        try settings.save(db)
+        return true
     }
 
     // MARK: - Local provider switch

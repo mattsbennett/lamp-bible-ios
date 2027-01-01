@@ -28991,10 +28991,19 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertEqual(current.preferences.fields["reader.fontSize"]?.value, .number(21))
         XCTAssertEqual(current.preferences.fields["devotional.fontSize"]?.value, .number(23))
         XCTAssertEqual(LampSyncBundleLedgers.planProgress(in: current)?.selectedPlanIDs, ["chosen"])
+        // The run that puts copies together leaves the phone as it was.
         try part.committed(.init(bundle: current, revision: "saved"))
         try await part.finish()
-        let settings = await Task.detached { user.getSettings() }.value
+        let before = try user.syncSnapshot().settings
+        XCTAssertEqual(before.devotionalFontSize, UserSettings().devotionalFontSize)
+        XCTAssertEqual(before.planIds, [])
+        try await part.receive(.init(bundle: current, revision: "saved"))
+        try part.contribute(&current)
+        try part.committed(.init(bundle: current, revision: "next"))
+        try await part.finish()
+        let settings = try user.syncSnapshot().settings
         XCTAssertEqual(settings.devotionalFontSize, 23)
+        XCTAssertEqual(settings.planIds, ["chosen"])
     }
 
     func testPreferenceEditedDuringBundleWriteTravelsNextPass() async throws {
@@ -29017,7 +29026,7 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertEqual(local.readerFontSize, 27)
         let base = LampSyncPreferenceState.cached(for: "bundle:" + source, in: f.suite.defaults,
                                                   key: "SharedPreferenceArchiveSync.bases.v1")
-        XCTAssertNil(base?.fields["reader.fontSize"])
+        XCTAssertEqual(base?.fields["reader.fontSize"], first.preferences.fields["reader.fontSize"])
         try await f.run()
         let second = try await f.bundle()
         XCTAssertEqual(second.preferences.fields["reader.fontSize"]?.value, .number(27))
@@ -29692,7 +29701,7 @@ final class LibraryPassControllerTests: XCTestCase {
 
     /// The app's iCloud store over a temporary folder, and the copies iCloud
     /// keeps of the bundle there when two devices wrote at once.
-    private final class KeptCopies: @unchecked Sendable {
+    final class KeptCopies: @unchecked Sendable {
         let root: URL
         private let lock = NSLock()
         private var copies: [URL] = []
@@ -29840,49 +29849,6 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(7_200)))
     }
 
-    /// An edit made during the write has to be remembered as one, and the
-    /// phone that can't has to say so.
-    func testSettingsThatCannotBeSavedOnceCopiesAreCombinedAreSaid() async throws {
-        let (f, checks, copies) = try await copiesFixture()
-        let user = await user(f)
-        try user.updateSettings { $0.readerFontSize = 21 }
-        try await f.run()
-        var progress = LampSyncPlanProgress()
-        progress.recordSelection("chosen", at: 100)
-        var copy = try copies.bundle()
-        copy.planProgress = try progress.encoded()
-        try copies.keep(copy)
-        let path = user.databaseURL.path
-        let settingsFile: @Sendable (String) throws -> Void = { sql in
-            let queue = try DatabaseQueue(path: path)
-            try queue.write { try $0.execute(sql: sql) }
-            try queue.close()
-        }
-        copies.whenCombined {
-            try user.updateSettings { $0.readerFontSize = 27 }
-            try settingsFile("""
-                CREATE TRIGGER no_room BEFORE INSERT ON plan_progress BEGIN SELECT RAISE(ABORT, 'no room'); END
-                """)
-        }
-        do {
-            // There is room again for a run that goes on regardless, so only
-            // the failure itself can end this one.
-            try await LibrarySyncPass.$readingRecords.withValue({
-                try? settingsFile("DROP TRIGGER IF EXISTS no_room")
-            }) { _ = try await f.run() }
-            XCTFail("Expected a failure")
-        } catch let error as GRDB.DatabaseError {
-            XCTAssertEqual(error.message, "no room")
-        }
-        XCTAssertEqual([copies.count, copies.timesCombined], [0, 1])
-        XCTAssertEqual(try copies.bundle().preferences.fields["reader.fontSize"]?.value, .number(21))
-        XCTAssertTrue(checks.claimAnotherPass(at: .now + .seconds(121)))
-        try settingsFile("DROP TRIGGER IF EXISTS no_room")
-        try await f.run()
-        XCTAssertEqual(try user.syncSnapshot().settings.readerFontSize, 27)
-        XCTAssertEqual(try copies.bundle().preferences.fields["reader.fontSize"]?.value, .number(27))
-    }
-
     /// The font size in the settings file a bundle carries.
     private func fontSize(in bundle: LampSyncSettingsBundle) throws -> Float {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
@@ -29933,7 +29899,9 @@ final class LibraryPassControllerTests: XCTestCase {
             }
             // The file as the copies were combined in it, before the pass that
             // follows can write it again.
-            let size = expected, combined = OSAllocatedUnfairLock<Data?>(initialState: nil)
+            // It has the copies' own, and nothing from this phone.
+            let size: Float = change == .laterInTheCopy || change == .both ? 25 : factory
+            let combined = OSAllocatedUnfairLock<Data?>(initialState: nil)
             copies.whenCombined {
                 let bytes = try copies.bytes()
                 combined.withLock { $0 = bytes }
@@ -29944,8 +29912,7 @@ final class LibraryPassControllerTests: XCTestCase {
             try await f.run()
             let first = try LampSyncSettingsBundle.decode(XCTUnwrap(combined.withLock { $0 }))
             XCTAssertEqual(try fontSize(in: first), size, "\(change)")
-            XCTAssertEqual(first.preferences.fields[key]?.value,
-                           .number(change == .both ? 25 : Double(size)), "\(change)")
+            XCTAssertEqual(first.preferences.fields[key]?.value, .number(Double(size)), "\(change)")
             XCTAssertEqual([copies.count, copies.timesCombined], [0, 1], "\(change)")
             XCTAssertEqual(try user.syncSnapshot().settings.readerFontSize, expected, "\(change)")
             let now = try copies.bundle(), published = try XCTUnwrap(now.preferences.fields[key])
