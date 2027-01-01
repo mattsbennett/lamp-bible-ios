@@ -313,7 +313,8 @@ extension View {
 /// gesture and by the same threshold — in split view they show one combined
 /// header, and it would read as broken if one pane collapsed without the other.
 final class ToolbarCollapseTracker {
-    private var lastOffset: CGFloat = 0
+    /// Nil until the scroll view has been seen: where it starts is no travel.
+    private var lastOffset: CGFloat?
     private var downwardTravel: CGFloat = 0
     private var upwardTravel: CGFloat = 0
     private var isCollapsed = false
@@ -331,6 +332,14 @@ final class ToolbarCollapseTracker {
         upwardTravel = 0
     }
 
+    /// Takes a scroll that isn't the reader's own, so the next one is
+    /// measured from where it left the text.
+    func moved(_ scrollView: UIScrollView) {
+        lastOffset = scrollView.contentOffset.y
+        downwardTravel = 0
+        upwardTravel = 0
+    }
+
     /// The new collapse state when it should change, otherwise `nil`.
     ///
     /// Travel is net distance in the direction that would change the bars,
@@ -341,7 +350,7 @@ final class ToolbarCollapseTracker {
         let topInset = scrollView.adjustedContentInset.top
         let bottomInset = scrollView.adjustedContentInset.bottom
         let viewport = scrollView.bounds.height
-        let delta = offset - lastOffset
+        let delta = offset - (lastOffset ?? offset)
         lastOffset = offset
 
         func change(to collapsed: Bool) -> Bool? {
@@ -356,19 +365,15 @@ final class ToolbarCollapseTracker {
         // read-aloud follow, chapter jumps, cross-pane scroll sync — sets none of
         // these flags, and must not disturb them.
         guard scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating else {
-            downwardTravel = 0
-            upwardTravel = 0
+            moved(scrollView)
             return nil
         }
 
         // Scrolling up to the top of the chapter always shows its controls.
         // Setting off down from it, after a tap has hidden them, doesn't.
-        if offset <= -topInset + 1, delta <= 0 {
+        if offset <= -topInset + 1, delta < 0 {
             return change(to: false)
         }
-
-        // Nothing worth hiding for when the content already fits on screen.
-        guard scrollView.contentSize.height > viewport + collapseThreshold else { return nil }
 
         // Overscroll at the end belongs to pull-to-navigate, not to the
         // toolbars.
@@ -378,6 +383,8 @@ final class ToolbarCollapseTracker {
             upwardTravel = max(0, upwardTravel - delta)
             return upwardTravel > revealThreshold ? change(to: false) : nil
         }
+        // Nothing worth hiding for when the content already fits on screen.
+        guard scrollView.contentSize.height > viewport + collapseThreshold else { return nil }
         downwardTravel = max(0, downwardTravel + delta)
         return downwardTravel > collapseThreshold ? change(to: true) : nil
     }
@@ -514,7 +521,11 @@ class ReaderScrollSpyView: UIView, UIScrollViewDelegate {
     }
 
     private func updateToolbarCollapse(scrollView: UIScrollView) {
-        guard let onToolbarCollapseChange, isReady else { return }
+        // The next chapter can load under the bounce of the pull that asked
+        // for it, and its own move to the top is nobody's scrolling up.
+        guard let onToolbarCollapseChange, isReady, !isPullNavigationTriggered else {
+            return collapseTracker.moved(scrollView)
+        }
         if let collapsed = collapseTracker.update(scrollView: scrollView) {
             onToolbarCollapseChange(collapsed)
         }
@@ -1192,7 +1203,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     // MARK: - UIScrollViewDelegate (Direct coordinator sync - no SwiftUI)
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isProgrammaticScroll, !isAboutToScroll else { return }
+        guard !isProgrammaticScroll, !isAboutToScroll else { return collapseTracker.moved(scrollView) }
 
         if let onToolbarCollapseChange,
            let collapsed = collapseTracker.update(scrollView: scrollView) {

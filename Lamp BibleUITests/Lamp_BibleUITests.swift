@@ -1623,8 +1623,16 @@ final class Lamp_BibleUITests: XCTestCase {
         app.swipeDown(velocity: .slow)
         XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 10))
         // In the margin, where there is no word to look up.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: 6, dy: 0)).tap()
+        let margin = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: 6, dy: 0))
+        for _ in 0..<2 { app.swipeUp(velocity: .slow) }
+        app.swipeDown(velocity: .slow)
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        margin.tap()
         XCTAssertTrue(more.waitForNonExistence(timeout: 10), "The tap hid nothing")
+        app.swipeDown(velocity: .slow)
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 10), "Scrolling straight up left them hidden")
+        margin.tap()
+        XCTAssertTrue(more.waitForNonExistence(timeout: 10), "The second tap hid nothing")
         keepScreenshot("toolbars-tapped-away")
         app.swipeUp(velocity: .slow)
         XCTAssertFalse(more.exists, "Scrolling down brought them back")

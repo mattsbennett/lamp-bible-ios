@@ -1655,6 +1655,34 @@ final class ToolbarCollapseTrackerTests: XCTestCase {
         XCTAssertEqual(scroll(to: 150), false, "scrolling back up brings them back")
     }
 
+    func testAJumpBackByTheAppIsNoScrollingUp() {
+        scroll(to: 900)
+        scrollView.contentOffset.y = 400
+        tracker.moved(scrollView)
+        XCTAssertNil(scroll(to: 405), "set off down from where the app left it")
+        XCTAssertEqual(scroll(to: 290), false)
+    }
+
+    func testANewTextsFirstMoveIsMeasuredFromWhereItStands() {
+        scrollView.contentInset.top = 38
+        let fresh = ToolbarCollapseTracker()
+        fresh.sync(true)
+        scrollView.contentOffset.y = -37.5
+        XCTAssertNil(fresh.update(scrollView: scrollView))
+        scrollView.contentOffset.y = 20
+        XCTAssertNil(fresh.update(scrollView: scrollView))
+        scrollView.contentOffset.y = -38
+        XCTAssertEqual(fresh.update(scrollView: scrollView), false)
+    }
+
+    func testAShortTextStillBringsBackHiddenToolbars() {
+        scrollView.contentSize = CGSize(width: 400, height: 700)
+        scrollView.contentInset.bottom = 600
+        scroll(to: 200)
+        tracker.sync(true)
+        XCTAssertEqual(scroll(to: 50), false)
+    }
+
     func testARevealFromOutsideIsAdopted() {
         scroll(to: 700)
         // A tap on the collapsed header reports back through sync.
