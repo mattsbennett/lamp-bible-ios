@@ -804,7 +804,7 @@ struct SettingsView: View {
                         }
                     }
                 } header: {
-                    Text("Open Readings In").lampSectionHeader()
+                    Text("External Bible App").lampSectionHeader()
                 } footer: {
                     Group {
                     Text("Choose an app, and each reading also gets a button that opens it there.")
