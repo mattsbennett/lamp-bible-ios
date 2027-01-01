@@ -1,8 +1,9 @@
 import Foundation
 import GRDB
-import LampCore
-import LampModuleKit
+@testable import LampCore
+@testable import LampModuleKit
 import os
+import SwiftUI
 import XCTest
 @testable import Lamp_Bible
 
@@ -546,6 +547,67 @@ final class WithdrawnCopyTests: XCTestCase {
             }
             XCTAssertFalse(checks.waitsBesideCopies(at: poll.start), "wipes: \(wipes)")
             XCTAssertFalse(checks.claimPassBesideCopies(at: poll.start + .seconds(7_200)), "wipes: \(wipes)")
+        }
+    }
+
+    /// The bundle came before the notes file it names. The wait is no error,
+    /// and Settings speaks of it once it has lasted an hour. The phone keeps
+    /// when it began from pass to pass, or it would never end.
+    func testNotesWaitingForAnotherDevicesAreSaidOnlyAfterAnHour() async throws {
+        for wipes in [false, true] {
+            let here = try await phone(at: folder()), checks = here.checks, notes = "Notes/notes.lamp"
+            let start = ModuleDatabase.nowMilliseconds() + 60_000, hour: Int64 = 3_600_000
+            func run(at time: Int64) async throws {
+                try await LampLibrary.$fixedMilliseconds.withValue(time) { _ = try await here.run() }
+            }
+            func write(_ text: String, at time: Int64) async throws {
+                try await LampLibrary.$fixedMilliseconds.withValue(time) {
+                    _ = try await here.store.phone.library.setPersonalVerseNote(reference: 1_001_001, content: text)
+                }
+            }
+            try await write("Light", at: start)
+            for time in [start + 1, start + 2] { try await run(at: time) }
+            XCTAssertNil(checks.lateCopies)
+            let file = here.copies.root.appendingPathComponent("Library/" + notes), agreed = try Data(contentsOf: file)
+            var bundle = try here.copies.bundle()
+            let theirs = "\"" + String(repeating: "a", count: 64) + "\""
+            bundle.manifest = try bundle.manifest.recordingWrite(notes, revision: theirs, replacing: nil, at: start + 3)
+            try put(bundle.encoded(), in: here.copies)
+            try await write("Light, and more", at: start + 4)
+
+            let text = "A newer copy of your notes is still coming from another device. "
+                + "Your changes here are kept, and will be sent once it arrives. Opening Lamp on the other device can help."
+            var poll = ContinuousClock.now
+            for (time, said) in [(start + 5, nil), (start + 5 + hour - 1, nil), (start + 5 + hour, text)] as [(Int64, String?)] {
+                // A pass with a failure throws.
+                try await run(at: time)
+                XCTAssertEqual(checks.lateCopies, said)
+                XCTAssertEqual(checks.heldWritings, [])
+                let kept = try here.store.fileRecords().sources[source]?.namedCopies
+                XCTAssertEqual(kept, [notes: .init(revision: theirs, since: start + 5)])
+                XCTAssertEqual(try Data(contentsOf: file), agreed)
+                // Claiming one puts the next off.
+                poll += .seconds(7_200)
+                XCTAssertTrue(checks.claimAnotherPass(at: poll))
+            }
+            // What a pass at another server ends with isn't this one's.
+            checks.passFinished(at: UserModulesFixture.otherSource, held: [], needsAnotherPass: false)
+            XCTAssertEqual(checks.lateCopies, text)
+            let shown = Hosted(Form { Section { LateCopiesNotice(text: checks.lateCopies) } header: { Text("Sync") } })
+            try await shown.eventually("the notice") { shown.says(text) }
+            let shot = XCTAttachment(image: UIGraphicsImageRenderer(bounds: shown.window.bounds).image { _ in
+                shown.window.drawHierarchy(in: shown.window.bounds, afterScreenUpdates: true)
+            })
+            (shot.name, shot.lifetime) = ("late-copies", .keepAlways)
+            add(shot)
+            shown.close()
+            if wipes {
+                SyncCoordinator.commitWipe(of: here.store, manager: ModuleSyncManager.forPass(in: here.store))
+            } else {
+                try await run(at: start + 6 + 24 * hour)
+                XCTAssertNotEqual(try Data(contentsOf: file), agreed)
+            }
+            XCTAssertNil(checks.lateCopies, "wipes: \(wipes)")
         }
     }
 

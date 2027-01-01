@@ -1640,7 +1640,7 @@ extension LibrarySyncPass {
             // isn't said: nothing here waits, and the device it was written
             // on is the one that can mend it.
             checks.passFinished(at: source, held: result.heldWritings, lost: Self.lostPictures(in: result),
-                                unsupplied: unsupplied,
+                                unsupplied: unsupplied, lateCopies: result.lateCopies,
                                 needsAnotherPass: result.needsAnotherPass || !outcome.deferred.isEmpty
                                     || !holding.waiting.isEmpty || !hasSettledUp)
         }

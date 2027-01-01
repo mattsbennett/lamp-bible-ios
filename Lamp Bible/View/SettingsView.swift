@@ -50,6 +50,20 @@ struct HeldWritingsNotice: View {
     }
 }
 
+/// What waits for another device's copy, in core's words. Nothing is wrong and
+/// there is nothing to do here, so it isn't drawn as a warning.
+struct LateCopiesNotice: View {
+    let text: String?
+
+    var body: some View {
+        if let text {
+            Label(text, systemImage: "clock")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct SettingsPageTitle: View {
     let title: String
     init(_ title: String) { self.title = title }
@@ -688,6 +702,7 @@ struct SettingsView: View {
 
                         UnsuppliedPicturesNotice(paths: syncCoordinator.unsuppliedAttachments)
                         HeldWritingsNotice(held: syncCoordinator.heldWritings)
+                        LateCopiesNotice(text: syncCoordinator.lateCopies)
                     }
                 } header: {
                     Text("Sync").lampSectionHeader()

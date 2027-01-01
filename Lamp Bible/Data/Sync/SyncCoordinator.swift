@@ -127,6 +127,9 @@ class SyncCoordinator: ObservableObject {
     /// picture link or list (core's `heldWritings`). A pass that doesn't
     /// finish leaves them, and a change of server or a wipe takes them away.
     @Published private(set) var heldWritings: [LampWritingPictureFault] = []
+    /// What to say of changes here that wait for another device's copy to
+    /// arrive (core's `lateCopies`), kept and taken away as those are.
+    @Published private(set) var lateCopies: String?
     private var anotherPass: (until: ContinuousClock.Instant, wait: Duration)?
     /// When the poll may next make a pass, the last having ended beside
     /// copies iCloud keeps of the bundle. Apart from `anotherPass`, whose
@@ -140,10 +143,12 @@ class SyncCoordinator: ObservableObject {
     /// twice as long each time, up to half an hour. The poll stops while Lamp
     /// is in the background, so this never wakes it there.
     func passFinished(at source: String, held: [LampWritingPictureFault], lost: Set<LostPictures.Picture> = [],
-                      unsupplied: [String] = [], needsAnotherPass: Bool, now: ContinuousClock.Instant = .now) {
+                      unsupplied: [String] = [], lateCopies late: String? = nil, needsAnotherPass: Bool,
+                      now: ContinuousClock.Instant = .now) {
         // One that ended as the server changed says nothing of the new one.
         guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
         if heldWritings != held { heldWritings = held }
+        if lateCopies != late { lateCopies = late }
         if unsuppliedAttachments != unsupplied { unsuppliedAttachments = unsupplied }
         database.lostPictures.replace(with: lost)
         besideCopies = nil
@@ -196,6 +201,7 @@ class SyncCoordinator: ObservableObject {
 
     private func forgetLastPass() {
         if !heldWritings.isEmpty { heldWritings = [] }
+        if lateCopies != nil { lateCopies = nil }
         database.lostPictures.replace(with: [])
         if !unsuppliedAttachments.isEmpty { unsuppliedAttachments = [] }
         anotherPass = nil
