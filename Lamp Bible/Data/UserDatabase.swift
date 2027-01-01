@@ -640,7 +640,7 @@ class UserDatabase {
             for id in plans where !settings.isPlanSelected(id) {
                 if let mark = progress?.selections[id], !LampSyncPlanProgress.isSet(mark) { continue }
                 settings.addPlan(id)
-                imported[id] = 0
+                imported[id] = Self.unknownTime
             }
             // Realm never dated a selection. Importing it isn't a new choice.
             progress?.recordHeld(completed: [:], selected: imported)
@@ -909,6 +909,11 @@ class UserDatabase {
 
     // MARK: - Plan Progress
 
+    /// When a plan was chosen, where nobody knows: before any recorded choice
+    /// or drop. Not 0, which an iPhone on 2.0.1 or earlier takes for no time
+    /// at all, and records as a choice made when the plan reached it.
+    static let unknownTime: Int64 = 1
+
     /// The plan ledger's time: milliseconds since 1970, as GRDB stores a date
     /// to the millisecond, so a time read back from a row is the one written.
     static func milliseconds(_ date: Date) -> Int64 {
@@ -970,9 +975,12 @@ class UserDatabase {
     /// transaction. True when they changed.
     ///
     /// What this device holds goes into its ledger first, every time: a
-    /// finished reading at its own time, a chosen plan at 0, since no time
-    /// was kept for it. That seeds the first ledger, and only ever sets, so
+    /// finished reading at its own time, a chosen plan at `unknownTime`, since
+    /// none was kept for it. That seeds the first ledger, and only ever sets, so
     /// a plan or reading cleared since stays cleared.
+    ///
+    /// Where this device's ledger can't be read, the others' marks are still
+    /// applied, or it would go on sending back what they cleared.
     @discardableResult
     func applyPlanProgress(joining others: [LampSyncPlanProgress]) throws -> Bool {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
@@ -986,14 +994,15 @@ class UserDatabase {
 
     @discardableResult
     private static func applyPlanProgress(joining others: [LampSyncPlanProgress], in db: Database) throws -> Bool {
-        guard var progress = try Self.planProgress(in: db),
-              var settings = try UserSettings.fetchOne(db, key: 1) else { return false }
+        guard var settings = try UserSettings.fetchOne(db, key: 1) else { return false }
+        let own = try Self.planProgress(in: db)
+        var progress = own ?? LampSyncPlanProgress()
         let rows = try CompletedReading.fetchAll(db)
         let completed = Self.completionTimes(rows)
-        let selected = settings.planIds.reduce(into: [String: Int64]()) { $0[$1] = 0 }
+        let selected = settings.planIds.reduce(into: [String: Int64]()) { $0[$1] = Self.unknownTime }
         progress.recordHeld(completed: completed, selected: selected)
         for other in others { progress.merge(other) }
-        try Self.save(progress, in: db)
+        if own != nil { try Self.save(progress, in: db) }
 
         let changes = progress.changes(toApplyTo: completed, selected: selected)
         guard !changes.isEmpty else { return false }
@@ -1004,6 +1013,7 @@ class UserDatabase {
         }
         if !changes.uncomplete.isEmpty {
             // An ID's spellings share a mark, so what clears it clears them all.
+            // Dropping one of two such plans records nothing, and it comes back.
             _ = try CompletedReading.deleteAll(db, keys: rows.map(\.id).filter(changes.uncomplete.contains))
         }
         if !changes.select.isEmpty || !changes.deselect.isEmpty {

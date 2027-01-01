@@ -128,7 +128,7 @@ final class RealmMigrationTests: XCTestCase {
         migrate()
         let progress = try XCTUnwrap(database.planProgress())
         XCTAssertEqual(progress.selections[companion]?.presentSince, chosen)
-        XCTAssertEqual(progress.selections[intermediate]?.presentSince, 0)
+        XCTAssertEqual(progress.selections[intermediate]?.presentSince, 1)
         XCTAssertGreaterThan(try XCTUnwrap(progress.readings["\(companion)_10_0_2025"]?.presentSince), 0)
     }
 

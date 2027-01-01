@@ -466,7 +466,9 @@ class UserSettingsSyncManager {
         } catch LampSyncSettingsPlanner.MergeError.concurrentReading {
             throw settingsSyncConflict("a reading position moved on another device at the same time")
         }
-        let result = merged ?? (corePlan.settingsDecision == .remote ? remoteSettings : localSettings)
+        var result = merged ?? (corePlan.settingsDecision == .remote ? remoteSettings : localSettings)
+        // A plan the library lacks is still to be sent, and the row's time says so.
+        if followed.planIds != librarySettings.planIds { result.updatedAt = max(result.updatedAt, ownSettings.updatedAt) }
         return SettingsMergePlan(
             settings: comparableSettings(result) == comparableSettings(ownSettings) ? nil : result,
             readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] }

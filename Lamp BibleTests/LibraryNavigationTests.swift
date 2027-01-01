@@ -388,6 +388,20 @@ final class LibraryNavigationTests: XCTestCase {
             try await part.finish()
         }
 
+        /// Reads a bundle and gets no further.
+        func prepare(from bundle: LampSyncSettingsBundle) async throws {
+            try await PhoneSettingsPart(
+                source: "plans-\(name)", defaults: suite.defaults, database: database,
+                reading: BookReadingState.store(defaults: suite.defaults)
+            ).receive(.init(bundle: bundle, revision: "read"))
+        }
+
+        /// What the last finished pass agreed.
+        func base() throws -> UserSettingsSyncManager.SettingsSyncBase {
+            let data = try XCTUnwrap(suite.defaults.data(forKey: "UserSettingsSync.readingsBase.v1"))
+            return try JSONDecoder().decode(UserSettingsSyncManager.SettingsSyncBase.self, from: data)
+        }
+
         /// Chosen or dropped, later than anything done before it.
         func follow(_ plan: String, _ follows: Bool) async throws {
             try await Task.sleep(for: .milliseconds(5))
@@ -522,12 +536,14 @@ final class LibraryNavigationTests: XCTestCase {
         }
     }
 
-    /// Everyone syncs twice more, and nothing in the bundle changes.
+    /// Everyone syncs twice more, and none of them changes the bundle.
     @MainActor
     private func assertSettled(_ phones: [PlanPhone], _ bundle: LampSyncSettingsBundle, _ what: String = "") async throws {
         var after = bundle
-        for phone in phones + phones { try await phone.sync(&after) }
-        XCTAssertEqual(after, bundle, what)
+        for (number, phone) in (phones + phones).enumerated() {
+            try await phone.sync(&after)
+            XCTAssertEqual(after, bundle, "pass \(number) \(what)")
+        }
         let ledger = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: bundle))
         for phone in phones {
             XCTAssertEqual(try phone.database.planProgress(), ledger, what)
@@ -847,10 +863,10 @@ final class LibraryNavigationTests: XCTestCase {
         try await assertSettled(phones, bundle)
     }
 
-    /// Followed since before the phone kept times, so its ledger has it at 0.
+    /// Followed since before the phone kept times.
     private func holdSinceBefore(_ plan: String, on phone: PlanPhone) throws {
         try phone.database.importRealm(plans: [plan], readings: []) { _ in }
-        XCTAssertEqual(try phone.database.planProgress()?.selections[plan], .init(presentSince: 0))
+        XCTAssertEqual(try phone.database.planProgress()?.selections[plan], .init(presentSince: 1))
     }
 
     /// Makes `write` on the finished readings fail for as long as `body` runs.
@@ -866,6 +882,131 @@ final class LibraryNavigationTests: XCTestCase {
         try await body()
         try await queue.write { try $0.execute(sql: "DROP TRIGGER refuse_reading") }
         try queue.close()
+    }
+
+    /// As an iPhone on 2.0.0 or 2.0.1 syncs: a plan the row brings is a choice
+    /// made now, unless the ledger beside it has a time above 0 for it.
+    @MainActor
+    private func syncAsReleased(_ phone: PlanPhone, _ bundle: inout LampSyncSettingsBundle) async throws {
+        let marks = LampSyncBundleLedgers.planProgress(in: bundle)?.selections ?? [:], held = try phone.plans
+        for plan in try rowPlans(in: &bundle) where !held.contains(plan) {
+            let mark = marks[plan]
+            if max(mark?.presentSince ?? 0, mark?.deletedAt ?? 0) == 0 { try await phone.follow(plan, true) }
+        }
+        try await phone.sync(&bundle)
+    }
+
+    /// The bundle as an iPhone on 2.0.0 or 2.0.1, or a Mac, leaves a plan
+    /// whose time nobody knows: at 0.
+    private func putAtZero(_ plan: String, in bundle: inout LampSyncSettingsBundle) throws {
+        let ledger = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: bundle))
+        var selected = ledger.selections.compactMapValues(\.presentSince)
+        selected[plan] = 0
+        var old = LampSyncPlanProgress()
+        old.recordHeld(completed: ledger.completedReadings, selected: selected)
+        bundle.planProgress = try old.encoded()
+    }
+
+    /// A third device brings a plan from an old Lamp. A phone that has it drops
+    /// it while offline, before a released one has heard of it.
+    @MainActor
+    func testAPlanFromAnOldLampStaysDroppedBesideAReleasedPhone() async throws {
+        for atZero in [true, false] {
+            let what = "at 0: \(atZero)"
+            var (phones, bundle) = try await planPhones(["new", "released", "third"])
+            let new = phones[0], released = phones[1], third = phones[2]
+            try holdSinceBefore("old", on: third)
+            try await third.sync(&bundle)
+            if atZero { try putAtZero("old", in: &bundle) }
+            try await new.sync(&bundle)
+            XCTAssertEqual(try new.plans, ["a", "p", "old"], what)
+
+            try await new.follow("old", false)
+            try await syncAsReleased(released, &bundle)
+            XCTAssertEqual(try released.plans, ["a", "p", "old"], what)
+            try await new.sync(&bundle)
+            try await syncAsReleased(released, &bundle)
+            try await third.sync(&bundle)
+            for phone in phones { XCTAssertEqual(try phone.plans, ["a", "p"], what) }
+            try await assertSettled(phones, bundle, what)
+        }
+    }
+
+    @MainActor
+    func testAPlanAtZeroInTheLibraryIsRaisedOnce() async throws {
+        var (phones, bundle) = try await planPhones(["new", "other"])
+        try holdSinceBefore("old", on: phones[1])
+        try await phones[1].sync(&bundle)
+        try putAtZero("old", in: &bundle)
+        let row = bundle.userSettings
+        try await phones[0].sync(&bundle)
+        XCTAssertEqual(LampSyncBundleLedgers.planProgress(in: bundle)?.selections["old"], .init(presentSince: 1))
+        XCTAssertEqual(bundle.userSettings, row)
+        try await assertSettled(phones, bundle)
+    }
+
+    /// Such a phone can't date what is done on it, and keeps the ledger as it
+    /// is, but takes what the others cleared rather than send it back.
+    @MainActor
+    func testAPhoneThatCannotReadItsLedgerStillTakesWhatOthersClear() async throws {
+        let cleared = "p_1_0_2026", kept = "a_1_0_2026"
+        var (phones, bundle) = try await planPhones(["damaged", "two"])
+        let damaged = phones[0], two = phones[1]
+        for reading in [cleared, kept] { try await damaged.finish(reading, true) }
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        let bytes = Data("damaged".utf8), queue = try DatabaseQueue(path: damaged.database.databaseURL.path)
+        defer { try? queue.close() }
+        try await queue.write { try $0.execute(sql: "UPDATE plan_progress SET ledger = ?", arguments: [bytes]) }
+        XCTAssertNil(try damaged.database.planProgress())
+
+        try await two.finish(cleared, false)
+        try await two.follow("p", false)
+        try await two.sync(&bundle)
+        let sent = bundle
+        for phone in [damaged, two, damaged, two] {
+            try await phone.sync(&bundle)
+            XCTAssertEqual(bundle, sent)
+            XCTAssertEqual(try phone.readings, [kept])
+            XCTAssertEqual(try phone.plans, ["a"])
+        }
+        let ledger = try await queue.read { try Data.fetchOne($0, sql: "SELECT ledger FROM plan_progress") }
+        XCTAssertEqual(ledger, bytes)
+    }
+
+    /// Its clock can be behind, or the answer an old one. The plan followed
+    /// here since is still to be sent when the pass stops there.
+    @MainActor
+    func testAPlanStaysUnsentWhereAPassStopsAfterTakingAnOlderRow() async throws {
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let one = phones[0]
+        try await one.follow("q", true)
+        try row(in: &bundle) { db in
+            var row = try XCTUnwrap(UserSettings.fetchOne(db, key: 1))
+            row.planWpm = 220
+            row.updatedAt.addTimeInterval(-3_600)
+            try row.update(db)
+        }
+        try await one.prepare(from: bundle)
+        XCTAssertEqual(try one.database.syncSnapshot().settings.planWpm, 220)
+        XCTAssertEqual(try one.plans, ["a", "p", "q"])
+        XCTAssertTrue(try one.hasUnsyncedChanges)
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        XCTAssertFalse(try one.hasUnsyncedChanges)
+        XCTAssertEqual(try phones[1].plans, ["a", "p", "q"])
+        try await assertSettled(phones, bundle)
+    }
+
+    /// An iPhone on 2.0.1 or earlier reads a reading named in its base and
+    /// missing from the library as unticked there.
+    @MainActor
+    func testAFinishedPassNamesNoReadingAsAgreed() async throws {
+        var (phones, bundle) = try await planPhones(["one"])
+        try await phones[0].finish("p_1_0_2026", true)
+        for _ in 0..<2 {
+            try await phones[0].sync(&bundle)
+            XCTAssertEqual(try rowReadings(in: &bundle), ["p_1_0_2026"])
+            XCTAssertEqual(try phones[0].base().readingIDs, [])
+        }
     }
 
     @MainActor
@@ -901,11 +1042,11 @@ final class LibraryNavigationTests: XCTestCase {
 
         try await one.sync(&older)
         XCTAssertEqual(try one.plans, ["a", "p", "old"])
-        XCTAssertEqual(try one.database.planProgress()?.selections["old"], .init(presentSince: 0))
+        XCTAssertEqual(try one.database.planProgress()?.selections["old"], .init(presentSince: 1))
         for phone in phones + phones { try await phone.sync(&bundle) }
         for phone in phones {
             XCTAssertEqual(try phone.plans, ["a", "p", "old"])
-            XCTAssertEqual(try phone.database.planProgress()?.selections["old"], .init(presentSince: 0), "Passed on, not chosen")
+            XCTAssertEqual(try phone.database.planProgress()?.selections["old"], .init(presentSince: 1), "Passed on, not chosen")
         }
         try await assertSettled(phones, bundle)
     }
@@ -966,7 +1107,7 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testATickAndAnUntickHereOutlastAPassThatFails() async throws {
+    func testATickHereIsNeverTakenOffToBePutBack() async throws {
         let reading = "p_1_0_2026"
         // Unticked there, then unticked and ticked again here.
         var (phones, bundle) = try await planPhones(["one", "two"])
@@ -976,18 +1117,42 @@ final class LibraryNavigationTests: XCTestCase {
         try await phones[1].sync(&bundle)
         try await phones[0].finish(reading, false)
         try await phones[0].finish(reading, true)
-        try await refusing("INSERT", on: phones[0]) { try? await phones[0].sync(&bundle) }
+        try await refusing("INSERT", on: phones[0]) { try await phones[0].sync(&bundle) }
         XCTAssertEqual(try phones[0].readings, [reading])
         for phone in phones + phones { try await phone.sync(&bundle) }
         XCTAssertEqual(try phones[1].readings, [reading])
         try await assertSettled(phones, bundle)
+    }
 
-        // Unticked here, and still ticked in the library's row.
-        try await phones[0].finish(reading, false)
-        try await refusing("DELETE", on: phones[0]) { try? await phones[0].sync(&bundle) }
-        XCTAssertEqual(try phones[0].readings, [])
+    /// The library's row still has the reading unticked and the plan dropped
+    /// here, and a new plan. What the row brings is undone with the failure.
+    @MainActor
+    func testAPassThatCannotTakeAReadingOffChangesNothing() async throws {
+        let reading = "p_1_0_2026"
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        try await phones[0].finish(reading, true)
         for phone in phones + phones { try await phone.sync(&bundle) }
-        XCTAssertEqual(try phones[1].readings, [])
+        try await phones[1].follow("q", true)
+        try await phones[1].sync(&bundle)
+        try await phones[0].finish(reading, false)
+        try await phones[0].follow("p", false)
+        let before = try phones[0].database.syncSnapshot(), ledger = try phones[0].database.planProgress()
+        let sent = bundle
+        try await refusing("DELETE", on: phones[0]) {
+            do {
+                try await phones[0].sync(&bundle)
+                XCTFail("Expected the reading not to be taken off")
+            } catch let error as GRDB.DatabaseError { XCTAssertEqual(error.message, "refused") }
+        }
+        XCTAssertEqual(try phones[0].database.syncSnapshot().settings, before.settings)
+        XCTAssertEqual(try phones[0].database.syncSnapshot().readings, before.readings)
+        XCTAssertEqual(try phones[0].database.planProgress(), ledger)
+        XCTAssertEqual(bundle, sent)
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        for phone in phones {
+            XCTAssertEqual(try phone.readings, [])
+            XCTAssertEqual(try phone.plans, ["a", "q"])
+        }
         try await assertSettled(phones, bundle)
     }
 

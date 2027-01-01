@@ -972,8 +972,8 @@ final class SettingsAgreementTests: XCTestCase {
 
     /// Another phone cleared a reading and its plan. Here they were cleared
     /// and then ticked and chosen again, and the pass that follows the copies
-    /// can't save a reading.
-    func testWhatWasTickedAndChosenAgainOutlastsAFailedPassAfterCopies() async throws {
+    /// never takes either off to put it back: no reading can be saved.
+    func testWhatWasTickedAndChosenAgainIsNotTakenOffAfterCopies() async throws {
         let reading = "chosen_1_0_2027"
         let here = try await phone(), there = try await phone()
         var bundle = LampSyncSettingsBundle()
@@ -994,7 +994,7 @@ final class SettingsAgreementTests: XCTestCase {
         try Phone.execute("""
             CREATE TRIGGER no_room BEFORE INSERT ON completed_readings BEGIN SELECT RAISE(ABORT, 'no room'); END
             """, in: here.user.databaseURL)
-        try? await prepare(on: here, from: library)
+        try await prepare(on: here, from: library)
         try Phone.execute("DROP TRIGGER no_room", in: here.user.databaseURL)
         for _ in 0..<2 {
             XCTAssertEqual(try here.user.syncSnapshot().readings.map(\.id), [reading])
