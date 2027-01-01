@@ -193,19 +193,24 @@ final class RealmMigrationTests: XCTestCase {
     }
 
     @MainActor
-    func testWithABaseAnOlderPhoneCanStillDropAPlan() throws {
+    func testWithABaseOnlyTheLedgerDropsAPlan() throws {
         try writeRealm(ticks: [])
         migrate()
         let agreed = try database.syncSnapshot().settings
         var remote = agreed
         remote.removePlan(companion)
-        _ = try UserSettingsSyncManager.shared.mergeRemoteRows(
-            remote, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: agreed),
-            into: database
-        )
-        try database.applyPlanProgress(joining: [])
-        XCTAssertEqual(try database.syncSnapshot().settings.planIds, [intermediate])
-        XCTAssertNotNil(try database.planProgress()?.selections[companion]?.deletedAt)
+        var dropped = LampSyncPlanProgress()
+        dropped.recordDeselection(companion, at: 50)
+        for (ledger, expected) in [
+            (nil, [intermediate, companion]), (dropped, [intermediate])
+        ] as [(LampSyncPlanProgress?, [String])] {
+            _ = try UserSettingsSyncManager.shared.mergeRemoteRows(
+                remote, readings: [], planLedger: ledger,
+                base: .init(source: "test", token: nil, readingIDs: [], settings: agreed), into: database
+            )
+            XCTAssertEqual(try database.syncSnapshot().settings.planIds, expected)
+            XCTAssertEqual(try database.planProgress()?.selections[companion]?.deletedAt, ledger == nil ? nil : 50)
+        }
     }
 
     func testOldDefaultFontUsesFactorySizeAndOtherSizesSurvive() throws {

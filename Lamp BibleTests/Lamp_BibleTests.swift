@@ -1092,20 +1092,25 @@ final class Lamp_BibleTests: XCTestCase {
         remoteSettings.updatedAt = Date(timeIntervalSince1970: 200)
         let base = UserSettingsSyncManager.SettingsSyncBase(
             source: "test", token: "old",
-            readingIDs: ["kept", "deleted-locally", "deleted-remotely"],
+            readingIDs: ["kept", "missing-locally", "missing-remotely"],
             settings: baseSettings
         )
+        let remoteReadings = ["kept", "missing-locally", "added-remotely"].map { CompletedReading(id: $0) }
         let plan = try UserSettingsSyncManager.shared.planSettingsMerge(
             localSettings: localSettings,
-            localReadings: ["kept", "deleted-remotely", "added-locally"].map { CompletedReading(id: $0) },
+            localReadings: ["kept", "missing-remotely", "added-locally"].map { CompletedReading(id: $0) },
             remoteSettings: remoteSettings,
-            remoteReadings: ["kept", "deleted-locally", "added-remotely"].map { CompletedReading(id: $0) },
+            remoteReadings: remoteReadings,
             base: base
         )
         XCTAssertEqual(plan.settings, remoteSettings)
-        XCTAssertEqual(Set(plan.readingIDs), Set(["kept", "added-locally", "added-remotely"]))
-        XCTAssertEqual(Set(plan.readings.map(\.id)), Set(plan.readingIDs))
-        XCTAssertTrue(plan.needsPublish)
+        // Neither row removes a reading: one it lacks can be newer than it.
+        XCTAssertEqual(plan.readings.map(\.id).sorted(), [
+            "added-locally", "added-remotely", "kept", "missing-locally", "missing-remotely"
+        ])
+        XCTAssertTrue(UserSettingsSyncManager.shared.sends(
+            plan, for: localSettings, to: remoteSettings, readings: remoteReadings
+        ))
     }
 
     @MainActor
@@ -1137,7 +1142,7 @@ final class Lamp_BibleTests: XCTestCase {
         XCTAssertEqual(merged.continueKeeps, "books")
         XCTAssertEqual(merged.selectedPlanIds, "the_bible_companion")
         XCTAssertEqual(merged.updatedAt, localSettings.updatedAt)
-        XCTAssertTrue(plan.needsPublish)
+        XCTAssertTrue(UserSettingsSyncManager.shared.sends(plan, for: localSettings, to: remoteSettings))
 
         // The merge names every setting devices share; one added since must
         // join it, or a change to it made on two devices at once keeps only
@@ -1259,14 +1264,14 @@ final class Lamp_BibleTests: XCTestCase {
             remoteSettings: settings, remoteReadings: [older], base: base
         )
         XCTAssertEqual(localWins.readings, [newer])
-        XCTAssertTrue(localWins.needsPublish)
+        XCTAssertTrue(UserSettingsSyncManager.shared.sends(localWins, for: settings, to: settings, readings: [older]))
 
         let remoteWins = try UserSettingsSyncManager.shared.planSettingsMerge(
             localSettings: settings, localReadings: [older],
             remoteSettings: settings, remoteReadings: [newer], base: base
         )
         XCTAssertEqual(remoteWins.readings, [newer])
-        XCTAssertFalse(remoteWins.needsPublish)
+        XCTAssertFalse(UserSettingsSyncManager.shared.sends(remoteWins, for: settings, to: settings, readings: [newer]))
     }
 
     @MainActor
@@ -1315,7 +1320,9 @@ final class Lamp_BibleTests: XCTestCase {
         XCTAssertEqual(
             Set(bootstrapped.readings.map(\.id)), ["local-reading", "remote-reading"]
         )
-        XCTAssertTrue(bootstrapped.needsPublish)
+        XCTAssertTrue(UserSettingsSyncManager.shared.sends(
+            bootstrapped, for: localSettings, to: remoteSettings, readings: [remoteReading]
+        ))
 
         let plan = try UserSettingsSyncManager.shared.planSettingsMerge(
             localSettings: localSettings,
@@ -1326,7 +1333,9 @@ final class Lamp_BibleTests: XCTestCase {
         )
         XCTAssertNil(plan.settings)
         XCTAssertEqual(plan.readings, [remoteReading])
-        XCTAssertTrue(plan.needsPublish)
+        XCTAssertTrue(UserSettingsSyncManager.shared.sends(
+            plan, for: localSettings, to: remoteSettings, readings: [remoteReading]
+        ))
     }
 
     @MainActor
@@ -1349,7 +1358,7 @@ final class Lamp_BibleTests: XCTestCase {
         // Where readings open is each device's own: nothing to take or send.
         let alike = try join(fresh)
         XCTAssertNil(alike.settings)
-        XCTAssertFalse(alike.needsPublish)
+        XCTAssertFalse(UserSettingsSyncManager.shared.sends(alike, for: fresh, to: library))
 
         library.planReaderCount = 3
         library.planWpm = 220
@@ -1357,7 +1366,7 @@ final class Lamp_BibleTests: XCTestCase {
         let joined = try join(fresh)
         XCTAssertEqual(joined.settings?.planReaderCount, 3)
         XCTAssertEqual(joined.settings?.planWpm, 220)
-        XCTAssertFalse(joined.needsPublish, "Nothing of the fresh install's to send")
+        XCTAssertFalse(UserSettingsSyncManager.shared.sends(joined, for: fresh, to: library), "Nothing of the fresh install's to send")
 
         // A setting chosen here before joining is kept and sent; one both
         // chose goes to the later edit.
@@ -1368,7 +1377,7 @@ final class Lamp_BibleTests: XCTestCase {
         XCTAssertEqual(mixed.settings?.readerCrossReferenceSort, "c")
         XCTAssertEqual(mixed.settings?.planReaderCount, 3)
         XCTAssertEqual(mixed.settings?.planWpm, 260)
-        XCTAssertTrue(mixed.needsPublish)
+        XCTAssertTrue(UserSettingsSyncManager.shared.sends(mixed, for: chosen, to: library))
     }
 
     @MainActor
@@ -3861,33 +3870,24 @@ final class CanonicalModuleIDTests: XCTestCase {
         }
     }
 
-    func testAnUntickRemovesOneSpellingAndClearsTheMarkOnlyOnceBothAreGone() throws {
-        let rows = ids.map { CompletedReading(id: "\($0)_1_r0_2026", completedAt: Date(timeIntervalSince1970: 10)) }
-        // The spellings share a mark, so a ledger that dates one dates both.
-        var dated = LampSyncPlanProgress()
-        dated.recordCompletion(rows[1].id, at: 20_000)
-        for ledger in [nil, dated] {
-            for dropped in rows {
-                let queue = try DatabaseQueue()
-                try UserDatabase.migrator.migrate(queue)
-                try queue.write { db in
-                    XCTAssertTrue(try UserDatabase.syncCompletedReadings(with: rows, in: db))
-                    let kept = rows.filter { !LampExactID.same($0.id, dropped.id) }
-                    XCTAssertEqual(kept.count, 1)
-                    XCTAssertTrue(try UserDatabase.syncCompletedReadings(with: kept, unlessIn: ledger, in: db))
-                    XCTAssertEqual(try CompletedReading.fetchAll(db).map { LampExactID($0.id) }, kept.map { LampExactID($0.id) })
-                    XCTAssertNil(try UserDatabase.planProgress(in: db)?.readings[dropped.id]?.deletedAt)
-
-                    XCTAssertTrue(try UserDatabase.syncCompletedReadings(with: [], unlessIn: ledger, in: db))
-                    XCTAssertEqual(try CompletedReading.fetchCount(db), 0)
-                    XCTAssertEqual(try UserDatabase.planProgress(in: db)?.readings[dropped.id]?.deletedAt == nil, ledger != nil)
-                }
-            }
+    /// The spellings share a mark, so one of them unticked is both unticked,
+    /// whichever the library's row still has.
+    func testAnUntickOfOneSpellingClearsBothAndNeitherComesBack() throws {
+        let rows = ids.map { CompletedReading(id: "\($0)_1_0_2026", completedAt: Date(timeIntervalSince1970: 10)) }
+        for dropped in rows {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let database = UserDatabase(directory: folder)
+            try database.mergeSettings { _, _ in .init(settings: nil, readings: rows) }
+            XCTAssertEqual(try database.syncSnapshot().readings.count, 2)
+            try database.removeCompletedReading(dropped.id)
+            try database.mergeSettings { _, _ in .init(settings: nil, readings: rows) }
+            XCTAssertEqual(try database.syncSnapshot().readings, [])
         }
     }
 
     @MainActor
-    func testSyncedReadingIDsSurviveTheBaseAndCanBeDeletedSeparately() throws {
+    func testAMergeKeepsBothSpellingsOfAReading() throws {
         let settings = UserSettings()
         let readings = zip(ids, [200.0, 100.0]).map { id, time in
             CompletedReading(id: "\(id)_1_r0_2026", completedAt: Date(timeIntervalSince1970: time))
@@ -3895,22 +3895,13 @@ final class CanonicalModuleIDTests: XCTestCase {
         let base = UserSettingsSyncManager.SettingsSyncBase(
             source: "test", token: nil, readingIDs: [], settings: settings
         )
-        let plan = try UserSettingsSyncManager.shared.planSettingsMerge(
-            localSettings: settings, localReadings: [], remoteSettings: settings, remoteReadings: readings, base: base
-        )
-        XCTAssertEqual(plan.readings.map { LampExactID($0.id) }, readings.map { LampExactID($0.id) })
-        let next = UserSettingsSyncManager.SettingsSyncBase(
-            source: "test", token: nil, readingIDs: plan.readingIDs, settings: settings
-        )
-        let decoded = try JSONDecoder().decode(
-            UserSettingsSyncManager.SettingsSyncBase.self, from: JSONEncoder().encode(next)
-        )
-        XCTAssertEqual(decoded.readingIDs.count, 2)
-        let after = try UserSettingsSyncManager.shared.planSettingsMerge(
-            localSettings: settings, localReadings: readings,
-            remoteSettings: settings, remoteReadings: [readings[1]], base: decoded
-        )
-        XCTAssertEqual(after.readings.map { LampExactID($0.id) }, [LampExactID(readings[1].id)])
+        for local in [[], [readings[0]], readings] {
+            let plan = try UserSettingsSyncManager.shared.planSettingsMerge(
+                localSettings: settings, localReadings: local,
+                remoteSettings: settings, remoteReadings: local.count == 1 ? [readings[1]] : readings, base: base
+            )
+            XCTAssertEqual(plan.readings.map { LampExactID($0.id) }, readings.map { LampExactID($0.id) })
+        }
     }
 }
 
@@ -18369,23 +18360,6 @@ final class PlanProgressTests: XCTestCase {
         XCTAssertTrue(try database.applyPlanProgress(joining: [mac]))
         XCTAssertFalse(try database.syncSnapshot().readings.contains { $0.id == reading })
         XCTAssertFalse(database.getSettings().planIds.contains(plan))
-    }
-
-    @MainActor
-    func testAnUntickFromAPhoneWithoutPlanProgressStays() throws {
-        let database = UserDatabase.shared
-        try database.addCompletedReading(reading)
-
-        // The settings database an older phone published, without the tick.
-        let others = try database.syncSnapshot().readings.filter { $0.id != reading }
-        XCTAssertTrue(try database.syncCompletedReadings(with: others))
-
-        // The ledger still held the tick; unrecorded, the untick would be
-        // undone here and sent on as a tick.
-        try database.applyPlanProgress(joining: [])
-        XCTAssertFalse(try database.syncSnapshot().readings.contains { $0.id == reading })
-        let mark = try XCTUnwrap(database.planProgress()?.readings[reading])
-        XCTAssertFalse(LampSyncPlanProgress.isSet(mark))
     }
 }
 

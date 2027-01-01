@@ -73,8 +73,8 @@ class UserSettingsSyncManager {
     struct SettingsSyncBase: Codable {
         let source: String
         let token: String?
-        // Same JSON array as the old Set<String>, without losing IDs
-        // that differ only in Unicode form when decoding the next base.
+        /// For builds before the ledger alone removed readings: one named here
+        /// and missing from the library reads there as removed. So none is.
         let readingIDs: [String]
         let settings: UserSettings
         let legacyRevision: String?
@@ -295,10 +295,10 @@ class UserSettingsSyncManager {
         return true
     }
 
+    /// The library's row, as it was merged into this device.
     struct MergeResult {
         let remoteSettings: UserSettings
-        let needsPublish: Bool
-        let readingIDs: [String]
+        let remoteReadings: [CompletedReading]
     }
 
     /// The settings devices share, without the row's time or the two about
@@ -313,12 +313,14 @@ class UserSettingsSyncManager {
         return value
     }
 
-    /// A local edit can run after the merge but before the portable copy.
-    /// Only remember that copy as agreed if it matches the file or we send it.
-    nonisolated func shouldPublish(_ settings: UserSettings, readingIDs: [String], after merge: MergeResult?) -> Bool {
+    /// Whether the portable copy says anything the library's row doesn't,
+    /// from the merge, the plan ledger or an edit made here since.
+    nonisolated func shouldPublish(
+        _ settings: UserSettings, readings: [CompletedReading], after merge: MergeResult?
+    ) -> Bool {
         guard let merge else { return true }
-        return merge.needsPublish || comparableSettings(settings) != comparableSettings(merge.remoteSettings)
-            || Set(readingIDs.map(LampExactID.init)) != Set(merge.readingIDs.map(LampExactID.init))
+        return comparableSettings(settings) != comparableSettings(merge.remoteSettings)
+            || CompletedReading.indexed(readings) != CompletedReading.indexed(merge.remoteReadings)
     }
 
     struct SettingsMergePlan {
@@ -326,17 +328,15 @@ class UserSettingsSyncManager {
         /// devices' edits merged. Nil when its own stand. The two
         /// about where a plan's readings open are never taken.
         let settings: UserSettings?
-        let joining: Bool
         let readings: [CompletedReading]
-        var readingIDs: [String] { readings.map(\.id) }
-        let needsPublish: Bool
     }
 
     /// Each setting from the device that changed it since `base`. One both
     /// changed goes to the later edit, judged by the row's time since no
     /// setting keeps its own, and to the remote's on a tie, as this device
     /// is the one arriving. The two about where a plan's readings open have
-    /// no part in it.
+    /// no part in it, and the followed plans are the remote's: the caller
+    /// gives every row the same.
     nonisolated static func mergingFields(
         base: UserSettings, local: UserSettings, remote: UserSettings
     ) -> UserSettings {
@@ -349,10 +349,6 @@ class UserSettingsSyncManager {
                 merged[keyPath: field] = local[keyPath: field]
             }
         }
-        // Keep remote order. Only a plan held at the base can have been
-        // dropped here, and only a new choice here can extend the list.
-        for id in base.planIds where !local.isPlanSelected(id) { merged.removePlan(id) }
-        for id in local.planIds where !base.isPlanSelected(id) { merged.addPlan(id) }
         take(\.planWpm)
         take(\.planNotification)
         take(\.planNotificationHour)
@@ -387,13 +383,28 @@ class UserSettingsSyncManager {
         return merged
     }
 
+    /// Followed plans and finished readings are both rows' together. A row
+    /// can be older than the last one merged here, so what it lacks was not
+    /// removed, and what it has was not chosen again: only the plan ledger's
+    /// dates say either (`applyPlanProgress`).
     nonisolated func planSettingsMerge(
-        localSettings: UserSettings,
+        localSettings ownSettings: UserSettings,
         localReadings: [CompletedReading],
-        remoteSettings: UserSettings,
+        remoteSettings librarySettings: UserSettings,
         remoteReadings: [CompletedReading],
         base: SettingsSyncBase?
     ) throws -> SettingsMergePlan {
+        // In the library's order, then this device's. Every row below has
+        // the same list, so it is never an edit to settle.
+        var followed = librarySettings
+        for id in ownSettings.planIds { followed.addPlan(id) }
+        func following(_ settings: UserSettings) -> UserSettings {
+            var settings = settings
+            settings.selectedPlanIds = followed.selectedPlanIds
+            return settings
+        }
+        let localSettings = following(ownSettings), remoteSettings = following(librarySettings)
+        let baseSettings = base.map { following($0.settings) }
         // Settings changed on both devices since they last agreed are merged
         // setting by setting. Refused, as they were, they failed the whole
         // library pass, and every pass after, as nothing moved the base. The
@@ -413,23 +424,23 @@ class UserSettingsSyncManager {
         // An older build can drop the column even when only its row
         // changed. Restore the choice and publish it back in that case too.
         let missingKeeps = (localSettings.continueKeeps == nil) != (remoteSettings.continueKeeps == nil)
-        if let base, missingKeeps || LampSyncThreeWayValue.decide(
-            base: comparableSettings(base.settings),
+        if let baseSettings, missingKeeps || LampSyncThreeWayValue.decide(
+            base: comparableSettings(baseSettings),
             local: comparableSettings(localSettings),
             remote: comparableSettings(remoteSettings)
         ) == .conflict {
             merged = Self.mergingFields(
-                base: base.settings, local: localSettings, remote: remoteSettings
+                base: baseSettings, local: localSettings, remote: remoteSettings
             )
         }
         let remoteRows = CompletedReading.indexed(remoteReadings)
         let localRows = CompletedReading.indexed(localReadings)
         let corePlan: LampSyncSettingsPlanner.Plan<LampExactID, CompletedReading>
         do {
-            if let base {
+            if let baseSettings {
                 corePlan = try LampSyncSettingsPlanner.plan(
-                    baseSettings: comparableSettings(merged == nil ? base.settings : remoteSettings),
-                    baseReadingIDs: Set(base.readingIDs.map(LampExactID.init)),
+                    baseSettings: comparableSettings(merged == nil ? baseSettings : remoteSettings),
+                    baseReadingIDs: [],
                     localSettings: comparableSettings(merged ?? localSettings),
                     localReadings: localRows,
                     remoteSettings: comparableSettings(remoteSettings),
@@ -455,34 +466,13 @@ class UserSettingsSyncManager {
         } catch LampSyncSettingsPlanner.MergeError.concurrentReading {
             throw settingsSyncConflict("a reading position moved on another device at the same time")
         }
-        if base == nil {
-            // Without a base, only the plan ledger can establish a removal.
-            // This also covers the planner's fallback if factory settings failed.
-            var joined = merged ?? (corePlan.settingsDecision == .remote ? remoteSettings : localSettings)
-            joined.selectedPlanIds = remoteSettings.selectedPlanIds
-            for id in localSettings.planIds { joined.addPlan(id) }
-            merged = joined
-        }
-        let settings: UserSettings?
-        if let merged {
-            settings = comparableSettings(merged) == comparableSettings(localSettings) ? nil : merged
-        } else {
-            settings = corePlan.settingsDecision == .remote ? remoteSettings : nil
-        }
-        // A merge with no base publishes whatever it keeps of this device's.
-        let keepsLocalSettings = base == nil && merged.map {
-            comparableSettings($0) != comparableSettings(remoteSettings)
-        } ?? false
+        let result = merged ?? (corePlan.settingsDecision == .remote ? remoteSettings : localSettings)
         return SettingsMergePlan(
-            settings: settings,
-            joining: base == nil,
-            readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] },
-            needsPublish: corePlan.needsPublish || keepsLocalSettings
+            settings: comparableSettings(result) == comparableSettings(ownSettings) ? nil : result,
+            readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] }
         )
     }
 
-    /// The saved base identifies deletions. Without it, reading rows must
-    /// already agree after a guarded first upload or fresh installation.
     private nonisolated func mergeRemoteData(
         _ remoteData: Data, planLedger: LampSyncPlanProgress?, leaving: @Sendable (UserSettings) -> Set<String>,
         base: SettingsSyncBase?, into database: UserDatabase
@@ -529,7 +519,7 @@ class UserSettingsSyncManager {
         planLedger: LampSyncPlanProgress? = nil, leaving: @Sendable (UserSettings) -> Set<String> = { _ in [] },
         base: SettingsSyncBase?, into database: UserDatabase
     ) throws -> MergeResult {
-        let plan = try database.mergeSettings(planLedger: planLedger) { local, readings in
+        try database.mergeSettings(planLedger: planLedger) { local, readings in
             var remote = remoteSettings
             SharedPreferenceArchiveSync.copy(leaving(local), from: local, to: &remote)
             return try self.planSettingsMerge(
@@ -537,17 +527,13 @@ class UserSettingsSyncManager {
                 remoteSettings: remote, remoteReadings: remoteReadings, base: base
             )
         }
-        return MergeResult(
-            remoteSettings: remoteSettings,
-            needsPublish: plan.needsPublish,
-            readingIDs: plan.readingIDs
-        )
+        return MergeResult(remoteSettings: remoteSettings, remoteReadings: remoteReadings)
     }
 
     private struct PortableSettingsSnapshot {
         let data: Data
         let settings: UserSettings
-        let readingIDs: [String]
+        let readings: [CompletedReading]
     }
 
     /// This device's settings database as the library is to hold it.
@@ -566,7 +552,7 @@ class UserSettingsSyncManager {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let copyURL = directory.appendingPathComponent("user.db")
         try FileManager.default.copyItem(at: localURL, to: copyURL)
-        let snapshot: (UserSettings, [String]) = try {
+        let snapshot: (UserSettings, [CompletedReading]) = try {
             let queue = try DatabaseQueue(path: copyURL.path)
             _ = try queue.writeWithoutTransaction { db in
                 try db.execute(
@@ -595,15 +581,14 @@ class UserSettingsSyncManager {
                 guard let settings = try UserSettings.fetchOne(db, key: 1) else {
                     throw ModuleStorageError.invalidData
                 }
-                let ids = try String.fetchAll(db, sql: "SELECT id FROM completed_readings")
-                return (settings, ids)
+                return (settings, try CompletedReading.fetchAll(db))
             }
         }()
         let data = try Data(contentsOf: copyURL)
         return PortableSettingsSnapshot(
             data: data,
             settings: snapshot.0,
-            readingIDs: snapshot.1
+            readings: snapshot.1
         )
     }
 
@@ -851,18 +836,17 @@ extension UserSettingsSyncManager {
         let merged = try bundle.userSettings.map {
             try mergeRemoteData($0, planLedger: ledger, leaving: leaving, base: base, into: database)
         }
-        // Plan progress after the settings database, which carries what
-        // phones without it changed, and before that database is copied to
-        // publish, so phones without it see what the ledger changed.
-        let planChanged = try database.applyPlanProgress(joining: ledger.map { [$0] } ?? [])
+        // A merged row had its ledger applied with it. This is for a bundle
+        // with no row, and comes before the database is copied to publish, so
+        // its row says what the ledger does.
+        if merged == nil { try database.applyPlanProgress(joining: ledger.map { [$0] } ?? []) }
         try database.checkpointForSync()
         let portable = try portableSettingsData(from: database.databaseURL, replacing: merged?.remoteSettings)
-        let publishes = shouldPublish(portable.settings, readingIDs: portable.readingIDs, after: merged) || planChanged
+        let publishes = shouldPublish(portable.settings, readings: portable.readings, after: merged)
         return BundleSettingsParticipant(
             mergedAgainst: bundle.userSettings,
             publish: publishes ? portable.data : nil,
-            settings: portable.settings,
-            readingIDs: publishes ? portable.readingIDs : (merged?.readingIDs ?? portable.readingIDs)
+            settings: portable.settings
         )
     }
 
@@ -891,11 +875,7 @@ extension UserSettingsSyncManager {
     fileprivate nonisolated func combineSettings(
         of copies: [LampSyncSettingsBundle], joined: LampSharedPreferenceLedger
     ) throws -> (data: Data, progress: LampSyncPlanProgress?)? {
-        let rows = try copies.compactMap { copy in
-            try copy.userSettings.map {
-                (data: $0, rows: try libraryRows(in: $0), ledger: LampSyncBundleLedgers.planProgress(in: copy))
-            }
-        }.sorted {
+        let rows = try copies.compactMap(\.userSettings).map { (data: $0, rows: try libraryRows(in: $0)) }.sorted {
             let (one, other) = ($0.rows.settings.updatedAt, $1.rows.settings.updatedAt)
             return one == other ? $0.data.lexicographicallyPrecedes($1.data) : one < other
         }
@@ -907,11 +887,10 @@ extension UserSettingsSyncManager {
         let scratch = UserDatabase(directory: directory, notifies: false)
         defer { scratch.closeDatabase() }
         try scratch.replaceSettings(with: first.settings, readings: first.readings)
-        for (_, copy, ledger) in rows.dropFirst() {
+        for (_, copy) in rows.dropFirst() {
             try Task.checkCancellation()
-            _ = try mergeRemoteRows(
-                copy.settings, readings: copy.readings, planLedger: ledger, base: nil, into: scratch
-            )
+            // Its ledger goes in with the others', after the last row.
+            _ = try mergeRemoteRows(copy.settings, readings: copy.readings, base: nil, into: scratch)
             // Taking a reading dates the settings now.
             try scratch.dateSettings(copy.settings.updatedAt)
         }
@@ -929,7 +908,6 @@ fileprivate struct BundleSettingsParticipant {
     let mergedAgainst: Data?
     let publish: Data?
     let settings: UserSettings
-    let readingIDs: [String]
 
     nonisolated func change(_ bundle: inout LampSyncSettingsBundle) throws {
         guard bundle.userSettings == mergedAgainst else { throw LibrarySyncPass.BundleMoved() }
@@ -1073,7 +1051,7 @@ final class PhoneSettingsPart: LampSyncLibraryPass.SettingsPart {
         let settings = prepared.settings
         let base = UserSettingsSyncManager.SettingsSyncBase(
             source: source, token: LampSyncConditionalWrite.token(for: written.revision),
-            readingIDs: settings.readingIDs, settings: settings.settings
+            readingIDs: [], settings: settings.settings
         )
         defaults.set(try JSONEncoder().encode(base), forKey: UserSettingsSyncManager.readingsBaseKey)
         database.clearUnsyncedChanges(through: settings.settings.updatedAt, defaults: defaults)

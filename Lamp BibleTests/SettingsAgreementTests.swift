@@ -946,6 +946,65 @@ final class SettingsAgreementTests: XCTestCase {
         }
     }
 
+    /// A copy from a phone upgraded from 1.x follows a plan since nobody knows
+    /// when. This one has chosen it and dropped it since it last synced.
+    func testAPlanDroppedHereStaysDroppedWhereACopyFollowsItSinceNobodyKnowsWhen() async throws {
+        let phone = try await phone()
+        var bundle = LampSyncSettingsBundle()
+        for _ in 0..<2 { try await pass(on: phone, with: &bundle) }
+        try phone.user.updateSettings { $0.addPlan("old") }
+        try phone.user.updateSettings { $0.removePlan("old") }
+        let dropped = try XCTUnwrap(phone.user.planProgress()?.selections["old"])
+        var copy = try self.bundle(bundle, dated: day) { $0.addPlan("old") }
+        var progress = LampSyncPlanProgress()
+        progress.recordHeld(completed: [:], selected: ["old": 0])
+        copy.planProgress = try progress.encoded()
+
+        var library = try await combine([bundle, copy], on: phone)
+        XCTAssertEqual(try row(in: library).planIds, ["old"])
+        for _ in 0..<2 {
+            try await pass(on: phone, with: &library)
+            XCTAssertEqual(try phone.settings().planIds, [])
+            XCTAssertEqual(try row(in: library).planIds, [])
+            XCTAssertEqual(LampSyncBundleLedgers.planProgress(in: library)?.selections["old"], dropped)
+        }
+    }
+
+    /// Another phone cleared a reading and its plan. Here they were cleared
+    /// and then ticked and chosen again, and the pass that follows the copies
+    /// can't save a reading.
+    func testWhatWasTickedAndChosenAgainOutlastsAFailedPassAfterCopies() async throws {
+        let reading = "chosen_1_0_2027"
+        let here = try await phone(), there = try await phone()
+        var bundle = LampSyncSettingsBundle()
+        try here.user.updateSettings { $0.addPlan("chosen") }
+        try here.user.addCompletedReading(reading)
+        for phone in [here, there, here] { try await pass(on: phone, with: &bundle) }
+        try there.user.removeCompletedReading(reading)
+        try there.user.updateSettings { $0.removePlan("chosen") }
+        try await pass(on: there, with: &bundle)
+        try here.user.removeCompletedReading(reading)
+        try here.user.updateSettings { $0.removePlan("chosen") }
+        try here.user.addCompletedReading(reading)
+        try here.user.updateSettings { $0.addPlan("chosen") }
+
+        var library = try await combine([bundle, readElsewhere(in: bundle)], on: here)
+        XCTAssertEqual(try readingIDs(in: library), [])
+        XCTAssertEqual(try row(in: library).planIds, [])
+        try Phone.execute("""
+            CREATE TRIGGER no_room BEFORE INSERT ON completed_readings BEGIN SELECT RAISE(ABORT, 'no room'); END
+            """, in: here.user.databaseURL)
+        try? await prepare(on: here, from: library)
+        try Phone.execute("DROP TRIGGER no_room", in: here.user.databaseURL)
+        for _ in 0..<2 {
+            XCTAssertEqual(try here.user.syncSnapshot().readings.map(\.id), [reading])
+            XCTAssertEqual(try here.settings().planIds, ["chosen"])
+            try await pass(on: here, with: &library)
+        }
+        XCTAssertEqual(try readingIDs(in: library), [reading])
+        XCTAssertEqual(try row(in: library).planIds, ["chosen"])
+    }
+
     // MARK: Three phones, and copies of two of them
 
     /// All three have 250 words a minute. The person sets 300 here (1). A

@@ -6,6 +6,22 @@ import SwiftUI
 import XCTest
 @testable import Lamp_Bible
 
+extension UserSettingsSyncManager {
+    /// Whether a pass sends `database` to the library after this merge.
+    func sends(_ database: UserDatabase, after merge: MergeResult) throws -> Bool {
+        let (settings, readings) = try database.syncSnapshot()
+        return shouldPublish(settings, readings: readings, after: merge)
+    }
+
+    /// Whether a pass sends what `plan` makes of `local` to a library holding these rows.
+    func sends(
+        _ plan: SettingsMergePlan, for local: UserSettings, to library: UserSettings, readings: [CompletedReading] = []
+    ) -> Bool {
+        shouldPublish(plan.settings ?? local, readings: plan.readings,
+                      after: .init(remoteSettings: library, remoteReadings: readings))
+    }
+}
+
 final class LibraryNavigationTests: XCTestCase {
     private func oldSettings(at root: URL) throws -> UserSettings {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -45,13 +61,14 @@ final class LibraryNavigationTests: XCTestCase {
         let sync = UserSettingsSyncManager.shared
         let base = UserSettingsSyncManager.SettingsSyncBase(source: "test", token: nil, readingIDs: [], settings: old)
         let first = try sync.mergeRemoteRows(old, readings: [], base: base, into: b)
-        XCTAssertFalse(first.needsPublish)
+        XCTAssertFalse(try sync.sends(b, after: first))
         XCTAssertNil(try b.syncSnapshot().settings.continueKeeps)
         XCTAssertTrue(try hasUpgradeFlag(b))
 
         // Force a real publication of B's row for an unrelated change.
         try b.updateSettings { $0.planReaderCount = 3 }
-        XCTAssertTrue(try sync.mergeRemoteRows(old, readings: [], base: base, into: b).needsPublish)
+        let second = try sync.mergeRemoteRows(old, readings: [], base: base, into: b)
+        XCTAssertTrue(try sync.sends(b, after: second))
         let published = try b.syncSnapshot().settings
         XCTAssertNil(published.continueKeeps)
         let result = try sync.mergeRemoteRows(
@@ -60,7 +77,7 @@ final class LibraryNavigationTests: XCTestCase {
         let saved = try a.syncSnapshot().settings
         XCTAssertEqual(saved.continueKeeps, "books")
         XCTAssertEqual(saved.planReaderCount, 3)
-        XCTAssertTrue(result.needsPublish)
+        XCTAssertTrue(try sync.sends(a, after: result))
     }
 
     @MainActor
@@ -82,7 +99,7 @@ final class LibraryNavigationTests: XCTestCase {
             XCTAssertEqual(saved.readerFontSize, 24)
             XCTAssertEqual(db.settingsForToday().keptIDs, choice.split(separator: ",").map(String.init))
             XCTAssertFalse(try hasUpgradeFlag(db))
-            XCTAssertFalse(result.needsPublish)
+            XCTAssertFalse(try UserSettingsSyncManager.shared.sends(db, after: result))
         }
     }
 
@@ -141,9 +158,10 @@ final class LibraryNavigationTests: XCTestCase {
         var remote = base
         remote.planReaderCount = 3
         remote.updatedAt = Date(timeIntervalSince1970: 300)
+        let sync = UserSettingsSyncManager.shared
         func merge(_ here: UserSettings, _ there: UserSettings, since previous: UserSettings) throws
             -> UserSettingsSyncManager.SettingsMergePlan {
-            try UserSettingsSyncManager.shared.planSettingsMerge(
+            try sync.planSettingsMerge(
                 localSettings: here, localReadings: [], remoteSettings: there, remoteReadings: [],
                 base: .init(source: "test", token: nil, readingIDs: [], settings: previous)
             )
@@ -152,15 +170,15 @@ final class LibraryNavigationTests: XCTestCase {
         let both = try XCTUnwrap(plan.settings)
         XCTAssertEqual(both.continueKeeps, id)
         XCTAssertEqual(both.planReaderCount, 3)
-        XCTAssertTrue(plan.needsPublish)
+        XCTAssertTrue(sync.sends(plan, for: local, to: remote))
 
         // Only the older build's row changed, losing a previously agreed field.
         let lost = try merge(both, remote, since: both)
         XCTAssertEqual((lost.settings ?? both).continueKeeps, id)
-        XCTAssertTrue(lost.needsPublish)
+        XCTAssertTrue(sync.sends(lost, for: both, to: remote))
         let restored = try merge(remote, both, since: both)
         XCTAssertEqual(restored.settings?.continueKeeps, id)
-        XCTAssertFalse(restored.needsPublish)
+        XCTAssertFalse(sync.sends(restored, for: remote, to: both))
 
         var removed = both
         removed.continueKeeps = ""
@@ -176,13 +194,15 @@ final class LibraryNavigationTests: XCTestCase {
     func testReadingChangedBetweenMergeAndExportMustBePublished() {
         let settings = UserSettings()
         let sync = UserSettingsSyncManager.shared
-        let merge = UserSettingsSyncManager.MergeResult(
-            remoteSettings: settings, needsPublish: false, readingIDs: ["a", "b"]
-        )
-        XCTAssertFalse(sync.shouldPublish(settings, readingIDs: ["b", "a"], after: merge))
-        XCTAssertTrue(sync.shouldPublish(settings, readingIDs: ["a", "b", "c"], after: merge))
-        XCTAssertTrue(sync.shouldPublish(settings, readingIDs: ["b"], after: merge))
-        XCTAssertTrue(sync.shouldPublish(settings, readingIDs: ["a", "c"], after: merge))
+        func readings(_ ids: [String], at time: Double = 100) -> [CompletedReading] {
+            ids.map { CompletedReading(id: $0, completedAt: Date(timeIntervalSince1970: time)) }
+        }
+        let merge = UserSettingsSyncManager.MergeResult(remoteSettings: settings, remoteReadings: readings(["a", "b"]))
+        XCTAssertFalse(sync.shouldPublish(settings, readings: readings(["b", "a"]), after: merge))
+        XCTAssertTrue(sync.shouldPublish(settings, readings: readings(["a", "b", "c"]), after: merge))
+        XCTAssertTrue(sync.shouldPublish(settings, readings: readings(["b"]), after: merge))
+        XCTAssertTrue(sync.shouldPublish(settings, readings: readings(["a", "c"]), after: merge))
+        XCTAssertTrue(sync.shouldPublish(settings, readings: readings(["a", "b"], at: 200), after: merge))
     }
 
     @MainActor
@@ -198,11 +218,11 @@ final class LibraryNavigationTests: XCTestCase {
         let merge = try sync.mergeRemoteRows(
             remote, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: old), into: db
         )
-        XCTAssertFalse(sync.shouldPublish(try db.syncSnapshot().settings, readingIDs: [], after: merge))
+        XCTAssertFalse(try sync.sends(db, after: merge))
         try db.setKept(true, id: "decks")
         let outgoing = try db.syncSnapshot().settings
         XCTAssertEqual(outgoing.continueKeeps, "books,decks")
-        XCTAssertTrue(sync.shouldPublish(outgoing, readingIDs: [], after: merge))
+        XCTAssertTrue(try sync.sends(db, after: merge))
     }
 
     @MainActor
@@ -237,7 +257,7 @@ final class LibraryNavigationTests: XCTestCase {
         let db = UserDatabase(directory: root)
         func apply(_ row: UserSettings) throws {
             try db.mergeSettings { _, _ in
-                .init(settings: row, joining: false, readings: [], needsPublish: false)
+                .init(settings: row, readings: [])
             }
         }
         var row = try db.syncSnapshot().settings
@@ -283,10 +303,11 @@ final class LibraryNavigationTests: XCTestCase {
                 remote.updatedAt = try a.syncSnapshot().settings.updatedAt.addingTimeInterval(offset)
 
                 func receive(_ row: UserSettings, since base: UserSettings, on phone: UserDatabase) throws -> Bool {
-                    try UserSettingsSyncManager.shared.mergeRemoteRows(
-                        row, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: base),
-                        into: phone
-                    ).needsPublish
+                    let sync = UserSettingsSyncManager.shared
+                    return try sync.sends(phone, after: sync.mergeRemoteRows(
+                        row, readings: [], planLedger: (phone === a ? b : a).planProgress(),
+                        base: .init(source: "test", token: nil, readingIDs: [], settings: base), into: phone
+                    ))
                 }
                 let context = "local \(here), remote \(there), offset \(offset)"
                 XCTAssertEqual(try receive(remote, since: agreed, on: a), expected != there, context)
@@ -311,18 +332,40 @@ final class LibraryNavigationTests: XCTestCase {
         }
     }
 
+    /// Also where the plan ledger has no mark for a plan, or can't be read.
+    @MainActor
+    func testAMergeKeepsThePlansOfBothRowsInTheLibrarysOrder() throws {
+        func row(_ plans: String, at time: Double) -> UserSettings {
+            var settings = UserSettings()
+            settings.selectedPlanIds = plans
+            settings.updatedAt = Date(timeIntervalSince1970: time)
+            return settings
+        }
+        let sync = UserSettingsSyncManager.shared, library = row("y,a", at: 200)
+        for base in [nil, row("a,b", at: 50), row("y,a", at: 50)] {
+            for time in [100.0, 300.0] {
+                let local = row("a,b,x", at: time)
+                let plan = try sync.planSettingsMerge(
+                    localSettings: local, localReadings: [], remoteSettings: library, remoteReadings: [],
+                    base: base.map { .init(source: "test", token: nil, readingIDs: [], settings: $0) }
+                )
+                XCTAssertEqual(plan.settings?.selectedPlanIds, "y,a,b,x")
+                XCTAssertTrue(sync.sends(plan, for: local, to: library))
+            }
+        }
+    }
+
     /// A phone syncing its plans through a bundle held in the test.
     @MainActor
     private final class PlanPhone {
         let database: UserDatabase
         private let suite = TemporaryDefaults()
-        private let part: PhoneSettingsPart
+        private let name: String
         private static var revision = 0
 
         init(_ name: String, in root: URL) {
+            self.name = name
             database = UserDatabase(directory: root.appendingPathComponent(name))
-            part = PhoneSettingsPart(source: "plans-\(name)", defaults: suite.defaults, database: database,
-                                     reading: BookReadingState.store(defaults: suite.defaults))
         }
 
         var plans: [String] { get throws { try database.syncSnapshot().settings.planIds } }
@@ -332,8 +375,11 @@ final class LibraryNavigationTests: XCTestCase {
             get throws { UserDatabase.hasUnsyncedChanges(in: try database.syncSnapshot().settings, defaults: suite.defaults) }
         }
 
-        func sync(_ bundle: inout LampSyncSettingsBundle, versions: [LampSyncSettingsBundle] = []) async throws {
+        func sync(_ bundle: inout LampSyncSettingsBundle, versions: [LampSyncSettingsBundle] = [],
+                  at server: String = "plans") async throws {
             Self.revision += 1
+            let part = PhoneSettingsPart(source: "\(server)-\(name)", defaults: suite.defaults, database: database,
+                                         reading: BookReadingState.store(defaults: suite.defaults))
             try await part.receive(.init(bundle: bundle, revision: "read-\(Self.revision)", versions: versions.map {
                 .init(bundle: $0, revision: "version-\(Self.revision)")
             }))
@@ -458,7 +504,7 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testADropInARowWithNoLedgerForThePlanIsRecorded() async throws {
+    func testAPlanMissingFromARowWithNoLedgerForItStays() async throws {
         // No ledger at all, and one from a device that never heard of the plan.
         var stranger = LampSyncPlanProgress()
         stranger.recordSelection("a", at: 1)
@@ -468,9 +514,10 @@ final class LibraryNavigationTests: XCTestCase {
             if ledger == "stranger" { bundle.planProgress = try stranger.encoded() }
             for phone in phones + phones { try await phone.sync(&bundle) }
             for phone in phones {
-                XCTAssertEqual(try phone.plans, ["a"], ledger)
-                XCTAssertNotNil(try phone.database.planProgress()?.selections["p"]?.deletedAt, ledger)
+                XCTAssertEqual(Set(try phone.plans), ["a", "p"], ledger)
+                XCTAssertNil(try phone.database.planProgress()?.selections["p"]?.deletedAt, ledger)
             }
+            XCTAssertEqual(Set(try rowPlans(in: &bundle)), ["a", "p"], ledger)
             try await assertSettled(phones, bundle, ledger)
         }
     }
@@ -696,7 +743,7 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testAnUntickInARowWithNoLedgerForTheReadingIsRecorded() async throws {
+    func testAReadingMissingFromARowWithNoLedgerForItStays() async throws {
         // No ledger at all, and one from a device that never heard of the reading.
         let reading = "p_1_r0_2026"
         var stranger = LampSyncPlanProgress()
@@ -711,9 +758,10 @@ final class LibraryNavigationTests: XCTestCase {
             bundle.planProgress = try ledger?.encoded()
             for phone in phones + phones { try await phone.sync(&bundle) }
             for phone in phones {
-                XCTAssertFalse(try phone.readings.contains(reading), what)
-                XCTAssertNotNil(try phone.database.planProgress()?.readings[reading]?.deletedAt, what)
+                XCTAssertTrue(try phone.readings.contains(reading), what)
+                XCTAssertNil(try phone.database.planProgress()?.readings[reading]?.deletedAt, what)
             }
+            XCTAssertTrue(try rowReadings(in: &bundle).contains(reading), what)
             try await assertSettled(phones, bundle, what)
         }
     }
@@ -764,8 +812,7 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testADropTheLedgerLacksIsDatedBesideAChoiceItHolds() async throws {
-        // One row carries both: the ledger dates q, and has nothing for p.
+    func testAPlanTheRowAndLedgerLackStaysBesideAChoiceTheyHold() async throws {
         var (phones, bundle) = try await planPhones(["one", "two"])
         let one = phones[0], two = phones[1]
         try await one.follow("q", true)
@@ -776,13 +823,13 @@ final class LibraryNavigationTests: XCTestCase {
         try rowAlone(false, "p", in: &bundle)
         bundle.planProgress = try ledger.encoded()
         for phone in [two, one, two, one] { try await phone.sync(&bundle) }
-        for phone in phones { XCTAssertEqual(Set(try phone.plans), ["a", "q"]) }
+        for phone in phones { XCTAssertEqual(Set(try phone.plans), ["a", "p", "q"]) }
         XCTAssertEqual(try one.database.planProgress()?.selections["q"]?.presentSince, first)
         try await assertSettled(phones, bundle)
     }
 
     @MainActor
-    func testAJoiningPhonesSeedDoesNotHideAChoiceInARowAlone() async throws {
+    func testAPlanInARowAloneIsNotFollowedAgainOnceDropped() async throws {
         var (phones, bundle) = try await planPhones(["one", "two"])
         let one = phones[0]
         try await one.follow("p", false)
@@ -793,11 +840,243 @@ final class LibraryNavigationTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let fresh = PlanPhone("fresh", in: root)
         try await fresh.sync(&bundle)
-        XCTAssertEqual(LampSyncBundleLedgers.planProgress(in: bundle)?.selections["p"]?.presentSince, 0)
+        XCTAssertEqual(try fresh.plans, ["a", "p"], "It can't know of the drop yet")
         phones.append(fresh)
         for phone in phones + phones { try await phone.sync(&bundle) }
-        for phone in phones { XCTAssertEqual(Set(try phone.plans), ["a", "p"]) }
+        for phone in phones { XCTAssertEqual(try phone.plans, ["a"]) }
         try await assertSettled(phones, bundle)
+    }
+
+    /// Followed since before the phone kept times, so its ledger has it at 0.
+    private func holdSinceBefore(_ plan: String, on phone: PlanPhone) throws {
+        try phone.database.importRealm(plans: [plan], readings: []) { _ in }
+        XCTAssertEqual(try phone.database.planProgress()?.selections[plan], .init(presentSince: 0))
+    }
+
+    /// Makes `write` on the finished readings fail for as long as `body` runs.
+    @MainActor
+    private func refusing(_ write: String, on phone: PlanPhone, _ body: () async throws -> Void) async throws {
+        let queue = try DatabaseQueue(path: phone.database.databaseURL.path)
+        try await queue.write {
+            try $0.execute(sql: """
+                CREATE TRIGGER refuse_reading BEFORE \(write) ON completed_readings
+                BEGIN SELECT RAISE(ABORT, 'refused'); END
+                """)
+        }
+        try await body()
+        try await queue.write { try $0.execute(sql: "DROP TRIGGER refuse_reading") }
+        try queue.close()
+    }
+
+    @MainActor
+    func testAnOlderBundleReadAfterAFinishedPassTakesNothingAway() async throws {
+        let reading = "p_1_0_2026"
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let one = phones[0]
+        var older = bundle
+        try await one.finish(reading, true)
+        try await one.follow("q", true)
+        try await one.sync(&bundle)
+        let ledger = try one.database.planProgress()
+
+        try await one.sync(&older)
+        XCTAssertEqual(try one.readings, [reading])
+        XCTAssertEqual(try one.plans, ["a", "p", "q"])
+        XCTAssertEqual(try one.database.planProgress(), ledger, "Nothing is recorded as cleared")
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        for phone in phones {
+            XCTAssertEqual(try phone.readings, [reading])
+            XCTAssertEqual(try phone.plans, ["a", "p", "q"])
+        }
+        try await assertSettled(phones, bundle)
+    }
+
+    @MainActor
+    func testAnOlderBundleLeavesAPlanFollowedSinceNobodyKnowsWhen() async throws {
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let one = phones[0]
+        var older = bundle
+        try holdSinceBefore("old", on: one)
+        try await one.sync(&bundle)
+
+        try await one.sync(&older)
+        XCTAssertEqual(try one.plans, ["a", "p", "old"])
+        XCTAssertEqual(try one.database.planProgress()?.selections["old"], .init(presentSince: 0))
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        for phone in phones {
+            XCTAssertEqual(try phone.plans, ["a", "p", "old"])
+            XCTAssertEqual(try phone.database.planProgress()?.selections["old"], .init(presentSince: 0), "Passed on, not chosen")
+        }
+        try await assertSettled(phones, bundle)
+    }
+
+    @MainActor
+    func testAnOlderBundleDoesNotBringBackADroppedPlan() async throws {
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let one = phones[0]
+        try holdSinceBefore("old", on: one)
+        try await one.sync(&bundle)
+        var older = bundle
+        try await one.follow("old", false)
+        try await one.sync(&bundle)
+        let mark = try XCTUnwrap(one.database.planProgress()?.selections["old"])
+
+        try await one.sync(&older)
+        XCTAssertEqual(try one.plans, ["a", "p"])
+        XCTAssertEqual(try one.database.planProgress()?.selections["old"], mark, "No choice is dated")
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        for phone in phones { XCTAssertEqual(try phone.plans, ["a", "p"]) }
+        try await assertSettled(phones, bundle)
+    }
+
+    @MainActor
+    func testALibraryRestoredFromABackupGetsItsProgressBack() async throws {
+        let reading = "p_1_0_2026"
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let backup = bundle
+        try await phones[0].finish(reading, true)
+        try await phones[0].follow("q", true)
+        for phone in phones + phones { try await phone.sync(&bundle) }
+
+        bundle = backup
+        try await phones[1].sync(&bundle)
+        XCTAssertEqual(try rowReadings(in: &bundle), [reading])
+        XCTAssertEqual(try rowPlans(in: &bundle), ["a", "p", "q"])
+        try await assertSettled(phones, bundle)
+    }
+
+    /// An iPhone on 2.0.0 sends a removal in the row and the ledger alike.
+    @MainActor
+    func testARemovalInRowAndLedgerIsTakenAndNothingIsSent() async throws {
+        let reading = "p_1_0_2026"
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let one = phones[0], two = phones[1]
+        try await one.finish(reading, true)
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        try await two.finish(reading, false)
+        try await two.follow("p", false)
+        try await two.sync(&bundle)
+
+        let sent = bundle
+        try await one.sync(&bundle)
+        XCTAssertEqual(try one.readings, [])
+        XCTAssertEqual(try one.plans, ["a"])
+        XCTAssertEqual(bundle, sent)
+        try await assertSettled(phones, bundle)
+    }
+
+    @MainActor
+    func testATickAndAnUntickHereOutlastAPassThatFails() async throws {
+        let reading = "p_1_0_2026"
+        // Unticked there, then unticked and ticked again here.
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        try await phones[0].finish(reading, true)
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        try await phones[1].finish(reading, false)
+        try await phones[1].sync(&bundle)
+        try await phones[0].finish(reading, false)
+        try await phones[0].finish(reading, true)
+        try await refusing("INSERT", on: phones[0]) { try? await phones[0].sync(&bundle) }
+        XCTAssertEqual(try phones[0].readings, [reading])
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        XCTAssertEqual(try phones[1].readings, [reading])
+        try await assertSettled(phones, bundle)
+
+        // Unticked here, and still ticked in the library's row.
+        try await phones[0].finish(reading, false)
+        try await refusing("DELETE", on: phones[0]) { try? await phones[0].sync(&bundle) }
+        XCTAssertEqual(try phones[0].readings, [])
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        XCTAssertEqual(try phones[1].readings, [])
+        try await assertSettled(phones, bundle)
+    }
+
+    @MainActor
+    func testWhatTheMacClearsInTheLedgerAloneIsSentInTheRowOnce() async throws {
+        let reading = "p_1_0_2026"
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        try await phones[0].finish(reading, true)
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        try macRecords(in: &bundle) {
+            $0.recordUncompletion(reading, at: $1)
+            $0.recordDeselection("p", at: $1)
+        }
+        XCTAssertEqual(try rowReadings(in: &bundle), [reading])
+
+        try await phones[0].sync(&bundle)
+        XCTAssertEqual(try phones[0].readings, [])
+        XCTAssertEqual(try phones[0].plans, ["a"])
+        XCTAssertEqual(try rowReadings(in: &bundle), [])
+        XCTAssertEqual(try rowPlans(in: &bundle), ["a"])
+        try await assertSettled(phones, bundle)
+    }
+
+    /// Its time decides which device's settings are later, so sending an
+    /// untick, which the library's row still lacks, leaves it alone.
+    @MainActor
+    func testSendingARemovalIsNoEditOfTheSettings() async throws {
+        let reading = "p_1_0_2026"
+        var (phones, bundle) = try await planPhones(["one"])
+        try await phones[0].finish(reading, true)
+        try await phones[0].sync(&bundle)
+        try await phones[0].finish(reading, false)
+        try await phones[0].follow("p", false)
+        let edited = try phones[0].database.syncSnapshot().settings
+        try await phones[0].sync(&bundle)
+        XCTAssertEqual(try phones[0].database.syncSnapshot().settings, edited)
+        XCTAssertEqual(try rowReadings(in: &bundle), [])
+        XCTAssertEqual(try rowPlans(in: &bundle), ["a"])
+    }
+
+    @MainActor
+    func testAPhoneBackFromWeeksOfflineTakesTheUntickAndKeepsItsOwnTicks() async throws {
+        let unticked = "p_1_0_2026", again = "p_2_0_2026", own = "p_3_0_2026"
+        var (phones, bundle) = try await planPhones(["one", "away"])
+        let one = phones[0], away = phones[1]
+        for reading in [unticked, again] { try await one.finish(reading, true) }
+        for phone in phones + phones { try await phone.sync(&bundle) }
+
+        for reading in [unticked, again] { try await one.finish(reading, false) }
+        try await one.sync(&bundle)
+        try await away.finish(own, true)
+        // Unticked there first, so this tick is the later choice.
+        try await away.finish(again, false)
+        try await away.finish(again, true)
+        for phone in [away, one] { try await phone.sync(&bundle) }
+        for phone in phones { XCTAssertEqual(Set(try phone.readings), [again, own]) }
+        try await assertSettled(phones, bundle)
+    }
+
+    @MainActor
+    func testTwoServersUsedInTurnEndWithTheLastChoice() async throws {
+        let reading = "p_1_0_2026"
+        var (phones, home) = try await planPhones(["one"])
+        let one = phones[0]
+        try await one.finish(reading, true)
+        try await one.sync(&home)
+        var away = LampSyncSettingsBundle()
+        try await one.sync(&away, at: "away")
+
+        // Unticked and dropped while at home, with the other still holding both.
+        try await one.finish(reading, false)
+        try await one.follow("p", false)
+        try await one.sync(&home)
+        try await one.sync(&away, at: "away")
+        XCTAssertEqual(try one.readings, [])
+        XCTAssertEqual(try one.plans, ["a"])
+        XCTAssertEqual(try rowReadings(in: &away), [])
+        XCTAssertEqual(try rowPlans(in: &away), ["a"])
+
+        // Followed and ticked again while away.
+        try await one.follow("p", true)
+        try await one.finish(reading, true)
+        try await one.sync(&away, at: "away")
+        try await one.sync(&home)
+        XCTAssertEqual(try one.readings, [reading])
+        XCTAssertEqual(Set(try one.plans), ["a", "p"])
+        try await assertSettled(phones, home)
+        try await one.sync(&away, at: "away")
+        XCTAssertEqual(away.planProgress, home.planProgress)
     }
 
     /// The device's calendar for as long as `body` runs.
