@@ -3955,9 +3955,11 @@ struct ReaderView: View {
                             onToolbarCollapseChange: { collapsed in
                                 withAnimation(.easeInOut(duration: 0.25)) {
                                     toolbarsCollapsed = collapsed
+                                    // A tap on the text puts them away too.
+                                    if !collapsed { toolbarsHidden = false }
                                 }
                             },
-                            toolbarsCollapsed: toolbarsCollapsed
+                            toolbarsCollapsed: isNavigationBarCompact
                         )
                             .frame(width: 1, height: 1)
 

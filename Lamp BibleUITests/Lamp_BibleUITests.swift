@@ -1608,6 +1608,31 @@ final class Lamp_BibleUITests: XCTestCase {
         }
     }
 
+    /// A tap on the text puts the toolbars away, and scrolling back up brings
+    /// them out again as it does after scrolling down.
+    @MainActor func testScrollingUpBringsBackToolbarsATapHid() {
+        let study = StudyReaderUI(), app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-today-plans", "-notesPanelVisible", "NO",
+                                "-library.showUpgradeNote", "NO"]
+        study.launch()
+        study.tap("lamp.bar.Read")
+        XCTAssertTrue(readerTitle(containing: "Genesis 1", in: app).waitForExistence(timeout: 20))
+        let more = app.buttons["lamp.reader.options"].firstMatch
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        for _ in 0..<2 { app.swipeUp(velocity: .slow) }
+        app.swipeDown(velocity: .slow)
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        // In the margin, where there is no word to look up.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: 6, dy: 0)).tap()
+        XCTAssertTrue(more.waitForNonExistence(timeout: 10), "The tap hid nothing")
+        keepScreenshot("toolbars-tapped-away")
+        app.swipeUp(velocity: .slow)
+        XCTAssertFalse(more.exists, "Scrolling down brought them back")
+        app.swipeDown(velocity: .slow)
+        XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 10), "Scrolling up left the toolbars hidden")
+        keepScreenshot("toolbars-back")
+    }
+
     @MainActor func testReadGoesBackToTheVerseItWasLeftAt() {
         let study = StudyReaderUI()
         let app = study.app

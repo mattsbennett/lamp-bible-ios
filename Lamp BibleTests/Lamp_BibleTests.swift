@@ -1647,6 +1647,14 @@ final class ToolbarCollapseTrackerTests: XCTestCase {
         XCTAssertNil(scroll(to: 100))
     }
 
+    func testToolbarsHiddenByATapAtTheTopStayHiddenOnTheWayDown() {
+        scroll(to: 0)
+        tracker.sync(true)
+        XCTAssertNil(scroll(to: 0.5))
+        XCTAssertNil(scroll(to: 300))
+        XCTAssertEqual(scroll(to: 150), false, "scrolling back up brings them back")
+    }
+
     func testARevealFromOutsideIsAdopted() {
         scroll(to: 700)
         // A tap on the collapsed header reports back through sync.

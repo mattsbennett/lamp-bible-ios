@@ -361,8 +361,9 @@ final class ToolbarCollapseTracker {
             return nil
         }
 
-        // The top of the chapter always shows its controls.
-        if offset <= -topInset + 1 {
+        // Scrolling up to the top of the chapter always shows its controls.
+        // Setting off down from it, after a tap has hidden them, doesn't.
+        if offset <= -topInset + 1, delta <= 0 {
             return change(to: false)
         }
 
@@ -4693,9 +4694,10 @@ struct ToolPanelView: View {
                         onToolbarCollapseChange: { collapsed in
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 toolbarsCollapsed = collapsed
+                                if !collapsed { toolbarsHidden = false }
                             }
                         },
-                        toolbarsCollapsed: toolbarsCollapsed,
+                        toolbarsCollapsed: toolbarsHidden || toolbarsCollapsed,
             landing: commentaryLanding(in: rows),
             onLanded: { commentaryLandings.done($0) },
             // A note's own page is in its commentary's numbering, which the
