@@ -1551,7 +1551,7 @@ struct UserNotesBook: Codable {
     }
 }
 
-struct VerseRef: Codable {
+struct VerseRef: Codable, Equatable {
     var sv: Int      // Start verse
     var ev: Int?     // End verse (optional, for ranges)
 }
@@ -1650,13 +1650,13 @@ enum CommentaryAnnotationType: String, Codable {
 }
 
 /// Verse reference within a refs array (for discrete verse lists)
-struct VerseRefData: Codable {
+struct VerseRefData: Codable, Equatable {
     var sv: Int                     // Start verse ref (BBCCCVVV)
     var ev: Int?                    // End verse ref for ranges within the list
 }
 
 /// Data associated with a commentary annotation
-struct CommentaryAnnotationData: Codable {
+struct CommentaryAnnotationData: Codable, Equatable {
     var sv: Int?                    // Start verse ref (BBCCCVVV) for scripture
     var ev: Int?                    // End verse ref for ranges
     var refs: [VerseRefData]?       // Array of discrete verse refs for comma-separated lists like '7:21, 28'
@@ -1678,7 +1678,7 @@ struct CommentaryAnnotationData: Codable {
 }
 
 /// Inline annotation within commentary text
-struct CommentaryAnnotation: Codable {
+struct CommentaryAnnotation: Codable, Equatable {
     var type: CommentaryAnnotationType
     var start: Int                  // Character offset start position
     var end: Int                    // Character offset end position
@@ -1714,13 +1714,13 @@ extension CommentaryAnnotation {
 }
 
 /// Reference to a footnote, with position in clean text
-struct FootnoteRef: Codable {
+struct FootnoteRef: Codable, Equatable {
     var id: String                  // Footnote ID (matches footnotes[].id)
     var offset: Int                 // Code-point offset in clean text
 }
 
 /// Text content with annotations - the core building block for rich commentary
-struct AnnotatedText: Codable {
+struct AnnotatedText: Codable, Equatable {
     var text: String                // Plain text content (footnote numbers stripped for searchability)
     var annotations: [CommentaryAnnotation]?
     var footnoteRefs: [FootnoteRef]?
@@ -1879,6 +1879,8 @@ struct AnnotationPlaces {
     #if DEBUG
     /// For a test to count the texts read.
     @TaskLocal static var reading: (@Sendable () -> Void)?
+    /// For a test to count the searches for a shifted annotation's words.
+    @TaskLocal static var searching: (@Sendable () -> Void)?
     #endif
 
     init(_ text: String) {
@@ -1903,18 +1905,24 @@ struct AnnotationPlaces {
         guard byText, let expected = annotation.text, !expected.isEmpty else { return given }
         if let given, string.substring(with: given) == expected { return given }
 
+        // The last place at or before it, then the first after it that is
+        // nearer: a label printed hundreds of times is looked for no further.
         let anchor = given?.location ?? min(max(annotation.start, 0), string.length)
-        var nearest: NSRange?
-        var searchFrom = 0
-        while searchFrom < string.length {
-            let found = string.range(of: expected, options: .literal, range: NSRange(location: searchFrom, length: string.length - searchFrom))
-            guard found.location != NSNotFound else { break }
-            if nearest.map({ abs(found.location - anchor) < abs($0.location - anchor) }) ?? true {
-                nearest = found
-            }
-            searchFrom = found.location + 1
-        }
-        return nearest ?? given
+        let length = (expected as NSString).length
+        let before = search(for: expected, from: 0, to: anchor + length, options: [.literal, .backwards])
+        let reach = before.map { 2 * anchor - $0.location - 1 } ?? string.length
+        let after = search(for: expected, from: anchor + 1, to: reach + length, options: .literal)
+        return after ?? before ?? given
+    }
+
+    private func search(for words: String, from start: Int, to end: Int, options: NSString.CompareOptions) -> NSRange? {
+        let end = min(end, string.length)
+        guard start < end else { return nil }
+        #if DEBUG
+        Self.searching?()
+        #endif
+        let found = string.range(of: words, options: options, range: NSRange(location: start, length: end - start))
+        return found.location == NSNotFound ? nil : found
     }
 }
 

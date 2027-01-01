@@ -653,6 +653,35 @@ final class LexiconEntryRowTests: XCTestCase {
         XCTAssertEqual(readings.withLock { $0 }, 1)
     }
 
+    /// A shifted annotation takes the place nearest it where its words are,
+    /// the earlier of two as near, and no place past that is looked for.
+    func testAShiftedLinkIsLookedForNoFurtherThanItsNearestPlace() {
+        func nearest(_ words: String, to anchor: Int, in text: NSString) -> NSRange? {
+            (0..<text.length).map { NSRange(location: $0, length: (words as NSString).length) }
+                .filter { NSMaxRange($0) <= text.length && text.substring(with: $0) == words }
+                .min { abs($0.location - anchor) < abs($1.location - anchor) }
+        }
+        for (words, between) in [("v. 5", " and "), ("aa", "a"), ("כָּל", " אֲשֶׁר ")] {
+            let text = Array(repeating: words, count: 60).joined(separator: between)
+            let scalars = text.unicodeScalars.count
+            let places = AnnotationPlaces(text), offsets = LampVerseOffsets(text)
+            let searches = OSAllocatedUnfairLock(initialState: 0)
+            AnnotationPlaces.$searching.withValue({ searches.withLock { $0 += 1 } }) {
+                for start in 0...(scalars + 3) {
+                    // Too long by one, so it never reads as its own words.
+                    let end = start + words.unicodeScalars.count + 1
+                    let annotation = CommentaryAnnotation(type: .strongs, start: start, end: end, text: words)
+                    let given = end <= scalars ? offsets.utf16Range(fromScalar: start, to: end) : nil
+                    let anchor = given?.location ?? min(start, text.utf16.count)
+                    XCTAssertEqual(places.nsRange(of: annotation, byText: true), nearest(words, to: anchor, in: text as NSString), "\(words) at \(start)")
+                }
+            }
+            XCTAssertLessThanOrEqual(searches.withLock { $0 }, 2 * (scalars + 4), words)
+        }
+        let absent = CommentaryAnnotation(type: .strongs, start: 1, end: 3, text: "nowhere")
+        XCTAssertEqual(AnnotationPlaces("a text").nsRange(of: absent, byText: true), NSRange(location: 1, length: 2))
+    }
+
     /// The numbers a row's links start from, and the page's list of them,
     /// are what counting through the senses gives, whichever rows are built.
     func testAnEntrysRowsNumberItsLinksAsTheyAreCounted() throws {
@@ -696,6 +725,279 @@ final class LexiconEntryRowTests: XCTestCase {
         XCTAssertNil(lifted([]))
     }
 
+    // MARK: Long texts as they change
+
+    /// Texts whose heights are guessed far too great, and far too small,
+    /// before they are laid out: thin letters, and a line to each word.
+    private static let thin = Array(repeating: "ill lit", count: 900).joined(separator: " ")
+    private static let tall = Array(repeating: "ill", count: 700).joined(separator: "\n")
+    private static let hebrew = Array(repeating: "בְּרֵאשִׁית בָּרָא אֱלֹהִים", count: 260).joined(separator: " ")
+    private static let plainText = (1...900).map { "word\($0) H\($0) as in Gen 1:\($0 % 30 + 1)" }.joined(separator: "; ")
+
+    /// An entry of one sense for each definition, as its JSON gives it.
+    private func entry(definitions: [[String: Any]]) throws -> LexiconEntry {
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: definitions), as: UTF8.self)
+        return LexiconEntry(id: "x", strongsId: "", lemma: "x", lexiconKey: "user-x", lexiconName: "x", sensesJson: json)
+    }
+
+    private func annotated(_ text: String, strongs: String = "H1") -> [String: Any] {
+        ["text": text, "annotations": [["type": "strongs", "start": 0, "end": 4, "data": ["strongs": strongs]]]]
+    }
+
+    /// Calls `body` as each long text is built, before its layout.
+    private func whenBuilt(_ body: @escaping @Sendable (CGFloat) -> Void) {
+        LexiconLaidOutText.built.withLock { $0 = body }
+        addTeardownBlock { LexiconLaidOutText.built.withLock { $0 = nil } }
+    }
+
+    func testALayoutNoLongerWantedStopsBeforeItIsMade() async {
+        whenBuilt { _ in withUnsafeCurrentTask { $0?.cancel() } }
+        LexiconDefinition.longLines.withLock { $0 = (0, 0) }
+        let definition = LexiconDefinition(text: AnnotatedText(text: Self.hebrew), fontSize: 16)
+        let made = await Task { await LexiconLaidOutText.make(definition, width: 300, scale: 3) != nil }.value
+        XCTAssertFalse(made)
+        XCTAssertEqual(LexiconDefinition.longLines.withLock { $0.away }, 0)
+    }
+
+    /// A page given another width while a text is being built gives up that
+    /// one's layout.
+    @MainActor
+    func testAnotherWidthStopsTheLayoutForTheLast() async throws {
+        let release = DispatchSemaphore(value: 0)
+        let widths = OSAllocatedUnfairLock(initialState: [CGFloat]())
+        let gaveUp = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        whenBuilt { width in
+            guard widths.withLock({ $0.append(width); return $0.count }) == 1 else { return }
+            _ = release.wait(timeout: .now() + 20)
+            gaveUp.withLock { $0 = Task.isCancelled }
+        }
+        let window = host(page(try entry(definitions: [["definition": annotated(Self.hebrew)]])))
+        await until("the first is built") { widths.withLock { $0.count } == 1 }
+        window.frame.size.width = 320
+        await until("the second is built") { widths.withLock { $0.count } == 2 }
+        release.signal()
+        await until("the first has gone on") { gaveUp.withLock { $0 } != nil }
+        XCTAssertEqual(gaveUp.withLock { $0 }, true)
+        XCTAssertEqual(Set(widths.withLock { $0 }).count, 2)
+    }
+
+    /// A finished text stays as it is, whole and at its own height, until it
+    /// has been laid out at the new width, and never on the main thread.
+    @MainActor
+    func testALongTextIsNotLaidOutOnTheMainThreadAtASecondWidth() async throws {
+        let plain = LexiconEntry(id: "p", strongsId: "", lemma: "x", def: Self.plainText, lexiconKey: "user-x", lexiconName: "x")
+        for entry in [try entry("H1980", in: "bdb"), plain, try entry(definitions: [["definition": Self.plainText]])] {
+            let page = page(entry)
+            LexiconDefinition.builtOnMain.withLock { $0 = [] }
+            LexiconDefinition.longLines.withLock { $0 = (0, 0) }
+            let held = DispatchSemaphore(value: 0)
+            let widths = OSAllocatedUnfairLock(initialState: [CGFloat]())
+            whenBuilt { width in
+                if widths.withLock({ $0.append(width); return $0.count }) > 1 { _ = held.wait(timeout: .now() + 20) }
+            }
+            func long() -> UITextView? { texts(in: window).first { $0.textStorage.length > 10_000 } }
+            let window = host(page)
+            await until("the text is drawn") { long() != nil }
+            let first = try XCTUnwrap(long())
+            let size = first.bounds.size
+
+            for width in [320.0, 600] {
+                window.frame.size.width = width
+                window.layoutIfNeeded()
+                CATransaction.flush()
+            }
+            await until("the new width is asked for") { widths.withLock { $0.last } ?? 0 > 400 }
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            XCTAssertTrue(long() === first, "The finished text stays until the next is ready")
+            XCTAssertEqual(first.bounds.size, size)
+            XCTAssertEqual(first.superview?.bounds.height ?? 0, size.height, accuracy: 1)
+            for _ in 0..<4 { held.signal() }
+
+            await until("the text has the new width") { (long()?.bounds.width ?? 0) > 400 }
+            let second = try XCTUnwrap(long())
+            XCTAssertLessThan(second.bounds.height, size.height)
+            let lines = LexiconDefinition.longLines.withLock { $0 }
+            XCTAssertEqual(lines.main, 0)
+            XCTAssertGreaterThan(lines.away, 300)
+            XCTAssertEqual(LexiconDefinition.builtOnMain.withLock { $0.filter { $0 > LexiconDefinition.longLength } }, [])
+            window.isHidden = true
+        }
+    }
+
+    /// A long plain text's links are the text view's own, which VoiceOver
+    /// reaches, and open what they name.
+    @MainActor
+    func testALongPlainTextsLinksOpen() async throws {
+        let entry = LexiconEntry(id: "p", strongsId: "", lemma: "x", def: Self.plainText, lexiconKey: "user-x", lexiconName: "x")
+        var opened: LexiconSheetState?
+        let window = host(ScrollView {
+            LexiconEntryView(entry: entry, sharedSheetState: Binding { opened } set: { opened = $0 },
+                             sharedAllItems: entry.linkItems(baseOffset: 0))
+        })
+        await until("the text is drawn") { texts(in: window).contains { $0.textStorage.length > 10_000 } }
+        let view = try XCTUnwrap(texts(in: window).first { $0.textStorage.length > 10_000 })
+        let range = (view.text as NSString).range(of: "H700")
+        let url = try XCTUnwrap(view.textStorage.attribute(.link, at: range.location, effectiveRange: nil) as? URL)
+        _ = view.delegate?.textView?(view, shouldInteractWith: url, in: range, interaction: .invokeDefaultAction)
+        XCTAssertEqual(opened?.currentItem.type, .strongs("H700"))
+        XCTAssertEqual(opened?.allItems.count, 1800)
+
+        // A Strong's number in the original languages' colour, as in a short
+        // text, not the one a text view gives every link.
+        for color in [UIColor.lampOriginalLanguageInText, .lampLink] {
+            XCTAssertGreaterThan(pixels(of: color, in: window), 20, "\(color)")
+        }
+    }
+
+    /// An article refreshed with the same words and another link opens the
+    /// new one.
+    @MainActor
+    func testATextWhoseLinksAloneChangeIsDrawnAgain() async throws {
+        let text = AnnotatedText(text: "a", footnoteRefs: [FootnoteRef(id: "1", offset: 1)])
+        XCTAssertNotEqual(LexiconDefinition(text: text, fontSize: 16), LexiconDefinition(text: AnnotatedText(text: "a"), fontSize: 16))
+        for words in ["A short text", Self.hebrew] {
+            let window = host(ScrollView { LexiconEntryView(entry: try! entry(definitions: [["definition": annotated(words, strongs: "H1")]])) })
+            func action() -> String {
+                texts(in: window).first.map { view in
+                    view.textStorage.attributes(at: 0, effectiveRange: nil).values.map { "\($0)" }.joined(separator: " ")
+                } ?? ""
+            }
+            await until("the first link is drawn") { action().contains("\"H1\"") }
+            let next = try entry(definitions: [["definition": annotated(words, strongs: "H2")]])
+            (window.rootViewController as? UIHostingController<ScrollView<LexiconEntryView>>)?.rootView = ScrollView { LexiconEntryView(entry: next) }
+            await until("the second link is drawn") { action().contains("\"H2\"") }
+            window.isHidden = true
+        }
+    }
+
+    /// Opens a page whose first text is laid out only once the page has come
+    /// to the words below it, and gives where they are in the end.
+    @MainActor
+    private func settledPlace(
+        of words: String, on page: LexiconPageView, beforeLayout: (UIScrollView) -> Void = { _ in }
+    ) async throws -> (place: CGRect?, offset: CGFloat) {
+        let held = DispatchSemaphore(value: 0)
+        whenBuilt { _ in _ = held.wait(timeout: .now() + 20) }
+        let window = host(page)
+        await until("the page comes to the words") {
+            place(of: words, in: window).map { (0...700).contains($0.midY) } ?? false
+        }
+        // Past the page's own waits, so it has done all it does by itself.
+        for _ in 0..<40 { try await Task.sleep(for: .milliseconds(25)) }
+        let scroll = try XCTUnwrap(all(UIScrollView.self, in: window).first { !($0 is UITextView) })
+        beforeLayout(scroll)
+        LexiconDefinition.longLines.withLock { $0 = (0, 0) }
+        for _ in 0..<4 { held.signal() }
+        await until("the long text is laid out") { LexiconDefinition.longLines.withLock { $0.away } > 100 }
+        for _ in 0..<40 { try await Task.sleep(for: .milliseconds(25)) }
+        defer { window.isHidden = true }
+        return (place(of: words, in: window), scroll.contentOffset.y)
+    }
+
+    /// A word's sense, and a search's match, under a long text: in the next
+    /// sense, and in the same one's derivation.
+    @MainActor
+    private func pagesOpeningUnderALongText() throws -> [(String, LexiconPageView)] {
+        let fillers: [[String: Any]] = (0..<30).map { ["definition": annotated("filler \($0) of this entry")] }
+        let words = annotated("yielding at last")
+        return try [("thin", Self.thin), ("tall", Self.tall)].flatMap { name, text in
+            let next = try entry(definitions: [["definition": annotated(text)], ["definition": words]] + fillers)
+            let under = try entry(definitions: [["definition": annotated(text), "derivation": words]] + fillers)
+            return [
+                ("\(name), sense", page(next, target: .init(entryID: "x", outlineRow: 1))),
+                ("\(name), match", page(next, searchTerms: ["yielding"])),
+                ("\(name), match in the same sense", page(under, searchTerms: ["yielding"])),
+            ]
+        }
+    }
+
+    @MainActor
+    func testAPageSettlesOnItsPlaceOnceTheTextAboveHasItsHeight() async throws {
+        for (name, page) in try pagesOpeningUnderALongText() {
+            let end = try await settledPlace(of: "yielding", on: page)
+            XCTAssertTrue(end.place.map { (0...700).contains($0.midY) } ?? false, "\(name): \(end)")
+        }
+    }
+
+    /// Dragged, however little, a page is left where it is. In this one the
+    /// match moves far down as the text above it is drawn, and only the page
+    /// would follow it.
+    @MainActor
+    func testAPageThePersonHasScrolledStaysWhereTheyPutIt() async throws {
+        let (name, page) = try XCTUnwrap(pagesOpeningUnderALongText().last)
+        XCTAssertEqual(name, "tall, match in the same sense")
+        var offset: CGFloat = 0
+        let end = try await settledPlace(of: "yielding", on: page) { scroll in
+            scroll.delegate?.scrollViewWillBeginDragging?(scroll)
+            scroll.delegate?.scrollViewDidEndDragging?(scroll, willDecelerate: false)
+            offset = scroll.contentOffset.y
+        }
+        XCTAssertGreaterThan(offset, 1000)
+        XCTAssertEqual(end.offset, offset, accuracy: 1)
+    }
+
+    /// A row scrolled far off is built again when it comes back, and its
+    /// text is not.
+    @MainActor
+    func testALongTextScrolledAwayAndBackIsNotLaidOutAgain() async throws {
+        let built = OSAllocatedUnfairLock(initialState: 0)
+        whenBuilt { _ in built.withLock { $0 += 1 } }
+        let fillers: [[String: Any]] = (0..<60).map { ["definition": annotated("filler \($0) of this entry")] }
+        let window = host(page(try entry(definitions: [["definition": annotated(Self.hebrew)]] + fillers)))
+        func long() -> UITextView? { texts(in: window).first { $0.textStorage.length > 5_000 } }
+        await until("the text is drawn") { long() != nil }
+        let size = try XCTUnwrap(long()).bounds.size
+        let scroll = try XCTUnwrap(all(UIScrollView.self, in: window).first { !($0 is UITextView) })
+        await until("the last sense is reached") {
+            scroll.contentOffset.y = min(scroll.contentOffset.y + 300, scroll.contentSize.height - scroll.bounds.height)
+            return place(of: "filler 59", in: window) != nil
+        }
+        await until("the top is reached") {
+            scroll.contentOffset.y = max(scroll.contentOffset.y - 300, 0)
+            return scroll.contentOffset.y == 0
+        }
+        await until("the text is there again") { long() != nil }
+        XCTAssertEqual(long()?.bounds.size, size)
+        XCTAssertEqual(built.withLock { $0 }, 1)
+    }
+
+    /// Two entries with the same words, and no links to tell them apart, are
+    /// each drawn.
+    @MainActor
+    func testTwoRowsWithTheSameLongTextAreBothDrawn() async throws {
+        let words = Array(repeating: "the same words", count: 150).joined(separator: " ")
+        XCTAssertTrue(LexiconDefinition.isLong(words))
+        let entries = ["a", "b"].map { LexiconEntry(id: $0, strongsId: "", lemma: $0, def: words, lexiconKey: "user-x", lexiconName: "x") }
+        let window = host(LexiconPageView(
+            parsedEntries: entries.map { ParsedLexiconEntryData(entry: $0, senses: [], offset: 0) }, linkItems: [], morphology: nil
+        ))
+        func drawn() -> Int { texts(in: window).filter { $0.textStorage.string == words }.count }
+        await until("the first is drawn") { drawn() > 0 }
+        let scroll = try XCTUnwrap(all(UIScrollView.self, in: window).first { !($0 is UITextView) })
+        await until("the page's end is reached") {
+            scroll.contentOffset.y = min(scroll.contentOffset.y + 50, scroll.contentSize.height - scroll.bounds.height)
+            return drawn() == 2
+        }
+    }
+
+    /// The blank a long text leaves until it is drawn is about its height,
+    /// pointed Hebrew's too, which has far fewer letters than bytes.
+    @MainActor
+    func testALongTextsPlaceIsAboutItsHeightBeforeItIsDrawn() async throws {
+        let held = DispatchSemaphore(value: 0)
+        whenBuilt { _ in _ = held.wait(timeout: .now() + 20) }
+        let window = host(page(try entry(definitions: [["definition": annotated(Self.hebrew)]])))
+        var scroll: UIScrollView? { all(UIScrollView.self, in: window).first { !($0 is UITextView) } }
+        await until("its place is kept") { (scroll?.contentSize.height ?? 0) > 1000 }
+        let guess = try XCTUnwrap(scroll).contentSize.height
+        for _ in 0..<4 { held.signal() }
+        await until("the text is drawn") { texts(in: window).contains { $0.textStorage.length > 5_000 } }
+        window.layoutIfNeeded()
+        let height = try XCTUnwrap(scroll).contentSize.height
+        XCTAssertTrue((0.5...2).contains(guess / height), "\(guess) for \(height)")
+    }
+
     // MARK: Drawn in a window
 
     @MainActor
@@ -721,6 +1023,34 @@ final class LexiconEntryRowTests: XCTestCase {
     @MainActor
     private func all<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
         ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { all(type, in: $0) }
+    }
+
+    /// How many of the window's pixels are drawn in just this colour.
+    @MainActor
+    private func pixels(of color: UIColor, in window: UIWindow) -> Int {
+        let width = Int(window.bounds.width), height = Int(window.bounds.height)
+        func bytes(_ image: (CGContext) -> Void) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            bytes.withUnsafeMutableBytes { buffer in
+                image(CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!)
+            }
+            return bytes
+        }
+        let wanted = Array(bytes { context in
+            context.setFillColor(color.resolvedColor(with: window.traitCollection).cgColor)
+            context.fill(window.bounds)
+        }.prefix(3))
+        let drawn = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let all = bytes { context in
+            context.interpolationQuality = .none
+            drawn.cgImage.map { context.draw($0, in: window.bounds) }
+        }
+        return stride(from: 0, to: all.count, by: 4).count { at in
+            (0..<3).allSatisfy { abs(Int(wanted[$0]) - Int(all[at + $0])) <= 6 }
+        }
     }
 
     /// The texts on the page, built so far.

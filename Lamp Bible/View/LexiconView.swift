@@ -101,7 +101,8 @@ struct LexiconTextRenderer {
         var searchTerms: [String] = []
 
         /// In the tool panel's typeface, as every dictionary sheet is.
-        var font: UIFont { LampToolText.current.uiFont(size: fontSize) }
+        var toolText = LampToolText.current
+        var font: UIFont { toolText.uiFont(size: fontSize) }
     }
 
     struct RenderResult {
@@ -118,6 +119,9 @@ struct LexiconTextRenderer {
     /// Parses Strong's (H1234, G5678), verse refs, and BDB refs into tappable links
     /// URLs include indices for prev/next navigation: lampbible://type/index/value
     static func render(_ text: String, references: [VerseRef]? = nil, style: Style = Style(), baseOffset: Int = 0) -> RenderResult {
+        #if DEBUG
+        LexiconDefinition.noteBuilt(text)
+        #endif
         let segments = references != nil
             ? parseLinkedTextWithReferences(text, references: references)
             : parseLinkedTextSegments(text)
@@ -793,7 +797,7 @@ private typealias SheetState = LexiconSheetState
 // MARK: - Dictionary Definition View (v2.0 Annotated Text Support)
 
 /// Renders a dictionary definition field, supporting both plain text (v1.0) and annotated text (v2.0)
-/// For annotated text, uses AnnotatedDefinitionText with sheet integration
+/// For annotated text, uses LexiconDefinitionText with sheet integration
 /// For plain text, falls back to LinkedDefinitionText which parses inline patterns
 struct DictionaryDefinitionView: View {
     let field: FlexibleTextField?
@@ -835,7 +839,7 @@ struct DictionaryDefinitionView: View {
         if let field = field {
             if field.hasAnnotations, isCurrentPage {
                 // Annotated text (v2.0 format) with sheet integration
-                AnnotatedDefinitionText(
+                LexiconDefinitionText(
                     definition: LexiconDefinition(
                         text: field.asAnnotatedText, fontSize: effectiveFontSize, sourceLexicon: sourceLexicon,
                         baseOffset: baseOffset, searchTerms: searchTerms
@@ -1115,27 +1119,7 @@ struct LinkedDefinitionText: View {
     var body: some View {
         // isCurrentPage is now debounced at parent level - only true when swipe finishes
         if isCurrentPage {
-            LexiconTextView(
-                text: text,
-                references: references,
-                style: textStyle,
-                baseOffset: baseOffset,
-                onLinkTap: { index in
-                    // Find the tapped item
-                    if let item = tappableItems.first(where: { $0.index == index }) {
-                        // Use shared items if available, otherwise local items
-                        let allItems = sharedAllItems ?? tappableItems
-                        effectiveSheetState.wrappedValue = SheetState(currentItem: item, allItems: allItems)
-                    }
-                },
-                onItemsParsed: { items in
-                    tappableItems = items
-                },
-                shouldReportMatchOffset: shouldReportMatchOffset,
-                onFirstMatchOffset: shouldReportMatchOffset ? { offset in
-                    localMatchOffset = offset
-                } : nil
-            )
+            textView
             // Report absolute match offset via preference when we have both local offset and geometry
             .background(
                 GeometryReader { geometry in
@@ -1157,6 +1141,38 @@ struct LinkedDefinitionText: View {
             }
         }
         // No placeholder - parent view handles loading state
+    }
+
+    private var definition: LexiconDefinition {
+        LexiconDefinition(
+            text: AnnotatedText(text: text), fontSize: textStyle.fontSize, baseOffset: baseOffset,
+            searchTerms: searchTerms, isPlain: true, references: references
+        )
+    }
+
+    @ViewBuilder
+    private var textView: some View {
+        let open = { (index: Int) in
+            // Find the tapped item
+            if let item = tappableItems.first(where: { $0.index == index }) {
+                // Use shared items if available, otherwise local items
+                let allItems = sharedAllItems ?? tappableItems
+                effectiveSheetState.wrappedValue = SheetState(currentItem: item, allItems: allItems)
+            }
+        }
+        let report = shouldReportMatchOffset ? { (offset: CGFloat) in localMatchOffset = offset } : nil
+        if LexiconDefinition.isLong(text) {
+            LexiconDefinitionText(
+                definition: definition, shouldReportMatchOffset: shouldReportMatchOffset,
+                onLinkTap: open, onItemsParsed: { tappableItems = $0 }, onFirstMatchOffset: report
+            )
+        } else {
+            LexiconTextView(
+                text: text, references: references, style: textStyle, baseOffset: baseOffset,
+                onLinkTap: open, onItemsParsed: { tappableItems = $0 },
+                shouldReportMatchOffset: shouldReportMatchOffset, onFirstMatchOffset: report
+            )
+        }
     }
 
     @ViewBuilder
@@ -1627,8 +1643,14 @@ private struct LexiconTextStack {
         }
 
         #if DEBUG
+        /// Whether the text, known by its length, is a long one.
+        private var known = (length: 0, isLong: false)
+
         override func setLineFragmentRect(_ rect: CGRect, forGlyphRange range: NSRange, usedRect: CGRect) {
-            if (textStorage?.length ?? 0) > LexiconDefinition.longLength {
+            if let textStorage, textStorage.length != known.length {
+                known = (textStorage.length, LexiconDefinition.isLong(textStorage.string))
+            }
+            if known.isLong {
                 let onMain = Thread.isMainThread
                 LexiconDefinition.longLines.withLock { if onMain { $0.main += 1 } else { $0.away += 1 } }
             }
@@ -1697,6 +1719,13 @@ private class TappableTextView: UITextView {
         stack.height(atWidth: width, scale: scale)
     }
 
+    /// Links are drawn as the text has them. Setting this, even to nothing,
+    /// would lay the text out again.
+    override var linkTextAttributes: [NSAttributedString.Key: Any]! {
+        get { [:] }
+        set {}
+    }
+
     /// Laid out at the width it was placed at, should that not be the last
     /// one it was measured at.
     override func layoutSubviews() {
@@ -1740,8 +1769,10 @@ private class TappableTextView: UITextView {
 
 // MARK: - Annotated Definition Text View (v2.0 Schema Support)
 
-/// An annotated definition as it is asked for: its text, the link numbers it
-/// starts from, and how it is set.
+/// A definition as it is asked for: its text, the link numbers it starts
+/// from, and how it is set. Two are the same only where their links are:
+/// the annotations of one entry's redraws are one array, which is compared
+/// without reading it.
 struct LexiconDefinition: Equatable {
     let text: AnnotatedText
     let fontSize: CGFloat
@@ -1749,19 +1780,18 @@ struct LexiconDefinition: Equatable {
     var sourceLexicon: String? = nil
     var baseOffset: Int = 0
     var searchTerms: [String] = []
+    /// A text without annotations, whose links are read out of its words
+    /// (`LexiconTextRenderer`), with the passages its entry lists.
+    var isPlain = false
+    var references: [VerseRef]? = nil
     /// The tool panel's typeface and spacing, as every dictionary sheet's.
     var toolText = LampToolText.current
 
     /// A text this long is built and laid out away from the main thread. A
     /// shorter one takes a few milliseconds, and is drawn with its row.
     static let longLength = 2_000
-    var isLong: Bool { text.text.utf8.count > Self.longLength }
-
-    static func == (left: Self, right: Self) -> Bool {
-        left.text.text == right.text.text && left.fontSize == right.fontSize
-            && left.sourceLexicon == right.sourceLexicon && left.baseOffset == right.baseOffset
-            && left.searchTerms == right.searchTerms && left.toolText == right.toolText
-    }
+    static func isLong(_ text: String) -> Bool { text.utf8.count > longLength }
+    var isLong: Bool { Self.isLong(text.text) }
 
     /// What the text's annotations open, numbered from `baseOffset`, each
     /// link's first with the range it is drawn on: a list of passages is one
@@ -1801,8 +1831,16 @@ struct LexiconDefinition: Equatable {
 
     /// The text as drawn, and what its links open.
     func drawn() -> (text: NSAttributedString, items: [LexiconTappableItem]) {
+        if isPlain {
+            let style = LexiconTextRenderer.Style(
+                fontSize: fontSize, lineSpacing: toolText.lineSpacing, paragraphSpacing: toolText.paragraphSpacing,
+                searchTerms: searchTerms, toolText: toolText
+            )
+            let result = LexiconTextRenderer.render(text.text, references: references, style: style, baseOffset: baseOffset)
+            return (result.attributedString, result.tappableItems)
+        }
         #if DEBUG
-        if Thread.isMainThread { Self.builtOnMain.withLock { $0.append(text.text.utf8.count) } }
+        Self.noteBuilt(text.text)
         #endif
         var style = CommentaryRenderer.Style(
             uiBodyFont: toolText.uiFont(size: fontSize),
@@ -1847,6 +1885,9 @@ struct LexiconDefinition: Equatable {
     /// The lengths of the texts built on the main thread, for a test to see
     /// that no long one was.
     static let builtOnMain = OSAllocatedUnfairLock(initialState: [Int]())
+    static func noteBuilt(_ text: String) {
+        if Thread.isMainThread { builtOnMain.withLock { $0.append(text.utf8.count) } }
+    }
     /// The lines of long texts laid out, on the main thread and away from it.
     static let longLines = OSAllocatedUnfairLock(initialState: (main: 0, away: 0))
     #endif
@@ -1854,17 +1895,38 @@ struct LexiconDefinition: Equatable {
 
 /// A long definition built and laid out at one width, ready for a text view
 /// to take as it is. Made on one thread and then handed to the main one.
-private final class LexiconLaidOutText: @unchecked Sendable {
+final class LexiconLaidOutText: @unchecked Sendable {
     let definition: LexiconDefinition
     let size: CGSize
     let items: [LexiconTappableItem]
     let firstMatch: NSRange?
     private let stack = LexiconTextStack()
     /// The view that has the stack, which can serve only one.
-    @MainActor private weak var view: TappableTextView?
+    @MainActor private weak var host: LexiconLaidOutTextHost?
 
-    init(_ definition: LexiconDefinition, width: CGFloat, scale: CGFloat) {
+    #if DEBUG
+    /// Called with each width once its text is built, before it is laid out,
+    /// for a test to change what is asked for meanwhile.
+    static let built = OSAllocatedUnfairLock<(@Sendable (CGFloat) -> Void)?>(initialState: nil)
+    #endif
+
+    /// Made in the task that asks for it, away from the main thread, so one
+    /// no longer wanted stops before its layout, the longest part.
+    @concurrent nonisolated static func make(
+        _ definition: LexiconDefinition, width: CGFloat, scale: CGFloat
+    ) async -> LexiconLaidOutText? {
+        guard !Task.isCancelled else { return nil }
         let (text, items) = definition.drawn()
+        #if DEBUG
+        built.withLock { $0 }?(width)
+        #endif
+        guard !Task.isCancelled else { return nil }
+        return LexiconLaidOutText(definition, text: text, items: items, width: width, scale: scale)
+    }
+
+    private init(
+        _ definition: LexiconDefinition, text: NSAttributedString, items: [LexiconTappableItem], width: CGFloat, scale: CGFloat
+    ) {
         self.definition = definition
         self.items = items
         firstMatch = definition.firstMatch(in: text)
@@ -1872,17 +1934,71 @@ private final class LexiconLaidOutText: @unchecked Sendable {
         size = CGSize(width: width, height: stack.height(atWidth: width, scale: scale))
     }
 
-    @MainActor func textView() -> TappableTextView {
-        if let view { return view }
-        let made = TappableTextView(stack: stack)
-        view = made
+    @MainActor fileprivate func view() -> LexiconLaidOutTextHost {
+        if let host { return host }
+        let made = LexiconLaidOutTextHost(TappableTextView(stack: stack), size: size)
+        host = made
         return made
     }
 }
 
-/// An annotated definition with tappable references: a short one drawn with
-/// its row, a long one once it has been laid out away from the main thread.
-private struct AnnotatedDefinitionText: View {
+/// Holds a finished text at the size it was laid out at, whatever size the
+/// page gives it: a text view given another width lays its text out again,
+/// on the main thread.
+private final class LexiconLaidOutTextHost: UIView {
+    let textView: TappableTextView
+
+    init(_ textView: TappableTextView, size: CGSize) {
+        self.textView = textView
+        super.init(frame: CGRect(origin: .zero, size: size))
+        textView.frame = bounds
+        addSubview(textView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    // A sense's mark stands on the first line.
+    override var forFirstBaselineLayout: UIView { textView }
+    override var forLastBaselineLayout: UIView { textView }
+}
+
+/// Lets a page keep in view what it opened at, a search's match or a word's
+/// sense: a long text above it takes its real height only once it is laid
+/// out. Once the person scrolls, the page is theirs.
+@MainActor @Observable final class LexiconPageHold {
+    /// How many long texts have taken their real height.
+    private(set) var textsDrawn = 0
+    @ObservationIgnored var isLetGo = false
+    /// The page's long texts as last laid out, by their rows. A row scrolled
+    /// far off is built again when it comes back, and finds its text here.
+    @ObservationIgnored private var texts: [String: [LexiconLaidOutText]] = [:]
+
+    fileprivate func text(of definition: LexiconDefinition, in row: String) -> LexiconLaidOutText? {
+        texts[row]?.first { $0.definition == definition }
+    }
+
+    fileprivate func keep(_ text: LexiconLaidOutText, in row: String) {
+        texts[row, default: []].removeAll { $0.definition == text.definition }
+        texts[row, default: []].append(text)
+        if !isLetGo { textsDrawn += 1 }
+    }
+}
+
+/// The row of a page that a definition is in.
+struct LexiconPageRow {
+    let hold: LexiconPageHold
+    let id: String
+}
+
+extension EnvironmentValues {
+    @Entry var lexiconPageRow: LexiconPageRow?
+}
+
+/// A definition with tappable references: a short one drawn with its row, a
+/// long one once it has been laid out away from the main thread.
+private struct LexiconDefinitionText: View {
     let definition: LexiconDefinition
     var shouldReportMatchOffset: Bool = false
     let onLinkTap: (Int) -> Void
@@ -1894,22 +2010,28 @@ private struct AnnotatedDefinitionText: View {
         let width: CGFloat
     }
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.lexiconPageRow) private var pageRow
     @State private var width: CGFloat?
     @State private var laidOut: LexiconLaidOutText?
 
-    /// The layout asked for now, not one for a width or a text since left.
-    private var current: LexiconLaidOutText? {
-        guard let laidOut, laidOut.size.width == width, laidOut.definition == definition else { return nil }
-        return laidOut
+    /// The text as last laid out, which stays, at its own width and height,
+    /// until it is laid out as asked for now.
+    private var shown: LexiconLaidOutText? {
+        if let laidOut, laidOut.definition.text.text == definition.text.text { return laidOut }
+        return pageRow.flatMap { $0.hold.text(of: definition, in: $0.id) }
     }
 
     var body: some View {
         if definition.isLong {
-            let current = current
+            let shown = shown
             let request = width.flatMap { $0 > 0 ? Request(definition: definition, width: $0) : nil }
             ZStack(alignment: .topLeading) {
-                if let current {
-                    textView(current).id(ObjectIdentifier(current))
+                if let shown {
+                    LexiconLaidOutTextView(
+                        laidOut: shown, onLinkTap: onLinkTap,
+                        onFirstMatchOffset: shouldReportMatchOffset ? onFirstMatchOffset : nil
+                    )
+                    .id(ObjectIdentifier(shown))
                 } else {
                     // A line's text, so the sense's mark stays beside the first.
                     Text(verbatim: " ")
@@ -1921,47 +2043,78 @@ private struct AnnotatedDefinitionText: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             .task(id: request) {
-                guard let request, self.current == nil else { return }
-                let scale = displayScale
-                let made = await Task.detached(priority: .userInitiated) {
-                    LexiconLaidOutText(request.definition, width: request.width, scale: scale)
-                }.value
-                guard !Task.isCancelled else { return }
+                guard let request else { return }
+                if let shown, shown.size.width == request.width, shown.definition == request.definition {
+                    laidOut = shown
+                    return onItemsParsed(shown.items)
+                }
+                let made = await LexiconLaidOutText.make(request.definition, width: request.width, scale: displayScale)
+                guard let made, !Task.isCancelled else { return }
                 laidOut = made
                 onItemsParsed(made.items)
+                if let pageRow { pageRow.hold.keep(made, in: pageRow.id) }
             }
         } else {
-            textView(nil)
+            AnnotatedDefinitionTextView(
+                definition: definition, shouldReportMatchOffset: shouldReportMatchOffset,
+                onLinkTap: onLinkTap, onItemsParsed: onItemsParsed, onFirstMatchOffset: onFirstMatchOffset
+            )
         }
-    }
-
-    private func textView(_ laidOut: LexiconLaidOutText?) -> AnnotatedDefinitionTextView {
-        AnnotatedDefinitionTextView(
-            definition: definition, laidOut: laidOut, shouldReportMatchOffset: shouldReportMatchOffset,
-            onLinkTap: onLinkTap, onItemsParsed: onItemsParsed, onFirstMatchOffset: onFirstMatchOffset
-        )
     }
 
     /// About the height it will have, so what follows starts near its place.
     private var estimatedHeight: CGFloat {
         let line = definition.fontSize * 1.2 + definition.toolText.lineSpacing
-        let letters = max(1, (width ?? 320) / (definition.fontSize * 0.47))
-        return line * max(1, CGFloat(definition.text.text.utf8.count) / letters)
+        let inLine = max(1, (width ?? 320) / (definition.fontSize * 0.47))
+        // Hebrew's points and accents take no width, and are most of it.
+        let letters = definition.text.text.unicodeScalars.reduce(into: 0) { count, scalar in
+            if !(0x0591...0x05C7).contains(scalar.value), !(0x0300...0x036F).contains(scalar.value) { count += 1 }
+        }
+        return line * max(1, CGFloat(letters) / inLine)
     }
 }
 
-/// UIKit-based view for rendering v2.0 annotated text with sheet integration
+/// A long definition as it was laid out, at its own size.
+private struct LexiconLaidOutTextView: UIViewRepresentable {
+    let laidOut: LexiconLaidOutText
+    let onLinkTap: (Int) -> Void
+    var onFirstMatchOffset: ((CGFloat) -> Void)? = nil
+
+    func makeUIView(context: Context) -> LexiconLaidOutTextHost {
+        let host = laidOut.view()
+        // A plain text's links are the text view's own.
+        host.textView.delegate = context.coordinator
+        return host
+    }
+
+    func updateUIView(_ host: LexiconLaidOutTextHost, context: Context) {
+        context.coordinator.onLinkTap = onLinkTap
+        host.textView.onTappableIndexTap = onLinkTap
+        guard let onFirstMatchOffset, let match = laidOut.firstMatch else { return }
+        DispatchQueue.main.async {
+            if let offset = host.textView.offset(of: match) { onFirstMatchOffset(offset) }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: LexiconLaidOutTextHost, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? laidOut.size.width, height: laidOut.size.height)
+    }
+
+    func makeCoordinator() -> LexiconTextView.Coordinator {
+        LexiconTextView.Coordinator(onLinkTap: onLinkTap)
+    }
+}
+
+/// UIKit-based view for a short annotated text, with sheet integration
 private struct AnnotatedDefinitionTextView: UIViewRepresentable {
     let definition: LexiconDefinition
-    /// The text built and laid out already, for a long one.
-    let laidOut: LexiconLaidOutText?
     var shouldReportMatchOffset: Bool = false  // Whether to report first match offset for scrolling
     let onLinkTap: (Int) -> Void
     let onItemsParsed: ([TappableItem]) -> Void
     var onFirstMatchOffset: ((CGFloat) -> Void)? = nil  // Callback to report first match Y offset
 
     func makeUIView(context: Context) -> TappableTextView {
-        laidOut?.textView() ?? TappableTextView()
+        TappableTextView()
     }
 
     func updateUIView(_ textView: TappableTextView, context: Context) {
@@ -1969,9 +2122,7 @@ private struct AnnotatedDefinitionTextView: UIViewRepresentable {
         coordinator.onLinkTap = onLinkTap
         textView.onTappableIndexTap = coordinator.handleTap
 
-        if let laidOut {
-            coordinator.firstMatch = laidOut.firstMatch
-        } else if coordinator.definition != definition {
+        if coordinator.definition != definition {
             coordinator.definition = definition
             coordinator.sizes = [:]
             let (text, items) = definition.drawn()
@@ -1997,7 +2148,6 @@ private struct AnnotatedDefinitionTextView: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: TappableTextView, context: Context) -> CGSize? {
         let width = proposal.width ?? UIScreen.main.bounds.width
-        if let laidOut { return CGSize(width: width, height: laidOut.size.height) }
         // The narrowest and the widest it could be are asked for only to
         // find that it takes any width.
         guard width > 0, width.isFinite else { return CGSize(width: width, height: 0) }
@@ -3154,7 +3304,11 @@ struct LexiconPageView: View {
     @State private var hasScrolledToMatch: Bool = false
     @State private var matchLocation: MatchLocation? = nil
     @State private var preciseMatchOffset: CGFloat? = nil
+    /// Whether the match's row is built, and so says where the match is.
+    @State private var isMatchDrawn = false
     @State private var scrollViewRef: UIScrollView? = nil
+    /// Its long texts as laid out, and whether the person has scrolled it.
+    @State private var hold = LexiconPageHold()
 
     // Named coordinate space for scroll-to-match
     private let scrollCoordinateSpaceName = "lexiconScroll"
@@ -3298,12 +3452,14 @@ struct LexiconPageView: View {
             // since a lazy stack guesses at the height of the rows above
             // until it has built those near the place.
             .task(id: subMeaningTarget) {
-                guard let target = subMeaningTarget else { return }
-                let place = target.senseAnchor ?? target.entryID
-                proxy.scrollTo(place, anchor: .top)
+                hold.isLetGo = false
+                scrollToTarget(proxy)
                 do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
-                proxy.scrollTo(place, anchor: .top)
+                scrollToTarget(proxy)
             }
+            .onChange(of: hold.textsDrawn) { scrollToTarget(proxy) }
+            // The page's own scrolls are not animated.
+            .onScrollPhaseChange { if $1 != .idle { hold.isLetGo = true } }
         }
         .lampSheet(item: $sheetState) { state in
             sheetContent(state: state)
@@ -3311,6 +3467,12 @@ struct LexiconPageView: View {
                 .presentationDragIndicator(.visible)
                 .presentationContentInteraction(.scrolls)
         }
+    }
+
+    /// Opens the page at the word's sense, unless the person has scrolled it.
+    private func scrollToTarget(_ proxy: ScrollViewProxy) {
+        guard let subMeaningTarget, !hold.isLetGo else { return }
+        proxy.scrollTo(subMeaningTarget.senseAnchor ?? subMeaningTarget.entryID, anchor: .top)
     }
 
     // Full scroll view with scroll-to-match support (search view case)
@@ -3331,9 +3493,9 @@ struct LexiconPageView: View {
                     .coordinateSpace(name: scrollCoordinateSpaceName)
             }
             .onPreferenceChange(FirstMatchOffsetPreferenceKey.self) { offset in
-                if let offset = offset, preciseMatchOffset == nil {
-                    preciseMatchOffset = offset
-                }
+                // Said again as the text above it takes its real height.
+                isMatchDrawn = offset != nil
+                if let offset { preciseMatchOffset = offset }
             }
             .task {
                 guard !hasScrolledToMatch else { return }
@@ -3344,16 +3506,27 @@ struct LexiconPageView: View {
                 do {
                     try await Task.sleep(for: .milliseconds(400))
                     if preciseMatchOffset != nil { return scrollToMatch() }
-                    guard let found else { return }
+                    guard let found, !hold.isLetGo else { return }
                     withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(found.rowID, anchor: .top) }
                     // Its row now built, the text says where its match is,
                     // or has none to mark, and the field is scrolled to.
                     try await Task.sleep(for: .milliseconds(400))
-                    if preciseMatchOffset == nil {
-                        withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(found.fieldID, anchor: .top) }
-                    }
+                    guard preciseMatchOffset == nil, !hold.isLetGo else { return }
+                    withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(found.fieldID, anchor: .top) }
                 } catch { return }
             }
+            .task(id: hold.textsDrawn) {
+                guard hold.textsDrawn > 0, let matchLocation else { return }
+                // Once the page has placed what is below the text. It may
+                // have left the match's row so far off that it is no longer
+                // built, and the field is found only after the row.
+                for place in [matchLocation.fieldID, matchLocation.rowID, matchLocation.fieldID] {
+                    do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
+                    guard !isMatchDrawn, !hold.isLetGo else { return }
+                    proxy.scrollTo(place, anchor: .top)
+                }
+            }
+            .onScrollPhaseChange { if $1 == .interacting { hold.isLetGo = true } }
             .onChange(of: preciseMatchOffset) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { scrollToMatch() }
             }
@@ -3366,9 +3539,10 @@ struct LexiconPageView: View {
         }
     }
 
-    /// Brings the match on screen, unless it is there.
+    /// Brings the match on screen, unless it is there or the person has
+    /// scrolled the page since.
     private func scrollToMatch() {
-        guard let preciseMatchOffset, let scrollView = scrollViewRef else { return }
+        guard !hold.isLetGo, let preciseMatchOffset, let scrollView = scrollViewRef else { return }
         let offset = preciseMatchOffset + scrollView.adjustedContentInset.top
         let visibleTop = scrollView.contentOffset.y + 120
         let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
@@ -3423,6 +3597,7 @@ struct LexiconPageView: View {
             ForEach(rows) { row in
                 if let part = row.part {
                     self.part(part, of: parsedEntries[row.entry])
+                        .environment(\.lexiconPageRow, LexiconPageRow(hold: hold, id: row.id))
                 } else {
                     Divider()
                 }
