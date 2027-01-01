@@ -297,9 +297,10 @@ struct CommentaryRenderer {
         result.addAttribute(.font, value: baseFont, range: fullRange)
         result.addAttribute(.foregroundColor, value: UIColor.label, range: fullRange)
 
-        if let annotations = annotatedText.annotations {
+        if let annotations = annotatedText.annotations, !annotations.isEmpty {
+            let places = AnnotationPlaces(text)
             for annotation in annotations {
-                guard let range = annotatedText.nsRange(of: annotation, byText: style.findsAnnotationsByText) else { continue }
+                guard let range = places.nsRange(of: annotation, byText: style.findsAnnotationsByText) else { continue }
 
                 switch annotation.type {
                 // Blue only where it opens something: a cross-reference that

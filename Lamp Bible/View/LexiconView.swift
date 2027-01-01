@@ -9,6 +9,7 @@ import SwiftUI
 import Combine
 import GRDB
 import LampCore
+import os
 import struct LampModuleKit.LampExactID
 import enum LampModuleKit.LampDictionaryKeyType
 
@@ -106,6 +107,11 @@ struct LexiconTextRenderer {
     struct RenderResult {
         let attributedString: NSAttributedString
         let tappableItems: [LexiconTappableItem]
+    }
+
+    /// What the text's links open, as `render` numbers them.
+    static func items(_ text: String, references: [VerseRef]?, baseOffset: Int) -> [LexiconTappableItem] {
+        render(text, references: references, baseOffset: baseOffset).tappableItems
     }
 
     /// Render plain text with embedded references to NSAttributedString
@@ -673,11 +679,12 @@ extension DictionarySense {
 private func countTappableAnnotations(_ annotatedText: AnnotatedText) -> Int {
     guard let annotations = annotatedText.annotations else { return 0 }
     let length = annotatedText.text.unicodeScalars.count
+    lazy var places = AnnotationPlaces(annotatedText.text)
     return annotations.reduce(0) { count, annotation in
         // In-range offsets always draw. For a broken range, count the link
         // only if the renderer can recover its position from its words.
         if annotation.start < 0 || annotation.start >= annotation.end || annotation.end > length {
-            guard annotatedText.nsRange(of: annotation, byText: true) != nil else { return count }
+            guard places.nsRange(of: annotation, byText: true) != nil else { return count }
         }
         switch annotation.type {
         case .scripture:
@@ -786,7 +793,7 @@ private typealias SheetState = LexiconSheetState
 // MARK: - Dictionary Definition View (v2.0 Annotated Text Support)
 
 /// Renders a dictionary definition field, supporting both plain text (v1.0) and annotated text (v2.0)
-/// For annotated text, uses AnnotatedDefinitionTextView with sheet integration
+/// For annotated text, uses AnnotatedDefinitionText with sheet integration
 /// For plain text, falls back to LinkedDefinitionText which parses inline patterns
 struct DictionaryDefinitionView: View {
     let field: FlexibleTextField?
@@ -799,7 +806,8 @@ struct DictionaryDefinitionView: View {
     var isCurrentPage: Bool = true
     var baseOffset: Int = 0
     var sharedSheetState: Binding<LexiconSheetState?>? = nil
-    var sharedAllItems: Binding<[LexiconTappableItem]>? = nil
+    /// Every link of the page, in order, for the sheet's previous and next.
+    var sharedAllItems: [LexiconTappableItem]? = nil
     var searchTerms: [String] = []  // Search terms to highlight
     var shouldReportMatchOffset: Bool = false  // Whether to report first match offset for scroll-to-match
     var scrollCoordinateSpace: String = "lexiconScroll"
@@ -826,30 +834,22 @@ struct DictionaryDefinitionView: View {
     var body: some View {
         if let field = field {
             if field.hasAnnotations, isCurrentPage {
-                // Use AnnotatedDefinitionTextView for annotated text (v2.0 format) with sheet integration
-                AnnotatedDefinitionTextView(
-                    annotatedText: field.asAnnotatedText,
-                    fontSize: effectiveFontSize,
-                    sourceLexicon: sourceLexicon,
-                    baseOffset: baseOffset,
-                    searchTerms: searchTerms,
+                // Annotated text (v2.0 format) with sheet integration
+                AnnotatedDefinitionText(
+                    definition: LexiconDefinition(
+                        text: field.asAnnotatedText, fontSize: effectiveFontSize, sourceLexicon: sourceLexicon,
+                        baseOffset: baseOffset, searchTerms: searchTerms
+                    ),
                     shouldReportMatchOffset: shouldReportMatchOffset,
                     onLinkTap: { index in
                         // Find the tapped item
-                        let allItems = sharedAllItems?.wrappedValue ?? tappableItems
+                        let allItems = sharedAllItems ?? tappableItems
                         if let item = allItems.first(where: { $0.index == index }) {
                             effectiveSheetState.wrappedValue = LexiconSheetState(currentItem: item, allItems: allItems)
                         }
                     },
                     onItemsParsed: { items in
                         tappableItems = items
-                        // Update shared items if using shared state
-                        if let sharedItems = sharedAllItems {
-                            let otherItems = sharedItems.wrappedValue.filter { item in
-                                item.index < baseOffset || item.index >= baseOffset + items.count
-                            }
-                            sharedItems.wrappedValue = (otherItems + items).sorted { $0.index < $1.index }
-                        }
                     },
                     onFirstMatchOffset: shouldReportMatchOffset ? { offset in
                         localMatchOffset = offset
@@ -1045,7 +1045,8 @@ struct LinkedDefinitionText: View {
     // Shared state for cross-segment navigation (optional)
     // When provided, this view contributes to shared navigation instead of standalone
     var sharedSheetState: Binding<LexiconSheetState?>? = nil
-    var sharedAllItems: Binding<[LexiconTappableItem]>? = nil
+    /// Every link of the page, in order, for the sheet's previous and next.
+    var sharedAllItems: [LexiconTappableItem]? = nil
 
     // Search terms to highlight
     var searchTerms: [String] = []
@@ -1123,20 +1124,12 @@ struct LinkedDefinitionText: View {
                     // Find the tapped item
                     if let item = tappableItems.first(where: { $0.index == index }) {
                         // Use shared items if available, otherwise local items
-                        let allItems = sharedAllItems?.wrappedValue ?? tappableItems
+                        let allItems = sharedAllItems ?? tappableItems
                         effectiveSheetState.wrappedValue = SheetState(currentItem: item, allItems: allItems)
                     }
                 },
                 onItemsParsed: { items in
                     tappableItems = items
-                    // Update shared items if using shared state
-                    if let sharedItems = sharedAllItems {
-                        // Remove old items from this segment and add new ones
-                        let otherItems = sharedItems.wrappedValue.filter { item in
-                            item.index < baseOffset || item.index >= baseOffset + items.count
-                        }
-                        sharedItems.wrappedValue = (otherItems + items).sorted { $0.index < $1.index }
-                    }
                 },
                 shouldReportMatchOffset: shouldReportMatchOffset,
                 onFirstMatchOffset: shouldReportMatchOffset ? { offset in
@@ -1361,9 +1354,9 @@ private struct StrongsRefContent: View {
     var baseFontSize: CGFloat = 17
 
     @State private var hitCount: Int? = nil
-    /// The first lexicon's entry and its senses, looked up once off the main
+    /// The first lexicon's entry, looked up once off the main
     /// thread rather than on every render (the hit count's arrival is one).
-    @State private var loaded: (entry: LexiconEntry, senses: [DictionarySense])?
+    @State private var loaded: LexiconEntry?
     @State private var loadedKey: LampExactID?
 
     private func loadEntry() async {
@@ -1372,15 +1365,13 @@ private struct StrongsRefContent: View {
         // own sheet opens on, hidden ones skipped: the first entry found was
         // whichever came back first, often Strong's over the reader's own
         // dictionary placed above it.
-        let result = await Task.detached(priority: .userInitiated) { () -> (entry: LexiconEntry, senses: [DictionarySense])? in
+        let result = await Task.detached(priority: .userInitiated) { () -> LexiconEntry? in
             let settings = UserDatabase.shared.getSettings()
             let isHebrew = LampStrongsKey.normalized(key).hasPrefix("H")
             let order = isHebrew ? settings.hebrewLexiconOrder : settings.greekLexiconOrder
             let hidden = isHebrew ? settings.hiddenHebrewLexicons : settings.hiddenGreekLexicons
-            guard let entry = visibleLexiconEntries(for: key, orderString: order, hiddenString: hidden).first
+            return visibleLexiconEntries(for: key, orderString: order, hiddenString: hidden).first
                 ?? LexiconLookup.sortedEntries(for: key, orderString: order).first
-            else { return nil }
-            return (entry, entry.parsedSenses)
         }.value
         guard !Task.isCancelled else { return }
         loaded = result
@@ -1406,8 +1397,7 @@ private struct StrongsRefContent: View {
                     .frame(maxWidth: .infinity)
             } else if let loaded {
                 LexiconEntryView(
-                    entry: loaded.entry,
-                    senses: loaded.senses,
+                    entry: loaded,
                     translationId: translationId,
                     onSearchStrongs: onSearchStrongs,
                     onNavigateToVerse: onNavigateToVerse,
@@ -1562,7 +1552,7 @@ private struct LexiconRefContent: View {
                 ProgressView()
             } else if let entry = loaded?.entry {
                 LexiconEntryView(
-                    entry: entry, senses: entry.parsedSenses, translationId: translationId,
+                    entry: entry, translationId: translationId,
                     onSearchStrongs: onSearchStrongs, onNavigateToVerse: onNavigateToVerse, baseFontSize: baseFontSize
                 )
             } else {
@@ -1598,186 +1588,6 @@ private struct BDBPopoverForRef: View {
 /// Custom attribute key for tappable item index
 private let TappableIndexAttributeKey = NSAttributedString.Key("tappableIndex")
 
-/// UIKit UITextView wrapper using TextKit 1 for proper text wrapping and link handling
-private struct LinkedTextView: UIViewRepresentable {
-    let text: String
-    let font: Font
-    let fontSize: CGFloat?  // Explicit font size (preferred over deriving from Font)
-    let references: [VerseRef]?
-    let baseOffset: Int
-    let searchTerms: [String]  // Search terms to highlight with yellow background
-    var shouldReportMatchOffset: Bool = false  // Whether to report first match offset for scrolling
-    let onLinkTap: (Int) -> Void
-    let onItemsParsed: ([TappableItem]) -> Void
-    var onFirstMatchOffset: ((CGFloat) -> Void)? = nil  // Callback to report first match Y offset
-
-    func makeUIView(context: Context) -> TappableTextView {
-        let textView = TappableTextView()
-        textView.isEditable = false
-        // Selectable, so a word can be looked up, copied or shared.
-        textView.isSelectable = true
-        // Apple's Writing Tools only with the AI features on.
-        AIFeatures.shared.govern(textView)
-        textView.isScrollEnabled = false
-        textView.backgroundColor = .clear
-        textView.textContainerInset = .zero
-        textView.textContainer.lineFragmentPadding = 0
-        textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textView.setContentHuggingPriority(.defaultHigh, for: .vertical)
-        textView.onTappableIndexTap = context.coordinator.handleTap
-        return textView
-    }
-
-    func updateUIView(_ textView: TappableTextView, context: Context) {
-        // Only update if text or search terms changed
-        if context.coordinator.lastText != text || context.coordinator.lastSearchTerms != searchTerms {
-            context.coordinator.lastText = text
-            context.coordinator.lastSearchTerms = searchTerms
-            let (attrString, items) = buildAttributedString()
-            textView.attributedText = attrString
-            context.coordinator.onLinkTap = onLinkTap
-            textView.invalidateIntrinsicContentSize()
-
-            DispatchQueue.main.async {
-                onItemsParsed(items)
-            }
-        }
-
-        // Report first match offset if requested
-        if shouldReportMatchOffset, let callback = onFirstMatchOffset, !searchTerms.isEmpty {
-            DispatchQueue.main.async {
-                textView.layoutIfNeeded()
-                if let matchRange = self.findFirstMatchRange(in: text) {
-                    // Calculate rect for the match
-                    if let start = textView.position(from: textView.beginningOfDocument, offset: matchRange.location),
-                       let end = textView.position(from: start, offset: matchRange.length),
-                       let textRange = textView.textRange(from: start, to: end) {
-                        let rect = textView.firstRect(for: textRange)
-                        if !rect.isNull && !rect.isInfinite {
-                            callback(rect.origin.y)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Find the first match range in the text
-    private func findFirstMatchRange(in content: String) -> NSRange? {
-        LexiconSearchMarks.ranges(searchTerms, in: content).min { $0.location < $1.location }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onLinkTap: onLinkTap)
-    }
-
-    @available(iOS 16.0, *)
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TappableTextView, context: Context) -> CGSize? {
-        let width = proposal.width ?? UIView.layoutFittingExpandedSize.width
-        let size = uiView.sizeThatFits(CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
-        return CGSize(width: width, height: size.height)
-    }
-
-    private func buildAttributedString() -> (NSAttributedString, [TappableItem]) {
-        let segments = references != nil
-            ? parseLinkedTextWithReferences(text, references: references)
-            : parseLinkedTextSegments(text)
-
-        let result = NSMutableAttributedString()
-        var tappableItems: [TappableItem] = []
-        var popoverIndex = baseOffset
-        // Use explicit fontSize if provided, otherwise derive from Font
-        let effectiveFontSize = fontSize ?? fontPointSize(from: font)
-        let uiFont = UIFont.systemFont(ofSize: effectiveFontSize)
-
-        // Add paragraph style for better line/paragraph spacing
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineSpacing = effectiveFontSize * 0.4  // 40% of font size
-        paragraphStyle.paragraphSpacing = effectiveFontSize * 0.5  // 50% of font size between paragraphs
-        // Force LTR base direction to prevent RTL Hebrew from reordering mixed content
-        paragraphStyle.baseWritingDirection = .leftToRight
-
-        for segment in segments {
-            switch segment {
-            case .text(let str):
-                result.append(NSAttributedString(string: str, attributes: [
-                    .font: uiFont,
-                    .foregroundColor: UIColor.label,
-                    .paragraphStyle: paragraphStyle
-                ]))
-
-            case .strongs(let ref):
-                result.append(NSAttributedString(string: ref, attributes: [
-                    .font: uiFont,
-                    .foregroundColor: UIColor.lampOriginalLanguageInText,
-                    .paragraphStyle: paragraphStyle,
-                    TappableIndexAttributeKey: popoverIndex
-                ]))
-                tappableItems.append(TappableItem(index: popoverIndex, type: .strongs(ref)))
-                popoverIndex += 1
-
-            case .verseRef(let display, let verseId, let endVerseId, let fullRef):
-                result.append(NSAttributedString(string: display, attributes: [
-                    .font: uiFont,
-                    .foregroundColor: UIColor.lampLink,
-                    .paragraphStyle: paragraphStyle,
-                    TappableIndexAttributeKey: popoverIndex
-                ]))
-                tappableItems.append(TappableItem(index: popoverIndex, type: .verseRef(display: display, verseId: verseId, endVerseId: endVerseId, fullRef: fullRef)))
-                popoverIndex += 1
-
-            case .bdbRef(let bdbId):
-                result.append(NSAttributedString(string: bdbId, attributes: [
-                    .font: uiFont,
-                    .foregroundColor: UIColor.lampOriginalLanguageInText,
-                    .paragraphStyle: paragraphStyle,
-                    TappableIndexAttributeKey: popoverIndex
-                ]))
-                tappableItems.append(TappableItem(index: popoverIndex, type: .bdbRef(bdbId)))
-                popoverIndex += 1
-            }
-        }
-
-        // What the search matched, by core's rule, as its hit's snippet marked it.
-        for range in LexiconSearchMarks.ranges(searchTerms, in: result) {
-            result.markFindMatch(in: range)
-        }
-
-        return (result, tappableItems)
-    }
-
-    private func fontPointSize(from font: Font) -> CGFloat {
-        switch font {
-        case .largeTitle: return 34
-        case .title: return 28
-        case .title2: return 22
-        case .title3: return 20
-        case .headline: return 17
-        case .body: return 17
-        case .callout: return 16
-        case .subheadline: return 15
-        case .footnote: return 13
-        case .caption: return 12
-        case .caption2: return 11
-        default: return 17
-        }
-    }
-
-    class Coordinator {
-        var onLinkTap: (Int) -> Void
-        var lastText: String = ""
-        var lastSearchTerms: [String] = []
-
-        init(onLinkTap: @escaping (Int) -> Void) {
-            self.onLinkTap = onLinkTap
-        }
-
-        func handleTap(_ index: Int) {
-            onLinkTap(index)
-        }
-    }
-}
-
 /// Lets a tap on a link through beside the text view's own selection
 /// gestures, but only once a long press has failed: pressing to select a word
 /// doesn't also open the link under it.
@@ -1791,24 +1601,88 @@ private final class LinkTapGestureDelegate: NSObject, UIGestureRecognizerDelegat
     }
 }
 
+/// A TextKit 1 stack for a `TappableTextView`, which can be filled and laid
+/// out away from the main thread before the view is made.
+///
+/// Only `layOut(atWidth:)` lays it out. Left to itself, a text view sets its
+/// container's size as it stops scrolling, as it is put in its host, and for
+/// each size SwiftUI asks its baseline at, and each time TextKit lays the
+/// whole text out again on the main thread: half a second for a long entry.
+private struct LexiconTextStack {
+    private final class Container: NSTextContainer {
+        override var size: CGSize {
+            get { super.size }
+            set {}
+        }
+
+        func setWidth(_ width: CGFloat) {
+            super.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+        }
+    }
+
+    private final class LayoutManager: NSLayoutManager {
+        override var allowsNonContiguousLayout: Bool {
+            get { false }
+            set {}
+        }
+
+        #if DEBUG
+        override func setLineFragmentRect(_ rect: CGRect, forGlyphRange range: NSRange, usedRect: CGRect) {
+            if (textStorage?.length ?? 0) > LexiconDefinition.longLength {
+                let onMain = Thread.isMainThread
+                LexiconDefinition.longLines.withLock { if onMain { $0.main += 1 } else { $0.away += 1 } }
+            }
+            super.setLineFragmentRect(rect, forGlyphRange: range, usedRect: usedRect)
+        }
+        #endif
+    }
+
+    let storage = NSTextStorage()
+    let layoutManager: NSLayoutManager = LayoutManager()
+    var container: NSTextContainer { fixedContainer }
+    private let fixedContainer = Container()
+
+    init() {
+        storage.addLayoutManager(layoutManager)
+        layoutManager.addTextContainer(fixedContainer)
+        fixedContainer.lineFragmentPadding = 0
+    }
+
+    /// Lays the text out at a width. One within half a point of the last is
+    /// the same width, rounded to the screen.
+    func layOut(atWidth width: CGFloat) {
+        if abs(fixedContainer.size.width - width) >= 0.5 { fixedContainer.setWidth(width) }
+        layoutManager.ensureLayout(for: fixedContainer)
+    }
+
+    /// The text's height at a width, in whole pixels of the screen, as a text
+    /// view measures itself.
+    func height(atWidth width: CGFloat, scale: CGFloat) -> CGFloat {
+        layOut(atWidth: width)
+        return ceil(layoutManager.usedRect(for: fixedContainer).maxY * scale) / scale
+    }
+}
+
 /// Custom UITextView subclass using TextKit 1 with tap handling
 private class TappableTextView: UITextView {
     var onTappableIndexTap: ((Int) -> Void)?
     private let linkTapDelegate = LinkTapGestureDelegate()
+    private let stack: LexiconTextStack
 
-    // Use TextKit 1
-    private let textKit1LayoutManager = NSLayoutManager()
-    private let textKit1TextContainer = NSTextContainer()
-    private let textKit1TextStorage = NSTextStorage()
+    init(stack: LexiconTextStack = LexiconTextStack()) {
+        self.stack = stack
+        super.init(frame: .zero, textContainer: stack.container)
 
-    override init(frame: CGRect, textContainer: NSTextContainer?) {
-        // Set up TextKit 1 stack
-        textKit1TextStorage.addLayoutManager(textKit1LayoutManager)
-        textKit1LayoutManager.addTextContainer(textKit1TextContainer)
-        textKit1TextContainer.widthTracksTextView = true
-        textKit1TextContainer.heightTracksTextView = false
-
-        super.init(frame: frame, textContainer: textKit1TextContainer)
+        isEditable = false
+        // Selectable, so a word can be looked up, copied or shared.
+        isSelectable = true
+        // Apple's Writing Tools only with the AI features on.
+        AIFeatures.shared.govern(self)
+        isScrollEnabled = false
+        backgroundColor = .clear
+        textContainerInset = .zero
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultHigh, for: .vertical)
 
         let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tapGesture.delegate = linkTapDelegate
@@ -1819,134 +1693,117 @@ private class TappableTextView: UITextView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func height(atWidth width: CGFloat, scale: CGFloat) -> CGFloat {
+        stack.height(atWidth: width, scale: scale)
+    }
+
+    /// Laid out at the width it was placed at, should that not be the last
+    /// one it was measured at.
+    override func layoutSubviews() {
+        if bounds.width > 0 { stack.layOut(atWidth: bounds.width) }
+        super.layoutSubviews()
+    }
+
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         let location = gesture.location(in: self)
 
         // Adjust for text container inset
-        let textContainerOffset = CGPoint(
-            x: textContainerInset.left,
-            y: textContainerInset.top
-        )
         let locationInTextContainer = CGPoint(
-            x: location.x - textContainerOffset.x,
-            y: location.y - textContainerOffset.y
+            x: location.x - textContainerInset.left,
+            y: location.y - textContainerInset.top
         )
 
         // Get character index at tap location
-        let characterIndex = textKit1LayoutManager.characterIndex(
+        let characterIndex = stack.layoutManager.characterIndex(
             tappedAt: locationInTextContainer,
-            in: textKit1TextContainer
+            in: stack.container
         )
 
-        guard characterIndex < textKit1TextStorage.length else { return }
+        guard characterIndex < stack.storage.length else { return }
 
-        let attributes = textKit1TextStorage.attributes(at: characterIndex, effectiveRange: nil)
+        let attributes = stack.storage.attributes(at: characterIndex, effectiveRange: nil)
         if let tappableIndex = attributes[TappableIndexAttributeKey] as? Int {
             onTappableIndexTap?(tappableIndex)
         }
     }
 
-    override var attributedText: NSAttributedString! {
-        didSet {
-            textKit1TextStorage.setAttributedString(attributedText ?? NSAttributedString())
-        }
+    /// How far down `range` starts, or nil where it isn't laid out.
+    func offset(of range: NSRange) -> CGFloat? {
+        layoutIfNeeded()
+        guard let start = position(from: beginningOfDocument, offset: range.location),
+              let end = position(from: start, offset: range.length),
+              let textRange = textRange(from: start, to: end) else { return nil }
+        let rect = firstRect(for: textRange)
+        return rect.isNull || rect.isInfinite ? nil : rect.origin.y
     }
 }
 
 // MARK: - Annotated Definition Text View (v2.0 Schema Support)
 
-/// UIKit-based view for rendering v2.0 annotated text with sheet integration
-/// Uses CommentaryRenderer for attributed string generation, with tappable items for sheet navigation
-private struct AnnotatedDefinitionTextView: UIViewRepresentable {
-    let annotatedText: AnnotatedText
+/// An annotated definition as it is asked for: its text, the link numbers it
+/// starts from, and how it is set.
+struct LexiconDefinition: Equatable {
+    let text: AnnotatedText
     let fontSize: CGFloat
     /// The lexicon the text is from, where its references are looked up first.
     var sourceLexicon: String? = nil
-    let baseOffset: Int
-    let searchTerms: [String]
-    var shouldReportMatchOffset: Bool = false  // Whether to report first match offset for scrolling
-    let onLinkTap: (Int) -> Void
-    let onItemsParsed: ([TappableItem]) -> Void
-    var onFirstMatchOffset: ((CGFloat) -> Void)? = nil  // Callback to report first match Y offset
+    var baseOffset: Int = 0
+    var searchTerms: [String] = []
+    /// The tool panel's typeface and spacing, as every dictionary sheet's.
+    var toolText = LampToolText.current
 
-    func makeUIView(context: Context) -> TappableTextView {
-        let textView = TappableTextView()
-        textView.isEditable = false
-        // Selectable, so a word can be looked up, copied or shared.
-        textView.isSelectable = true
-        // Apple's Writing Tools only with the AI features on.
-        AIFeatures.shared.govern(textView)
-        textView.isScrollEnabled = false
-        textView.backgroundColor = .clear
-        textView.textContainerInset = .zero
-        textView.textContainer.lineFragmentPadding = 0
-        textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textView.setContentHuggingPriority(.defaultHigh, for: .vertical)
-        textView.onTappableIndexTap = context.coordinator.handleTap
-        return textView
+    /// A text this long is built and laid out away from the main thread. A
+    /// shorter one takes a few milliseconds, and is drawn with its row.
+    static let longLength = 2_000
+    var isLong: Bool { text.text.utf8.count > Self.longLength }
+
+    static func == (left: Self, right: Self) -> Bool {
+        left.text.text == right.text.text && left.fontSize == right.fontSize
+            && left.sourceLexicon == right.sourceLexicon && left.baseOffset == right.baseOffset
+            && left.searchTerms == right.searchTerms && left.toolText == right.toolText
     }
 
-    func updateUIView(_ textView: TappableTextView, context: Context) {
-        // Only update if text or search terms changed
-        let textId = "\(annotatedText.text.hashValue)_\(fontSize)"
-        if context.coordinator.lastTextId != textId || context.coordinator.lastSearchTerms != searchTerms {
-            context.coordinator.lastTextId = textId
-            context.coordinator.lastSearchTerms = searchTerms
-            let (attrString, items) = buildAttributedString()
-            textView.attributedText = attrString
-            context.coordinator.onLinkTap = onLinkTap
-            textView.invalidateIntrinsicContentSize()
-
-            DispatchQueue.main.async {
-                onItemsParsed(items)
-            }
+    /// What the text's annotations open, numbered from `baseOffset`, each
+    /// link's first with the range it is drawn on: a list of passages is one
+    /// link, and the sheet goes on through the rest of it ("7:21, 28").
+    func links() -> [(item: LexiconTappableItem, range: NSRange?)] {
+        guard let annotations = text.annotations, !annotations.isEmpty else { return [] }
+        var links: [(item: LexiconTappableItem, range: NSRange?)] = []
+        func add(_ type: LexiconTappableItem.TappableItemType, _ range: NSRange?) {
+            links.append((LexiconTappableItem(index: baseOffset + links.count, type: type), range))
         }
-
-        // Report first match offset if requested
-        if shouldReportMatchOffset, let callback = onFirstMatchOffset, !searchTerms.isEmpty {
-            DispatchQueue.main.async {
-                textView.layoutIfNeeded()
-                // Searched in the text as drawn, which left-to-right marks and
-                // footnote markers have moved off the module text's offsets.
-                if let matchRange = self.firstDrawnMatchRange(in: textView.attributedText ?? NSAttributedString(string: annotatedText.text)) {
-                    // Calculate rect for the match
-                    if let start = textView.position(from: textView.beginningOfDocument, offset: matchRange.location),
-                       let end = textView.position(from: start, offset: matchRange.length),
-                       let textRange = textView.textRange(from: start, to: end) {
-                        let rect = textView.firstRect(for: textRange)
-                        if !rect.isNull && !rect.isInfinite {
-                            callback(rect.origin.y)
-                        }
-                    }
+        let places = AnnotationPlaces(text.text)
+        for annotation in annotations {
+            // Where it is drawn: scalar offsets, checked against its text
+            guard let range = places.nsRange(of: annotation, byText: true) else { continue }
+            switch annotation.type {
+            case .strongs:
+                let number = annotation.data?.strongs ?? annotation.id ?? ""
+                if !number.isEmpty { add(.strongs(number), range) }
+            case .scripture:
+                let passages = annotation.lexiconPassages
+                guard !passages.isEmpty else { continue }
+                let display = annotation.text ?? (text.text as NSString).substring(with: range)
+                for (index, passage) in passages.enumerated() {
+                    // A list's previews are each titled by their own passage.
+                    let title = passages.count > 1 ? passageTitle(start: passage.start, end: passage.end) : nil
+                    add(.verseRef(display: display, verseId: passage.start, endVerseId: passage.end, fullRef: title),
+                        index == 0 ? range : nil)
                 }
+            case .lexiconRef:
+                if let target = annotation.lexiconTarget { add(.lexiconRef(target, source: sourceLexicon), range) }
+            default:
+                continue
             }
         }
+        return links
     }
 
-    /// The first match in the text as drawn, past its footnote markers.
-    private func firstDrawnMatchRange(in drawn: NSAttributedString) -> NSRange? {
-        LexiconSearchMarks.ranges(searchTerms, in: drawn).min { $0.location < $1.location }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onLinkTap: onLinkTap)
-    }
-
-    @available(iOS 16.0, *)
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TappableTextView, context: Context) -> CGSize? {
-        let width = proposal.width ?? UIScreen.main.bounds.width
-        let constraintSize = CGSize(width: width, height: .greatestFiniteMagnitude)
-        let fittingSize = uiView.sizeThatFits(constraintSize)
-        return CGSize(width: width, height: fittingSize.height)
-    }
-
-    private func buildAttributedString() -> (NSAttributedString, [TappableItem]) {
-        var tappableItems: [TappableItem] = []
-        var itemIndex = baseOffset
-
-        // Use CommentaryRenderer style
-        // The tool panel's typeface and spacing, as every dictionary sheet's.
-        let toolText = LampToolText.current
+    /// The text as drawn, and what its links open.
+    func drawn() -> (text: NSAttributedString, items: [LexiconTappableItem]) {
+        #if DEBUG
+        if Thread.isMainThread { Self.builtOnMain.withLock { $0.append(text.text.utf8.count) } }
+        #endif
         var style = CommentaryRenderer.Style(
             uiBodyFont: toolText.uiFont(size: fontSize),
             scriptureColor: .lampLink,
@@ -1960,82 +1817,202 @@ private struct AnnotatedDefinitionTextView: UIViewRepresentable {
         style.paragraphSpacing = toolText.paragraphSpacing
         style.isSerif = toolText.isSerif
 
-        // Get the base attributed string from CommentaryRenderer
         // Numbers after Hebrew are held left to right last, below, since the
         // tappable ranges here are laid on by the text's own offsets.
-        let baseAttrString = CommentaryRenderer.renderUIKit(annotatedText, style: style, holdsNumbersLeftToRight: false)
-        let mutableAttrString = NSMutableAttributedString(attributedString: baseAttrString)
-
-        // Add tappable index attributes and collect items
-        if let annotations = annotatedText.annotations {
-            for annotation in annotations {
-                // Where it is drawn: scalar offsets, checked against its text
-                guard let nsRange = annotatedText.nsRange(of: annotation, byText: true) else { continue }
-
-                // Create tappable item based on annotation type
-                let tappableType: TappableItem.TappableItemType?
-                var laterPassages: [TappableItem.TappableItemType] = []
-                switch annotation.type {
-                case .strongs:
-                    let strongsNum = annotation.data?.strongs ?? annotation.id ?? ""
-                    if !strongsNum.isEmpty {
-                        tappableType = .strongs(strongsNum)
-                    } else {
-                        tappableType = nil
-                    }
-                case .scripture:
-                    // One link per passage: the text opens the first, and the
-                    // sheet swipes on through the rest of a list ("7:21, 28").
-                    let passages = annotation.lexiconPassages
-                    if let first = passages.first {
-                        let display = annotation.text ?? (annotatedText.text as NSString).substring(with: nsRange)
-                        // A list's previews are each titled by their own passage.
-                        func title(_ passage: (start: Int, end: Int?)) -> String? {
-                            passages.count > 1 ? passageTitle(start: passage.start, end: passage.end) : nil
-                        }
-                        tappableType = .verseRef(display: display, verseId: first.start, endVerseId: first.end, fullRef: title(first))
-                        for passage in passages.dropFirst() {
-                            laterPassages.append(.verseRef(display: display, verseId: passage.start, endVerseId: passage.end, fullRef: title(passage)))
-                        }
-                    } else {
-                        tappableType = nil
-                    }
-                case .lexiconRef:
-                    tappableType = annotation.lexiconTarget.map { .lexiconRef($0, source: sourceLexicon) }
-                default:
-                    tappableType = nil
-                }
-
-                if let itemType = tappableType {
-                    tappableItems.append(TappableItem(index: itemIndex, type: itemType))
-
-                    // Add tappable index attribute to the range
-                    if nsRange.location + nsRange.length <= mutableAttrString.length {
-                        mutableAttrString.addAttribute(TappableIndexAttributeKey, value: itemIndex, range: nsRange)
-                    }
-
-                    itemIndex += 1
-                }
-                for passage in laterPassages {
-                    tappableItems.append(TappableItem(index: itemIndex, type: passage))
-                    itemIndex += 1
-                }
+        let drawn = NSMutableAttributedString(
+            attributedString: CommentaryRenderer.renderUIKit(text, style: style, holdsNumbersLeftToRight: false)
+        )
+        let links = links()
+        for (item, range) in links {
+            if let range, NSMaxRange(range) <= drawn.length {
+                drawn.addAttribute(TappableIndexAttributeKey, value: item.index, range: range)
             }
         }
 
         // What the search matched, by core's rule, as its hit's snippet marked it.
-        for range in LexiconSearchMarks.ranges(searchTerms, in: mutableAttrString) {
-            mutableAttrString.markFindMatch(in: range)
+        for range in LexiconSearchMarks.ranges(searchTerms, in: drawn) {
+            drawn.markFindMatch(in: range)
         }
 
-        CommentaryRenderer.holdNumbersLeftToRight(in: mutableAttrString)
-        return (mutableAttrString, tappableItems)
+        CommentaryRenderer.holdNumbersLeftToRight(in: drawn)
+        return (drawn, links.map(\.item))
+    }
+
+    /// The search's first match in the text as drawn, past its footnote markers.
+    func firstMatch(in drawn: NSAttributedString) -> NSRange? {
+        searchTerms.isEmpty ? nil : LexiconSearchMarks.ranges(searchTerms, in: drawn).min { $0.location < $1.location }
+    }
+
+    #if DEBUG
+    /// The lengths of the texts built on the main thread, for a test to see
+    /// that no long one was.
+    static let builtOnMain = OSAllocatedUnfairLock(initialState: [Int]())
+    /// The lines of long texts laid out, on the main thread and away from it.
+    static let longLines = OSAllocatedUnfairLock(initialState: (main: 0, away: 0))
+    #endif
+}
+
+/// A long definition built and laid out at one width, ready for a text view
+/// to take as it is. Made on one thread and then handed to the main one.
+private final class LexiconLaidOutText: @unchecked Sendable {
+    let definition: LexiconDefinition
+    let size: CGSize
+    let items: [LexiconTappableItem]
+    let firstMatch: NSRange?
+    private let stack = LexiconTextStack()
+    /// The view that has the stack, which can serve only one.
+    @MainActor private weak var view: TappableTextView?
+
+    init(_ definition: LexiconDefinition, width: CGFloat, scale: CGFloat) {
+        let (text, items) = definition.drawn()
+        self.definition = definition
+        self.items = items
+        firstMatch = definition.firstMatch(in: text)
+        stack.storage.setAttributedString(text)
+        size = CGSize(width: width, height: stack.height(atWidth: width, scale: scale))
+    }
+
+    @MainActor func textView() -> TappableTextView {
+        if let view { return view }
+        let made = TappableTextView(stack: stack)
+        view = made
+        return made
+    }
+}
+
+/// An annotated definition with tappable references: a short one drawn with
+/// its row, a long one once it has been laid out away from the main thread.
+private struct AnnotatedDefinitionText: View {
+    let definition: LexiconDefinition
+    var shouldReportMatchOffset: Bool = false
+    let onLinkTap: (Int) -> Void
+    let onItemsParsed: ([TappableItem]) -> Void
+    var onFirstMatchOffset: ((CGFloat) -> Void)? = nil
+
+    private struct Request: Equatable {
+        let definition: LexiconDefinition
+        let width: CGFloat
+    }
+    @Environment(\.displayScale) private var displayScale
+    @State private var width: CGFloat?
+    @State private var laidOut: LexiconLaidOutText?
+
+    /// The layout asked for now, not one for a width or a text since left.
+    private var current: LexiconLaidOutText? {
+        guard let laidOut, laidOut.size.width == width, laidOut.definition == definition else { return nil }
+        return laidOut
+    }
+
+    var body: some View {
+        if definition.isLong {
+            let current = current
+            let request = width.flatMap { $0 > 0 ? Request(definition: definition, width: $0) : nil }
+            ZStack(alignment: .topLeading) {
+                if let current {
+                    textView(current).id(ObjectIdentifier(current))
+                } else {
+                    // A line's text, so the sense's mark stays beside the first.
+                    Text(verbatim: " ")
+                        .font(definition.toolText.font(size: definition.fontSize))
+                        .frame(height: estimatedHeight, alignment: .top)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .task(id: request) {
+                guard let request, self.current == nil else { return }
+                let scale = displayScale
+                let made = await Task.detached(priority: .userInitiated) {
+                    LexiconLaidOutText(request.definition, width: request.width, scale: scale)
+                }.value
+                guard !Task.isCancelled else { return }
+                laidOut = made
+                onItemsParsed(made.items)
+            }
+        } else {
+            textView(nil)
+        }
+    }
+
+    private func textView(_ laidOut: LexiconLaidOutText?) -> AnnotatedDefinitionTextView {
+        AnnotatedDefinitionTextView(
+            definition: definition, laidOut: laidOut, shouldReportMatchOffset: shouldReportMatchOffset,
+            onLinkTap: onLinkTap, onItemsParsed: onItemsParsed, onFirstMatchOffset: onFirstMatchOffset
+        )
+    }
+
+    /// About the height it will have, so what follows starts near its place.
+    private var estimatedHeight: CGFloat {
+        let line = definition.fontSize * 1.2 + definition.toolText.lineSpacing
+        let letters = max(1, (width ?? 320) / (definition.fontSize * 0.47))
+        return line * max(1, CGFloat(definition.text.text.utf8.count) / letters)
+    }
+}
+
+/// UIKit-based view for rendering v2.0 annotated text with sheet integration
+private struct AnnotatedDefinitionTextView: UIViewRepresentable {
+    let definition: LexiconDefinition
+    /// The text built and laid out already, for a long one.
+    let laidOut: LexiconLaidOutText?
+    var shouldReportMatchOffset: Bool = false  // Whether to report first match offset for scrolling
+    let onLinkTap: (Int) -> Void
+    let onItemsParsed: ([TappableItem]) -> Void
+    var onFirstMatchOffset: ((CGFloat) -> Void)? = nil  // Callback to report first match Y offset
+
+    func makeUIView(context: Context) -> TappableTextView {
+        laidOut?.textView() ?? TappableTextView()
+    }
+
+    func updateUIView(_ textView: TappableTextView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onLinkTap = onLinkTap
+        textView.onTappableIndexTap = coordinator.handleTap
+
+        if let laidOut {
+            coordinator.firstMatch = laidOut.firstMatch
+        } else if coordinator.definition != definition {
+            coordinator.definition = definition
+            coordinator.sizes = [:]
+            let (text, items) = definition.drawn()
+            textView.attributedText = text
+            coordinator.firstMatch = definition.firstMatch(in: text)
+            textView.invalidateIntrinsicContentSize()
+            DispatchQueue.main.async {
+                onItemsParsed(items)
+            }
+        }
+
+        // Report first match offset if requested
+        if shouldReportMatchOffset, let callback = onFirstMatchOffset, let match = coordinator.firstMatch {
+            DispatchQueue.main.async {
+                if let offset = textView.offset(of: match) { callback(offset) }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onLinkTap: onLinkTap)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TappableTextView, context: Context) -> CGSize? {
+        let width = proposal.width ?? UIScreen.main.bounds.width
+        if let laidOut { return CGSize(width: width, height: laidOut.size.height) }
+        // The narrowest and the widest it could be are asked for only to
+        // find that it takes any width.
+        guard width > 0, width.isFinite else { return CGSize(width: width, height: 0) }
+        // A stack asks for the same few widths several times over.
+        if let known = context.coordinator.sizes[width] { return known }
+        let size = CGSize(width: width, height: uiView.height(atWidth: width, scale: context.environment.displayScale))
+        context.coordinator.sizes[width] = size
+        return size
     }
 
     class Coordinator {
         var onLinkTap: (Int) -> Void
-        var lastTextId: String = ""
-        var lastSearchTerms: [String] = []
+        var definition: LexiconDefinition?
+        var firstMatch: NSRange?
+        var sizes: [CGFloat: CGSize] = [:]
 
         init(onLinkTap: @escaping (Int) -> Void) {
             self.onLinkTap = onLinkTap
@@ -2048,6 +2025,44 @@ private struct AnnotatedDefinitionTextView: UIViewRepresentable {
 }
 
 // MARK: - Lexicon Entry Data
+
+/// An entry's senses as its rows are drawn: worked out once, as the entry is
+/// read, and not again each time a row is.
+struct LexiconSenseOutline {
+    struct Row {
+        let sense: DictionarySense
+        /// The lexicon's own mark where it prints them, else the top-level
+        /// senses numbered (`DictionarySense.marks`).
+        let mark: String?
+        let shortDefinition: FlexibleTextField?
+        /// The number of each field's first link, counted through the entry.
+        let shortDefinitionOffset: Int
+        let definitionOffset: Int
+        let derivationOffset: Int
+    }
+
+    let rows: [Row]
+    /// The part of speech where only the first sense gives one: it is set
+    /// beside the headword instead.
+    let liftedPartOfSpeech: String?
+
+    init(_ senses: [DictionarySense], in lexicon: String) {
+        let marks = DictionarySense.marks(for: senses)
+        var offset = 0
+        rows = zip(senses, marks).map { sense, mark in
+            let short = sense.displayedShortDefinition(in: lexicon)
+            let definitionOffset = offset + countPopoverItemsInField(short, references: sense.references)
+            let derivationOffset = definitionOffset + countPopoverItemsInField(sense.definition, references: sense.references)
+            defer { offset = derivationOffset + countPopoverItemsInField(sense.derivation) }
+            return Row(sense: sense, mark: mark, shortDefinition: short, shortDefinitionOffset: offset,
+                       definitionOffset: definitionOffset, derivationOffset: derivationOffset)
+        }
+        let given = senses.map { $0.partOfSpeech ?? "" }
+        liftedPartOfSpeech = given.first.flatMap { first in
+            !first.isEmpty && given.dropFirst().allSatisfy(\.isEmpty) ? first : nil
+        }
+    }
+}
 
 struct LexiconEntry: Identifiable {
     let id: String  // e.g., "H1-strongs" or "G26-ubs_greek" or "BDB871-bdb"
@@ -2067,6 +2082,7 @@ struct LexiconEntry: Identifiable {
     let gloss: String?  // Short gloss/meaning
     /// The sheet, popovers and analysis reuse these rows, even across redraws.
     let parsedSenses: [DictionarySense]
+    let outline: LexiconSenseOutline
     let referencesJson: String?  // Verse references as JSON [{"sv": verseId, "ev": endVerseId}]
 
     // BDB-specific fields
@@ -2107,9 +2123,39 @@ struct LexiconEntry: Identifiable {
         self.pos = pos
         self.gloss = gloss
         self.parsedSenses = displayRows(decodedSenses ?? DictionarySense.senses(fromJSON: sensesJson))
+        self.outline = LexiconSenseOutline(parsedSenses, in: lexiconKey)
         self.referencesJson = referencesJson
         self.bdbId = bdbId
         self.homograph = homograph
+    }
+
+    /// Top-level references from referencesJson, for annotated text linking
+    var references: [VerseRef]? {
+        guard let json = referencesJson, !json.isEmpty,
+              let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode([VerseRef].self, from: data)
+    }
+
+    /// Everything the entry's shared links open, in print order, numbered
+    /// from `baseOffset`: what its rows give as they are drawn, known before
+    /// any is.
+    func linkItems(baseOffset: Int) -> [LexiconTappableItem] {
+        func items(_ field: FlexibleTextField?, _ references: [VerseRef]?, _ offset: Int) -> [LexiconTappableItem] {
+            guard let field else { return [] }
+            guard field.hasAnnotations else {
+                return LexiconTextRenderer.items(field.plainText, references: references, baseOffset: baseOffset + offset)
+            }
+            return LexiconDefinition(text: field.asAnnotatedText, fontSize: 0, sourceLexicon: lexiconKey,
+                                     baseOffset: baseOffset + offset).links().map(\.item)
+        }
+        guard !outline.rows.isEmpty else {
+            return def.map { LexiconTextRenderer.items($0, references: references, baseOffset: baseOffset) } ?? []
+        }
+        return outline.rows.flatMap { row in
+            items(row.shortDefinition, row.sense.references, row.shortDefinitionOffset)
+                + items(row.sense.definition, row.sense.references, row.definitionOffset)
+                + items(row.sense.derivation, nil, row.derivationOffset)
+        }
     }
 }
 
@@ -2120,9 +2166,36 @@ struct LexiconEntryView: View {
         PhoneVerseTool.wordColor(lemma, fallback: LampTheme.readerText)
     }
 
+    /// A piece of an entry set as a row of the lazy stack it is in, so a long
+    /// entry builds only what is near the screen.
+    enum Part: Hashable {
+        /// Everything but the senses.
+        case header
+        /// The line above a top-level sense after the first.
+        case senseDivider(Int)
+        case sense(Int)
+
+        static func all(of entry: LexiconEntry) -> [Part] {
+            [.header] + entry.outline.rows.enumerated().flatMap { index, row -> [Part] in
+                index > 0 && row.sense.depth == 0 ? [.senseDivider(index), .sense(index)] : [.sense(index)]
+            }
+        }
+
+        /// What the part is scrolled to by: a sense by its row in the
+        /// entry's outline (`LexiconSubMeaningPick.Target.senseAnchor`).
+        func scrollID(in entryID: String) -> String {
+            switch self {
+            case .header: entryID
+            case .senseDivider(let index): "\(entryID)-divider-\(index)"
+            case .sense(let index): "\(entryID)-sense-\(index)"
+            }
+        }
+    }
+
     let entry: LexiconEntry
-    // Pre-parsed senses passed from parent (BDB and user dictionaries use same format)
-    let senses: [DictionarySense]
+    /// The one part to draw, in a stack that has the others; the whole entry
+    /// where none is named.
+    var part: Part? = nil
     var translationId: String? = nil
     var onSearchStrongs: ((String) -> Void)? = nil
     var onAnalyzeStrongs: ((String) -> Void)? = nil
@@ -2134,7 +2207,8 @@ struct LexiconEntryView: View {
     // Shared state for cross-segment navigation
     var baseOffset: Int = 0
     var sharedSheetState: Binding<LexiconSheetState?>? = nil
-    var sharedAllItems: Binding<[LexiconTappableItem]>? = nil
+    /// Every link of the page, in order, for the sheet's previous and next.
+    var sharedAllItems: [LexiconTappableItem]? = nil
 
     // Scroll-to-match support: which sense/field should report its match offset
     var reportMatchForSense: Int? = nil  // Sense index (0-based) that should report
@@ -2152,43 +2226,39 @@ struct LexiconEntryView: View {
 
     /// True if this entry has multiple senses
     private var hasSenses: Bool {
-        !senses.isEmpty
+        !entry.outline.rows.isEmpty
     }
 
-    /// Parse top-level references from referencesJson for annotated text linking
-    private var topLevelReferences: [VerseRef]? {
-        guard let json = entry.referencesJson, !json.isEmpty,
-              let data = json.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode([VerseRef].self, from: data)
-    }
-
-    /// Count items in the top-level definition for offset calculation
-    private var topLevelDefItemCount: Int {
-        guard let def = entry.def, !def.isEmpty, !hasSenses else { return 0 }
-        return countPopoverItemsInText(def, references: topLevelReferences)
-    }
-
-    /// Part of speech lifted from first sense (when only first sense has POS)
-    private var liftedPartOfSpeech: String? {
-        guard hasSenses else { return nil }
-
-        // Check if only the first sense has a non-empty POS
-        guard let firstPos = senses.first?.partOfSpeech, !firstPos.isEmpty else { return nil }
-
-        // Verify no other senses have a POS
-        let otherSensesHavePos = senses.dropFirst().contains {
-            if let pos = $0.partOfSpeech, !pos.isEmpty { return true }
-            return false
-        }
-
-        return otherSensesHavePos ? nil : firstPos
-    }
+    private var liftedPartOfSpeech: String? { entry.outline.liftedPartOfSpeech }
 
     /// A header word set in the reader's serif, which draws Greek and Hebrew
     /// with the same care as the English.
     private var lemmaFont: Font { .system(size: baseFontSize * 1.6, weight: .regular, design: .serif) }
 
+    /// Between an entry's rows, as between entries.
+    static let rowSpacing: CGFloat = 16
+
     var body: some View {
+        switch part {
+        case nil:
+            LazyVStack(alignment: .leading, spacing: Self.rowSpacing) {
+                ForEach(Part.all(of: entry), id: \.self) { part in
+                    row(part)
+                }
+            }
+        case .header: header
+        case .senseDivider: Divider()
+        case .sense(let index): sense(index)
+        }
+    }
+
+    private func row(_ part: Part) -> LexiconEntryView {
+        var row = self
+        row.part = part
+        return row
+    }
+
+    private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             // Which lexicon this is, a quiet line above the word: capitals, but
             // small and faint, since at the section labels' size and colour a
@@ -2329,7 +2399,7 @@ struct LexiconEntryView: View {
                     translationId: translationId,
                     onSearchStrongs: onSearchStrongs,
                     onNavigateToVerse: onNavigateToVerse,
-                    references: topLevelReferences,
+                    references: entry.references,
                     isCurrentPage: isCurrentPage,
                     baseOffset: baseOffset,
                     sharedSheetState: sharedSheetState,
@@ -2341,57 +2411,12 @@ struct LexiconEntryView: View {
                 .id("\(entry.id)-entry-def")
             }
 
-            // Senses (BDB and user dictionaries use same format)
+            // The senses follow, each a row of its own, closer to their
+            // label than rows are to each other.
             if hasSenses {
-                // Pre-compute offsets for each sense
-                let senseOffsets = senses.enumerated().reduce(into: [Int: Int]()) { result, item in
-                    let (index, _) = item
-                    if index == 0 {
-                        result[index] = baseOffset + topLevelDefItemCount
-                    } else {
-                        let prevSense = senses[index - 1]
-                        result[index] = (result[index - 1] ?? 0) + countPopoverItemsInSense(prevSense, in: entry.lexiconKey)
-                    }
-                }
-
-                // The lexicon's own marks where it prints them, else the
-                // top-level senses numbered; each level indented under the last.
-                let marks = DictionarySense.marks(for: senses)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    LexiconSectionLabel(senses.count == 1 ? "Sense" : "Senses", size: baseFontSize * 0.76)
-
-                    VStack(alignment: .leading, spacing: 16) {
-                        ForEach(Array(senses.enumerated()), id: \.offset) { index, sense in
-                            if index > 0 && sense.depth == 0 {
-                                Divider()
-                            }
-
-                            UserDictionarySenseView(
-                                sense: sense,
-                                senseNumber: index + 1,
-                                mark: marks[index],
-                                sourceLexicon: entry.lexiconKey,
-                                entryId: entry.id,
-                                hidePartOfSpeech: index == 0 && liftedPartOfSpeech != nil,
-                                baseFontSize: baseFontSize,
-                                translationId: translationId,
-                                onSearchStrongs: onSearchStrongs,
-                                onNavigateToVerse: onNavigateToVerse,
-                                isCurrentPage: isCurrentPage,
-                                searchTerms: searchTerms,
-                                baseOffset: senseOffsets[index] ?? 0,
-                                sharedSheetState: sharedSheetState,
-                                sharedAllItems: sharedAllItems,
-                                reportMatchForField: reportMatchForSense == index ? reportMatchForField : nil,
-                                scrollCoordinateSpace: scrollCoordinateSpace
-                            )
-                            .id("\(entry.id)-sense-\(index)")
-                            .padding(.leading, CGFloat(sense.depth) * baseFontSize * 1.1)
-                        }
-                    }
-                }
-                .padding(.top, 12)
+                LexiconSectionLabel(entry.outline.rows.count == 1 ? "Sense" : "Senses", size: baseFontSize * 0.76)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10 - Self.rowSpacing)
             }
 
             // KJV Usage - only show for single-sense entries
@@ -2428,6 +2453,30 @@ struct LexiconEntryView: View {
                 .id("\(entry.id)-entry-deriv")
             }
         }
+    }
+
+    private func sense(_ index: Int) -> some View {
+        let row = entry.outline.rows[index]
+        return UserDictionarySenseView(
+            row: row,
+            senseNumber: index + 1,
+            sourceLexicon: entry.lexiconKey,
+            entryId: entry.id,
+            hidePartOfSpeech: index == 0 && liftedPartOfSpeech != nil,
+            baseFontSize: baseFontSize,
+            translationId: translationId,
+            onSearchStrongs: onSearchStrongs,
+            onNavigateToVerse: onNavigateToVerse,
+            isCurrentPage: isCurrentPage,
+            searchTerms: searchTerms,
+            baseOffset: baseOffset,
+            sharedSheetState: sharedSheetState,
+            sharedAllItems: sharedAllItems,
+            reportMatchForField: reportMatchForSense == index ? reportMatchForField : nil,
+            scrollCoordinateSpace: scrollCoordinateSpace
+        )
+        .id(Part.sense(index).scrollID(in: entry.id))
+        .padding(.leading, CGFloat(row.sense.depth) * baseFontSize * 1.1)
     }
 }
 
@@ -2592,11 +2641,9 @@ struct TranslationUsageChip: View {
 // MARK: - Sense View (used by BDB and user dictionaries)
 
 struct UserDictionarySenseView: View {
-    let sense: DictionarySense
+    let row: LexiconSenseOutline.Row
     /// Its row in the entry's outline, counted from 1, for scroll IDs.
     let senseNumber: Int
-    /// What is drawn beside it: the lexicon's label, or a number.
-    var mark: String? = nil
     /// The lexicon it is from (`LexiconEntry.lexiconKey`).
     var sourceLexicon: String? = nil
     var entryId: String = ""  // Entry ID for generating field-specific scroll IDs
@@ -2608,10 +2655,12 @@ struct UserDictionarySenseView: View {
     var isCurrentPage: Bool = true
     var searchTerms: [String] = []  // Search terms to highlight
 
-    // Shared state for cross-segment navigation
+    /// The number of the entry's first link, which the row's are counted from.
     var baseOffset: Int = 0
+    // Shared state for cross-segment navigation
     var sharedSheetState: Binding<LexiconSheetState?>? = nil
-    var sharedAllItems: Binding<[LexiconTappableItem]>? = nil
+    /// Every link of the page, in order, for the sheet's previous and next.
+    var sharedAllItems: [LexiconTappableItem]? = nil
 
     // Scroll-to-match support: which field (if any) should report its match offset
     var reportMatchForField: String? = nil  // "gloss", "shortDefinition", "definition", "usage", "derivation", or "translationUsage-{version}"
@@ -2628,15 +2677,13 @@ struct UserDictionarySenseView: View {
     private var caption2Font: Font { .system(size: baseFontSize * 0.735, design: LampToolText.current.design) }  // (+5%)
 
     var body: some View {
-        let short = sense.displayedShortDefinition(in: sourceLexicon)
-        let definitionOffset = baseOffset + countPopoverItemsInField(short, references: sense.references)
-        let derivationOffset = definitionOffset + countPopoverItemsInField(sense.definition, references: sense.references)
+        let sense = row.sense
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 // The sense's mark, its label or number; an unmarked
                 // sense keeps the column, so its text lines up with its
                 // siblings'.
-                Text(mark ?? "")
+                Text(row.mark ?? "")
                     .font(.system(size: baseFontSize * 0.86, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(LampTheme.caption)
@@ -2669,7 +2716,7 @@ struct UserDictionarySenseView: View {
                     }
 
                     // UBS Greek gives the meaning here and translators' notes below.
-                    if let short {
+                    if let short = row.shortDefinition {
                         DictionaryDefinitionView(
                             field: short,
                             font: bodyFont,
@@ -2679,7 +2726,7 @@ struct UserDictionarySenseView: View {
                             onNavigateToVerse: onNavigateToVerse,
                             references: sense.references,
                             isCurrentPage: isCurrentPage,
-                            baseOffset: baseOffset,
+                            baseOffset: baseOffset + row.shortDefinitionOffset,
                             sharedSheetState: sharedSheetState,
                             sharedAllItems: sharedAllItems,
                             searchTerms: searchTerms,
@@ -2701,7 +2748,7 @@ struct UserDictionarySenseView: View {
                             onNavigateToVerse: onNavigateToVerse,
                             references: sense.references,
                             isCurrentPage: isCurrentPage,
-                            baseOffset: definitionOffset,
+                            baseOffset: baseOffset + row.definitionOffset,
                             sharedSheetState: sharedSheetState,
                             sharedAllItems: sharedAllItems,
                             searchTerms: searchTerms,
@@ -2735,7 +2782,7 @@ struct UserDictionarySenseView: View {
                                 onSearchStrongs: onSearchStrongs,
                                 onNavigateToVerse: onNavigateToVerse,
                                 isCurrentPage: isCurrentPage,
-                                baseOffset: derivationOffset,
+                                baseOffset: baseOffset + row.derivationOffset,
                                 sharedSheetState: sharedSheetState,
                                 sharedAllItems: sharedAllItems,
                                 searchTerms: searchTerms,
@@ -3085,7 +3132,8 @@ struct ParsedLexiconEntryData: Identifiable {
 struct LexiconPageView: View {
     // Pre-parsed data passed from parent (no JSON parsing needed here)
     let parsedEntries: [ParsedLexiconEntryData]
-    let totalPopoverCount: Int
+    /// Every link on the page, in order, for the sheet's previous and next.
+    let linkItems: [LexiconTappableItem]
     let morphology: String?
     /// The word's English in this verse, shown with its morphology.
     var gloss: String? = nil
@@ -3101,10 +3149,10 @@ struct LexiconPageView: View {
     var onNavigateToVerse: ((Int) -> Void)? = nil
     // Shared state for cross-segment navigation
     @State private var sheetState: LexiconSheetState? = nil
-    @State private var allItems: [LexiconTappableItem] = []
 
     // Scroll-to-match state (only used when searchTerms is not empty)
     @State private var hasScrolledToMatch: Bool = false
+    @State private var matchLocation: MatchLocation? = nil
     @State private var preciseMatchOffset: CGFloat? = nil
     @State private var scrollViewRef: UIScrollView? = nil
 
@@ -3117,9 +3165,24 @@ struct LexiconPageView: View {
     // Scaled fonts
     private var captionFont: Font { .system(size: baseFontSize * 0.798, design: LampToolText.current.design) }  // (+5%)
 
-    /// Find the first entry/sense/field that contains a search term match
-    /// Returns (entryId, senseIndex, fieldName) where senseIndex is nil for entry-level match
-    private var firstMatchLocation: (entryId: String, senseIndex: Int?, field: String?)? {
+    /// The first entry, sense and field a search's words match: `senseIndex`
+    /// is nil for a match in an entry's own field.
+    private struct MatchLocation {
+        let entryId: String
+        let senseIndex: Int?
+        let field: String
+
+        /// The row the field is in, which a lazy stack can scroll to before
+        /// it has built it, and then the field.
+        var rowID: String {
+            (senseIndex.map(LexiconEntryView.Part.sense) ?? .header).scrollID(in: entryId)
+        }
+        var fieldID: String { senseIndex == nil ? "\(entryId)-\(field)" : "\(rowID)-\(field)" }
+    }
+
+    private nonisolated static func firstMatch(
+        of searchTerms: [String], in parsedEntries: [ParsedLexiconEntryData]
+    ) -> MatchLocation? {
         guard !searchTerms.isEmpty else { return nil }
         for data in parsedEntries {
             let hasSenses = !data.senses.isEmpty
@@ -3129,25 +3192,25 @@ struct LexiconPageView: View {
                 // Check gloss (shown if no def)
                 if data.entry.def == nil, let gloss = data.entry.gloss, !gloss.isEmpty {
                     if LexiconSearchMarks.matches(searchTerms, gloss) {
-                        return (data.id, nil, "entry-gloss")
+                        return MatchLocation(entryId: data.id, senseIndex: nil, field: "entry-gloss")
                     }
                 }
                 // Check definition
                 if let def = data.entry.def, !def.isEmpty {
                     if LexiconSearchMarks.matches(searchTerms, def) {
-                        return (data.id, nil, "entry-def")
+                        return MatchLocation(entryId: data.id, senseIndex: nil, field: "entry-def")
                     }
                 }
                 // Check KJV usage
                 if let kjv = data.entry.kjv, !kjv.isEmpty {
                     if LexiconSearchMarks.matches(searchTerms, kjv) {
-                        return (data.id, nil, "entry-kjv")
+                        return MatchLocation(entryId: data.id, senseIndex: nil, field: "entry-kjv")
                     }
                 }
                 // Check derivation
                 if let deriv = data.entry.deriv, !deriv.isEmpty {
                     if LexiconSearchMarks.matches(searchTerms, deriv) {
-                        return (data.id, nil, "entry-deriv")
+                        return MatchLocation(entryId: data.id, senseIndex: nil, field: "entry-deriv")
                     }
                 }
             }
@@ -3157,22 +3220,22 @@ struct LexiconPageView: View {
                 // Check gloss first
                 if let gloss = sense.gloss, !gloss.isEmpty {
                     if LexiconSearchMarks.matches(searchTerms, gloss) {
-                        return (data.id, index, "gloss")
+                        return MatchLocation(entryId: data.id, senseIndex: index, field: "gloss")
                     }
                 }
                 if let field = sense.matchingDefinition(searchTerms, in: data.entry.lexiconKey) {
-                    return (data.id, index, field)
+                    return MatchLocation(entryId: data.id, senseIndex: index, field: field)
                 }
                 // Check usage
                 if let usage = sense.usage, !usage.isEmpty {
                     if LexiconSearchMarks.matches(searchTerms, usage) {
-                        return (data.id, index, "usage")
+                        return MatchLocation(entryId: data.id, senseIndex: index, field: "usage")
                     }
                 }
                 // Check derivation
                 if let deriv = sense.derivationText, !deriv.isEmpty {
                     if LexiconSearchMarks.matches(searchTerms, deriv) {
-                        return (data.id, index, "derivation")
+                        return MatchLocation(entryId: data.id, senseIndex: index, field: "derivation")
                     }
                 }
                 // Check translation usages
@@ -3180,29 +3243,13 @@ struct LexiconPageView: View {
                     for usage in usages {
                         let usageText = usage.translations.map { $0.word }.joined(separator: " ")
                         if LexiconSearchMarks.matches(searchTerms, usageText) {
-                            return (data.id, index, "translationUsage-\(usage.version)")
+                            return MatchLocation(entryId: data.id, senseIndex: index, field: "translationUsage-\(usage.version)")
                         }
                     }
                 }
             }
         }
         return nil
-    }
-
-    /// Computed scroll target ID based on first match location
-    private var scrollTargetId: String? {
-        guard let location = firstMatchLocation else { return nil }
-        if let senseIndex = location.senseIndex {
-            if let field = location.field {
-                return "\(location.entryId)-sense-\(senseIndex)-\(field)"
-            }
-            return "\(location.entryId)-sense-\(senseIndex)"
-        }
-        // Entry-level field (e.g., "entry-def", "entry-gloss")
-        if let field = location.field {
-            return "\(location.entryId)-\(field)"
-        }
-        return location.entryId
     }
 
     private func navigateToPrev() {
@@ -3247,15 +3294,15 @@ struct LexiconPageView: View {
                     .padding(.bottom, 24)
             }
             // The page is built anew each time it settles, at its top; it
-            // opens at the word's pick instead, where there is one. To the
-            // entry first, which a lazy stack may not have built, then to its
-            // sense once it is.
+            // opens at the word's pick instead, where there is one. Twice,
+            // since a lazy stack guesses at the height of the rows above
+            // until it has built those near the place.
             .task(id: subMeaningTarget) {
                 guard let target = subMeaningTarget else { return }
-                proxy.scrollTo(target.entryID, anchor: .top)
-                guard let sense = target.senseAnchor else { return }
+                let place = target.senseAnchor ?? target.entryID
+                proxy.scrollTo(place, anchor: .top)
                 do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
-                proxy.scrollTo(sense, anchor: .top)
+                proxy.scrollTo(place, anchor: .top)
             }
         }
         .lampSheet(item: $sheetState) { state in
@@ -3279,49 +3326,36 @@ struct LexiconPageView: View {
                             }
                         }
                     )
+                    // The content's, not the screen's: a match in a row built
+                    // only once it is scrolled to is still placed right.
+                    .coordinateSpace(name: scrollCoordinateSpaceName)
             }
-            .coordinateSpace(name: scrollCoordinateSpaceName)
             .onPreferenceChange(FirstMatchOffsetPreferenceKey.self) { offset in
                 if let offset = offset, preciseMatchOffset == nil {
                     preciseMatchOffset = offset
                 }
             }
-            .onAppear {
-                if !hasScrolledToMatch {
-                    hasScrolledToMatch = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        if let offset = preciseMatchOffset, let scrollView = scrollViewRef {
-                            let visibleTop = scrollView.contentOffset.y + 120
-                            let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
-                            let isAlreadyVisible = offset >= visibleTop && offset <= visibleBottom - 50
-
-                            if !isAlreadyVisible {
-                                let maxScrollY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-                                let targetY = min(max(0, offset - 120), maxScrollY)
-                                scrollView.setContentOffset(CGPoint(x: 0, y: targetY), animated: true)
-                            }
-                        } else if let targetId = scrollTargetId {
-                            withAnimation(.easeInOut(duration: 0.3)) {
-                                proxy.scrollTo(targetId, anchor: .top)
-                            }
-                        }
+            .task {
+                guard !hasScrolledToMatch else { return }
+                hasScrolledToMatch = true
+                let (terms, entries) = (searchTerms, parsedEntries)
+                let found = await Task.detached(priority: .userInitiated) { Self.firstMatch(of: terms, in: entries) }.value
+                matchLocation = found
+                do {
+                    try await Task.sleep(for: .milliseconds(400))
+                    if preciseMatchOffset != nil { return scrollToMatch() }
+                    guard let found else { return }
+                    withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(found.rowID, anchor: .top) }
+                    // Its row now built, the text says where its match is,
+                    // or has none to mark, and the field is scrolled to.
+                    try await Task.sleep(for: .milliseconds(400))
+                    if preciseMatchOffset == nil {
+                        withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(found.fieldID, anchor: .top) }
                     }
-                }
+                } catch { return }
             }
-            .onChange(of: preciseMatchOffset) { _, newOffset in
-                if hasScrolledToMatch, let offset = newOffset, let scrollView = scrollViewRef {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        let visibleTop = scrollView.contentOffset.y + 120
-                        let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
-                        let isAlreadyVisible = offset >= visibleTop && offset <= visibleBottom - 50
-
-                        if !isAlreadyVisible {
-                            let maxScrollY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-                            let targetY = min(max(0, offset - 120), maxScrollY)
-                            scrollView.setContentOffset(CGPoint(x: 0, y: targetY), animated: true)
-                        }
-                    }
-                }
+            .onChange(of: preciseMatchOffset) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { scrollToMatch() }
             }
         }
         .lampSheet(item: $sheetState) { state in
@@ -3332,38 +3366,64 @@ struct LexiconPageView: View {
         }
     }
 
+    /// Brings the match on screen, unless it is there.
+    private func scrollToMatch() {
+        guard let preciseMatchOffset, let scrollView = scrollViewRef else { return }
+        let offset = preciseMatchOffset + scrollView.adjustedContentInset.top
+        let visibleTop = scrollView.contentOffset.y + 120
+        let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
+        guard offset < visibleTop || offset > visibleBottom - 50 else { return }
+        let maxScrollY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+        scrollView.setContentOffset(CGPoint(x: 0, y: min(max(0, offset - 120), maxScrollY)), animated: true)
+    }
+
+    /// A row of the page: a part of an entry, or the line under one.
+    private struct Row: Identifiable {
+        let id: String
+        let entry: Int
+        let part: LexiconEntryView.Part?
+    }
+
+    private var rows: [Row] {
+        parsedEntries.indices.flatMap { index in
+            let entry = parsedEntries[index].entry
+            let parts = LexiconEntryView.Part.all(of: entry).map {
+                Row(id: $0.scrollID(in: entry.id), entry: index, part: $0)
+            }
+            return index == parsedEntries.count - 1 ? parts : parts + [Row(id: "\(entry.id)-end", entry: index, part: nil)]
+        }
+    }
+
+    private func part(_ part: LexiconEntryView.Part, of data: ParsedLexiconEntryData) -> LexiconEntryView {
+        let match = matchLocation?.entryId == data.id ? matchLocation : nil
+        return LexiconEntryView(
+            entry: data.entry,
+            part: part,
+            translationId: translationId,
+            onSearchStrongs: onSearchStrongs,
+            onAnalyzeStrongs: onAnalyzeStrongs,
+            onNavigateToVerse: onNavigateToVerse,
+            baseFontSize: baseFontSize,
+            hitCount: strongsHitCounts[data.entry.strongsId],
+            isCurrentPage: true,  // Always true here since we only render when settled
+            searchTerms: searchTerms,
+            baseOffset: data.offset,
+            sharedSheetState: $sheetState,
+            sharedAllItems: linkItems,
+            reportMatchForSense: match?.senseIndex,
+            reportMatchForField: match?.field,
+            scrollCoordinateSpace: scrollCoordinateSpaceName
+        )
+    }
+
     // Shared content for both scroll view variants (only rendered when page is settled)
     private var lexiconContent: some View {
-        LazyVStack(alignment: .leading, spacing: 16) {
-            // Only compute match location when needed (has search terms)
-            let matchLocation = needsScrollToMatch ? firstMatchLocation : nil
-
-            ForEach(parsedEntries) { data in
-                let isMatchEntry = matchLocation?.entryId == data.id
-                let matchSenseIndex = isMatchEntry ? matchLocation?.senseIndex : nil
-                let matchFieldName = isMatchEntry ? matchLocation?.field : nil
-
-                LexiconEntryView(
-                    entry: data.entry,
-                    senses: data.senses,
-                    translationId: translationId,
-                    onSearchStrongs: onSearchStrongs,
-                    onAnalyzeStrongs: onAnalyzeStrongs,
-                    onNavigateToVerse: onNavigateToVerse,
-                    baseFontSize: baseFontSize,
-                    hitCount: strongsHitCounts[data.entry.strongsId],
-                    isCurrentPage: true,  // Always true here since we only render when settled
-                    searchTerms: searchTerms,
-                    baseOffset: data.offset,
-                    sharedSheetState: $sheetState,
-                    sharedAllItems: $allItems,
-                    reportMatchForSense: matchSenseIndex,
-                    reportMatchForField: matchFieldName,
-                    scrollCoordinateSpace: scrollCoordinateSpaceName
-                )
-                .id(data.id)
-
-                if data.id != parsedEntries.last?.id {
+        // A row for each sense, not each entry: a long entry has fifty.
+        LazyVStack(alignment: .leading, spacing: LexiconEntryView.rowSpacing) {
+            ForEach(rows) { row in
+                if let part = row.part {
+                    self.part(part, of: parsedEntries[row.entry])
+                } else {
                     Divider()
                 }
             }
@@ -3563,7 +3623,8 @@ private let lexiconParsingQueue = DispatchQueue(label: "com.lampbible.lexiconPar
 class LexiconLoader: ObservableObject {
     @Published var cachedLexicons: [String] = []
     @Published var cachedParsedData: [LampExactID: [ParsedLexiconEntryData]] = [:]
-    @Published var cachedTotalCounts: [LampExactID: Int] = [:]
+    /// Every link on each lexicon's page, in order.
+    @Published var cachedLinkItems: [LampExactID: [LexiconTappableItem]] = [:]
     @Published var isLoading: Bool = true
     @Published var strongsHitCounts: [String: Int] = [:]  // Hit counts per Strong's number
     /// Where each lexicon's page opens, by the word's lettered numbers.
@@ -3607,7 +3668,7 @@ class LexiconLoader: ObservableObject {
             )
 
             var parsedDataByLexicon: [LampExactID: [ParsedLexiconEntryData]] = [:]
-            var totalCountsByLexicon: [LampExactID: Int] = [:]
+            var linkItemsByLexicon: [LampExactID: [LexiconTappableItem]] = [:]
             var targetsByLexicon: [LampExactID: LexiconSubMeaningPick.Target] = [:]
             var mappingsBySubKey: [String: [String]] = [:]
             func letteredTargets(_ subKey: String) -> [String] {
@@ -3631,7 +3692,7 @@ class LexiconLoader: ObservableObject {
                     runningOffset += countPopoverItemsInEntry(entry, hasSenses: hasSenses, senses: senses)
                 }
                 parsedDataByLexicon[LampExactID(lexiconKey)] = parsedData
-                totalCountsByLexicon[LampExactID(lexiconKey)] = runningOffset
+                linkItemsByLexicon[LampExactID(lexiconKey)] = parsedData.flatMap { $0.entry.linkItems(baseOffset: $0.offset) }
                 targetsByLexicon[LampExactID(lexiconKey)] = LexiconSubMeaningPick.target(
                     subKeys: subKeys, entries: parsedData, letteredTargets: letteredTargets
                 )
@@ -3642,7 +3703,7 @@ class LexiconLoader: ObservableObject {
                 guard let self, self.loadGeneration == generation else { return }
                 self.cachedLexicons = lexicons
                 self.cachedParsedData = parsedDataByLexicon
-                self.cachedTotalCounts = totalCountsByLexicon
+                self.cachedLinkItems = linkItemsByLexicon
                 self.subMeaningTargets = targetsByLexicon
                 self.isLoading = false
 
@@ -4012,7 +4073,7 @@ struct LexiconSheetView: View {
                         ForEach(Array(loader.cachedLexicons.enumerated()), id: \.offset) { index, lexiconKey in
                             LexiconPageView(
                                 parsedEntries: loader.cachedParsedData[LampExactID(lexiconKey)] ?? [],
-                                totalPopoverCount: loader.cachedTotalCounts[LampExactID(lexiconKey)] ?? 0,
+                                linkItems: loader.cachedLinkItems[LampExactID(lexiconKey)] ?? [],
                                 morphology: morphology,
                                 gloss: gloss,
                                 subMeaningTarget: loader.subMeaningTargets[LampExactID(lexiconKey)],
@@ -4064,7 +4125,7 @@ struct LexiconSheetView: View {
                     } else if let lexiconKey = loader.cachedLexicons.first {
                         LexiconPageView(
                             parsedEntries: loader.cachedParsedData[LampExactID(lexiconKey)] ?? [],
-                            totalPopoverCount: loader.cachedTotalCounts[LampExactID(lexiconKey)] ?? 0,
+                            linkItems: loader.cachedLinkItems[LampExactID(lexiconKey)] ?? [],
                             morphology: morphology,
                             gloss: gloss,
                             subMeaningTarget: loader.subMeaningTargets[LampExactID(lexiconKey)],

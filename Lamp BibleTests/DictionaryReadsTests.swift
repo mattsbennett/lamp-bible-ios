@@ -3,6 +3,9 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
+import os
+import SwiftUI
+import UIKit
 import XCTest
 @testable import Lamp_Bible
 
@@ -608,6 +611,243 @@ final class DictionaryReadsTests: XCTestCase {
             await job.run(nil)
             XCTAssertTrue(reached)
             XCTAssertFalse(store.isClaimed(.dictionary))
+        }
+    }
+}
+
+/// A long entry opens without holding the main thread: its links are placed
+/// in one reading of the text, its senses are rows built as they near the
+/// screen, and a long text is built and laid out on another thread. Work is
+/// counted, not timed.
+final class LexiconEntryRowTests: XCTestCase {
+    private func entry(_ key: String, in lexicon: String) throws -> LexiconEntry {
+        try XCTUnwrap(LexiconLookup.allEntries(for: key).first { $0.lexiconKey == lexicon }, "\(key) in \(lexicon)")
+    }
+
+    func testAllOfATextsLinksArePlacedInOneReadingOfIt() {
+        let words = (0..<300).map { "word\($0)" }
+        let text = words.joined(separator: " ")
+        var start = 0
+        let annotations = words.enumerated().map { index, word in
+            // The last offsets are broken: the words still find their place.
+            let broken = index >= 290 ? 10_000 : 0
+            defer { start += word.count + 1 }
+            return CommentaryAnnotation(
+                type: .strongs, start: start + broken, end: start + broken + word.count, text: word,
+                data: CommentaryAnnotationData(strongs: "H\(index + 1)")
+            )
+        }
+        let definition = LexiconDefinition(text: AnnotatedText(text: text, annotations: annotations), fontSize: 16, baseOffset: 7)
+        let readings = OSAllocatedUnfairLock(initialState: 0)
+        let drawn = AnnotationPlaces.$reading.withValue({ readings.withLock { $0 += 1 } }) { definition.drawn() }
+        XCTAssertEqual(readings.withLock { $0 }, 2, "Once to colour the links, once to number them")
+        XCTAssertEqual(drawn.items.map(\.index), Array(7..<307))
+        let string = text as NSString
+        XCTAssertEqual(definition.links().compactMap(\.range).map(string.substring(with:)), words)
+
+        readings.withLock { $0 = 0 }
+        let count = AnnotationPlaces.$reading.withValue({ readings.withLock { $0 += 1 } }) {
+            countPopoverItemsInField(.annotated(definition.text))
+        }
+        XCTAssertEqual(count, 300)
+        XCTAssertEqual(readings.withLock { $0 }, 1)
+    }
+
+    /// The numbers a row's links start from, and the page's list of them,
+    /// are what counting through the senses gives, whichever rows are built.
+    func testAnEntrysRowsNumberItsLinksAsTheyAreCounted() throws {
+        for (key, lexicon) in [
+            ("H3605", "bdb"), ("H6213", "bdb"), ("H1697", "bdb"), ("H1980", "bdb"), ("H3605", "strongs"),
+            ("G2316", "ubs_greek"), ("G1537", "tbesg"), ("G26", "strongs"),
+        ] {
+            let name = "\(key) in \(lexicon)"
+            let entry = try entry(key, in: lexicon)
+            XCTAssertEqual(entry.outline.rows.count, entry.parsedSenses.count, name)
+            XCTAssertEqual(entry.outline.rows.map(\.mark), DictionarySense.marks(for: entry.parsedSenses), name)
+            var next = 0
+            var drawn: [LexiconTappableItem] = []
+            for (row, sense) in zip(entry.outline.rows, entry.parsedSenses) {
+                XCTAssertEqual(row.shortDefinitionOffset, next, name)
+                let short = countPopoverItemsInField(sense.displayedShortDefinition(in: lexicon), references: sense.references)
+                XCTAssertEqual(row.definitionOffset, next + short, name)
+                for (field, offset) in [
+                    (row.shortDefinition, row.shortDefinitionOffset), (sense.definition, row.definitionOffset),
+                    (sense.derivation, row.derivationOffset),
+                ] {
+                    guard let field, field.hasAnnotations else { continue }
+                    drawn += LexiconDefinition(text: field.asAnnotatedText, fontSize: 16, sourceLexicon: lexicon,
+                                               baseOffset: 40 + offset).drawn().items
+                }
+                next += countPopoverItemsInSense(sense, in: lexicon)
+            }
+            XCTAssertEqual(next, countPopoverItemsInEntry(entry, hasSenses: true, senses: entry.parsedSenses), name)
+            XCTAssertEqual(entry.linkItems(baseOffset: 40), drawn, name)
+            XCTAssertEqual(drawn.map(\.index), Array(40..<40 + next), name)
+        }
+    }
+
+    func testOnlyALonePartOfSpeechIsLiftedToTheHeadword() {
+        func lifted(_ parts: [String?]) -> String? {
+            LexiconSenseOutline(parts.map { DictionarySense(partOfSpeech: $0, gloss: "g") }, in: "bdb").liftedPartOfSpeech
+        }
+        XCTAssertEqual(lifted(["noun", nil, ""]), "noun")
+        XCTAssertNil(lifted(["noun", "verb"]))
+        XCTAssertNil(lifted([nil, "verb"]))
+        XCTAssertNil(lifted([]))
+    }
+
+    // MARK: Drawn in a window
+
+    @MainActor
+    private func host(_ view: some View) -> UIWindow {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window.rootViewController = UIHostingController(rootView: view)
+        window.makeKeyAndVisible()
+        addTeardownBlock { @MainActor in window.isHidden = true }
+        return window
+    }
+
+    @MainActor
+    private func page(
+        _ entry: LexiconEntry, target: LexiconSubMeaningPick.Target? = nil, searchTerms: [String] = []
+    ) -> LexiconPageView {
+        LexiconPageView(
+            parsedEntries: [ParsedLexiconEntryData(entry: entry, senses: entry.parsedSenses, offset: 0)],
+            linkItems: entry.linkItems(baseOffset: 0), morphology: nil, subMeaningTarget: target, searchTerms: searchTerms
+        )
+    }
+
+    @MainActor
+    private func all<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
+        ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { all(type, in: $0) }
+    }
+
+    /// The texts on the page, built so far.
+    @MainActor
+    private func texts(in window: UIWindow) -> [UITextView] {
+        all(UITextView.self, in: window).filter { $0.textStorage.length > 0 && $0.bounds.height > 1 }
+    }
+
+    /// Where the words are on the screen, once they are drawn.
+    @MainActor
+    private func place(of words: String, in window: UIWindow) -> CGRect? {
+        for view in texts(in: window) {
+            let range = (view.textStorage.string as NSString).range(of: words)
+            guard range.location != NSNotFound, let start = view.position(from: view.beginningOfDocument, offset: range.location),
+                  let end = view.position(from: start, offset: 1), let text = view.textRange(from: start, to: end) else { continue }
+            return view.convert(view.firstRect(for: text), to: window)
+        }
+        return nil
+    }
+
+    @MainActor
+    func testALongEntryBuildsOnlyTheSensesNearTheScreen() async throws {
+        let entry = try entry("H6213", in: "bdb")
+        XCTAssertGreaterThan(entry.outline.rows.count, 40)
+        // The lexicon page, and an entry as the sheets over it host one.
+        for (name, view) in [
+            ("page", AnyView(page(entry))),
+            ("entry", AnyView(ScrollView { LexiconEntryView(entry: entry).padding(.horizontal, 20) })),
+        ] {
+            let window = host(view)
+            await until("the \(name) is drawn") { texts(in: window).count > 1 }
+            window.layoutIfNeeded()
+            XCTAssertLessThan(texts(in: window).count, entry.outline.rows.count / 2, name)
+
+            // The rest are built as they are scrolled to.
+            let last = try XCTUnwrap(entry.parsedSenses.last?.definitionText).prefix(12)
+            let scroll = try XCTUnwrap(all(UIScrollView.self, in: window).first { !($0 is UITextView) })
+            await until("the \(name)'s last sense is reached") {
+                scroll.contentOffset.y = min(scroll.contentOffset.y + 300, scroll.contentSize.height - scroll.bounds.height)
+                return place(of: String(last), in: window) != nil
+            }
+        }
+    }
+
+    @MainActor
+    func testALongTextIsBuiltAndLaidOutAwayFromTheMainThread() async throws {
+        let entry = try entry("H1980", in: "bdb")
+        let definition = try XCTUnwrap(entry.parsedSenses.first?.definition?.asAnnotatedText)
+        XCTAssertGreaterThan(definition.text.utf8.count, 40_000)
+        LexiconDefinition.builtOnMain.withLock { $0 = [] }
+        LexiconDefinition.longLines.withLock { $0 = (0, 0) }
+        let window = host(page(entry))
+        await until("the text is drawn") { texts(in: window).contains { $0.textStorage.length > 30_000 } }
+        XCTAssertEqual(LexiconDefinition.builtOnMain.withLock { $0.filter { $0 > LexiconDefinition.longLength } }, [])
+
+        // As high as an ordinary text view makes it.
+        let view = try XCTUnwrap(texts(in: window).first { $0.textStorage.length > 30_000 })
+        await until("the text has its size") { view.bounds.width > 300 }
+        let plain = UITextView(usingTextLayoutManager: false)
+        plain.isScrollEnabled = false
+        plain.textContainerInset = .zero
+        plain.textContainer.lineFragmentPadding = 0
+        plain.attributedText = view.attributedText
+        let fitting = plain.sizeThatFits(CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude))
+        XCTAssertEqual(view.bounds.height, fitting.height, accuracy: 0.01)
+        // Nor is it laid out again as the view takes it, is placed, asked
+        // for its size and scrolled.
+        let scroll = try XCTUnwrap(all(UIScrollView.self, in: window).first { !($0 is UITextView) })
+        scroll.contentOffset.y = scroll.contentSize.height / 2
+        window.layoutIfNeeded()
+        CATransaction.flush()
+        let lines = LexiconDefinition.longLines.withLock { $0 }
+        XCTAssertGreaterThan(lines.away, 500)
+        XCTAssertEqual(lines.main, 0)
+        XCTAssertTrue(view.isSelectable)
+        XCTAssertFalse(view.isEditable)
+    }
+
+    @MainActor
+    func testAPageOpensAtASenseNotYetBuilt() async throws {
+        let entry = try entry("H6213", in: "bdb")
+        let index = 30
+        let words = try XCTUnwrap(entry.parsedSenses[index].definitionText).prefix(14)
+        let window = host(page(entry, target: .init(entryID: entry.id, outlineRow: index)))
+        await until("the page opens at the sense") {
+            place(of: String(words), in: window).map { (0...160).contains($0.minY) } ?? false
+        }
+    }
+
+    /// The long text above the place is drawn only after the page has opened
+    /// there, and its height is a guess until then.
+    @MainActor
+    func testAPageOpensAtAnEntryBelowALongText() async throws {
+        let long = try entry("H1980", in: "bdb"), entry = try entry("H6213", in: "bdb")
+        let index = 30
+        let words = try XCTUnwrap(entry.parsedSenses[index].definitionText).prefix(14)
+        let window = host(LexiconPageView(
+            parsedEntries: [long, entry].map { ParsedLexiconEntryData(entry: $0, senses: $0.parsedSenses, offset: 0) },
+            linkItems: [], morphology: nil, subMeaningTarget: .init(entryID: entry.id, outlineRow: index)
+        ))
+        await until("the page opens at the sense") {
+            place(of: String(words), in: window).map { (0...160).contains($0.minY) } ?? false
+        }
+        // However long the text above took, the place is where it was.
+        for _ in 0..<40 { try await Task.sleep(for: .milliseconds(25)) }
+        let place = try XCTUnwrap(place(of: String(words), in: window))
+        XCTAssertTrue((0...160).contains(place.minY), "\(place)")
+    }
+
+    /// A match in a sense not yet built, and one deep in a single long text.
+    @MainActor
+    func testASearchsMatchFarDownAnEntryIsBroughtOnScreen() async throws {
+        for (key, row) in [("H6213", 25), ("H1980", 0)] {
+            let entry = try entry(key, in: "bdb")
+            // The first word met past the row, or past half of the one text,
+            // that nothing above it matches.
+            let texts = entry.parsedSenses.map { [$0.gloss, $0.definitionText].compactMap(\.self).joined(separator: " ") }
+            let below = row > 0 ? texts[row...].joined(separator: " ") : String(texts[0].suffix(texts[0].count / 2))
+            let above = row > 0 ? texts[..<row].joined(separator: " ") : String(texts[0].prefix(texts[0].count / 2))
+            let word = try XCTUnwrap(below.split(separator: " ").map(String.init).first { word in
+                word.count > 5 && word.allSatisfy { $0.isASCII && $0.isLetter } && !LexiconSearchMarks.matches([word], above)
+            }, key)
+            let window = host(page(entry, searchTerms: [word]))
+            await until("“\(word)” in \(key) is on screen") {
+                place(of: word, in: window).map { (0...700).contains($0.midY) } ?? false
+            }
+            window.isHidden = true
         }
     }
 }

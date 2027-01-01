@@ -578,7 +578,7 @@ struct DictionaryArticlePageView: View {
                         if let actions, actions.offers(page.pin) {
                             StudyArticleButtons(actions: actions, item: page.pin, place: place)
                         }
-                        LexiconEntryView(entry: lexicon, senses: page.senses, translationId: translationID,
+                        LexiconEntryView(entry: lexicon, translationId: translationID,
                                          onNavigateToVerse: navigate, baseFontSize: text.size)
                             .id(-1)
                     } else {

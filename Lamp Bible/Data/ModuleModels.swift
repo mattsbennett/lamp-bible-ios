@@ -1862,20 +1862,45 @@ extension AnnotatedText {
         return AnnotatedText(text: text, annotations: annotations, footnoteRefs: footnoteRefs)
     }
 
-    /// Where an annotation falls in the text. Its offsets count Unicode
-    /// scalars. With `byText`, a stretch that doesn't read as the
-    /// annotation's own `text` gives way to the place nearest it where that
-    /// text does appear, as core reads a dictionary: offsets counted another
-    /// way drift across pointed Hebrew, and the words still find their place.
+    /// Where one annotation falls in the text. For all of a text's, make one
+    /// `AnnotationPlaces`: this reads the whole text on each call.
+    func nsRange(of annotation: CommentaryAnnotation, byText: Bool = false) -> NSRange? {
+        AnnotationPlaces(text).nsRange(of: annotation, byText: byText)
+    }
+}
+
+/// Where a text's annotations fall in it, the text read once for all of them.
+/// A long BDB entry has 40,000 letters and 3,000 links, and reading it again
+/// for each link takes seconds.
+struct AnnotationPlaces {
+    private let offsets: LampVerseOffsets
+    private let string: NSString
+
+    #if DEBUG
+    /// For a test to count the texts read.
+    @TaskLocal static var reading: (@Sendable () -> Void)?
+    #endif
+
+    init(_ text: String) {
+        #if DEBUG
+        Self.reading?()
+        #endif
+        offsets = LampVerseOffsets(text)
+        string = text as NSString
+    }
+
+    /// An annotation's offsets count Unicode scalars. With `byText`, a
+    /// stretch that doesn't read as the annotation's own `text` gives way to
+    /// the place nearest it where that text does appear, as core reads a
+    /// dictionary: offsets counted another way drift across pointed Hebrew,
+    /// and the words still find their place.
     func nsRange(of annotation: CommentaryAnnotation, byText: Bool = false) -> NSRange? {
         // Code points, a range inside a letter taking the whole letter
-        let offsets = LampVerseOffsets(text)
         var given: NSRange?
         if annotation.start >= 0, annotation.start < annotation.end, annotation.end <= offsets.scalarCount {
             given = offsets.utf16Range(fromScalar: annotation.start, to: annotation.end)
         }
         guard byText, let expected = annotation.text, !expected.isEmpty else { return given }
-        let string = text as NSString
         if let given, string.substring(with: given) == expected { return given }
 
         let anchor = given?.location ?? min(max(annotation.start, 0), string.length)

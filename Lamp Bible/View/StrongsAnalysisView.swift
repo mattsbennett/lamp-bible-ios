@@ -2524,7 +2524,6 @@ struct StrongsDefinitionPage: View {
                             ForEach(entries.filter { LampExactID.same($0.lexiconKey, shownLexicon) }) { entry in
                                 LexiconEntryView(
                                     entry: entry,
-                                    senses: entry.parsedSenses,
                                     translationId: translationId,
                                     onNavigateToVerse: onNavigateToVerse,
                                     // The tool panel's size, as every dictionary
