@@ -30,7 +30,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// it is named rather than walked.
     private static let handMaintained: [(name: String, directories: [String], shared: Set<String>)] = [
         ("Lamp Bible", ["Lamp Bible"], ["WidgetSharedModels.swift"]),
-        ("Lamp BibleTests", ["Lamp BibleTests"], []),
+        ("Lamp BibleTests", ["Lamp BibleTests"], ["LampFileSummary.swift"]),
         ("Lamp BibleUITests", ["Lamp BibleUITests"], []),
     ]
 
@@ -2513,12 +2513,34 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
-    /// The widget is left out of the reconciliation above because Xcode keeps
-    /// its group in sync with the folder itself, so there is no hand-written
+    /// The extensions are left out of the reconciliation above because Xcode keeps
+    /// their groups in sync with the folders themselves, so there is no hand-written
     /// list to drift. If another target is ever converted the same way, it
     /// belongs here and not in `handMaintained`.
-    func testOnlyTheWidgetIsKeptInSyncByXcode() throws {
-        XCTAssertEqual(try synchronizedTargets(in: try projectFile()), ["LampBibleWidgetExtension"])
+    func testOnlyTheExtensionsAreKeptInSyncByXcode() throws {
+        XCTAssertEqual(try synchronizedFolders(in: try projectFile()), [
+            "LampBibleWidgetExtension": ["LampBibleWidget"],
+            "LampFilePreviewExtension": ["LampFilePreview"],
+        ])
+    }
+
+    /// Conforming to Quick Look's protocol isn't enough to keep the framework
+    /// in a Release build. Without the link the extension crashes as it starts.
+    func testTheFilePreviewLinksQuickLook() throws {
+        let project = try projectFile()
+        let target = try XCTUnwrap(nativeTargets(in: project).first { $0.name == "LampFilePreviewExtension" })
+        let phase = try XCTUnwrap(capture(#"([0-9A-Fa-f]{24}) /\* Frameworks \*/"#, in: target.body).first)[1]
+        XCTAssertEqual(try files(inPhase: phase, of: project), ["QuickLook.framework"])
+    }
+
+    func testTheAppEmbedsBothExtensions() throws {
+        let project = try projectFile()
+        let target = try XCTUnwrap(nativeTargets(in: project).first { $0.name == "Lamp Bible" })
+        let phase = try XCTUnwrap(capture(#"([0-9A-Fa-f]{24}) /\* Embed Foundation Extensions \*/"#, in: target.body).first)[1]
+        XCTAssertEqual(
+            Set(try files(inPhase: phase, of: project)),
+            ["LampBibleWidgetExtension.appex", "LampFilePreviewExtension.appex"]
+        )
     }
 
     /// The guards above pass trivially against a project they failed to read,
@@ -2533,7 +2555,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(compiled["Lamp BibleTests"]).contains("WritingStoreTests.swift"))
         XCTAssertGreaterThan(try swiftFileNames(under: "Lamp Bible").count, 50)
         XCTAssertEqual(Set(compiled.keys), [
-            "Lamp Bible", "Lamp BibleTests", "Lamp BibleUITests", "LampBibleWidgetExtension",
+            "Lamp Bible", "Lamp BibleTests", "Lamp BibleUITests", "LampBibleWidgetExtension", "LampFilePreviewExtension",
         ])
     }
 
@@ -2598,10 +2620,31 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
-    private func synchronizedTargets(in project: String) throws -> Set<String> {
-        Set(try nativeTargets(in: project)
-            .filter { $0.body.contains("fileSystemSynchronizedGroups") }
-            .map(\.name))
+    /// Target name to the folders Xcode keeps it in sync with.
+    private func synchronizedFolders(in project: String) throws -> [String: [String]] {
+        var path: [String: String] = [:]
+        for group in try capture(
+            #"([0-9A-Fa-f]{24}) /\* [^*]* \*/ = \{\s*isa = PBXFileSystemSynchronizedRootGroup;.*?path = "?([^";\n]+)"?;"#,
+            in: project, acrossLines: true
+        ) {
+            path[group[1]] = group[2]
+        }
+        var folders: [String: [String]] = [:]
+        for target in try nativeTargets(in: project) {
+            guard let list = try capture(
+                #"fileSystemSynchronizedGroups = \((.*?)\);"#, in: target.body, acrossLines: true
+            ).first else { continue }
+            folders[target.name] = try capture(#"([0-9A-Fa-f]{24})"#, in: list[1]).compactMap { path[$0[1]] }
+        }
+        return folders
+    }
+
+    private func files(inPhase phase: String, of project: String) throws -> [String] {
+        let name = try fileNameOfBuildFile(in: project)
+        let body = try XCTUnwrap(capture(
+            phase + #" /\* [^*]* \*/ = \{\s*isa = PBX\w+BuildPhase;(.*?)\n\t\t\};"#, in: project, acrossLines: true
+        ).first)[1]
+        return try capture(#"([0-9A-Fa-f]{24}) /\*"#, in: body).compactMap { name[$0[1]] }
     }
 
     private func swiftFileNames(under directory: String) throws -> Set<String> {

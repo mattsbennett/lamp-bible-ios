@@ -38633,3 +38633,169 @@ extension FinalConversionTests {
         for url in running.keys { XCTAssertTrue(TemporaryFileSweeper.isLeftover(named: url.lastPathComponent)) }
     }
 }
+
+/// What the Quick Look preview says of a shared file.
+final class LampFileSummaryTests: XCTestCase {
+    private var folder: URL!
+
+    override func setUpWithError() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: folder) }
+
+    private func module(_ name: String, _ sql: String) throws -> URL {
+        let database = folder.appendingPathComponent(name + ".sqlite")
+        try DatabaseQueue(path: database.path).write { try $0.execute(sql: sql) }
+        let file = folder.appendingPathComponent(name + ".lamp")
+        try LampZlib.compress(fileAt: database, to: file)
+        return file
+    }
+
+    func testNamesAModuleByItsTitleAndKind() throws {
+        let translation = LampFileSummary(reading: try module("T", """
+            CREATE TABLE translation_meta (id TEXT, name TEXT);
+            INSERT INTO translation_meta VALUES ('T', 'Home Translation')
+            """))
+        XCTAssertEqual(translation.title, "Home Translation")
+        XCTAssertEqual(translation.kind, "Bible translation")
+
+        // A series is named, not its first volume.
+        let series = LampFileSummary(reading: try module("S", """
+            CREATE TABLE commentary_books (title TEXT); INSERT INTO commentary_books VALUES ('Genesis');
+            CREATE TABLE series_meta (id TEXT, name TEXT); INSERT INTO series_meta VALUES ('S', 'Home Series')
+            """))
+        XCTAssertEqual(series.title, "Home Series")
+        XCTAssertEqual(series.kind, "Commentary")
+    }
+
+    func testAFileItCannotReadKeepsItsFilename() throws {
+        let damaged = folder.appendingPathComponent("Damaged.lamp")
+        try Data("not a module".utf8).write(to: damaged)
+        XCTAssertEqual(LampFileSummary(reading: damaged), LampFileSummary(named: damaged))
+        XCTAssertEqual(LampFileSummary(reading: damaged).title, "Damaged")
+
+        let untitled = LampFileSummary(reading: try module("Untitled", "CREATE TABLE plans (id TEXT, name TEXT)"))
+        XCTAssertEqual(untitled.title, "Untitled")
+        XCTAssertEqual(untitled.kind, "Reading plan")
+
+        let writing = folder.appendingPathComponent("Psalm 23.lamp")
+        try Data(#"{"title":"x"}"#.utf8).write(to: writing)
+        XCTAssertEqual(LampFileSummary(reading: writing).kind, "Writing")
+        XCTAssertEqual(LampFileSummary(reading: writing).title, "Psalm 23")
+
+        // With pictures, a writing is a zip.
+        let pictured = folder.appendingPathComponent("Psalm 24.lamp")
+        try Data([0x50, 0x4B, 0x03, 0x04, 0x14, 0x00]).write(to: pictured)
+        XCTAssertEqual(LampFileSummary(reading: pictured).kind, "Writing")
+    }
+
+    func testStopsUnpackingAtItsLimitAndLeavesNothingBehind() throws {
+        let file = try module("Large", """
+            CREATE TABLE plans (id TEXT, name TEXT, filler BLOB);
+            INSERT INTO plans VALUES ('L', 'Large Plan', zeroblob(200000))
+            """)
+        let temporary = folder.appendingPathComponent("temporary")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        XCTAssertEqual(LampFileSummary(reading: file, mostUnpacked: 50_000, in: temporary), LampFileSummary(named: file))
+        XCTAssertEqual(LampFileSummary(reading: file, in: temporary).title, "Large Plan")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temporary.path), [])
+    }
+
+    func testClearsWhatAnInterruptedPreviewLeftAndNothingElse() throws {
+        let file = folder.appendingPathComponent("Psalm 23.lamp")
+        try Data("{}".utf8).write(to: file)
+        let temporary = folder.appendingPathComponent("temporary")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        for (name, age) in [("lamp-preview-old.sqlite", 3600.0), ("lamp-preview-now.sqlite", 5), ("other.sqlite", 3600)] {
+            let left = temporary.appendingPathComponent(name)
+            try Data("x".utf8).write(to: left)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: left.path)
+        }
+        _ = LampFileSummary(reading: file, in: temporary)
+        XCTAssertEqual(
+            Set(try FileManager.default.contentsOfDirectory(atPath: temporary.path)), ["lamp-preview-now.sqlite", "other.sqlite"]
+        )
+    }
+
+    func testAnOverlongNameIsCutOrLeftOut() throws {
+        // One letter under many marks is a single Character.
+        let marked = LampFileSummary(reading: try module("Marked", """
+            CREATE TABLE plans (id TEXT, name TEXT);
+            INSERT INTO plans VALUES ('M', 'a' || replace(hex(zeroblob(5000)), '0', char(769)))
+            """))
+        XCTAssertEqual(marked.title.unicodeScalars.count, 200)
+
+        let huge = LampFileSummary(reading: try module("Huge", """
+            CREATE TABLE plans (id TEXT, name TEXT);
+            INSERT INTO plans VALUES ('H', hex(zeroblob(2000000)))
+            """))
+        XCTAssertEqual(huge, { var plan = LampFileSummary(named: folder.appendingPathComponent("Huge.lamp")); plan.kind = "Reading plan"; return plan }())
+    }
+
+    /// Made by core's own compiler, so a renamed table or column fails here.
+    func testNamesWhatTheCompilerWrites() throws {
+        let sources = [
+            ("notes", "Study Notes", "Notes", """
+                {"meta": {"schemaVersion": "1.0", "id": "notes", "type": "notes", "name": "Study Notes"},
+                 "book": "Gen", "bookNumber": 1,
+                 "chapters": [{"chapter": 1, "verses": [{"sv": 1001001, "commentary": {"text": "In the beginning"}}]}]}
+                """),
+            ("highlights", "Study Highlights", "Highlights", """
+                {"meta": {"schemaVersion": "1.0", "id": "highlights", "type": "highlights", "name": "Study Highlights",
+                          "translationId": "BSB"},
+                 "verses": [{"ref": 43003016, "highlights": [{"sc": 0, "ec": 3, "style": 0, "color": "#ffcc00"}]}]}
+                """),
+            ("devotional", "On Rest", "Writing", """
+                {"meta": {"schemaVersion": "1.0", "id": "devotional", "type": "devotional", "title": "On Rest"},
+                 "content": [{"type": "paragraph", "content": {"text": "Be still."}}]}
+                """),
+        ]
+        for (id, title, kind, json) in sources {
+            let file = folder.appendingPathComponent(id + ".lamp")
+            _ = try LampModuleCompiler().compile(
+                data: Data(json.utf8), sourceFilename: id + ".json", destinationURL: file
+            )
+            let summary = LampFileSummary(reading: file)
+            XCTAssertEqual(summary.title, title)
+            XCTAssertEqual(summary.kind, kind)
+        }
+    }
+
+    func testAnExportOfHighlightsIsNotNamedAfterItsFirstSet() throws {
+        let export = LampFileSummary(reading: try module("E", """
+            CREATE TABLE module_meta (id TEXT, name TEXT); INSERT INTO module_meta VALUES ('highlights', 'My Highlights');
+            CREATE TABLE highlight_sets (id TEXT, name TEXT); INSERT INTO highlight_sets VALUES ('1', 'Promises'), ('2', 'Psalms')
+            """))
+        XCTAssertEqual(export.title, "My Highlights")
+        XCTAssertEqual(export.kind, "Highlights")
+    }
+
+    func testASeriesWithoutANameIsNotNamedAfterItsFirstVolume() throws {
+        let series = LampFileSummary(reading: try module("Unnamed", """
+            CREATE TABLE series_meta (id TEXT, name TEXT); INSERT INTO series_meta VALUES ('S', '');
+            CREATE TABLE commentary_books (title TEXT); INSERT INTO commentary_books VALUES ('Genesis')
+            """))
+        XCTAssertEqual(series.title, "Unnamed")
+        XCTAssertEqual(series.kind, "Commentary")
+    }
+
+    func testAViewNeverSuppliesTheName() throws {
+        let notes = LampFileSummary(reading: try module("Viewed", """
+            CREATE TABLE note_entries (id TEXT); CREATE VIEW module_meta AS SELECT 'From a view' AS name
+            """))
+        XCTAssertEqual(notes.title, "Viewed")
+        XCTAssertEqual(notes.kind, "Notes")
+    }
+
+    func testCountsTheModulesInABundle() throws {
+        let members = try ["A", "B"].map { name in
+            (file: try module(name, "CREATE TABLE plans (id TEXT, name TEXT)"), name: name + ".lamp")
+        }
+        let bundle = folder.appendingPathComponent("Two.lampbundle")
+        try LampModuleBundle.write(members, to: bundle)
+        XCTAssertEqual(LampFileSummary(reading: bundle).kind, "2 modules")
+        XCTAssertEqual(LampFileSummary(reading: bundle).title, "Two")
+    }
+}

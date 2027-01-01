@@ -45,6 +45,7 @@ Inside this repository:
 
 - `Lamp Bible/` — the app: `View/` (SwiftUI screens), `Data/` (storage, modules, sync), `Presentation/` (decks and the remote), `Utility/`, and `Resources/`.
 - `LampBibleWidget/` — the Today readings widget. `Shared/` holds the models the app and widget share through the `group.com.neus.lampbible` app group.
+- `LampFilePreview/` — the Quick Look extension that names a `.lamp` file when it is tapped, in Messages for example.
 - `tiptap-editor/` — source for the web-based notes editor, built into `Lamp Bible/Resources/TipTapEditor/index.html`.
 - `Lamp BibleTests/`, `Lamp BibleUITests/` — unit and UI tests.
 - `Documentation/` — file formats, such as the [notes and devotionals import/export format](Documentation/ImportExportFormats.md).
