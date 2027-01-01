@@ -604,7 +604,16 @@ final class WithdrawnCopyTests: XCTestCase {
             if wipes {
                 SyncCoordinator.commitWipe(of: here.store, manager: ModuleSyncManager.forPass(in: here.store))
             } else {
-                try await run(at: start + 6 + 24 * hour)
+                // With the day gone, the first opening notes the time and
+                // later ones keep it, however short each is.
+                let overdue = start + 6 + 24 * hour
+                for time in [overdue, overdue + 60_000, overdue + 119_999] {
+                    try await run(at: time)
+                    XCTAssertEqual(try Data(contentsOf: file), agreed)
+                    let kept = try here.store.fileRecords().sources[source]?.namedCopies
+                    XCTAssertEqual(kept, [notes: .init(revision: theirs, since: start + 5, overdueSince: overdue)])
+                }
+                try await run(at: overdue + 24 * hour)
                 XCTAssertNotEqual(try Data(contentsOf: file), agreed)
             }
             XCTAssertNil(checks.lateCopies, "wipes: \(wipes)")

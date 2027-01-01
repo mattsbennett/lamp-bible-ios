@@ -160,7 +160,8 @@ class SyncCoordinator: ObservableObject {
     /// and only a pass that finishes settles it (`passFinished`).
     func oweAnotherPass(at source: String, now: ContinuousClock.Instant = .now) {
         guard LampExactID.same(source, moveSource.withLock({ $0 })), anotherPass == nil else { return }
-        anotherPass = (now + .seconds(120), .seconds(120))
+        let wait = Duration.seconds(LampSyncFilePlan.firstRetryInterval)
+        anotherPass = (now + wait, wait)
     }
 
     /// A pass at `source` ended beside copies iCloud keeps of the bundle. One
