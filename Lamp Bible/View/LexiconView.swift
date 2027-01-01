@@ -1903,6 +1903,8 @@ final class LexiconLaidOutText: @unchecked Sendable {
     private let stack = LexiconTextStack()
     /// The view that has the stack, which can serve only one.
     @MainActor private weak var host: LexiconLaidOutTextHost?
+    /// What was selected in the view this one's replaces.
+    @MainActor private var selection: NSRange?
 
     #if DEBUG
     /// Called with each width once its text is built, before it is laid out,
@@ -1938,7 +1940,19 @@ final class LexiconLaidOutText: @unchecked Sendable {
         if let host { return host }
         let made = LexiconLaidOutTextHost(TappableTextView(stack: stack), size: size)
         host = made
+        if let selection {
+            made.textView.selectedRange = selection
+            made.isSelecting = true
+        }
+        selection = nil
         return made
+    }
+
+    /// Takes over what is selected in the same text at another width.
+    @MainActor fileprivate func takeSelection(from last: LexiconLaidOutText?) {
+        guard let last, last.definition == definition, let view = last.host?.textView, view.isFirstResponder,
+              view.selectedRange.length > 0 else { return }
+        selection = view.selectedRange
     }
 }
 
@@ -1947,6 +1961,8 @@ final class LexiconLaidOutText: @unchecked Sendable {
 /// on the main thread.
 private final class LexiconLaidOutTextHost: UIView {
     let textView: TappableTextView
+    /// Whether to show a selection, which only the first responder does.
+    var isSelecting = false
 
     init(_ textView: TappableTextView, size: CGSize) {
         self.textView = textView
@@ -1959,6 +1975,13 @@ private final class LexiconLaidOutTextHost: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard isSelecting, window != nil else { return }
+        isSelecting = false
+        textView.becomeFirstResponder()
+    }
+
     // A sense's mark stands on the first line.
     override var forFirstBaselineLayout: UIView { textView }
     override var forLastBaselineLayout: UIView { textView }
@@ -1966,34 +1989,47 @@ private final class LexiconLaidOutTextHost: UIView {
 
 /// Lets a page keep in view what it opened at, a search's match or a word's
 /// sense: a long text above it takes its real height only once it is laid
-/// out. Once the person scrolls, the page is theirs.
+/// out. Once the person scrolls, the page is theirs, and with VoiceOver
+/// running it is theirs as soon as it has opened.
 @MainActor @Observable final class LexiconPageHold {
     /// How many long texts have taken their real height.
     private(set) var textsDrawn = 0
     @ObservationIgnored var isLetGo = false
-    /// The page's long texts as last laid out, by their rows. A row scrolled
-    /// far off is built again when it comes back, and finds its text here.
-    @ObservationIgnored private var texts: [String: [LexiconLaidOutText]] = [:]
+    /// Each field's long text as last laid out. A row scrolled far off is
+    /// built again when it comes back, and finds its text here.
+    @ObservationIgnored private var texts: [String: LexiconLaidOutText] = [:]
+    /// Whether the page has come to where it opens.
+    @ObservationIgnored var isPlaced = false
+    @ObservationIgnored static var isVoiceOverRunning = { UIAccessibility.isVoiceOverRunning }
 
-    fileprivate func text(of definition: LexiconDefinition, in row: String) -> LexiconLaidOutText? {
-        texts[row]?.first { $0.definition == definition }
+    func text(of definition: LexiconDefinition, in field: String) -> LexiconLaidOutText? {
+        texts[field].flatMap { $0.definition == definition ? $0 : nil }
     }
 
-    fileprivate func keep(_ text: LexiconLaidOutText, in row: String) {
-        texts[row, default: []].removeAll { $0.definition == text.definition }
-        texts[row, default: []].append(text)
+    func keep(_ text: LexiconLaidOutText, in field: String) {
+        texts[field] = text
+        // VoiceOver may be reading any part of a page already in its place.
+        if isPlaced, Self.isVoiceOverRunning() { isLetGo = true }
         if !isLetGo { textsDrawn += 1 }
     }
 }
 
-/// The row of a page that a definition is in.
-struct LexiconPageRow {
+/// The field of a page that a definition is drawn in.
+struct LexiconPageField {
     let hold: LexiconPageHold
     let id: String
 }
 
 extension EnvironmentValues {
-    @Entry var lexiconPageRow: LexiconPageRow?
+    @Entry var lexiconPageField: LexiconPageField?
+}
+
+private extension View {
+    /// A field of an entry, which its page scrolls to by this ID. An entry
+    /// in a sheet has no page to keep its texts.
+    func lexiconField(_ id: String, in hold: LexiconPageHold?) -> some View {
+        self.id(id).environment(\.lexiconPageField, hold.map { LexiconPageField(hold: $0, id: id) })
+    }
 }
 
 /// A definition with tappable references: a short one drawn with its row, a
@@ -2010,7 +2046,7 @@ private struct LexiconDefinitionText: View {
         let width: CGFloat
     }
     @Environment(\.displayScale) private var displayScale
-    @Environment(\.lexiconPageRow) private var pageRow
+    @Environment(\.lexiconPageField) private var pageField
     @State private var width: CGFloat?
     @State private var laidOut: LexiconLaidOutText?
 
@@ -2018,7 +2054,7 @@ private struct LexiconDefinitionText: View {
     /// until it is laid out as asked for now.
     private var shown: LexiconLaidOutText? {
         if let laidOut, laidOut.definition.text.text == definition.text.text { return laidOut }
-        return pageRow.flatMap { $0.hold.text(of: definition, in: $0.id) }
+        return pageField.flatMap { $0.hold.text(of: definition, in: $0.id) }
     }
 
     var body: some View {
@@ -2050,9 +2086,10 @@ private struct LexiconDefinitionText: View {
                 }
                 let made = await LexiconLaidOutText.make(request.definition, width: request.width, scale: displayScale)
                 guard let made, !Task.isCancelled else { return }
+                made.takeSelection(from: shown)
                 laidOut = made
                 onItemsParsed(made.items)
-                if let pageRow { pageRow.hold.keep(made, in: pageRow.id) }
+                if let pageField { pageField.hold.keep(made, in: pageField.id) }
             }
         } else {
             AnnotatedDefinitionTextView(
@@ -2359,6 +2396,8 @@ struct LexiconEntryView: View {
     var sharedSheetState: Binding<LexiconSheetState?>? = nil
     /// Every link of the page, in order, for the sheet's previous and next.
     var sharedAllItems: [LexiconTappableItem]? = nil
+    /// The page it is a part of, if it is one's.
+    var hold: LexiconPageHold? = nil
 
     // Scroll-to-match support: which sense/field should report its match offset
     var reportMatchForSense: Int? = nil  // Sense index (0-based) that should report
@@ -2537,7 +2576,7 @@ struct LexiconEntryView: View {
                     shouldReportMatchOffset: reportMatchForSense == nil && reportMatchForField == "entry-gloss",
                     scrollCoordinateSpace: scrollCoordinateSpace
                 )
-                .id("\(entry.id)-entry-gloss")
+                .lexiconField("\(entry.id)-entry-gloss", in: hold)
             }
 
             // Top-level definition (for entries without multiple senses)
@@ -2558,7 +2597,7 @@ struct LexiconEntryView: View {
                     shouldReportMatchOffset: reportMatchForSense == nil && reportMatchForField == "entry-def",
                     scrollCoordinateSpace: scrollCoordinateSpace
                 )
-                .id("\(entry.id)-entry-def")
+                .lexiconField("\(entry.id)-entry-def", in: hold)
             }
 
             // The senses follow, each a row of its own, closer to their
@@ -2600,7 +2639,7 @@ struct LexiconEntryView: View {
                     )
                 }
                 .padding(.top, 10)
-                .id("\(entry.id)-entry-deriv")
+                .lexiconField("\(entry.id)-entry-deriv", in: hold)
             }
         }
     }
@@ -2622,6 +2661,7 @@ struct LexiconEntryView: View {
             baseOffset: baseOffset,
             sharedSheetState: sharedSheetState,
             sharedAllItems: sharedAllItems,
+            hold: hold,
             reportMatchForField: reportMatchForSense == index ? reportMatchForField : nil,
             scrollCoordinateSpace: scrollCoordinateSpace
         )
@@ -2811,6 +2851,8 @@ struct UserDictionarySenseView: View {
     var sharedSheetState: Binding<LexiconSheetState?>? = nil
     /// Every link of the page, in order, for the sheet's previous and next.
     var sharedAllItems: [LexiconTappableItem]? = nil
+    /// The page it is a part of, if it is one's.
+    var hold: LexiconPageHold? = nil
 
     // Scroll-to-match support: which field (if any) should report its match offset
     var reportMatchForField: String? = nil  // "gloss", "shortDefinition", "definition", "usage", "derivation", or "translationUsage-{version}"
@@ -2862,7 +2904,7 @@ struct UserDictionarySenseView: View {
                             shouldReportMatchOffset: reportMatchForField == "gloss",
                             scrollCoordinateSpace: scrollCoordinateSpace
                         )
-                        .id("\(entryId)-sense-\(senseIndex)-gloss")
+                        .lexiconField("\(entryId)-sense-\(senseIndex)-gloss", in: hold)
                     }
 
                     // UBS Greek gives the meaning here and translators' notes below.
@@ -2884,7 +2926,7 @@ struct UserDictionarySenseView: View {
                             scrollCoordinateSpace: scrollCoordinateSpace,
                             sourceLexicon: sourceLexicon
                         )
-                        .id("\(entryId)-sense-\(senseIndex)-shortDefinition")
+                        .lexiconField("\(entryId)-sense-\(senseIndex)-shortDefinition", in: hold)
                     }
 
                     // Full definition - supports both v1.0 plain text and v2.0 annotated text
@@ -2906,7 +2948,7 @@ struct UserDictionarySenseView: View {
                             scrollCoordinateSpace: scrollCoordinateSpace,
                             sourceLexicon: sourceLexicon
                         )
-                        .id("\(entryId)-sense-\(senseIndex)-definition")
+                        .lexiconField("\(entryId)-sense-\(senseIndex)-definition", in: hold)
                     }
 
                     // Usage - plain text, no scroll-to-match needed (short field)
@@ -2941,7 +2983,7 @@ struct UserDictionarySenseView: View {
                                 sourceLexicon: sourceLexicon
                             )
                         }
-                        .id("\(entryId)-sense-\(senseIndex)-derivation")
+                        .lexiconField("\(entryId)-sense-\(senseIndex)-derivation", in: hold)
                     }
 
                     // Translation usages from Bible versions
@@ -2991,7 +3033,7 @@ struct UserDictionarySenseView: View {
                                     )
                                 }
                             }
-                            .id("\(entryId)-sense-\(senseIndex)-translationUsage-\(usage.version)")
+                            .lexiconField("\(entryId)-sense-\(senseIndex)-translationUsage-\(usage.version)", in: hold)
                         }
                     }
                 }
@@ -3453,9 +3495,13 @@ struct LexiconPageView: View {
             // until it has built those near the place.
             .task(id: subMeaningTarget) {
                 hold.isLetGo = false
+                hold.isPlaced = false
                 scrollToTarget(proxy)
                 do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
                 scrollToTarget(proxy)
+                // A long text above is most often drawn by then.
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                hold.isPlaced = true
             }
             .onChange(of: hold.textsDrawn) { scrollToTarget(proxy) }
             // The page's own scrolls are not animated.
@@ -3500,6 +3546,7 @@ struct LexiconPageView: View {
             .task {
                 guard !hasScrolledToMatch else { return }
                 hasScrolledToMatch = true
+                defer { hold.isPlaced = true }
                 let (terms, entries) = (searchTerms, parsedEntries)
                 let found = await Task.detached(priority: .userInitiated) { Self.firstMatch(of: terms, in: entries) }.value
                 matchLocation = found
@@ -3584,6 +3631,7 @@ struct LexiconPageView: View {
             baseOffset: data.offset,
             sharedSheetState: $sheetState,
             sharedAllItems: linkItems,
+            hold: hold,
             reportMatchForSense: match?.senseIndex,
             reportMatchForField: match?.field,
             scrollCoordinateSpace: scrollCoordinateSpaceName
@@ -3597,7 +3645,6 @@ struct LexiconPageView: View {
             ForEach(rows) { row in
                 if let part = row.part {
                     self.part(part, of: parsedEntries[row.entry])
-                        .environment(\.lexiconPageRow, LexiconPageRow(hold: hold, id: row.id))
                 } else {
                     Divider()
                 }

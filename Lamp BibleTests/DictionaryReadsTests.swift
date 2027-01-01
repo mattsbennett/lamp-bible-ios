@@ -793,7 +793,9 @@ final class LexiconEntryRowTests: XCTestCase {
             let held = DispatchSemaphore(value: 0)
             let widths = OSAllocatedUnfairLock(initialState: [CGFloat]())
             whenBuilt { width in
-                if widths.withLock({ $0.append(width); return $0.count }) > 1 { _ = held.wait(timeout: .now() + 20) }
+                widths.withLock { $0.append(width) }
+                // Only the last: a few waiting at once would leave no thread for it.
+                if width > 400 { _ = held.wait(timeout: .now() + 20) }
             }
             func long() -> UITextView? { texts(in: window).first { $0.textStorage.length > 10_000 } }
             let window = host(page)
@@ -937,6 +939,34 @@ final class LexiconEntryRowTests: XCTestCase {
         XCTAssertEqual(end.offset, offset, accuracy: 1)
     }
 
+    /// With VoiceOver on, which may be reading any part of it, a page that
+    /// has opened isn't moved again.
+    @MainActor
+    func testAnOpenedPageIsNotMovedWhileVoiceOverRuns() async throws {
+        let running = LexiconPageHold.isVoiceOverRunning
+        LexiconPageHold.isVoiceOverRunning = { true }
+        defer { LexiconPageHold.isVoiceOverRunning = running }
+        let (name, page) = try XCTUnwrap(pagesOpeningUnderALongText().last)
+        XCTAssertEqual(name, "tall, match in the same sense")
+        var offset: CGFloat = 0
+        let end = try await settledPlace(of: "yielding", on: page) { offset = $0.contentOffset.y }
+        XCTAssertGreaterThan(offset, 1000)
+        XCTAssertEqual(end.offset, offset, accuracy: 1)
+
+        // Both kinds of page settle by this count, and only until they open.
+        let made = await LexiconLaidOutText.make(
+            LexiconDefinition(text: AnnotatedText(text: Self.thin), fontSize: 16), width: 300, scale: 3
+        )
+        let text = try XCTUnwrap(made)
+        let hold = LexiconPageHold()
+        hold.keep(text, in: "field")
+        XCTAssertEqual(hold.textsDrawn, 1)
+        hold.isPlaced = true
+        hold.keep(text, in: "field")
+        XCTAssertEqual(hold.textsDrawn, 1)
+        XCTAssertTrue(hold.isLetGo)
+    }
+
     /// A row scrolled far off is built again when it comes back, and its
     /// text is not.
     @MainActor
@@ -978,6 +1008,76 @@ final class LexiconEntryRowTests: XCTestCase {
         await until("the page's end is reached") {
             scroll.contentOffset.y = min(scroll.contentOffset.y + 50, scroll.contentSize.height - scroll.bounds.height)
             return drawn() == 2
+        }
+    }
+
+    /// A sense's meaning and its definition may be the same words, and are
+    /// both there when their row is built again.
+    @MainActor
+    func testTwoFieldsOfARowWithTheSameLongTextAreBothDrawnAgain() async throws {
+        let words = Array(repeating: "the same words", count: 150).joined(separator: " ")
+        let fillers: [[String: Any]] = (0..<60).map { ["definition": annotated("filler \($0) of this entry")] }
+        let window = host(page(try entry(definitions: [["gloss": words, "definition": words]] + fillers)))
+        func drawn() -> Int { texts(in: window).filter { $0.textStorage.string == words }.count }
+        await until("both are drawn") { drawn() == 2 }
+        let scroll = try XCTUnwrap(all(UIScrollView.self, in: window).first { !($0 is UITextView) })
+        await until("the row is gone") {
+            scroll.contentOffset.y = min(scroll.contentOffset.y + 300, scroll.contentSize.height - scroll.bounds.height)
+            return place(of: "filler 59", in: window) != nil && drawn() == 0
+        }
+        await until("the top is reached") {
+            scroll.contentOffset.y = max(scroll.contentOffset.y - 300, 0)
+            return scroll.contentOffset.y == 0
+        }
+        await until("both are there again") { drawn() == 2 }
+    }
+
+    /// A page drawn at one size after another keeps only the last.
+    @MainActor
+    func testAPageKeepsOnlyTheLatestLayoutOfAField() async throws {
+        let hold = LexiconPageHold()
+        weak var first: LexiconLaidOutText?
+        for size in [16.0, 20] {
+            let definition = LexiconDefinition(text: AnnotatedText(text: Self.thin), fontSize: size)
+            let made = await LexiconLaidOutText.make(definition, width: 300, scale: 3)
+            let text = try XCTUnwrap(made)
+            if first == nil { first = text }
+            hold.keep(text, in: "field")
+            XCTAssertTrue(hold.text(of: definition, in: "field") === text)
+            XCTAssertNil(hold.text(of: definition, in: "another"))
+        }
+        XCTAssertNil(first)
+    }
+
+    /// Words selected stay selected as the page takes another width, and the
+    /// page stays where it is.
+    @MainActor
+    func testASelectionIsKeptAtAnotherWidth() async throws {
+        let window = host(page(try entry("H1980", in: "bdb")))
+        func long() -> UITextView? { texts(in: window).first { $0.textStorage.length > 30_000 } }
+        await until("the text is drawn") { long() != nil }
+        let first = try XCTUnwrap(long())
+        let scroll = try XCTUnwrap(all(UIScrollView.self, in: window).first { !($0 is UITextView) })
+        let selected = NSRange(location: 40, length: 200)
+        first.becomeFirstResponder()
+        first.selectedRange = selected
+        for _ in 0..<20 { try await Task.sleep(for: .milliseconds(25)) }
+        for (width, offset) in [(320.0, 3000.0), (600, 6000)] {
+            let last = try XCTUnwrap(long())
+            await until("the page is scrolled") {
+                scroll.contentOffset.y = min(scroll.contentOffset.y + 300, offset)
+                return scroll.contentOffset.y == offset
+            }
+            LexiconDefinition.longLines.withLock { $0 = (0, 0) }
+            window.frame.size.width = width
+            await until("the text has the new width") { long().map { $0 !== last } ?? false }
+            for _ in 0..<20 { try await Task.sleep(for: .milliseconds(25)) }
+            let next = try XCTUnwrap(long())
+            XCTAssertEqual(next.selectedRange, selected)
+            XCTAssertTrue(next.isFirstResponder)
+            // But for the window's own insets, which change with its width.
+            XCTAssertEqual(scroll.contentOffset.y, offset, accuracy: 70)
+            XCTAssertEqual(LexiconDefinition.longLines.withLock { $0.main }, 0)
         }
     }
 
