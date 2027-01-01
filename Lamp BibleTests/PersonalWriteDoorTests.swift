@@ -279,7 +279,7 @@ final class PersonalWriteDoorTests: XCTestCase {
         let reads: Set<String> = [
             "devotional", "devotionals", "editableModule", "editableModules", "exportModule",
             "heldWriting", "heldWritingModificationDates", "heldWritingSavedAt", "heldWritingTitles", "highlightColorsInUse",
-            "highlightPassage", "highlightSets", "highlightThemes", "installedDatabaseURL",
+            "highlightPassage", "highlightSets", "highlightThemes", "installedDatabaseURL", "installedWriting",
             // The app's own over core's two listings.
             "checkedModuleFiles", "checkedModules",
             "isWritingUnsent", "isWritingWaiting", "itemsHeldElsewhere", "moduleVerseNotes", "notesAndHighlights", "pendingErasure",
