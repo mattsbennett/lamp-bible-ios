@@ -1663,6 +1663,15 @@ final class ToolbarCollapseTrackerTests: XCTestCase {
         XCTAssertEqual(scroll(to: 290), false)
     }
 
+    func testComingBackFromAPullPastTheTopIsNoReadingOn() {
+        scroll(to: 0)
+        scroll(to: -200)
+        XCTAssertNil(scroll(to: -20))
+        XCTAssertNil(scroll(to: 0))
+        XCTAssertNil(scroll(to: 100))
+        XCTAssertEqual(scroll(to: 160), true)
+    }
+
     func testANewTextsFirstMoveIsMeasuredFromWhereItStands() {
         scrollView.contentInset.top = 38
         let fresh = ToolbarCollapseTracker()

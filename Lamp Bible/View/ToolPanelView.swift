@@ -370,9 +370,11 @@ final class ToolbarCollapseTracker {
         }
 
         // Scrolling up to the top of the chapter always shows its controls.
-        // Setting off down from it, after a tap has hidden them, doesn't.
-        if offset <= -topInset + 1, delta < 0 {
-            return change(to: false)
+        // Setting off down from it, after a tap has hidden them, doesn't, and
+        // coming back from a pull past it is no reading on.
+        if offset <= -topInset + 1 {
+            downwardTravel = 0
+            return delta < 0 ? change(to: false) : nil
         }
 
         // Overscroll at the end belongs to pull-to-navigate, not to the
