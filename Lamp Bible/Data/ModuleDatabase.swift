@@ -1049,13 +1049,6 @@ class ModuleDatabase {
         nameWritingCollectionIfItCan()
     }
 
-    private func checkDatabaseIntegrity() throws -> Bool {
-        try dbQueue.read { db in
-            let result = try String.fetchOne(db, sql: "PRAGMA integrity_check")
-            return result == "ok"
-        }
-    }
-
     /// Ensure media_json column exists in devotional_entries table
     /// This is a belt-and-suspenders check in case migrations didn't run properly
     private func ensureMediaJsonColumn() throws {
@@ -3440,12 +3433,6 @@ class ModuleDatabase {
         )
     }
 
-    static func ledgerKey(_ theme: HighlightTheme) -> String {
-        LampPersonalDeletionLedger.highlightThemeKey(
-            setID: theme.setId, color: theme.color, style: theme.style
-        )
-    }
-
     // MARK: - Highlight Theme CRUD
 
     /// Get all themes for a highlight set
@@ -3769,14 +3756,6 @@ struct SyncPendingManifestChange: Codable, Equatable, FetchableRecord, Persistab
 }
 
 extension ModuleDatabase {
-    func syncFileRecord(source: String, path: String) throws -> SyncFileRecord? {
-        if isSyncClaimed {
-            return try syncFileRecords(source: source).first { LampExactID.same($0.path, path) }
-        }
-        return try read { try SyncFileRecord.fetchOne($0, key: ["source": source, "path": path]) }
-            .flatMap { $0.isBlank ? nil : $0 }
-    }
-
     func syncFileRecords(source: String) throws -> [SyncFileRecord] {
         if isSyncClaimed {
             let files = try fileRecords().sources[source]?.files ?? [:]
@@ -3905,14 +3884,6 @@ extension ModuleDatabase {
         }
     }
 
-    /// When taking in a document, check for a local deletion since the
-    /// pass gathered it. Equivalent spellings share the latest time here
-    /// but keep their separate rows in the queue.
-    func pendingManifestDeletions(source: String) throws -> [String: Int64] {
-        Dictionary(try pendingManifestChanges(source: source)
-            .filter { $0.change == .delete }.map { ($0.path, $0.at) }, uniquingKeysWith: max)
-    }
-
     /// Once a written bundle carries them. Matched on time as well as path,
     /// so a newer change to the same file, made while the pass ran, stays.
     ///
@@ -4015,10 +3986,6 @@ extension ModuleDatabase {
             )
         }
         return ledger
-    }
-
-    func personalDeletionLedger() throws -> LampPersonalDeletionLedger {
-        try read { try Self.personalDeletionLedger(in: $0) }
     }
 
     static func personalClaims(in db: Database) throws -> Set<ModuleType> {

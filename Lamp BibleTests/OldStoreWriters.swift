@@ -469,6 +469,32 @@ extension ModuleDatabase {
         try pendingManifestChanges(source: source).filter { $0.change == .write }
     }
 
+    func syncFileRecord(source: String, path: String) throws -> SyncFileRecord? {
+        if isSyncClaimed {
+            return try syncFileRecords(source: source).first { LampExactID.same($0.path, path) }
+        }
+        return try read { try SyncFileRecord.fetchOne($0, key: ["source": source, "path": path]) }
+            .flatMap { $0.isBlank ? nil : $0 }
+    }
+
+    /// When taking in a document, check for a local deletion since the
+    /// pass gathered it. Equivalent spellings share the latest time here
+    /// but keep their separate rows in the queue.
+    func pendingManifestDeletions(source: String) throws -> [String: Int64] {
+        Dictionary(try pendingManifestChanges(source: source)
+            .filter { $0.change == .delete }.map { ($0.path, $0.at) }, uniquingKeysWith: max)
+    }
+
+    static func ledgerKey(_ theme: HighlightTheme) -> String {
+        LampPersonalDeletionLedger.highlightThemeKey(
+            setID: theme.setId, color: theme.color, style: theme.style
+        )
+    }
+
+    func personalDeletionLedger() throws -> LampPersonalDeletionLedger {
+        try read { try Self.personalDeletionLedger(in: $0) }
+    }
+
     /// What a pass left in `records` for this endpoint, replacing what was
     /// kept for it before: a path the pass forgot is forgotten here too.
     func saveLibraryRecords(

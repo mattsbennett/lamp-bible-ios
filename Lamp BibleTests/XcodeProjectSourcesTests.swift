@@ -1952,6 +1952,27 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ])
     }
 
+    /// What only tests call of the old store is in `OldStoreWriters`, so the
+    /// app can't come to use it again. GRDB reads `databaseTableName`.
+    /// Goes by name, so one that shares its name with something used, or is
+    /// named in a string, passes unseen.
+    func testTheAppUsesEverythingItsOldStoreDeclares() throws {
+        let code = try (swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") + swiftFiles(under: "LampBibleWidget"))
+            .map { try strippingTrivia(String(contentsOf: $0, encoding: .utf8), keepingStrings: true) }
+            .joined(separator: "\n")
+        let store = try strippingTrivia(String(
+            contentsOf: repositoryRoot.appendingPathComponent("Lamp Bible/Data/ModuleDatabase.swift"), encoding: .utf8
+        ))
+        let declaring = #"(?m)^(?: {4})?(?:@\w+(?:\([^)]*\))? +)*(?:[a-z]+(?:\(set\))? +)*(?:func|var|let) +`?(\w+)"#
+        let members = Set(try capture(declaring, in: store).map { $0[1] })
+        XCTAssertGreaterThan(members.count, 100)
+        let words = Dictionary(try capture(#"\w+"#, in: code).map { ($0[0], 1) }, uniquingKeysWith: +)
+        let declared = Dictionary(
+            try capture(#"\b(?:func|var|let) +`?(\w+)"#, in: code).map { ($0[1], 1) }, uniquingKeysWith: +
+        )
+        XCTAssertEqual(members.filter { words[$0] == declared[$0] }.sorted(), ["databaseTableName"])
+    }
+
     /// Tests give `ReadingPlanLibrary` a store of their own. The app reads
     /// and deletes the plans of its own store.
     func testTheAppReadsItsOwnStoresPlans() throws {
