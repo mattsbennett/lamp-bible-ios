@@ -1521,7 +1521,7 @@ extension LibrarySyncPass {
         })
     }
 
-    func runCore(started: ContinuousClock.Instant = .now) async throws -> Outcome {
+    func runCore(started: ContinuousClock.Instant = .now, followsCopies: Bool = false) async throws -> Outcome {
         forgetOtherSources()
         // Before the deletions this pass takes in are weighed against them.
         await database.unrecordedDocumentSaves.retry(through: database.personalWrites)
@@ -1534,7 +1534,8 @@ extension LibrarySyncPass {
         let reading = BookReadingState.store(defaults: defaults)
         let preferenceSource = UserSettingsSyncManager.shared.bundleSource(for: storage)
         let part = PhoneSettingsPart(source: preferenceSource, defaults: defaults,
-                                     database: await Self.settingsDatabase(database), reading: reading)
+                                     database: await Self.settingsDatabase(database), reading: reading,
+                                     followsCopies: followsCopies)
         var hold: BackgroundHold?
         var exceptions = try LibraryExceptions.load(defaults)
         // A hand import is a new local choice. Release it before core

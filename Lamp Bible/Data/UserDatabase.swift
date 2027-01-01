@@ -772,7 +772,8 @@ class UserDatabase {
 
         guard localRows != remoteRows else { return false }
 
-        for (id, reading) in remoteRows {
+        // In order, so that two devices given the same rows write the same file.
+        for (id, reading) in remoteRows.sorted(by: { $0.key < $1.key }) {
             if let current = localRows[id] {
                 guard current != reading else { continue }
                 try db.execute(sql: """
@@ -828,14 +829,14 @@ class UserDatabase {
     /// A keep can change on a background task. Plan and apply under one
     /// write so a later edit can't land between the snapshot and the merge.
     /// `planLedger` is the plan ledger that came with the other row, if any.
-    /// Gives back the plan, and the settings as that write left them.
+    @discardableResult
     func mergeSettings(
         planLedger: LampSyncPlanProgress? = nil,
         _ makePlan: @Sendable (UserSettings, [CompletedReading]) throws -> UserSettingsSyncManager.SettingsMergePlan
-    ) throws -> (plan: UserSettingsSyncManager.SettingsMergePlan, settings: UserSettings) {
+    ) throws -> UserSettingsSyncManager.SettingsMergePlan {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
 
-        let (plan, settings, readingsChanged) = try dbQueue.write { db in
+        let (plan, readingsChanged) = try dbQueue.write { db in
             guard let local = try UserSettings.fetchOne(db, key: 1) else {
                 throw DatabaseError(message: "User settings are missing")
             }
@@ -911,11 +912,10 @@ class UserDatabase {
                 }
             }
             // Apply readings last, since a change bumps the settings time.
-            let readingsChanged = try Self.syncCompletedReadings(with: plan.readings, unlessIn: planLedger, in: db)
-            return (plan, try UserSettings.fetchOne(db, key: 1) ?? local, readingsChanged)
+            return (plan, try Self.syncCompletedReadings(with: plan.readings, unlessIn: planLedger, in: db))
         }
         if readingsChanged || plan.settings != nil { notifySyncChange() }
-        return (plan, settings)
+        return plan
     }
 
     /// Makes a scratch copy hold what one copy of the library's settings does.
@@ -939,31 +939,6 @@ class UserDatabase {
 
     private static func dateSettings(_ date: Date, in db: Database) throws {
         try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [date])
-    }
-
-    /// What a pass took from the library, put in place at once: the settings
-    /// `change` makes, and the plan progress joined. Neither is kept if the
-    /// other can't be saved, since what was taken is then agreed as one.
-    func applyTaken(_ change: (inout UserSettings) -> Void, joining progress: LampSyncPlanProgress?) throws {
-        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
-        defer { invalidateSettingsCache() }
-        let changed = try dbQueue.write { db -> Bool in
-            guard let original = try UserSettings.fetchOne(db, key: 1) else {
-                throw DatabaseError(message: "User settings are missing")
-            }
-            var settings = original
-            change(&settings)
-            let changed = settings != original
-            if changed {
-                settings.updatedAt = Date()
-                try settings.update(db)
-            }
-            guard let progress else { return changed }
-            return try Self.applyPlanProgress(joining: [progress], in: db) || changed
-        }
-        guard changed else { return }
-        markLocalWrite()
-        notifyDatabaseChange()
     }
 
     // MARK: - Plan Progress
@@ -1048,40 +1023,38 @@ class UserDatabase {
 
         defer { invalidateSettingsCache() }
 
-        let changed = try dbQueue.write { try Self.applyPlanProgress(joining: others, in: $0) }
+        let changed = try dbQueue.write { db -> Bool in
+            guard var progress = try Self.planProgress(in: db),
+                  var settings = try UserSettings.fetchOne(db, key: 1) else { return false }
+            let completed = try CompletedReading.fetchAll(db).reduce(into: [String: Int64]()) {
+                $0[$1.id] = Self.milliseconds($1.completedAt)
+            }
+            let selected = settings.planIds.reduce(into: [String: Int64]()) { $0[$1] = 0 }
+            progress.recordHeld(completed: completed, selected: selected)
+            for other in others { progress.merge(other) }
+            try Self.save(progress, in: db)
+
+            let changes = progress.changes(toApplyTo: completed, selected: selected)
+            guard !changes.isEmpty else { return false }
+            // Built as every phone builds a row, so one made here matches
+            // a copy an older phone made of the same tick.
+            for (id, at) in changes.complete.sorted(by: { $0.key < $1.key }) {
+                try CompletedReading(id: id, completedAt: Self.date(milliseconds: at)).save(db)
+            }
+            if !changes.uncomplete.isEmpty {
+                _ = try CompletedReading.deleteAll(db, keys: Array(changes.uncomplete))
+            }
+            if !changes.select.isEmpty || !changes.deselect.isEmpty {
+                var ids = settings.planIds.filter { !changes.deselect.contains($0) }
+                ids += changes.select.subtracting(ids).sorted()
+                settings.selectedPlanIds = ids.joined(separator: ",")
+            }
+            settings.updatedAt = Date()
+            try settings.save(db)
+            return true
+        }
         if changed { notifyDatabaseChange() }
         return changed
-    }
-
-    private static func applyPlanProgress(joining others: [LampSyncPlanProgress], in db: Database) throws -> Bool {
-        guard var progress = try planProgress(in: db),
-              var settings = try UserSettings.fetchOne(db, key: 1) else { return false }
-        let completed = try CompletedReading.fetchAll(db).reduce(into: [String: Int64]()) {
-            $0[$1.id] = milliseconds($1.completedAt)
-        }
-        let selected = settings.planIds.reduce(into: [String: Int64]()) { $0[$1] = 0 }
-        progress.recordHeld(completed: completed, selected: selected)
-        for other in others { progress.merge(other) }
-        try save(progress, in: db)
-
-        let changes = progress.changes(toApplyTo: completed, selected: selected)
-        guard !changes.isEmpty else { return false }
-        // Built as every phone builds a row, so one made here matches
-        // a copy an older phone made of the same tick.
-        for (id, at) in changes.complete {
-            try CompletedReading(id: id, completedAt: date(milliseconds: at)).save(db)
-        }
-        if !changes.uncomplete.isEmpty {
-            _ = try CompletedReading.deleteAll(db, keys: Array(changes.uncomplete))
-        }
-        if !changes.select.isEmpty || !changes.deselect.isEmpty {
-            var ids = settings.planIds.filter { !changes.deselect.contains($0) }
-            ids += changes.select.subtracting(ids).sorted()
-            settings.selectedPlanIds = ids.joined(separator: ",")
-        }
-        settings.updatedAt = Date()
-        try settings.save(db)
-        return true
     }
 
     // MARK: - Local provider switch

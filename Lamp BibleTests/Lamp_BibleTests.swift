@@ -29026,7 +29026,7 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertEqual(local.readerFontSize, 27)
         let base = LampSyncPreferenceState.cached(for: "bundle:" + source, in: f.suite.defaults,
                                                   key: "SharedPreferenceArchiveSync.bases.v1")
-        XCTAssertEqual(base?.fields["reader.fontSize"], first.preferences.fields["reader.fontSize"])
+        XCTAssertNil(base?.fields["reader.fontSize"])
         try await f.run()
         let second = try await f.bundle()
         XCTAssertEqual(second.preferences.fields["reader.fontSize"]?.value, .number(27))

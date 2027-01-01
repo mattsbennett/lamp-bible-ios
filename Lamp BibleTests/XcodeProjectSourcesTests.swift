@@ -1582,10 +1582,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try allow("private func updateSettings", ["settings.save(db"])
             try allow("private static func insertCompletion", ["reading.insert(db"])
             try allow("func removeCompletedReading", ["CompletedReading.deleteOne(db"])
-            // The settings a pass took, and those of its scratch copy.
-            try allow("func applyTaken", ["settings.update(db"])
             try allow("func replaceSettings", ["settings.update(db"])
-            try allow("private static func applyPlanProgress", [
+            try allow("func applyPlanProgress", [
                 ").save(db", "CompletedReading.deleteAll(db", "settings.save(db"
             ])
         }

@@ -271,7 +271,7 @@ struct LibrarySyncPass {
                 // copies together. The library syncs in this one, so nobody
                 // is told.
                 try Task.checkCancellation()
-                return try await pass.runCore()
+                return try await pass.runCore(followsCopies: true)
             }
         } catch let error as LampSyncLibraryPass.PassError {
             // The poll is told, since nothing else need wake it: the bundle

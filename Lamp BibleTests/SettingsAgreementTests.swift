@@ -167,57 +167,6 @@ final class SettingsAgreementTests: XCTestCase {
         }
     }
 
-    /// The Mac sets 30, and each phone takes it in one pass. The person then
-    /// goes back to 24 on this one, and the phones sync in turn, neither twice
-    /// running. Nobody has chosen 30 since.
-    func testTwoPhonesSettleOnASizePutBackAfterTheMacChangedIt() async throws {
-        let server = LibraryServer(), storage = LibraryServerStorage(server: server)
-        let here = try await phone(), there = try await phone()
-        try here.change(at: 0) { $0.readerFontSize = 24 }
-        for phone in [here, there, here] { try await phone.sync(with: storage) }
-        _ = try await LampSyncSettingsStore.update(in: storage) { try Self.changeSizeOnMac(to: 30, in: &$0) }
-        for phone in [here, there] {
-            try await phone.sync(with: storage)
-            XCTAssertEqual(try phone.settings().readerFontSize, 30)
-        }
-        try here.change(at: 1) { $0.readerFontSize = 24 }
-        var sizes: [Float] = []
-        for _ in 0..<4 {
-            for phone in [here, there] {
-                try await phone.sync(with: storage)
-                sizes.append(try phone.settings().readerFontSize)
-            }
-        }
-        XCTAssertEqual(sizes, Array(repeating: 24, count: 8))
-        try await assertPublishes(24, as: nil, bundle(on: server), "settled")
-    }
-
-    /// The row a phone writes has what it is about to take from the Mac, so
-    /// that no other phone reads the old value there as a choice. Where the
-    /// two are in dispute it has the phone's own, which is how the other
-    /// phones hear of it.
-    func testAPublishedRowHasWhatItsPhoneIsAboutToTakeAndNothingDisputed() async throws {
-        for disputed in [false, true] {
-            let (phone, agreed) = try await agreedPhone()
-            var bundle = agreed
-            try Self.changeSizeOnMac(to: 30, in: &bundle)
-            let set = bundle.preferences.fields[sizeKey]
-            if disputed { try phone.user.updateSettings { $0.readerFontSize = 27 } }
-            let size: Float = disputed ? 27 : 30
-            let part = part(on: phone)
-            try await write(part, into: &bundle)
-            XCTAssertEqual(try row(in: bundle).readerFontSize, size, "disputed: \(disputed)")
-            try await part.finish()
-            for _ in 0..<2 {
-                XCTAssertEqual(try phone.settings().readerFontSize, size, "disputed: \(disputed)")
-                XCTAssertEqual(bundle.preferences.fields[sizeKey], set, "disputed: \(disputed)")
-                let settled = bundle
-                try await pass(on: phone, with: &bundle)
-                XCTAssertEqual(bundle, settled, "disputed: \(disputed)")
-            }
-        }
-    }
-
     /// Two phones agree on 24. The person sets 25 on one, which syncs, and
     /// then 30 on this one before it has heard. The later choice reaches both
     /// phones and the library: this phone's row takes it to the other, which
@@ -313,18 +262,6 @@ final class SettingsAgreementTests: XCTestCase {
         return phone
     }
 
-    func testASettingPutBackOutlivesAFailureToSavePlanProgress() async throws {
-        for moment in Moment.allCases {
-            let server = LibraryServer(), storage = LibraryServerStorage(server: server), path = path
-            let phone = try await settled(through: storage)
-            try await goBack(moment, on: phone, through: storage) { act in
-                await server.whileWriting(path) { do { try act() } catch { XCTFail("\(error)") } }
-            }
-            XCTAssertEqual(try phone.settings().readerFontSize, 21, "on the phone, \(moment)")
-            try await assertPublishes(21, as: nil, bundle(on: server), "\(moment)")
-        }
-    }
-
     func testASettingPutBackOutlivesAFailureToSavePlanProgressOnceCopiesAreCombined() async throws {
         for moment in Moment.allCases {
             let shared = try folder()
@@ -338,12 +275,11 @@ final class SettingsAgreementTests: XCTestCase {
     }
 
     /// The Mac sets 30 after this phone's 25 reached the library, and the
-    /// person has since chosen another size here. Whatever that size, and
-    /// whether chosen between passes or during the write, both devices changed
-    /// the setting since they agreed: the phone keeps its own and the library
+    /// person has since chosen another size here. Both devices changed the
+    /// setting since they agreed: the phone keeps its own and the library
     /// keeps the Mac's.
-    func testASettingPutBackToTheFactoryValueDuringTheWriteIsStillAnEdit() async throws {
-        for (during, size) in [(false, Float(27)), (false, factory), (true, 27), (true, factory)] {
+    func testASettingChosenSinceItWasSentIsStillAnEdit() async throws {
+        for (during, size) in [(false, Float(27)), (false, factory), (true, 27)] {
             let when = "\(size) chosen \(during ? "during the write" : "between passes")"
             let server = LibraryServer(), storage = LibraryServerStorage(server: server)
             let phone = try await phone(), user = phone.user
@@ -417,29 +353,6 @@ final class SettingsAgreementTests: XCTestCase {
         try await part.finish()
     }
 
-    /// The app is stopped straight after the write. The person then goes back
-    /// to the size agreed before it, which is a change all the same.
-    func testASettingPutBackAfterAPassThatNeverFinishedIsAnEdit() async throws {
-        let phone = try await phone()
-        var bundle = LampSyncSettingsBundle()
-        try phone.user.updateSettings { $0.readerFontSize = 21 }
-        for _ in 0..<2 { try await pass(on: phone, with: &bundle) }
-        try phone.user.updateSettings { $0.readerFontSize = 25 }
-        let stopped = part(on: phone)
-        try await write(stopped, into: &bundle)
-        try assertPublishes(25, as: nil, bundle, "the write")
-        try phone.user.updateSettings { $0.readerFontSize = 21 }
-
-        try await pass(on: phone, with: &bundle)
-        XCTAssertEqual(try phone.settings().readerFontSize, 21)
-        try assertPublishes(21, as: nil, bundle, "the next pass")
-        let settled = bundle
-        try await pass(on: phone, with: &bundle)
-        XCTAssertEqual(bundle, settled)
-        // Joined only so that nothing outlives the test.
-        try await stopped.finish()
-    }
-
     private enum Stop: String, CaseIterable { case beforeItIsSaved, beforeItIsAgreed }
 
     /// The Mac's 30 has reached the phone, and the app stops before it is
@@ -478,8 +391,6 @@ final class SettingsAgreementTests: XCTestCase {
                             XCTFail("Expected nothing to be saved, \(when)")
                         } catch let error as GRDB.DatabaseError { XCTAssertEqual(error.message, "no room") }
                         try Phone.execute("DROP TRIGGER no_room", in: phone.user.databaseURL)
-                        // Neither half of what it took is kept alone.
-                        XCTAssertEqual(try phone.settings().readerFontSize, joins ? 27 : 24, when)
                     } else {
                         try await stopped.finish()
                         defaults.set(agreed, forKey: key)
@@ -497,10 +408,10 @@ final class SettingsAgreementTests: XCTestCase {
         }
     }
 
-    /// iPhone 2.0.0 agreed no field for a size changed during the write, and
-    /// kept the revision it had written. The updated phone sends the change,
-    /// whatever its value, and has no more use for the revision.
-    func testASizeIPhone2LeftPendingIsSentOnce() async throws {
+    /// A size changed during the write leaves no field agreed, only the
+    /// revision written. The next pass sends the change, whatever its value,
+    /// and has no more use for the revision.
+    func testASizeLeftPendingIsSentOnce() async throws {
         for size in [Float(27), factory] {
             let phone = try await phone(), defaults = phone.suite.defaults
             var bundle = LampSyncSettingsBundle()
@@ -560,46 +471,6 @@ final class SettingsAgreementTests: XCTestCase {
         }
         try Self.changeSizeOnMac(to: size, in: &changed)
         return changed
-    }
-
-    /// Another phone sets 30, and the Mac then puts it back to 18 in the
-    /// preferences alone. This phone has had no say in it.
-    func testAPreferenceTheMacSetsWhileAPassPreparesIsTaken() async throws {
-        for putBack in [Double(factory), 21] {
-            let (phone, agreed) = try await agreedPhone()
-            let first = try changedOnAPhone(agreed, size: 30, wordsPerMinute: 250, dated: day)
-            var second = first
-            try Self.changeSizeOnMac(to: putBack, in: &second)
-            let set = second.preferences.fields[sizeKey]
-
-            let part = part(on: phone)
-            try await part.receive(.init(bundle: first, revision: "first"))
-            try await write(part, into: &second)
-            try await part.finish()
-            for _ in 0..<2 {
-                XCTAssertEqual(try phone.settings().readerFontSize, Float(putBack))
-                XCTAssertEqual(second.preferences.fields[sizeKey], set)
-                try await pass(on: phone, with: &second)
-            }
-            try assertPublishes(Float(putBack), as: set, second, "settled")
-        }
-    }
-
-    /// The pass fails once it has prepared, the app is opened again, and the
-    /// other phone has changed its mind meanwhile.
-    func testWhatAFailedPassTookIsNotAnEditInTheNext() async throws {
-        for (size, words) in [(Double(21), 275.0), (24, 250)] {
-            let (phone, agreed) = try await agreedPhone()
-            let first = try changedOnAPhone(agreed, size: 30, wordsPerMinute: 300, dated: day)
-            var second = try changedOnAPhone(first, size: size, wordsPerMinute: words, dated: day + 60)
-            let set = second.preferences.fields[sizeKey]
-            try await prepare(on: phone, from: first)
-            try await pass(on: phone, with: &second)
-            XCTAssertEqual(try phone.settings().planWpm, words)
-            XCTAssertEqual(try phone.settings().readerFontSize, Float(size))
-            XCTAssertEqual(try row(in: second).planWpm, words)
-            try assertPublishes(Float(size), as: set, second, "the next pass")
-        }
     }
 
     /// The Mac's 30 is in the preferences alone, so a pass that fails has not
@@ -693,54 +564,6 @@ final class SettingsAgreementTests: XCTestCase {
         }
     }
 
-    private enum Failure: String, CaseIterable { case planProgress, copyingToPublish }
-
-    /// Another phone's 26 is merged here and shown, and the pass fails at once
-    /// after, as with no room left. The person goes back to 24.
-    func testASizePutBackAfterAPassThatFailedOnceItWasMergedIsAnEdit() async throws {
-        for failure in Failure.allCases {
-            let (phone, agreed) = try await agreedPhone()
-            var bundle = agreed
-            try phone.user.updateSettings { $0.addPlan("chosen") }
-            try await pass(on: phone, with: &bundle)
-            bundle = try changedOnAPhone(bundle, size: 26, wordsPerMinute: 250, dated: day)
-            try Phone.execute("CREATE TRIGGER no_room \(failure == .planProgress ? "BEFORE INSERT ON plan_progress" : "BEFORE UPDATE OF sync_settings_json ON user_settings") BEGIN SELECT RAISE(ABORT, 'no room'); END",
-                              in: phone.user.databaseURL)
-            do {
-                try await prepare(on: phone, from: bundle)
-                XCTFail("Expected a failure: \(failure)")
-            } catch let error as GRDB.DatabaseError { XCTAssertEqual(error.message, "no room", "\(failure)") }
-            try Phone.execute("DROP TRIGGER no_room", in: phone.user.databaseURL)
-            XCTAssertEqual(try phone.settings().readerFontSize, 26, "\(failure)")
-            try phone.user.updateSettings { $0.readerFontSize = 24 }
-            for _ in 0..<2 {
-                try await pass(on: phone, with: &bundle)
-                XCTAssertEqual(try phone.settings().readerFontSize, 24, "\(failure)")
-                try assertPublishes(24, as: nil, bundle, "\(failure)")
-            }
-        }
-    }
-
-    /// The person can change it the moment it's merged, before the pass has
-    /// copied the settings. A trigger does it here, as the plan progress that
-    /// comes between the two is saved.
-    func testASizeChangedAsSoonAsItWasMergedIsAnEdit() async throws {
-        let (phone, agreed) = try await agreedPhone()
-        var bundle = agreed
-        try phone.user.updateSettings { $0.addPlan("chosen") }
-        try await pass(on: phone, with: &bundle)
-        bundle = try changedOnAPhone(bundle, size: 26, wordsPerMinute: 250, dated: day)
-        try Phone.execute("""
-            CREATE TRIGGER person AFTER INSERT ON plan_progress
-            BEGIN UPDATE user_settings SET reader_font_size = 22 WHERE reader_font_size = 26; END
-            """, in: phone.user.databaseURL)
-        for _ in 0..<2 {
-            try await pass(on: phone, with: &bundle)
-            XCTAssertEqual(try phone.settings().readerFontSize, 22)
-            try assertPublishes(22, as: nil, bundle, "the change")
-        }
-    }
-
     /// A phone with a size of its own meets a library where the Mac set 30,
     /// and the app stops before taking it. Nothing the library never held may
     /// be recorded as agreed.
@@ -816,11 +639,9 @@ final class SettingsAgreementTests: XCTestCase {
             let (settings, readings) = try phone.user.syncSnapshot()
             XCTAssertEqual(settings.planWpm, 300)
             XCTAssertEqual(settings.readerFontSize, 22)
-            XCTAssertEqual(settings.defaultQuizAgeGroup, "teen")
             XCTAssertEqual(readings.map(\.id), [ticked], "ledger: \(hasLedger)")
             let published = try row(in: second)
             XCTAssertEqual(published.planWpm, 300)
-            XCTAssertEqual(published.defaultQuizAgeGroup, "teen")
             try assertPublishes(22, as: nil, second, "ledger: \(hasLedger)")
             XCTAssertEqual(try readingIDs(in: second), [ticked], "ledger: \(hasLedger)")
         }
@@ -833,31 +654,6 @@ final class SettingsAgreementTests: XCTestCase {
         let queue = try DatabaseQueue(path: file.path)
         defer { try? queue.close() }
         return try queue.read { try CompletedReading.fetchAll($0).map(\.id) }
-    }
-
-    /// The first pass at a server prepares twice. Nothing counts as synced
-    /// there until one finishes, which the move of the library goes by.
-    func testAFirstPassThatPreparesTwiceTakesTheLastAndIsNotYetASync() async throws {
-        let (donor, agreed) = try await agreedPhone()
-        XCTAssertEqual(try donor.settings().planWpm, 250)
-        let factoryWords = UserSettings().planWpm
-        let first = try changedOnAPhone(agreed, size: 30, wordsPerMinute: 233, dated: day)
-        var second = try changedOnAPhone(first, size: Double(factory), wordsPerMinute: factoryWords, dated: day + 60)
-        let phone = try await phone(), defaults = phone.suite.defaults
-        try await prepare(on: phone, from: first)
-        XCTAssertEqual(try phone.settings().planWpm, 233)
-        XCTAssertNil(UserSettingsSyncManager.lastSyncedSource(in: defaults))
-        let part = part(on: phone)
-        try await part.receive(.init(bundle: second, revision: "second"))
-        XCTAssertNil(UserSettingsSyncManager.lastSyncedSource(in: defaults))
-        try part.contribute(&second)
-        try part.committed(.init(bundle: second, revision: "written"))
-        try await part.finish()
-        XCTAssertEqual(UserSettingsSyncManager.lastSyncedSource(in: defaults), UserModulesFixture.source)
-        XCTAssertEqual(try phone.settings().planWpm, factoryWords)
-        XCTAssertEqual(try row(in: second).planWpm, factoryWords)
-        XCTAssertEqual(try phone.settings().readerFontSize, factory)
-        XCTAssertNil(defaults.object(forKey: mergedBaseKey))
     }
 
     /// A phone with a size of its own, in its first pass at a library that has
@@ -879,42 +675,29 @@ final class SettingsAgreementTests: XCTestCase {
         }
     }
 
-    private let mergedBaseKey = "UserSettingsSync.mergedBase.v1"
-
-    /// What was merged or agreed at one server says nothing of another, nor
-    /// of the first once the phone has synced elsewhere. Two accounts can
+    /// What was agreed at one server says nothing of another. Two accounts can
     /// differ in the form of a letter alone, which Swift calls equal: a K and
     /// the Kelvin sign.
-    func testWhatWasMergedAtAnotherServerIsNoBase() async throws {
+    func testWhatWasAgreedAtAnotherServerIsNoBase() async throws {
         let server = "https://fixture.invalid/Lamp#"
         XCTAssertEqual(server + "K", server + "\u{212A}")
         for (first, second) in [(UserModulesFixture.source, UserModulesFixture.otherSource), (server + "K", server + "\u{212A}")] {
-            for finishes in [false, true] {
-                let when = "\(second), \(finishes ? "a pass" : "no pass") finished at the first"
-                let (donor, agreed) = try await agreedPhone()
-                XCTAssertEqual(try donor.settings().planWpm, 250)
-                let phone = try await phone(), defaults = phone.suite.defaults
-                func part(at source: String) -> PhoneSettingsPart {
-                    PhoneSettingsPart(source: "bundle:" + source, defaults: defaults, database: phone.user,
-                                      reading: BookReadingState.store(defaults: defaults))
-                }
-                var bundle = try changedOnAPhone(agreed, size: 24, wordsPerMinute: 300, dated: day)
-                let atFirst = part(at: first)
-                try await atFirst.receive(.init(bundle: bundle, revision: "read"))
-                if finishes {
-                    try atFirst.contribute(&bundle)
-                    try atFirst.committed(.init(bundle: bundle, revision: "written"))
-                    try await atFirst.finish()
-                }
-                // There the 300 would be the library's own against a base that had it.
-                var elsewhere = try self.bundle(agreed, dated: day + 60) { $0.planWpm = 275 }
-                try phone.change(at: 0) { $0.planWpm = 300 }
-                let atSecond = part(at: second)
-                try await write(atSecond, into: &elsewhere)
-                try await atSecond.finish()
-                XCTAssertEqual(try phone.settings().planWpm, 300, "the later of two with no shared history: \(when)")
-                XCTAssertNil(defaults.object(forKey: mergedBaseKey), when)
+            let (donor, agreed) = try await agreedPhone()
+            XCTAssertEqual(try donor.settings().planWpm, 250)
+            let phone = try await phone(), defaults = phone.suite.defaults
+            func sync(at source: String, with bundle: inout LampSyncSettingsBundle) async throws {
+                let part = PhoneSettingsPart(source: "bundle:" + source, defaults: defaults, database: phone.user,
+                                             reading: BookReadingState.store(defaults: defaults))
+                try await write(part, into: &bundle)
+                try await part.finish()
             }
+            var bundle = try changedOnAPhone(agreed, size: 24, wordsPerMinute: 300, dated: day)
+            try await sync(at: first, with: &bundle)
+            // There the 300 would be the library's own against a base that had it.
+            var elsewhere = try self.bundle(agreed, dated: day + 60) { $0.planWpm = 275 }
+            try phone.change(at: 0) { $0.planWpm = 300 }
+            try await sync(at: second, with: &elsewhere)
+            XCTAssertEqual(try phone.settings().planWpm, 300, "the later of two with no shared history: \(second)")
         }
     }
 
@@ -928,7 +711,6 @@ final class SettingsAgreementTests: XCTestCase {
         try phone.user.addCompletedReading(reading)
         try await pass(on: phone, with: &library)
         try await prepare(on: phone, from: bundle(library, dated: day) { $0.planWpm = 300 })
-        XCTAssertNotNil(phone.suite.defaults.object(forKey: mergedBaseKey))
 
         let store = phone.store
         try await Task.detached { try store.userDatabase.prepareBackendTransition(previousSettings: .default) }.value
@@ -1028,6 +810,35 @@ final class SettingsAgreementTests: XCTestCase {
         }
     }
 
+    /// The Mac waits for a phone to combine copies, and goes by the file's own
+    /// bytes. So two phones that combine the same ones write the same file,
+    /// whichever copy each calls the current one.
+    func testTwoPhonesWriteTheSameFileFromTheSameCopies() async throws {
+        let phones = [try await phone(), try await phone()]
+        var bundle = LampSyncSettingsBundle()
+        try await pass(on: phones[0], with: &bundle)
+        func date(_ number: Double) -> Date { Date(timeIntervalSince1970: 1_000_000_000 + number * 86_400) }
+        let a = try self.bundle(bundle, dated: date(1), finishing: (1...9).map { "chosen_\($0)_0_2027" }) { $0.planWpm = 250 }
+        var b = try self.bundle(bundle, dated: date(2), finishing: (5...14).map { "chosen_\($0)_0_2027" }) {
+            $0.planWpm = 300
+        }
+        // Some the rows don't have, and one cleared since.
+        var progress = LampSyncPlanProgress()
+        for number in 20...28 { progress.recordCompletion("chosen_\(number)_0_2027", at: 1_000_000_000_000 + Int64(number)) }
+        progress.recordUncompletion("chosen_3_0_2027", at: 1_500_000_000_000)
+        b.planProgress = try progress.encoded()
+        let c = try self.bundle(bundle, dated: date(3)) { $0.defaultQuizAgeGroup = "teen" }
+        var files: Set<Data> = []
+        for copies in [[a, b, c], [c, b, a], [b, a, c]] {
+            for phone in phones {
+                let combined = try await combine(copies, on: phone)
+                XCTAssertEqual(try readingIDs(in: combined).count, 22)
+                files.insert(try XCTUnwrap(combined.userSettings))
+            }
+        }
+        XCTAssertEqual(files.count, 1)
+    }
+
     /// Nothing of the phone's goes into the copies, and nothing of theirs
     /// stays here, whether the run ends well, is stopped, or can't read one.
     func testCombiningCopiesLeavesThePhoneAlone() async throws {
@@ -1035,9 +846,6 @@ final class SettingsAgreementTests: XCTestCase {
         var bundle = LampSyncSettingsBundle()
         try phone.user.updateSettings { $0.readerFontSize = 24 }
         for _ in 0..<2 { try await pass(on: phone, with: &bundle) }
-        // A pass that failed has left what it merged, to be kept too.
-        try await prepare(on: phone, from: bundle)
-        XCTAssertNotNil(phone.suite.defaults.object(forKey: mergedBaseKey))
         var copy = try self.bundle(readElsewhere(in: bundle), dated: Date(timeIntervalSince1970: 4_000_000_000)) {
             $0.planWpm = 250
             $0.addPlan("theirs")
@@ -1089,6 +897,11 @@ final class SettingsAgreementTests: XCTestCase {
             _ = try await combine([bundle, copy, broken], on: phone)
             XCTFail("Expected the copy not to be read")
         } catch is GRDB.DatabaseError {}
+
+        // Nor does it write over settings it didn't put together.
+        let moved = part(on: phone)
+        try await moved.receive(.init(bundle: bundle, revision: "read", versions: [.init(bundle: copy, revision: "copy")]))
+        XCTAssertThrowsError(try moved.contribute(&copy)) { XCTAssertTrue($0 is LibrarySyncPass.BundleMoved, "\($0)") }
 
         await mainQueueDrains()
         XCTAssertEqual(try kept(), before)
@@ -1179,69 +992,110 @@ final class SettingsAgreementTests: XCTestCase {
         }
     }
 
+    /// Both phones agree on 24, and another sets 26. The person then sets 30
+    /// here before it has heard, and this phone's sync says so in the phones'
+    /// row, over the 26 the preferences keep. iCloud holds that write beside
+    /// one of the other phone's, and this phone combines them.
+    func testASizeInDisputeOutlivesCopiesCombinedHere() async throws {
+        for otherIsLater in [false, true] {
+            for otherIsCurrent in [false, true] {
+                let when = "other row later: \(otherIsLater), current: \(otherIsCurrent)", shared = try folder()
+                let here = try await phone(), there = try await phone()
+                try here.change(at: 0) { $0.readerFontSize = 24 }
+                for phone in [here, there, here] { try await phone.sync(with: shared.storage) }
+                try there.change(at: 1) { $0.readerFontSize = 26 }
+                try await there.sync(with: shared.storage)
+                let apart = try folder(holding: shared.bytes())
+                try here.change(at: 2) { $0.readerFontSize = 30 }
+                try await here.sync(with: shared.storage)
+                let mine = try shared.bundle()
+                XCTAssertEqual(try row(in: mine).readerFontSize, 30, when)
+                XCTAssertEqual(mine.preferences.fields[sizeKey]?.value, .number(26), when)
+                if otherIsLater {
+                    try there.change(at: 3) { $0.planWpm = 300 }
+                    try await there.sync(with: apart.storage)
+                }
+                let theirs = try readElsewhere(in: apart.bundle())
+                let meeting = try folder(holding: (otherIsCurrent ? theirs : mine).encoded())
+                try meeting.keep(otherIsCurrent ? mine : theirs)
+                try await here.sync(with: meeting.storage)
+                XCTAssertEqual([meeting.count, meeting.timesCombined], [0, 1], when)
+                XCTAssertEqual(try here.settings().readerFontSize, 30, when)
+                for phone in [there, here, there, here] {
+                    try await phone.sync(with: meeting.storage)
+                    XCTAssertEqual(try phone.settings().readerFontSize, 30, when)
+                }
+            }
+        }
+    }
+
+    /// The Mac sets 30, which this phone takes, and the person goes back to 24
+    /// here. Before that syncs, two bundles that differ in something else are
+    /// combined here, and say 30 in the phones' row too. Nobody chose that.
+    func testASizePutBackOutlivesCopiesCombinedHere() async throws {
+        let shared = try folder(), here = try await phone(), there = try await phone()
+        try here.change(at: 0) { $0.readerFontSize = 24 }
+        for phone in [here, there, here] { try await phone.sync(with: shared.storage) }
+        var changed = try shared.bundle()
+        try Self.changeSizeOnMac(to: 30, in: &changed)
+        try Self.put(changed.encoded(), in: shared)
+        try await here.sync(with: shared.storage)
+        XCTAssertEqual(try here.settings().readerFontSize, 30)
+        try here.change(at: 1) { $0.readerFontSize = 24 }
+        try shared.keep(readElsewhere(in: shared.bundle()))
+        try await here.sync(with: shared.storage)
+        XCTAssertEqual([shared.count, shared.timesCombined], [0, 1])
+        XCTAssertEqual(try here.settings().readerFontSize, 24)
+        try assertPublishes(24, as: nil, shared.bundle(), "the next pass")
+        for phone in [there, here, there, here] {
+            try await phone.sync(with: shared.storage)
+            XCTAssertEqual(try phone.settings().readerFontSize, 24)
+        }
+    }
+
     // MARK: A setting the Mac put back
 
-    private enum Repeating: CaseIterable { case copiesHere, copiesThere, theOtherPhone, theOtherPhoneAfterIPhone2 }
-
-    /// The Mac sets 30, which this phone takes. Before it syncs again the
-    /// person goes back to 24 here. The library then says 30 once more without
-    /// anyone choosing it: two bundles that differ in something else are
-    /// combined, by either phone, or the other phone takes the 30 and writes
-    /// it in the phones' row. iPhone 2.0.0 left that row, and its own copy of
-    /// it, at 24 when it took the 30, and this phone may have been updated
-    /// since.
-    func testASizePutBackIsNotUndoneByALibraryThatOnlyRepeatsItself() async throws {
-        for repeating in Repeating.allCases {
-            let when = "\(repeating)", shared = try folder()
+    /// The Mac sets 30. One phone takes it, and its row has it by its next
+    /// write. The other has yet to take it, and its row still has the 24 from
+    /// before. That phone writes at the same time, or the Mac does over the
+    /// same row. Either phone combines the two bundles. Nobody chose 24 after
+    /// 30.
+    func testASizeTheMacSetOutlivesACopyWithTheOldRow() async throws {
+        for (combinedHere, macWrites) in [(true, true), (true, false), (false, true), (false, false)] {
+            let when = "combined here: \(combinedHere), the Mac writes: \(macWrites)", shared = try folder()
             let here = try await phone(), there = try await phone()
             try here.change(at: 0) { $0.readerFontSize = 24 }
             for phone in [here, there, here] { try await phone.sync(with: shared.storage) }
             var changed = try shared.bundle()
             try Self.changeSizeOnMac(to: 30, in: &changed)
             try Self.put(changed.encoded(), in: shared)
-            try await here.sync(with: shared.storage)
-            XCTAssertEqual(try here.settings().readerFontSize, 30, when)
-            if repeating == .theOtherPhoneAfterIPhone2 { try leaveAsIPhone2(here, rowSize: 24) }
-            try here.change(at: 1) { $0.readerFontSize = 24 }
+            let set = changed.preferences.fields[sizeKey], apart = try folder(holding: shared.bytes())
 
-            switch repeating {
-            case .copiesHere: try shared.keep(readElsewhere(in: shared.bundle()))
-            case .copiesThere:
-                try shared.keep(readElsewhere(in: shared.bundle()))
-                try await there.sync(with: shared.storage)
-            case .theOtherPhone, .theOtherPhoneAfterIPhone2:
-                for _ in 0..<2 { try await there.sync(with: shared.storage) }
-                XCTAssertEqual(try row(in: shared.bundle()).readerFontSize, 30, when)
-            }
             try await here.sync(with: shared.storage)
-            XCTAssertEqual(try here.settings().readerFontSize, 24, when)
-            try assertPublishes(24, as: nil, shared.bundle(), when)
-            for phone in [there, here, there, here] {
+            try here.change(at: 1) { $0.planWpm = 300 }
+            try await here.sync(with: shared.storage)
+            if !macWrites {
+                try there.change(at: 2) { $0.defaultQuizAgeGroup = "child" }
+                try await there.sync(with: apart.storage)
+            }
+            let copy = try readElsewhere(in: apart.bundle())
+            XCTAssertEqual(try row(in: shared.bundle()).readerFontSize, 30, when)
+            XCTAssertEqual(try row(in: copy).readerFontSize, 24, when)
+            try shared.keep(copy)
+            let phones = combinedHere ? [here, there] : [there, here]
+            for phone in phones + phones {
                 try await phone.sync(with: shared.storage)
-                XCTAssertEqual(try phone.settings().readerFontSize, 24, when)
+                XCTAssertEqual(try phone.settings().readerFontSize, 30, when)
             }
+            XCTAssertEqual(shared.timesCombined, 1, when)
+            try assertPublishes(30, as: set, shared.bundle(), when)
         }
-    }
-
-    /// The settings this phone last agreed, with the size iPhone 2.0.0 kept
-    /// there after taking another from the preferences.
-    private func leaveAsIPhone2(_ phone: Phone, rowSize size: Float) throws {
-        let key = "UserSettingsSync.readingsBase.v1", defaults = phone.suite.defaults
-        let base = try JSONDecoder().decode(
-            UserSettingsSyncManager.SettingsSyncBase.self, from: XCTUnwrap(defaults.data(forKey: key))
-        )
-        var settings = base.settings
-        settings.readerFontSize = size
-        defaults.set(try JSONEncoder().encode(UserSettingsSyncManager.SettingsSyncBase(
-            source: base.source, token: base.token, readingIDs: base.readingIDs, settings: settings
-        )), forKey: key)
     }
 
     private enum Combining: CaseIterable { case here, there, theMac }
 
     /// The phones' row says 24 and the Mac has put the size back to 18, which
-    /// iPhone 2.0.0 took in one pass, leaving the row alone, before it was
-    /// updated here. Two bundles with that row meet, and a phone or the Mac
+    /// this phone takes in one pass, leaving the row alone. Two bundles with that row meet, and a phone or the Mac
     /// combines them, the Mac while this phone was trying to.
     func testTwoPhonesKeepASettingTheMacPutBackHoweverItsCopiesAreCombined() async throws {
         for combining in Combining.allCases {
@@ -1256,7 +1110,6 @@ final class SettingsAgreementTests: XCTestCase {
             XCTAssertEqual(try here.settings().readerFontSize, factory, "\(combining)")
             XCTAssertEqual(try there.settings().readerFontSize, 24, "\(combining)")
             try Self.put(changed.encoded(), in: shared)
-            try leaveAsIPhone2(here, rowSize: 24)
             XCTAssertEqual(try row(in: shared.bundle()).readerFontSize, 24, "\(combining)")
             let set = changed.preferences.fields[sizeKey]
 

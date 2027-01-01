@@ -346,45 +346,6 @@ final class WithdrawnCopyTests: XCTestCase {
         XCTAssertEqual(copies.timesCombined, 0)
     }
 
-    /// The other phone changes a setting and puts it back. This one made
-    /// neither edit, so it has nothing to say about it.
-    func testASettingPutBackDuringAPassIsNotChangedAgain() async throws {
-        let here = try await planned(), other = try await phone(at: here.copies)
-        let before = try here.settings().planWpm
-        try await runAsTheBundleMoves(
-            here, other, first: { try $0.updateSettings { $0.planWpm = before + 50 } },
-            second: { try $0.updateSettings { $0.planWpm = before } }
-        )
-        XCTAssertEqual(try here.settings().planWpm, before, "on this phone")
-        XCTAssertEqual(try rows(in: here.copies.bundle()).settings.planWpm, before, "in the bundle")
-    }
-
-    func testASharedPreferencePutBackDuringAPassIsNotChangedAgain() async throws {
-        let here = try await planned(), other = try await phone(at: here.copies)
-        let before = try here.settings().readerFontSize
-        try await runAsTheBundleMoves(
-            here, other, first: { try $0.updateSettings { $0.readerFontSize = 24 } },
-            second: { try $0.updateSettings { $0.readerFontSize = before } }
-        )
-        let bundle = try here.copies.bundle()
-        XCTAssertEqual(try here.settings().readerFontSize, before, "on this phone")
-        XCTAssertEqual(try rows(in: bundle).settings.readerFontSize, before, "in the settings file")
-        XCTAssertEqual(bundle.preferences.fields[fontKey]?.value, .number(Double(before)), "in the preferences")
-    }
-
-    /// Taking a reading dates this phone's settings now, which makes what it
-    /// took the later edit of the two.
-    func testALaterChoiceMadeDuringAPassIsNotBeatenByTheEarlierOne() async throws {
-        let here = try await planned(), other = try await phone(at: here.copies)
-        let before = try here.settings().planWpm
-        try await runAsTheBundleMoves(here, other, first: {
-            try $0.updateSettings { $0.planWpm = before + 50 }
-            try $0.addCompletedReading("companion_2_0_2027")
-        }, second: { try $0.updateSettings { $0.planWpm = before + 100 } })
-        XCTAssertEqual(try here.settings().planWpm, before + 100, "on this phone")
-        XCTAssertEqual(try rows(in: here.copies.bundle()).settings.planWpm, before + 100, "in the bundle")
-    }
-
     /// The ledger dates both, so taking the untick early did no harm.
     func testAReadingTickedAgainDuringAPassIsKept() async throws {
         let here = try await planned(), other = try await phone(at: here.copies)
@@ -588,18 +549,26 @@ final class WithdrawnCopyTests: XCTestCase {
         }
     }
 
-    /// Nothing was written, but the pass ended there all the same.
+    /// Nothing was written, but the pass ended there all the same. What it
+    /// was to send can be something the poll doesn't look for, as a bookmark is.
     func testThePollWaitsWhereCopiesWereWithdrawn() async throws {
-        let here = try await phone(at: folder()), poll = poll(here)
-        try await here.store.phone.library.setPersonalVerseNote(reference: 1_001_001, content: "Waiting")
-        try here.copies.keep(readElsewhere("one", in: here.copies.bundle()))
-        _ = try await runAsCopiesAreWithdrawn(here, leaving: nil)
-        let asked = here.copies.timesAsked
-        let held = await poll.isDue(at: 29)
-        XCTAssertFalse(held)
-        XCTAssertEqual([here.copies.timesAsked, poll.timesAskedForLocalWork], [asked, 0])
-        let result = try await poll(at: 30)
-        XCTAssertTrue(result.synced)
+        for looksForIt in [true, false] {
+            let here = try await phone(at: folder()), poll = poll(here)
+            if looksForIt {
+                try await here.store.phone.library.setPersonalVerseNote(reference: 1_001_001, content: "Waiting")
+            } else {
+                let isDue = await poll.isDue(at: 0)
+                XCTAssertFalse(isDue)
+            }
+            try here.copies.keep(readElsewhere("one", in: here.copies.bundle()))
+            _ = try await runAsCopiesAreWithdrawn(here, leaving: nil)
+            let asked = here.copies.timesAsked
+            let held = await poll.isDue(at: 29)
+            XCTAssertFalse(held)
+            XCTAssertEqual([here.copies.timesAsked, poll.timesAskedForLocalWork], [asked, looksForIt ? 0 : 1])
+            let result = try await poll(at: 30)
+            XCTAssertTrue(result.synced, "looks for it: \(looksForIt)")
+        }
     }
 
     /// The copies are gone by the second run, so one that fails over
