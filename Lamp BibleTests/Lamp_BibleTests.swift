@@ -4000,6 +4000,7 @@ final class LibraryRecordMappingTests: XCTestCase {
         }
 
         let allowedOmissions = [ // Codable key to reason
+            "statedDeck": "Core notes it only of a deck's file, and the phone syncs none.",
             "unanswered": "Core sets it only for a deck it sends, and the phone sends none."
         ]
         let expected = try fields(record)
