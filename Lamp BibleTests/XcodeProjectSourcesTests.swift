@@ -267,7 +267,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "saveHeld", "saveKeptCopy", "saveNew", "recover", "editorAccess", "delete", "publish", "reset", "importStore", "resolve", "conflicts",
         ] {
             let declaration = #"@concurrent\s+nonisolated\s+func\s+\#(name)\s*\("#
-            XCTAssertEqual(try capture(declaration, in: code).count, 1, name)
+            // Two find a writing by a module or a link's spelling, two by its exact id.
+            XCTAssertEqual(try capture(declaration, in: code).count, ["writing", "heldWriting"].contains(name) ? 2 : 1, name)
         }
     }
 
