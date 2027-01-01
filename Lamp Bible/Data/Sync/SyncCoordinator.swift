@@ -140,11 +140,15 @@ class SyncCoordinator: ObservableObject {
         if heldWritings != held { heldWritings = held }
         if unsuppliedAttachments != unsupplied { unsuppliedAttachments = unsupplied }
         database.lostPictures.replace(with: lost)
-        if !needsAnotherPass {
-            anotherPass = nil
-        } else if anotherPass == nil {
-            anotherPass = (now + .seconds(120), .seconds(120))
-        }
+        if needsAnotherPass { oweAnotherPass(at: source, now: now) } else { anotherPass = nil }
+    }
+
+    /// Has the poll make another pass, though no revision moves and nothing
+    /// here waits to be sent. One already owed keeps its time and its wait,
+    /// and only a pass that finishes settles it (`passFinished`).
+    func oweAnotherPass(at source: String, now: ContinuousClock.Instant = .now) {
+        guard LampExactID.same(source, moveSource.withLock({ $0 })), anotherPass == nil else { return }
+        anotherPass = (now + .seconds(120), .seconds(120))
     }
 
     /// Whether the poll should make that other pass now, and if so takes it:

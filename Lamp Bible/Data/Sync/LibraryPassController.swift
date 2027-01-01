@@ -1618,10 +1618,24 @@ extension LibrarySyncPass {
             exceptions = try LibraryExceptions.load(defaults)
             try exceptions.record(result, source: source, defaults: defaults)
         } catch {
-            try? await part.finish()
+            var failure = error
+            // Asked for here, since nothing else need wake the poll: the
+            // bundle can stand at the revision this phone last read, and a
+            // change still to send, such as a bookmark, isn't looked for.
+            if case LampSyncLibraryPass.PassError.mergingCopies(let combined) = error {
+                checks?.oweAnotherPass(at: source)
+                do { try await part.finish() } catch {
+                    libraryPassLogger.error("Settings not saved after the copies were combined: \(error, privacy: .private)")
+                    // The bundle is written, and what was agreed with it isn't
+                    // saved here.
+                    if combined { failure = error }
+                }
+            } else {
+                try? await part.finish()
+            }
             // An install, deletion or fold may already have committed.
             await refreshAfterCorePass(nil, translations: translations, writing: writing)
-            throw error
+            throw failure
         }
         await refreshAfterCorePass(result, translations: translations, writing: writing)
         let outcome = result.outcome

@@ -6170,6 +6170,8 @@ final class PersonalLibraryTests: XCTestCase {
         }
         checks.passFinished(at: pass.source, held: [], needsAnotherPass: false, now: now)
         XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
+        checks.oweAnotherPass(at: "a server left since", now: now)
+        XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
         checks.passFinished(at: pass.source, held: [], needsAnotherPass: true, now: now)
         XCTAssertTrue(checks.claimAnotherPass(at: now + .seconds(120)), "It begins again")
     }
@@ -29683,6 +29685,278 @@ final class LibraryPassControllerTests: XCTestCase {
             case .deleteWhileDownloading, .deleteAgainWhileDownloading:
                 XCTAssertFalse(result.local.contains("Draft"))
             }
+        }
+    }
+
+    // MARK: Copies of the bundle iCloud kept
+
+    /// The app's iCloud store over a temporary folder, and the copies iCloud
+    /// keeps of the bundle there when two devices wrote at once.
+    private final class KeptCopies: @unchecked Sendable {
+        let root: URL
+        private let lock = NSLock()
+        private var copies: [URL] = []
+        private var combined = 0
+        private var afterCombining: (@Sendable () throws -> Void)?
+
+        init() throws {
+            root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kept-copies-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+
+        private var folder: URL { root.appendingPathComponent("Library", isDirectory: true) }
+        private var file: URL { folder.appendingPathComponent(LampSyncSettingsStore.path) }
+
+        var storage: ICloudLibraryStorage {
+            ICloudLibraryStorage(store: LampSyncDirectoryStore(
+                root: folder,
+                conflictVersions: .init(
+                    unresolved: { [self] url in
+                        url.standardizedFileURL == file.standardizedFileURL ? lock.withLock { copies } : []
+                    },
+                    resolve: { [self] _, resolved in
+                        let act = lock.withLock {
+                            copies.removeAll { resolved.contains($0) }
+                            combined += 1
+                            defer { afterCombining = nil }
+                            return afterCombining
+                        }
+                        try act?()
+                    }
+                ),
+                startDownloading: { _ in }
+            ))
+        }
+
+        var count: Int { lock.withLock { copies.count } }
+        /// How many writes have put copies together.
+        var timesCombined: Int { lock.withLock { combined } }
+        func bytes() throws -> Data { try Data(contentsOf: file) }
+        func bundle() throws -> LampSyncSettingsBundle { try .decode(bytes()) }
+
+        func keep(_ bundle: LampSyncSettingsBundle) throws {
+            let copy = root.appendingPathComponent("copy-\(UUID().uuidString)")
+            try bundle.encoded().write(to: copy)
+            lock.withLock { copies.append(copy) }
+        }
+
+        func withdraw() { lock.withLock { copies.removeAll() } }
+
+        /// Runs `act` once, when the next write has put copies together and
+        /// before the device hears of it.
+        func whenCombined(_ act: @escaping @Sendable () throws -> Void) { lock.withLock { afterCombining = act } }
+    }
+
+    /// A phone that has synced with the folder and has nothing to send.
+    private func copiesFixture() async throws -> (Fixture, SyncCoordinator, KeptCopies) {
+        var f = try await checkedFixture()
+        let checks = try XCTUnwrap(f.pass.coordinator), copies = try KeptCopies()
+        addTeardownBlock { try FileManager.default.removeItem(at: copies.root) }
+        checks.moveSource.withLock { $0 = source }
+        f.pass = LibrarySyncPass(storage: copies.storage, source: source, database: f.store, defaults: f.suite.defaults)
+        f.pass.patience = .immediate
+        f.pass.coordinator = checks
+        try await f.run()
+        try await f.run()
+        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(7_200)))
+        return (f, checks, copies)
+    }
+
+    private func user(_ f: Fixture) async -> UserDatabase {
+        let store = f.store
+        return await Task.detached { store.userDatabase }.value
+    }
+
+    /// Another device's place in a book, for a copy to have something of its own.
+    private func readElsewhere(_ section: String, in bundle: LampSyncSettingsBundle) throws -> LampSyncSettingsBundle {
+        var reading = LampSyncBundleLedgers.bookReading(in: bundle) ?? .init()
+        reading.record(.init(sectionID: section), for: "elsewhere")
+        var copy = bundle
+        copy.bookReading = try reading.encoded()
+        return copy
+    }
+
+    func testTheLibrarySyncsStraightAfterItsCopiesAreCombined() async throws {
+        let (f, checks, copies) = try await copiesFixture()
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Waiting")
+        try copies.keep(readElsewhere("one", in: copies.bundle()))
+        let report = try await f.run()
+        XCTAssertEqual(report.sent, [notes])
+        XCTAssertEqual([copies.count, copies.timesCombined], [0, 1])
+        XCTAssertEqual(LampSyncBundleLedgers.bookReading(in: try copies.bundle())?.positions["elsewhere"]?.sectionID, "one")
+        let isPending = await f.pass.hasLocalWork()
+        XCTAssertFalse(isPending)
+        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(7_200)))
+        XCTAssertEqual(checks.uncheckedLibraries, [:])
+        XCTAssertEqual(try f.tally().failed, 0)
+    }
+
+    /// Two phones could go on answering each other's copies.
+    func testCopiesThatComeAgainWaitLongerEachTime() async throws {
+        let (f, checks, copies) = try await copiesFixture()
+        func copiesComeAgain() async throws {
+            let first = try readElsewhere(UUID().uuidString, in: copies.bundle())
+            let second = try readElsewhere(UUID().uuidString, in: first)
+            try copies.keep(first)
+            copies.whenCombined { try copies.keep(second) }
+            do {
+                try await f.run()
+                XCTFail("Expected the second copies to end it")
+            } catch LampSyncLibraryPass.PassError.mergingCopies(combined: true) {}
+        }
+        try await copiesComeAgain()
+        XCTAssertEqual([copies.count, copies.timesCombined], [0, 2])
+        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(100)))
+        let now = ContinuousClock.now + .seconds(121)
+        XCTAssertTrue(checks.claimAnotherPass(at: now))
+        try await copiesComeAgain()
+        XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(239)))
+        XCTAssertTrue(checks.claimAnotherPass(at: now + .seconds(240)))
+        try await f.run()
+        XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
+    }
+
+    /// The bundle stands as this phone left it, and a bookmark isn't among
+    /// what the poll looks for, so only the pass owed sends it.
+    func testCopiesSomethingElseTookAwayStillOweAPass() async throws {
+        let (f, checks, copies) = try await copiesFixture()
+        XCTAssertTrue(BookReadingState.store(defaults: f.suite.defaults).toggleBookmark(sectionID: "two", for: "here"))
+        let before = try copies.bytes()
+        try copies.keep(readElsewhere("one", in: copies.bundle()))
+        do {
+            try await LibrarySyncPass.$afterSafetyCheck.withValue({ copies.withdraw() }) { _ = try await f.run() }
+            XCTFail("Expected the run to end")
+        } catch LampSyncLibraryPass.PassError.mergingCopies(combined: false) {}
+        XCTAssertEqual(try copies.bytes(), before)
+        let revision = try await copies.storage.revision(path: bundlePath)
+        XCTAssertEqual(LibrarySyncPass.bundleRevision(for: source, defaults: f.suite.defaults), revision)
+        let isPending = await f.pass.hasLocalWork()
+        XCTAssertFalse(isPending)
+        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(100)))
+        XCTAssertTrue(checks.claimAnotherPass(at: .now + .seconds(121)))
+        try await f.run()
+        XCTAssertEqual(LampSyncBundleLedgers.bookReading(in: try copies.bundle())?.bookmarkedSections(in: "here"), ["two"])
+        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(7_200)))
+    }
+
+    /// An edit made during the write has to be remembered as one, and the
+    /// phone that can't has to say so.
+    func testSettingsThatCannotBeSavedOnceCopiesAreCombinedAreSaid() async throws {
+        let (f, checks, copies) = try await copiesFixture()
+        let user = await user(f)
+        try user.updateSettings { $0.readerFontSize = 21 }
+        try await f.run()
+        var progress = LampSyncPlanProgress()
+        progress.recordSelection("chosen", at: 100)
+        var copy = try copies.bundle()
+        copy.planProgress = try progress.encoded()
+        try copies.keep(copy)
+        let path = user.databaseURL.path
+        let settingsFile: @Sendable (String) throws -> Void = { sql in
+            let queue = try DatabaseQueue(path: path)
+            try queue.write { try $0.execute(sql: sql) }
+            try queue.close()
+        }
+        copies.whenCombined {
+            try user.updateSettings { $0.readerFontSize = 27 }
+            try settingsFile("""
+                CREATE TRIGGER no_room BEFORE INSERT ON plan_progress BEGIN SELECT RAISE(ABORT, 'no room'); END
+                """)
+        }
+        do {
+            // There is room again for a run that goes on regardless, so only
+            // the failure itself can end this one.
+            try await LibrarySyncPass.$readingRecords.withValue({
+                try? settingsFile("DROP TRIGGER IF EXISTS no_room")
+            }) { _ = try await f.run() }
+            XCTFail("Expected a failure")
+        } catch let error as GRDB.DatabaseError {
+            XCTAssertEqual(error.message, "no room")
+        }
+        XCTAssertEqual([copies.count, copies.timesCombined], [0, 1])
+        XCTAssertEqual(try copies.bundle().preferences.fields["reader.fontSize"]?.value, .number(21))
+        XCTAssertTrue(checks.claimAnotherPass(at: .now + .seconds(121)))
+        try settingsFile("DROP TRIGGER IF EXISTS no_room")
+        try await f.run()
+        XCTAssertEqual(try user.syncSnapshot().settings.readerFontSize, 27)
+        XCTAssertEqual(try copies.bundle().preferences.fields["reader.fontSize"]?.value, .number(27))
+    }
+
+    /// The font size in the settings file a bundle carries.
+    private func fontSize(in bundle: LampSyncSettingsBundle) throws -> Float {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try XCTUnwrap(bundle.userSettings).write(to: file)
+        let queue = try DatabaseQueue(path: file.path)
+        defer { try? queue.close() }
+        return try queue.read { try XCTUnwrap(UserSettings.fetchOne($0, key: 1)).readerFontSize }
+    }
+
+    private enum FontChange: CaseIterable { case none, before, during, laterInTheCopy, both }
+
+    /// The person set a size, and then the one Lamp came with. A copy from
+    /// before that isn't an edit, though this phone's settings merge meets it.
+    func testAnOlderCopyDoesNotBringBackASettingThePersonPutBack() async throws {
+        let key = "reader.fontSize", factory = UserSettings().readerFontSize
+        for change in FontChange.allCases {
+            let (f, _, copies) = try await copiesFixture()
+            let user = await user(f)
+            try user.updateSettings { $0.readerFontSize = 24 }
+            try await f.run()
+            var copy = try readElsewhere("one", in: copies.bundle())
+            XCTAssertEqual(copy.preferences.fields[key]?.value, .number(24))
+            XCTAssertEqual(try fontSize(in: copy), 24)
+            try user.updateSettings { $0.readerFontSize = factory }
+            try await f.run()
+            try await f.run()
+            let agreed = try copies.bundle(), field = try XCTUnwrap(agreed.preferences.fields[key])
+            XCTAssertEqual(field.value, .number(Double(factory)))
+            XCTAssertEqual(try fontSize(in: agreed), factory)
+            // A bundle with no copies beside it is left as it is.
+            let bytes = try copies.bytes()
+            try await f.run()
+            XCTAssertEqual(try copies.bytes(), bytes)
+
+            var expected = factory, revision: String? = field.revision
+            if change == .laterInTheCopy || change == .both {
+                let later = LampSharedPreferenceLedger.Field(value: .number(25), modifiedAt: try XCTUnwrap(field.modifiedAt) + 1)
+                var fields = copy.preferences.fields
+                fields[key] = later
+                copy.preferences = .init(fields: fields)
+                (expected, revision) = (25, later.revision)
+            }
+            if change == .before || change == .both {
+                try user.updateSettings { $0.readerFontSize = 30 }
+                expected = 30
+                if change == .before { revision = nil }
+            }
+            // The file as the copies were combined in it, before the pass that
+            // follows can write it again.
+            let size = expected, combined = OSAllocatedUnfairLock<Data?>(initialState: nil)
+            copies.whenCombined {
+                let bytes = try copies.bytes()
+                combined.withLock { $0 = bytes }
+                if change == .during { try user.updateSettings { $0.readerFontSize = 27 } }
+            }
+            if change == .during { (expected, revision) = (27, nil) }
+            try copies.keep(copy)
+            try await f.run()
+            let first = try LampSyncSettingsBundle.decode(XCTUnwrap(combined.withLock { $0 }))
+            XCTAssertEqual(try fontSize(in: first), size, "\(change)")
+            XCTAssertEqual(first.preferences.fields[key]?.value,
+                           .number(change == .both ? 25 : Double(size)), "\(change)")
+            XCTAssertEqual([copies.count, copies.timesCombined], [0, 1], "\(change)")
+            XCTAssertEqual(try user.syncSnapshot().settings.readerFontSize, expected, "\(change)")
+            let now = try copies.bundle(), published = try XCTUnwrap(now.preferences.fields[key])
+            // Set differently on two devices, each keeps its own, and the
+            // server keeps the one it had.
+            XCTAssertEqual(published.value, .number(change == .both ? 25 : Double(expected)), "\(change)")
+            if let revision { XCTAssertEqual(published.revision, revision, "\(change)") }
+            XCTAssertEqual(try fontSize(in: now), expected, "\(change)")
+            XCTAssertEqual(LampSyncBundleLedgers.bookReading(in: now)?.positions["elsewhere"]?.sectionID, "one")
+            try await f.run()
+            XCTAssertEqual(try user.syncSnapshot().settings.readerFontSize, expected, "\(change)")
         }
     }
 }

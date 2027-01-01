@@ -1574,6 +1574,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
             }
         }
         try allow(#"[^\n]*?\btry (?:\w+\.)?writePersonal\((\.notes|\.devotional|\.highlights|type|module\.type)\) \{ db in[ \t]*\n"#)
+        if file == "UserSettingsSyncManager.swift" {
+            // The settings in the temporary copy a pass publishes.
+            try allow("private nonisolated func portableSettingsData", ["adjusted.update(db"])
+        }
         if file == "UserDatabase.swift" {
             try allow("private func updateSettings", ["settings.save(db"])
             try allow("private static func insertCompletion", ["reading.insert(db"])

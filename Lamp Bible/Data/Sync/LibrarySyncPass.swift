@@ -263,7 +263,15 @@ struct LibrarySyncPass {
         // The bundle exists even if the handover or first transfer fails.
         checks?.earlierLibrary(at: source, phone: nil)
         try await handOverQueuedDeletions()
-        return try await pass.runCore(started: started)
+        do {
+            return try await pass.runCore(started: started)
+        } catch LampSyncLibraryPass.PassError.mergingCopies(combined: true) {
+            // Two devices wrote at once, and that run only put their copies
+            // together. The library syncs in this one, so nobody is told.
+            // Copies that come again wait for the pass `runCore` has owed.
+            try Task.checkCancellation()
+            return try await pass.runCore()
+        }
     }
 
     nonisolated static let rejectedHighlightsKey = "LibrarySync.rejectedHighlights.v1"
