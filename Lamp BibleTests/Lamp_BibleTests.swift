@@ -36877,6 +36877,23 @@ extension FinalConversionTests {
         XCTAssertEqual(checks.offline.reads.withLock { $0 }, 1)
     }
 
+    /// A poll that asked for a pass while one ran would have another follow it
+    /// at once, even where that one ended beside copies the poll is to wait
+    /// for. The next poll finds the work.
+    func testPollAsksNothingWhileAPassRuns() async throws {
+        let f = try await fixture()
+        let checks = try await offlineChecks(f)
+        checks.setMove(.due, source: source)
+        var followed = 0
+        try await LibrarySyncPass.withPassGate(.shared, schedule: { followed += 1 }) {
+            await UserSettingsSyncManager.shared.pollForRemoteChanges(checks: checks)
+        }
+        XCTAssertEqual(checks.offline.reads.withLock { $0 }, 0)
+        XCTAssertEqual(followed, 0)
+        await UserSettingsSyncManager.shared.pollForRemoteChanges(checks: checks)
+        XCTAssertEqual(checks.offline.reads.withLock { $0 }, 1)
+    }
+
     func testOverlappingOperationsWaitAndFinishInOrder() async throws {
         guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
         let f = try await fixture()

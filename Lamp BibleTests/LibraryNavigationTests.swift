@@ -177,7 +177,7 @@ final class LibraryNavigationTests: XCTestCase {
         let settings = UserSettings()
         let sync = UserSettingsSyncManager.shared
         let merge = UserSettingsSyncManager.MergeResult(
-            remoteSettings: settings, remoteReadingIDs: [], needsPublish: false, readingIDs: ["a", "b"]
+            remoteSettings: settings, settings: settings, needsPublish: false, readingIDs: ["a", "b"]
         )
         XCTAssertFalse(sync.shouldPublish(settings, readingIDs: ["b", "a"], after: merge))
         XCTAssertTrue(sync.shouldPublish(settings, readingIDs: ["a", "b", "c"], after: merge))

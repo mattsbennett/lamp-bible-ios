@@ -828,14 +828,14 @@ class UserDatabase {
     /// A keep can change on a background task. Plan and apply under one
     /// write so a later edit can't land between the snapshot and the merge.
     /// `planLedger` is the plan ledger that came with the other row, if any.
-    @discardableResult
+    /// Gives back the plan, and the settings as that write left them.
     func mergeSettings(
         planLedger: LampSyncPlanProgress? = nil,
         _ makePlan: @Sendable (UserSettings, [CompletedReading]) throws -> UserSettingsSyncManager.SettingsMergePlan
-    ) throws -> UserSettingsSyncManager.SettingsMergePlan {
+    ) throws -> (plan: UserSettingsSyncManager.SettingsMergePlan, settings: UserSettings) {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
 
-        let (plan, readingsChanged) = try dbQueue.write { db in
+        let (plan, settings, readingsChanged) = try dbQueue.write { db in
             guard let local = try UserSettings.fetchOne(db, key: 1) else {
                 throw DatabaseError(message: "User settings are missing")
             }
@@ -911,10 +911,11 @@ class UserDatabase {
                 }
             }
             // Apply readings last, since a change bumps the settings time.
-            return (plan, try Self.syncCompletedReadings(with: plan.readings, unlessIn: planLedger, in: db))
+            let readingsChanged = try Self.syncCompletedReadings(with: plan.readings, unlessIn: planLedger, in: db)
+            return (plan, try UserSettings.fetchOne(db, key: 1) ?? local, readingsChanged)
         }
         if readingsChanged || plan.settings != nil { notifySyncChange() }
-        return plan
+        return (plan, settings)
     }
 
     /// Makes a scratch copy hold what one copy of the library's settings does.
