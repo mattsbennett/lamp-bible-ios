@@ -128,6 +128,12 @@ class SyncCoordinator: ObservableObject {
     /// finish leaves them, and a change of server or a wipe takes them away.
     @Published private(set) var heldWritings: [LampWritingPictureFault] = []
     private var anotherPass: (until: ContinuousClock.Instant, wait: Duration)?
+    /// When the poll may next make a pass, the last having ended beside
+    /// copies iCloud keeps of the bundle. Apart from `anotherPass`, whose
+    /// wait can have grown to half an hour over something else.
+    private var besideCopies: (until: ContinuousClock.Instant, wait: Duration)?
+    /// The time, for a test to set.
+    var clock: () -> ContinuousClock.Instant = { .now }
 
     /// Takes what a pass at `source` left waiting. Work that needs another
     /// pass is no failure: the poll makes one after two minutes, then waits
@@ -140,6 +146,7 @@ class SyncCoordinator: ObservableObject {
         if heldWritings != held { heldWritings = held }
         if unsuppliedAttachments != unsupplied { unsuppliedAttachments = unsupplied }
         database.lostPictures.replace(with: lost)
+        besideCopies = nil
         if needsAnotherPass { oweAnotherPass(at: source, now: now) } else { anotherPass = nil }
     }
 
@@ -149,6 +156,32 @@ class SyncCoordinator: ObservableObject {
     func oweAnotherPass(at source: String, now: ContinuousClock.Instant = .now) {
         guard LampExactID.same(source, moveSource.withLock({ $0 })), anotherPass == nil else { return }
         anotherPass = (now + .seconds(120), .seconds(120))
+    }
+
+    /// A pass at `source` ended beside copies iCloud keeps of the bundle. One
+    /// that combines them can meet another, as from a device doing the same.
+    /// The bundle has moved by then, so the poll would write it twice more
+    /// every 30 seconds while the library never synced. So the poll waits
+    /// twice as long each time, up to eight minutes, until a pass finishes
+    /// (`passFinished`). The pass an edit asks for, or the person, goes ahead,
+    /// and one that ends here too leaves the wait as it is.
+    func endedBesideCopies(at source: String, now: ContinuousClock.Instant = .now) {
+        guard LampExactID.same(source, moveSource.withLock({ $0 })), !waitsBesideCopies(at: now) else { return }
+        let wait = min(.seconds(480), besideCopies.map { $0.wait * 2 } ?? .seconds(30))
+        besideCopies = (now + wait, wait)
+    }
+
+    /// Whether the poll is to make no pass, nor ask the server anything.
+    func waitsBesideCopies(at now: ContinuousClock.Instant) -> Bool {
+        besideCopies.map { now < $0.until } ?? false
+    }
+
+    /// Whether the poll should try the copies again now, whatever it would
+    /// find to do. That pass does for another one owed by now as well.
+    func claimPassBesideCopies(at now: ContinuousClock.Instant) -> Bool {
+        guard besideCopies != nil, !waitsBesideCopies(at: now) else { return false }
+        _ = claimAnotherPass(at: now)
+        return true
     }
 
     /// Whether the poll should make that other pass now, and if so takes it:
@@ -166,6 +199,7 @@ class SyncCoordinator: ObservableObject {
         database.lostPictures.replace(with: [])
         if !unsuppliedAttachments.isEmpty { unsuppliedAttachments = [] }
         anotherPass = nil
+        besideCopies = nil
     }
 
     /// Modules this device holds that the last pass to reach each library

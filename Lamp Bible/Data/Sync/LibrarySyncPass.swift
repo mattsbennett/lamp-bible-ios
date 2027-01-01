@@ -264,13 +264,21 @@ struct LibrarySyncPass {
         checks?.earlierLibrary(at: source, phone: nil)
         try await handOverQueuedDeletions()
         do {
-            return try await pass.runCore(started: started)
-        } catch LampSyncLibraryPass.PassError.mergingCopies(combined: true) {
-            // Two devices wrote at once, and that run only put their copies
-            // together. The library syncs in this one, so nobody is told.
-            // Copies that come again wait for the pass `runCore` has owed.
-            try Task.checkCancellation()
-            return try await pass.runCore()
+            do {
+                return try await pass.runCore(started: started)
+            } catch LampSyncLibraryPass.PassError.mergingCopies(combined: true) {
+                // Two devices wrote at once, and that run only put their
+                // copies together. The library syncs in this one, so nobody
+                // is told.
+                try Task.checkCancellation()
+                return try await pass.runCore()
+            }
+        } catch let error as LampSyncLibraryPass.PassError {
+            // The poll is told, since nothing else need wake it: the bundle
+            // can stand at the revision this phone last read, and a change
+            // still to send, such as a bookmark, isn't looked for.
+            if case .mergingCopies = error, let checks { checks.endedBesideCopies(at: source, now: checks.clock()) }
+            throw error
         }
     }
 

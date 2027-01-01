@@ -200,7 +200,7 @@ class UserSettingsSyncManager {
     // MARK: - Polling
 
     func pollForRemoteChanges(checks: SyncCoordinator) async {
-        guard checks.moveDue(), let storage = checks.activeStorage else { return }
+        guard checks.moveDue(), !checks.waitsBesideCopies(at: .now), let storage = checks.activeStorage else { return }
         let source = checks.moveSource.withLock { $0 }
         let available = await storage.isAvailable()
         guard !Task.isCancelled, LampExactID.same(source, checks.moveSource.withLock { $0 }), checks.moveDue() else { return }
@@ -222,7 +222,8 @@ class UserSettingsSyncManager {
                  now: ContinuousClock.Instant = .now,
                  hasLocalWork: (any LibraryEndpoint) async -> Bool = LibrarySyncPass.hasLocalWork) async -> Bool {
         if !database.isSyncClaimed { return checks.moveDue(at: now) }
-        guard checks.copyDue(at: now) else { return false }
+        guard checks.copyDue(at: now), !checks.waitsBesideCopies(at: now) else { return false }
+        if checks.claimPassBesideCopies(at: now) { return true }
         guard let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource, defaults: checks.checkDefaults)
         else { return checks.shouldTryFirstPass }
         let localWork = await hasLocalWork(endpoint)

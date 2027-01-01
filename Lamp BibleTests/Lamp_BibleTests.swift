@@ -29706,6 +29706,7 @@ final class LibraryPassControllerTests: XCTestCase {
         private let lock = NSLock()
         private var copies: [URL] = []
         private var combined = 0
+        private var asked = 0
         private var afterCombining: (@Sendable () throws -> Void)?
 
         init() throws {
@@ -29722,7 +29723,7 @@ final class LibraryPassControllerTests: XCTestCase {
                 root: folder,
                 conflictVersions: .init(
                     unresolved: { [self] url in
-                        url.standardizedFileURL == file.standardizedFileURL ? lock.withLock { copies } : []
+                        url.standardizedFileURL == file.standardizedFileURL ? lock.withLock { asked += 1; return copies } : []
                     },
                     resolve: { [self] _, resolved in
                         let act = lock.withLock {
@@ -29741,6 +29742,8 @@ final class LibraryPassControllerTests: XCTestCase {
         var count: Int { lock.withLock { copies.count } }
         /// How many writes have put copies together.
         var timesCombined: Int { lock.withLock { combined } }
+        /// How many times a store has looked for copies of the bundle.
+        var timesAsked: Int { lock.withLock { asked } }
         func bytes() throws -> Data { try Data(contentsOf: file) }
         func bundle() throws -> LampSyncSettingsBundle { try .decode(bytes()) }
 
@@ -29804,6 +29807,8 @@ final class LibraryPassControllerTests: XCTestCase {
     /// Two phones could go on answering each other's copies.
     func testCopiesThatComeAgainWaitLongerEachTime() async throws {
         let (f, checks, copies) = try await copiesFixture()
+        var now = ContinuousClock.now
+        checks.clock = { now }
         func copiesComeAgain() async throws {
             let first = try readElsewhere(UUID().uuidString, in: copies.bundle())
             let second = try readElsewhere(UUID().uuidString, in: first)
@@ -29816,20 +29821,23 @@ final class LibraryPassControllerTests: XCTestCase {
         }
         try await copiesComeAgain()
         XCTAssertEqual([copies.count, copies.timesCombined], [0, 2])
-        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(100)))
-        let now = ContinuousClock.now + .seconds(121)
-        XCTAssertTrue(checks.claimAnotherPass(at: now))
+        XCTAssertFalse(checks.claimPassBesideCopies(at: now + .seconds(29)))
+        now += .seconds(30)
+        XCTAssertTrue(checks.claimPassBesideCopies(at: now))
         try await copiesComeAgain()
-        XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(239)))
-        XCTAssertTrue(checks.claimAnotherPass(at: now + .seconds(240)))
+        XCTAssertFalse(checks.claimPassBesideCopies(at: now + .seconds(59)))
+        now += .seconds(60)
+        XCTAssertTrue(checks.claimPassBesideCopies(at: now))
         try await f.run()
-        XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
+        XCTAssertFalse(checks.claimPassBesideCopies(at: now + .seconds(7_200)))
     }
 
     /// The bundle stands as this phone left it, and a bookmark isn't among
     /// what the poll looks for, so only the pass owed sends it.
     func testCopiesSomethingElseTookAwayStillOweAPass() async throws {
         let (f, checks, copies) = try await copiesFixture()
+        let now = ContinuousClock.now
+        checks.clock = { now }
         XCTAssertTrue(BookReadingState.store(defaults: f.suite.defaults).toggleBookmark(sectionID: "two", for: "here"))
         let before = try copies.bytes()
         try copies.keep(readElsewhere("one", in: copies.bundle()))
@@ -29842,11 +29850,11 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertEqual(LibrarySyncPass.bundleRevision(for: source, defaults: f.suite.defaults), revision)
         let isPending = await f.pass.hasLocalWork()
         XCTAssertFalse(isPending)
-        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(100)))
-        XCTAssertTrue(checks.claimAnotherPass(at: .now + .seconds(121)))
+        XCTAssertFalse(checks.claimPassBesideCopies(at: now + .seconds(29)))
+        XCTAssertTrue(checks.claimPassBesideCopies(at: now + .seconds(30)))
         try await f.run()
         XCTAssertEqual(LampSyncBundleLedgers.bookReading(in: try copies.bundle())?.bookmarkedSections(in: "here"), ["two"])
-        XCTAssertFalse(checks.claimAnotherPass(at: .now + .seconds(7_200)))
+        XCTAssertFalse(checks.claimPassBesideCopies(at: now + .seconds(7_200)))
     }
 
     /// The font size in the settings file a bundle carries.

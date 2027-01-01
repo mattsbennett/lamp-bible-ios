@@ -1,0 +1,624 @@
+import Foundation
+import GRDB
+import LampCore
+import LampModuleKit
+import os
+import XCTest
+@testable import Lamp_Bible
+
+/// What a phone keeps of a bundle it read and then couldn't write over: a
+/// copy iCloud took back, or a bundle another device wrote again meanwhile.
+@MainActor
+final class WithdrawnCopyTests: XCTestCase {
+    private typealias KeptCopies = LibraryPassControllerTests.KeptCopies
+
+    /// iCloud's, so that the poll takes the folder for the server in use.
+    private let source = ICloudLibraryStorage.librarySource
+    private let bundlePath = LampSyncSettingsStore.path
+    private let plan = "companion"
+    private let reading = "companion_1_0_2027"
+    private let fontKey = "reader.fontSize"
+
+    @MainActor private struct Phone {
+        let store: ModuleDatabase
+        let user: UserDatabase
+        let suite: TemporaryDefaults
+        let checks: SyncCoordinator
+        let copies: KeptCopies
+        let pass: LibrarySyncPass
+
+        @discardableResult
+        func run() async throws -> LibrarySyncPass.Report {
+            let conversion = LibraryConversion(
+                database: store, phone: store.phone,
+                support: store.documentsURL.appendingPathComponent("Support"), kinds: ModuleType.allCases
+            )
+            guard case .synced(_, let report) = try await pass.runIfMigrated(conversion: conversion) else {
+                throw LibrarySyncError.incomplete(["Expected a migrated library"])
+            }
+            return report
+        }
+
+        /// As `LibrarySyncPass.hasLocalWork(at:)` asks it of the app's own.
+        func hasLocalWork() async -> Bool {
+            guard let settings = try? user.syncSnapshot().settings else { return true }
+            if UserDatabase.hasUnsyncedChanges(in: settings, defaults: suite.defaults) { return true }
+            if SharedPreferenceArchiveSync.hasLocalChanges(
+                source: "bundle:" + pass.source, settings: settings, defaults: suite.defaults
+            ) { return true }
+            return await pass.hasLocalWork()
+        }
+
+        func settings() throws -> UserSettings { try user.syncSnapshot().settings }
+    }
+
+    private func folder() throws -> KeptCopies {
+        let copies = try KeptCopies()
+        addTeardownBlock { try FileManager.default.removeItem(at: copies.root) }
+        return copies
+    }
+
+    /// A phone with a library of its own that has synced with the folder and
+    /// has nothing to send.
+    private func phone(at copies: KeptCopies) async throws -> Phone {
+        let store = try await Task.detached { [self] in
+            let database = try UserModulesFixture.empty(in: self)
+            try claimCollections(database)
+            return database
+        }.value
+        try await store.phone.load()
+        let suite = TemporaryDefaults()
+        try await attemptRecordsMove(store, source: source, suite: suite)
+        XCTAssertTrue(store.isSyncClaimed)
+        let user = try await Task.detached {
+            let user = store.userDatabase
+            try user.saveSyncSettings(SyncSettings(backend: .icloudDrive, backendSelectionWasExplicit: true))
+            return user
+        }.value
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: suite.defaults)
+        await checks.launchTask?.value
+        XCTAssertTrue(isActiveLibraryEndpoint(copies.storage, checks: checks))
+        let phone = self.phone(store, user, suite, checks, at: copies)
+        try await phone.run()
+        try await phone.run()
+        return phone
+    }
+
+    private func phone(
+        _ store: ModuleDatabase, _ user: UserDatabase, _ suite: TemporaryDefaults, _ checks: SyncCoordinator,
+        at copies: KeptCopies
+    ) -> Phone {
+        var pass = LibrarySyncPass(storage: copies.storage, source: source, database: store, defaults: suite.defaults)
+        pass.patience = .immediate
+        pass.coordinator = checks
+        return Phone(store: store, user: user, suite: suite, checks: checks, copies: copies, pass: pass)
+    }
+
+    private nonisolated func put(_ bytes: Data, in copies: KeptCopies) throws {
+        let file = copies.root.appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent(LampSyncSettingsStore.path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: file, options: .atomic)
+    }
+
+    /// The bundle as `other` writes it after `act`, from the one the folder
+    /// holds now and without touching it: what iCloud keeps as a copy when
+    /// two devices write at once.
+    private func written(
+        by other: Phone, over copies: KeptCopies, _ act: (UserDatabase) throws -> Void
+    ) async throws -> LampSyncSettingsBundle {
+        let apart = try folder()
+        try put(copies.bytes(), in: apart)
+        try act(other.user)
+        try await phone(other.store, other.user, other.suite, other.checks, at: apart).run()
+        return try apart.bundle()
+    }
+
+    private nonisolated func readElsewhere(
+        _ section: String, in bundle: LampSyncSettingsBundle
+    ) throws -> LampSyncSettingsBundle {
+        var reading = LampSyncBundleLedgers.bookReading(in: bundle) ?? .init()
+        reading.record(.init(sectionID: section), for: "elsewhere")
+        var copy = bundle
+        copy.bookReading = try reading.encoded()
+        return copy
+    }
+
+    /// The settings row and the finished readings a bundle carries.
+    private func rows(in bundle: LampSyncSettingsBundle) throws -> (settings: UserSettings, readings: Set<String>) {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try XCTUnwrap(bundle.userSettings).write(to: file)
+        let queue = try DatabaseQueue(path: file.path)
+        defer { try? queue.close() }
+        return try queue.read { db in
+            (try XCTUnwrap(UserSettings.fetchOne(db, key: 1)),
+             Set(try String.fetchAll(db, sql: "SELECT id FROM completed_readings")))
+        }
+    }
+
+    /// Runs a pass that is handed the copies kept now, which are gone, all
+    /// but `left`, before it prepares and so before it can write. Gives back
+    /// the bundle as the copies left were combined in it, if any were.
+    private func runAsCopiesAreWithdrawn(
+        _ phone: Phone, leaving left: LampSyncSettingsBundle?
+    ) async throws -> LampSyncSettingsBundle? {
+        let copies = phone.copies
+        let pending = OSAllocatedUnfairLock(initialState: true), combined = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        copies.whenCombined {
+            let bytes = try copies.bytes()
+            combined.withLock { $0 = bytes }
+        }
+        do {
+            try await LibrarySyncPass.$afterSafetyCheck.withValue({
+                guard pending.withLock({ defer { $0 = false }; return $0 }) else { return }
+                copies.withdraw()
+                if let left { try copies.keep(left) }
+            }) { _ = try await phone.run() }
+            XCTAssertNotNil(left, "Nothing was left to combine, so the run had to end")
+        } catch LampSyncLibraryPass.PassError.mergingCopies(combined: false) {
+            XCTAssertNil(left)
+        }
+        XCTAssertFalse(pending.withLock { $0 })
+        XCTAssertEqual(copies.count, 0)
+        XCTAssertEqual(copies.timesCombined, left == nil ? 0 : 1)
+        return try combined.withLock { $0 }.map(LampSyncSettingsBundle.decode)
+    }
+
+    // MARK: A reading unticked, or a plan dropped, in a copy taken back
+
+    private enum Clearing: String { case reading, plan }
+    /// A Mac writes the plan ledger alone. A phone writes its settings file too.
+    private enum Writer: String, CaseIterable { case mac, phone }
+
+    private func copy(
+        clearing: Clearing, by writer: Writer, over copies: KeptCopies
+    ) async throws -> LampSyncSettingsBundle {
+        let plan = plan, reading = reading
+        switch writer {
+        case .mac:
+            var copy = try copies.bundle()
+            var progress = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: copy))
+            switch clearing {
+            case .reading: progress.recordUncompletion(reading, at: try XCTUnwrap(progress.readings[reading]?.presentSince) + 10)
+            case .plan: progress.recordDeselection(plan, at: try XCTUnwrap(progress.selections[plan]?.presentSince) + 10)
+            }
+            copy.planProgress = try progress.encoded()
+            return copy
+        case .phone:
+            let other = try await phone(at: copies)
+            XCTAssertTrue(other.user.isReadingCompleted(reading))
+            XCTAssertTrue(try other.settings().isPlanSelected(plan))
+            return try await written(by: other, over: copies) { user in
+                switch clearing {
+                case .reading: try user.removeCompletedReading(reading)
+                case .plan: try user.updateSettings { $0.removePlan(plan) }
+                }
+            }
+        }
+    }
+
+    private func cleared(_ clearing: Clearing, in progress: LampSyncPlanProgress?) -> Int64? {
+        switch clearing {
+        case .reading: progress?.readings[reading]?.deletedAt
+        case .plan: progress?.selections[plan]?.deletedAt
+        }
+    }
+
+    private func expectKept(_ clearing: Clearing, on phone: Phone, _ when: String, line: UInt = #line) throws {
+        XCTAssertTrue(phone.user.isReadingCompleted(reading), "\(when): the phone lost the reading", line: line)
+        XCTAssertTrue(try phone.settings().isPlanSelected(plan), "\(when): the phone lost the plan", line: line)
+        XCTAssertNil(cleared(clearing, in: try phone.user.planProgress()),
+                     "\(when): the phone's plan ledger has the clearing", line: line)
+    }
+
+    private func expectKept(_ clearing: Clearing, in bundle: LampSyncSettingsBundle, _ when: String, line: UInt = #line) throws {
+        XCTAssertNil(cleared(clearing, in: LampSyncBundleLedgers.planProgress(in: bundle)),
+                     "\(when): the bundle has the clearing", line: line)
+        let rows = try rows(in: bundle)
+        XCTAssertTrue(rows.readings.contains(reading), "\(when): the bundle's settings file lost the reading", line: line)
+        XCTAssertTrue(rows.settings.isPlanSelected(plan), "\(when): the bundle's settings file lost the plan", line: line)
+    }
+
+    /// A phone with the plan chosen and the reading finished, as agreed.
+    private func planned() async throws -> Phone {
+        let here = try await phone(at: folder())
+        try here.user.updateSettings { $0.addPlan(plan) }
+        try here.user.addCompletedReading(reading)
+        try await here.run()
+        try await here.run()
+        try expectKept(.reading, in: here.copies.bundle(), "as agreed")
+        let isPending = await here.hasLocalWork()
+        XCTAssertFalse(isPending)
+        return here
+    }
+
+    private func exercise(_ clearing: Clearing, leavingAnother: Bool, line: UInt = #line) async throws {
+        for writer in Writer.allCases {
+            let here = try await planned(), name = "\(clearing) by \(writer)"
+            let withdrawn = try await copy(clearing: clearing, by: writer, over: here.copies)
+            XCTAssertNotNil(cleared(clearing, in: LampSyncBundleLedgers.planProgress(in: withdrawn)), line: line)
+            try expectKept(clearing, on: here, "\(name), before", line: line)
+            let another = leavingAnother ? try readElsewhere("one", in: here.copies.bundle()) : nil
+            try here.copies.keep(withdrawn)
+            if let another { try here.copies.keep(another) }
+
+            let combined = try await runAsCopiesAreWithdrawn(here, leaving: another)
+            try expectKept(clearing, on: here, "\(name), once withdrawn", line: line)
+            if let combined { try expectKept(clearing, in: combined, "\(name), combined with the other", line: line) }
+            let isPending = await here.hasLocalWork()
+            XCTAssertFalse(isPending, "\(name): the phone has an edit of its own to send", line: line)
+
+            try await here.run()
+            try expectKept(clearing, on: here, "\(name), a pass later", line: line)
+            try expectKept(clearing, in: here.copies.bundle(), "\(name), a pass later", line: line)
+        }
+    }
+
+    func testAReadingUntickedInAWithdrawnCopyStaysWhileAnotherCopyIsCombined() async throws {
+        try await exercise(.reading, leavingAnother: true)
+    }
+
+    func testAReadingUntickedInAWithdrawnCopyStaysWithNoCopyLeft() async throws {
+        try await exercise(.reading, leavingAnother: false)
+    }
+
+    func testAPlanDroppedInAWithdrawnCopyStaysWhileAnotherCopyIsCombined() async throws {
+        try await exercise(.plan, leavingAnother: true)
+    }
+
+    func testAPlanDroppedInAWithdrawnCopyStaysWithNoCopyLeft() async throws {
+        try await exercise(.plan, leavingAnother: false)
+    }
+
+    /// One that stands until the write is another device's change like any other.
+    func testAClearingInACopyThatStandsIsTaken() async throws {
+        for writer in Writer.allCases {
+            for clearing in [Clearing.reading, .plan] {
+                let here = try await planned(), name = "\(clearing) by \(writer)"
+                try here.copies.keep(await copy(clearing: clearing, by: writer, over: here.copies))
+                try await here.run()
+                XCTAssertEqual([here.copies.count, here.copies.timesCombined], [0, 1], name)
+                let bundle = try here.copies.bundle(), rows = try rows(in: bundle)
+                XCTAssertNotNil(cleared(clearing, in: LampSyncBundleLedgers.planProgress(in: bundle)), name)
+                XCTAssertEqual(here.user.isReadingCompleted(reading), clearing == .plan, name)
+                XCTAssertEqual(rows.readings.contains(reading), clearing == .plan, name)
+                XCTAssertEqual(try here.settings().isPlanSelected(plan), clearing == .reading, name)
+                XCTAssertEqual(rows.settings.isPlanSelected(plan), clearing == .reading, name)
+            }
+        }
+    }
+
+    // MARK: What else is taken before the write
+
+    /// A setting the devices don't share by name, so only the settings file
+    /// carries it.
+    func testASettingOnlyAWithdrawnCopyHasIsNotTaken() async throws {
+        for leavingAnother in [true, false] {
+            let here = try await planned(), other = try await phone(at: here.copies), name = "another: \(leavingAnother)"
+            let before = try here.settings().planWpm
+            let withdrawn = try await written(by: other, over: here.copies) { try $0.updateSettings { $0.planWpm = before + 50 } }
+            XCTAssertEqual(try rows(in: withdrawn).settings.planWpm, before + 50)
+            let another = leavingAnother ? try readElsewhere("one", in: here.copies.bundle()) : nil
+            try here.copies.keep(withdrawn)
+            if let another { try here.copies.keep(another) }
+            _ = try await runAsCopiesAreWithdrawn(here, leaving: another)
+            XCTAssertEqual(try here.settings().planWpm, before, "\(name), once withdrawn")
+            try await here.run()
+            XCTAssertEqual(try here.settings().planWpm, before, "\(name), a pass later")
+            XCTAssertEqual(try rows(in: here.copies.bundle()).settings.planWpm, before, "\(name), in the bundle")
+        }
+    }
+
+    /// A shared preference in a copy waits for the write already.
+    func testASharedPreferenceOnlyAWithdrawnCopyHasIsNotTaken() async throws {
+        let here = try await planned(), other = try await phone(at: here.copies)
+        let before = try here.settings().readerFontSize
+        let withdrawn = try await written(by: other, over: here.copies) { try $0.updateSettings { $0.readerFontSize = 24 } }
+        XCTAssertEqual(withdrawn.preferences.fields[fontKey]?.value, .number(24))
+        try here.copies.keep(withdrawn)
+        _ = try await runAsCopiesAreWithdrawn(here, leaving: nil)
+        XCTAssertEqual(try here.settings().readerFontSize, before)
+        try await here.run()
+        XCTAssertEqual(try rows(in: here.copies.bundle()).settings.readerFontSize, before)
+        XCTAssertNil(try here.copies.bundle().preferences.fields[fontKey]?.value)
+    }
+
+    /// Runs an ordinary pass that reads the bundle as the other phone leaves
+    /// it after `first`, and finds it as `second` leaves it when it writes.
+    private func runAsTheBundleMoves(
+        _ here: Phone, _ other: Phone, first: (UserDatabase) throws -> Void, second: (UserDatabase) throws -> Void
+    ) async throws {
+        try first(other.user)
+        try await other.run()
+        let read = try here.copies.bytes()
+        try second(other.user)
+        try await other.run()
+        let found = try here.copies.bytes()
+        XCTAssertNotEqual(read, found)
+        try put(read, in: here.copies)
+        let pending = OSAllocatedUnfairLock(initialState: true), copies = here.copies
+        try await LibrarySyncPass.$afterSafetyCheck.withValue({ [self] in
+            guard pending.withLock({ defer { $0 = false }; return $0 }) else { return }
+            try put(found, in: copies)
+        }) { _ = try await here.run() }
+        XCTAssertFalse(pending.withLock { $0 })
+        XCTAssertEqual(copies.timesCombined, 0)
+    }
+
+    /// The other phone changes a setting and puts it back. This one made
+    /// neither edit, so it has nothing to say about it.
+    func testASettingPutBackDuringAPassIsNotChangedAgain() async throws {
+        let here = try await planned(), other = try await phone(at: here.copies)
+        let before = try here.settings().planWpm
+        try await runAsTheBundleMoves(
+            here, other, first: { try $0.updateSettings { $0.planWpm = before + 50 } },
+            second: { try $0.updateSettings { $0.planWpm = before } }
+        )
+        XCTAssertEqual(try here.settings().planWpm, before, "on this phone")
+        XCTAssertEqual(try rows(in: here.copies.bundle()).settings.planWpm, before, "in the bundle")
+    }
+
+    func testASharedPreferencePutBackDuringAPassIsNotChangedAgain() async throws {
+        let here = try await planned(), other = try await phone(at: here.copies)
+        let before = try here.settings().readerFontSize
+        try await runAsTheBundleMoves(
+            here, other, first: { try $0.updateSettings { $0.readerFontSize = 24 } },
+            second: { try $0.updateSettings { $0.readerFontSize = before } }
+        )
+        let bundle = try here.copies.bundle()
+        XCTAssertEqual(try here.settings().readerFontSize, before, "on this phone")
+        XCTAssertEqual(try rows(in: bundle).settings.readerFontSize, before, "in the settings file")
+        XCTAssertEqual(bundle.preferences.fields[fontKey]?.value, .number(Double(before)), "in the preferences")
+    }
+
+    /// Taking a reading dates this phone's settings now, which makes what it
+    /// took the later edit of the two.
+    func testALaterChoiceMadeDuringAPassIsNotBeatenByTheEarlierOne() async throws {
+        let here = try await planned(), other = try await phone(at: here.copies)
+        let before = try here.settings().planWpm
+        try await runAsTheBundleMoves(here, other, first: {
+            try $0.updateSettings { $0.planWpm = before + 50 }
+            try $0.addCompletedReading("companion_2_0_2027")
+        }, second: { try $0.updateSettings { $0.planWpm = before + 100 } })
+        XCTAssertEqual(try here.settings().planWpm, before + 100, "on this phone")
+        XCTAssertEqual(try rows(in: here.copies.bundle()).settings.planWpm, before + 100, "in the bundle")
+    }
+
+    /// The ledger dates both, so taking the untick early did no harm.
+    func testAReadingTickedAgainDuringAPassIsKept() async throws {
+        let here = try await planned(), other = try await phone(at: here.copies)
+        try await runAsTheBundleMoves(
+            here, other, first: { try $0.removeCompletedReading(self.reading) },
+            second: { try $0.addCompletedReading(self.reading) }
+        )
+        XCTAssertTrue(here.user.isReadingCompleted(reading))
+        XCTAssertTrue(try rows(in: here.copies.bundle()).readings.contains(reading))
+    }
+
+    // MARK: Copies that keep coming
+
+    /// The app's poll of one phone, by a clock of its own.
+    @MainActor private final class Poll {
+        let phone: Phone
+        let start = ContinuousClock.now
+        private let elapsed = OSAllocatedUnfairLock(initialState: 0)
+        private(set) var timesAskedForLocalWork = 0
+
+        init(_ phone: Phone) {
+            self.phone = phone
+            phone.checks.clock = { [start, elapsed] in start + .seconds(elapsed.withLock { $0 }) }
+        }
+
+        func isDue(at second: Int) async -> Bool {
+            elapsed.withLock { $0 = second }
+            return await UserSettingsSyncManager.shared.pollDue(
+                at: phone.copies.storage, database: phone.store, checks: phone.checks, now: start + .seconds(second),
+                hasLocalWork: { _ in
+                    self.timesAskedForLocalWork += 1
+                    return await self.phone.hasLocalWork()
+                }
+            )
+        }
+
+        /// Whether it ran a pass, and whether that got through.
+        func callAsFunction(at second: Int) async throws -> (ran: Bool, synced: Bool) {
+            guard await isDue(at: second) else { return (false, false) }
+            do {
+                try await phone.run()
+                return (true, true)
+            } catch LampSyncLibraryPass.PassError.mergingCopies(combined: true) { return (true, false) }
+        }
+    }
+
+    private func poll(_ phone: Phone) -> Poll {
+        UserSettingsSyncManager.shared.resetListingForTesting()
+        addTeardownBlock { @MainActor in UserSettingsSyncManager.shared.resetListingForTesting() }
+        return Poll(phone)
+    }
+
+    /// Another device that writes each time this phone has.
+    private final class OtherWriter: @unchecked Sendable {
+        private let copies: KeptCopies
+        private let add: @Sendable (Int, LampSyncSettingsBundle) throws -> LampSyncSettingsBundle
+        private let state = OSAllocatedUnfairLock(initialState: (writes: 0, stopped: true))
+
+        init(_ copies: KeptCopies, add: @escaping @Sendable (Int, LampSyncSettingsBundle) throws -> LampSyncSettingsBundle) {
+            self.copies = copies
+            self.add = add
+        }
+
+        func start() throws {
+            state.withLock { $0.stopped = false }
+            try write()
+        }
+
+        func stop() { state.withLock { $0.stopped = true } }
+
+        private func write() throws {
+            let number = state.withLock { state -> Int? in
+                guard !state.stopped else { return nil }
+                state.writes += 1
+                return state.writes
+            }
+            guard let number else { return }
+            try copies.keep(add(number, copies.bundle()))
+            copies.whenCombined { try self.write() }
+        }
+    }
+
+    private func otherWriter(_ copies: KeptCopies) -> OtherWriter {
+        OtherWriter(copies) { [self] in try readElsewhere("section \($0)", in: $1) }
+    }
+
+    /// Every poll would find the bundle moved, a copy beside it and this
+    /// phone's own unsent note, so none of those may set the pace.
+    func testThePollCombinesCopiesThatKeepComingLessAndLessOften() async throws {
+        let here = try await phone(at: folder()), copies = here.copies, poll = poll(here), other = otherWriter(copies)
+        try await here.store.phone.library.setPersonalVerseNote(reference: 1_001_001, content: "Waiting")
+        try other.start()
+        var passes: [Int] = []
+        for second in stride(from: 30, through: 1_500, by: 30) {
+            let asked = copies.timesAsked, askedForLocalWork = poll.timesAskedForLocalWork
+            let result = try await poll(at: second)
+            XCTAssertFalse(result.synced)
+            if result.ran { passes.append(second) } else {
+                XCTAssertEqual(copies.timesAsked, asked, "\(second)")
+                XCTAssertEqual(poll.timesAskedForLocalWork, askedForLocalWork, "\(second)")
+            }
+        }
+        XCTAssertEqual(passes, [30, 60, 120, 240, 480, 960, 1_440])
+        XCTAssertEqual(copies.timesCombined, 2 * passes.count)
+
+        // An edit's own pass isn't held, and doesn't put the poll's off.
+        XCTAssertTrue(here.checks.waitsBesideCopies(at: poll.start + .seconds(1_500)))
+        XCTAssertTrue(here.checks.moveDue(at: poll.start + .seconds(1_500)))
+        do {
+            try await here.run()
+            XCTFail("Expected copies again")
+        } catch LampSyncLibraryPass.PassError.mergingCopies(combined: true) {}
+
+        // They stop, with the last still there.
+        other.stop()
+        XCTAssertEqual(copies.count, 1)
+        passes = []
+        for second in stride(from: 1_530, through: 2_400, by: 30) {
+            let result = try await poll(at: second)
+            XCTAssertEqual(result.ran, result.synced, "\(second)")
+            if result.ran { passes.append(second) }
+        }
+        XCTAssertEqual(passes, [1_920])
+        XCTAssertEqual(copies.count, 0)
+        let isPending = await here.hasLocalWork()
+        XCTAssertFalse(isPending)
+    }
+
+    /// Whether the copies were combined on the way or there were none left.
+    func testAPassThatFinishesStartsTheWaitAfresh() async throws {
+        for leavesOne in [true, false] {
+            let here = try await phone(at: folder()), copies = here.copies, poll = poll(here), other = otherWriter(copies)
+            func passes(from first: Int, through last: Int) async throws -> [Int] {
+                var passes: [Int] = []
+                for second in stride(from: first, through: last, by: 30) where try await poll(at: second).ran { passes.append(second) }
+                return passes
+            }
+            try other.start()
+            let before = try await passes(from: 30, through: 210)
+            XCTAssertEqual(before, [30, 60, 120])
+            other.stop()
+            if !leavesOne { copies.withdraw() }
+            // An edit's own pass gets through while the poll waits.
+            XCTAssertTrue(here.checks.waitsBesideCopies(at: poll.start + .seconds(210)))
+            try await here.run()
+            XCTAssertFalse(here.checks.waitsBesideCopies(at: poll.start + .seconds(210)))
+            try other.start()
+            let after = try await passes(from: 240, through: 420)
+            XCTAssertEqual(after, [240, 270, 330], "leaves one: \(leavesOne)")
+        }
+    }
+
+    /// Another pass can be owed for hours, as while a safety copy waits for
+    /// room. Neither wait is the other's.
+    func testAnotherPassOwedDoesNotSetTheWaitBesideCopies() async throws {
+        let here = try await phone(at: folder()), poll = poll(here), checks = here.checks, other = otherWriter(here.copies)
+        checks.passFinished(at: source, held: [], needsAnotherPass: true, now: poll.start)
+        for second in [120, 360, 840, 1_800] {
+            XCTAssertTrue(checks.claimAnotherPass(at: poll.start + .seconds(second)))
+        }
+        // It is next due at 3,600 seconds, having waited as long as it can.
+        try other.start()
+        var passes: [Int] = []
+        for second in stride(from: 1_830, through: 3_750, by: 30) where try await poll(at: second).ran { passes.append(second) }
+        // Nothing runs at 3,600, while the poll waits beside copies. The pass
+        // at 3,720 does for both.
+        XCTAssertEqual(passes, [1_830, 1_860, 1_920, 2_040, 2_280, 2_760, 3_240, 3_720])
+        XCTAssertFalse(checks.claimAnotherPass(at: poll.start + .seconds(3_720 + 1_799)))
+        XCTAssertTrue(checks.claimAnotherPass(at: poll.start + .seconds(3_720 + 1_800)))
+    }
+
+    /// One owed before the copies came still runs, though nothing is to be
+    /// sent and nobody's file has moved.
+    func testAnotherPassOwedRunsOnceThePollNoLongerWaits() async throws {
+        let here = try await phone(at: folder()), poll = poll(here), checks = here.checks
+        checks.passFinished(at: source, held: [], needsAnotherPass: true, now: poll.start)
+        // It is due at 120 seconds, and the poll waits from then until 240.
+        for second in [30, 60, 120] {
+            checks.endedBesideCopies(at: source, now: poll.start + .seconds(second))
+        }
+        let held = await poll.isDue(at: 239), then = await poll.isDue(at: 240)
+        XCTAssertEqual([held, then], [false, true])
+        XCTAssertFalse(checks.claimAnotherPass(at: poll.start + .seconds(479)))
+        XCTAssertTrue(checks.claimAnotherPass(at: poll.start + .seconds(480)))
+    }
+
+    func testAChangeOfServerAndAWipeEndTheWaitBesideCopies() async throws {
+        for wipes in [true, false] {
+            let here = try await phone(at: folder()), poll = poll(here), checks = here.checks
+            checks.endedBesideCopies(at: source, now: poll.start)
+            XCTAssertTrue(checks.waitsBesideCopies(at: poll.start))
+            if wipes {
+                SyncCoordinator.commitWipe(of: here.store, manager: ModuleSyncManager.forPass(in: here.store))
+            } else {
+                let user = here.user
+                try await Task.detached { try user.saveSyncSettings(.default) }.value
+                await checks.takeSavedSettings()
+            }
+            XCTAssertFalse(checks.waitsBesideCopies(at: poll.start), "wipes: \(wipes)")
+            XCTAssertFalse(checks.claimPassBesideCopies(at: poll.start + .seconds(7_200)), "wipes: \(wipes)")
+        }
+    }
+
+    /// Nothing was written, but the pass ended there all the same.
+    func testThePollWaitsWhereCopiesWereWithdrawn() async throws {
+        let here = try await phone(at: folder()), poll = poll(here)
+        try await here.store.phone.library.setPersonalVerseNote(reference: 1_001_001, content: "Waiting")
+        try here.copies.keep(readElsewhere("one", in: here.copies.bundle()))
+        _ = try await runAsCopiesAreWithdrawn(here, leaving: nil)
+        let asked = here.copies.timesAsked
+        let held = await poll.isDue(at: 29)
+        XCTAssertFalse(held)
+        XCTAssertEqual([here.copies.timesAsked, poll.timesAskedForLocalWork], [asked, 0])
+        let result = try await poll(at: 30)
+        XCTAssertTrue(result.synced)
+    }
+
+    /// The copies are gone by the second run, so one that fails over
+    /// something else is tried again as any pass is.
+    func testThePollDoesNotWaitOnceTheCopiesAreCombined() async throws {
+        struct Failed: Error {}
+        let here = try await phone(at: folder()), poll = poll(here)
+        try await here.store.phone.library.setPersonalVerseNote(reference: 1_001_001, content: "Waiting")
+        try here.copies.keep(readElsewhere("one", in: here.copies.bundle()))
+        let runs = OSAllocatedUnfairLock(initialState: 0)
+        do {
+            try await LibrarySyncPass.$afterSafetyCheck.withValue({
+                if runs.withLock({ $0 += 1; return $0 }) == 2 { throw Failed() }
+            }) { _ = try await here.run() }
+            XCTFail("Expected the second run to fail")
+        } catch is Failed {}
+        XCTAssertEqual([here.copies.count, here.copies.timesCombined], [0, 1])
+        XCTAssertFalse(here.checks.waitsBesideCopies(at: poll.start))
+        let result = try await poll(at: 1)
+        XCTAssertTrue(result.synced)
+    }
+}
