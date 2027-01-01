@@ -16,7 +16,12 @@ struct UserSettings: Codable, Equatable, FetchableRecord, PersistableRecord, Ide
 
     var id: Int = 1
     var selectedPlanIds: String = ""
+    /// Nothing goes by this: a plan's readings open in Lamp. It is read only
+    /// to send the library's row back as it was, since iPhone 2.0.0 and
+    /// earlier still use and share it.
     var planInAppBible: Bool = true
+    /// The other Bible app a plan's readings offer, by this device's own
+    /// choice: sync never takes the library's, and sends that back as it was.
     var planExternalBible: String?
     var planWpm: Double = Double(LampPreferenceDefaults.plansWordsPerMinute)
     var planNotification: Bool = false

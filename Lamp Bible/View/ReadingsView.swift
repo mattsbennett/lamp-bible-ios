@@ -14,11 +14,10 @@ import LampModuleKit
 /// in order, and each reading on its own.
 ///
 /// Every way into a reading says where it goes. The plan's button and each
-/// reading itself open the in-app Bible, where that is on; the Bible app
-/// chosen in Settings has a button of its own on each reading, named for it,
-/// as the one thing here that leaves Lamp. The circle beside a reading only
-/// marks it read, so the passage's name, what people tap, opens it rather
-/// than ticking it off.
+/// reading itself open Lamp's reader; the Bible app chosen in Settings has a
+/// button of its own on each reading, named for it, as the one thing here
+/// that leaves Lamp. The circle beside a reading only marks it read, so the
+/// passage's name, what people tap, opens it rather than ticking it off.
 struct ReadingsView: View {
     let userSettings: UserSettings
     @Binding var completed: Set<LampExactID>
@@ -245,37 +244,19 @@ struct ReadingsView: View {
 
     // MARK: - Read Through
 
-    /// Through the day's readings in order, from the first not yet read: in
-    /// the in-app Bible, or, with that off, one at a time in the Bible app
-    /// chosen in Settings, named on the button.
-    @ViewBuilder
+    /// Through the day's readings in order, from the first not yet read.
     private var readThroughButton: some View {
         let firstUnread = readings.first { !isRead($0) }
         let next = firstUnread ?? readings.first
         let allRead = firstUnread == nil
         let started = readings.contains(where: isRead)
-        if userSettings.planInAppBible {
-            NavigationLink(value: Self.reader(at: next, planID: planMetaData.id)) {
-                HeroButtonLabel(
-                    title: allRead ? "Read Again" : started ? "Continue Reading" : "Start Reading",
-                    systemImage: "book.fill",
-                    prominent: !allRead
-                )
-            }
-            .buttonStyle(HeroButtonStyle())
-        } else if let app = externalApp, let next {
-            Button {
-                openDisplayedApp(app, for: next)
-            } label: {
-                HeroButtonLabel(
-                    title: allRead ? "Read Again in \(app.name)"
-                        : started ? "Continue in \(app.name)" : "Start in \(app.name)",
-                    systemImage: "arrow.up.forward.app",
-                    prominent: !allRead
-                )
-            }
-            .buttonStyle(HeroButtonStyle())
+        return NavigationLink(value: Self.reader(at: next, planID: planMetaData.id)) {
+            HeroButtonLabel(
+                title: allRead ? "Read Again" : started ? "Continue Reading" : "Start Reading",
+                prominent: !allRead
+            )
         }
+        .buttonStyle(HeroButtonStyle())
     }
 
     static func reader(at reading: ReadingMetaData?, planID: String) -> AppNavigator.Screen {
@@ -417,18 +398,16 @@ struct ReadingsView: View {
                     .contentShape(Rectangle())
                 }
 
-                if let glyph = openerGlyph {
-                    // The same way in as the name, so the whole row's end
-                    // answers a tap; once is enough for VoiceOver.
-                    opener(for: reading) {
-                        Image(systemName: glyph)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityHidden(true)
+                // The same way in as the name, so the whole row's end
+                // answers a tap; once is enough for VoiceOver.
+                opener(for: reading) {
+                    Image(systemName: "chevron.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityHidden(true)
             }
 
             // Below the name rather than beside it, which left "2 Chronicles
@@ -466,7 +445,7 @@ struct ReadingsView: View {
         }
 
         // The way out to the other app, named so it's plain where it
-        // goes, beside the in-app Bible's way in: the reading itself.
+        // goes, beside the way into Lamp's reader: the reading itself.
         if let app = externalApp {
             Button {
                 openDisplayedApp(app, for: reading)
@@ -488,37 +467,10 @@ struct ReadingsView: View {
         reading.isResolved ? "\(reading.genre) · \(reading.readingTime) min" : reading.genre
     }
 
-    /// What tapping a reading does: opens it in the in-app Bible, or else in
-    /// the Bible app chosen in Settings, or else, with nowhere to open it,
-    /// marks it as the circle does.
-    @ViewBuilder
+    /// Tapping a reading opens it in Lamp's reader.
     private func opener<Label: View>(for reading: ReadingMetaData, @ViewBuilder label: () -> Label) -> some View {
-        if userSettings.planInAppBible {
-            NavigationLink(value: Self.reader(at: reading, planID: planMetaData.id)) {
-                label()
-            }
+        NavigationLink(value: Self.reader(at: reading, planID: planMetaData.id), label: label)
             .buttonStyle(.plain)
-        } else {
-            Button {
-                if let app = Self.appAtTap(named: userSettings.planExternalBible, installed: apps.confirmed) {
-                    openExternally(reading, in: app)
-                } else {
-                    toggleRead(reading)
-                }
-            } label: {
-                label()
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(externalApp.map { Text("Opens in \($0.name)") } ?? Text(""))
-        }
-    }
-
-    /// The sign at a reading's end of where tapping it goes: further into
-    /// Lamp, or out to another app.
-    private var openerGlyph: String? {
-        if userSettings.planInAppBible { return "chevron.right" }
-        if externalApp != nil { return "arrow.up.forward.app" }
-        return nil
     }
 
     // MARK: - Actions
@@ -584,13 +536,12 @@ struct HeroBackground: View {
 
 private struct HeroButtonLabel: View {
     let title: String
-    let systemImage: String
     /// Solid while there's reading left; once all is read it steps back,
     /// leaving the readings to say they're done.
     let prominent: Bool
 
     var body: some View {
-        Label(title, systemImage: systemImage)
+        Label(title, systemImage: "book.fill")
             .font(.headline)
             .foregroundStyle(prominent ? Color(red: 0.70, green: 0.13, blue: 0.24) : .white)
             .frame(maxWidth: .infinity, minHeight: 50)

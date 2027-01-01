@@ -923,6 +923,33 @@ final class Lamp_BibleUITests: XCTestCase {
         keepScreenshot("pane-menu")
     }
 
+    /// A device an older version left with the in-app Bible off, by choice or
+    /// by sync, opens its readings in the reader with nothing to turn on.
+    @MainActor func testReadingsOpenInTheReaderWithTheOldSwitchOff() {
+        for way in ["Start Reading", "name", "Continue"] {
+            let study = StudyReaderUI()
+            let app = study.app
+            app.launchArguments += ["-lamp-study-today", "-lamp-today-plans", "-lamp-in-app-bible-off",
+                                    "-lamp-continue-fixture", "-library.showUpgradeNote", "NO"]
+            study.launch()
+            XCTAssertTrue(app.buttons["Start Reading"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 45), way)
+            switch way {
+            case "name":
+                // The name beside the circle that ticks it, a button of its own.
+                let circle = app.buttons.matching(NSPredicate(format: "value == 'Not read'")).firstMatch
+                app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND value != 'Not read'", circle.label))
+                    .firstMatch.tap()
+            case "Continue":
+                study.tap("lamp.bar.Library")
+                study.tap("lamp.continue.reading")
+            default:
+                study.tap(way)
+            }
+            XCTAssertTrue(app.buttons["lamp.reader.options"].firstMatch.waitForExistence(timeout: 15), way)
+            app.terminate()
+        }
+    }
+
     @MainActor func testEveryPageUnderTheBarScrollsClearOfIt() {
         let study = StudyReaderUI()
         let app = study.app

@@ -735,20 +735,6 @@ struct SettingsView: View {
             Group {
                 // MARK: - Reading Plan Settings
                 Section {
-                    Toggle(isOn: Binding(
-                        get: { userSettings.planInAppBible },
-                        set: { newValue in
-                            userSettings.planInAppBible = newValue
-                            try? UserDatabase.shared.updateSettings { $0.planInAppBible = newValue }
-                        }
-                    )) {
-                        Label {
-                            Text("In-app Bible")
-                        } icon: {
-                            LampIconTile(systemName: "book.fill", color: .accentColor)
-                        }
-                    }.tint(.accentColor)
-
                     // One reader, the usual case, shows nothing of it: the
                     // split is only for reading aloud in turns.
                     Stepper(value: Binding(
@@ -821,7 +807,7 @@ struct SettingsView: View {
                     Text("Open Readings In").lampSectionHeader()
                 } footer: {
                     Group {
-                    Text("Each reading gets a button that opens it in the chosen app. With the in-app Bible off, tapping a reading opens it there instead.")
+                    Text("Choose an app, and each reading also gets a button that opens it there.")
                     }
                     .foregroundStyle(LampTheme.caption)
                 }

@@ -328,9 +328,15 @@ final class LibraryNavigationTests: XCTestCase {
         var plans: [String] { get throws { try database.syncSnapshot().settings.planIds } }
         var readings: [String] { get throws { try database.syncSnapshot().readings.map(\.id) } }
 
-        func sync(_ bundle: inout LampSyncSettingsBundle) async throws {
+        var hasUnsyncedChanges: Bool {
+            get throws { UserDatabase.hasUnsyncedChanges(in: try database.syncSnapshot().settings, defaults: suite.defaults) }
+        }
+
+        func sync(_ bundle: inout LampSyncSettingsBundle, versions: [LampSyncSettingsBundle] = []) async throws {
             Self.revision += 1
-            try await part.receive(.init(bundle: bundle, revision: "read-\(Self.revision)"))
+            try await part.receive(.init(bundle: bundle, revision: "read-\(Self.revision)", versions: versions.map {
+                .init(bundle: $0, revision: "version-\(Self.revision)")
+            }))
             try part.contribute(&bundle)
             try part.committed(.init(bundle: bundle, revision: "written-\(Self.revision)"))
             try await part.finish()
@@ -481,6 +487,178 @@ final class LibraryNavigationTests: XCTestCase {
             XCTAssertEqual(Set(try phone.plans), ledger.selectedPlanIDs, what)
             XCTAssertEqual(Set(try phone.readings), Set(ledger.completedReadings.keys), what)
         }
+    }
+
+    /// Where a plan's readings open.
+    private struct Opening: Equatable {
+        var inApp = true
+        var app: String?
+
+        init(inApp: Bool = true, app: String? = nil) { (self.inApp, self.app) = (inApp, app) }
+        init(_ settings: UserSettings) { self.init(inApp: settings.planInAppBible, app: settings.planExternalBible) }
+
+        func write(to settings: inout UserSettings) {
+            settings.planInAppBible = inApp
+            settings.planExternalBible = app
+        }
+    }
+
+    private func opening(of phone: PlanPhone) throws -> Opening {
+        Opening(try phone.database.syncSnapshot().settings)
+    }
+
+    private func rowSettings(in bundle: inout LampSyncSettingsBundle) throws -> UserSettings {
+        try row(in: &bundle) { try XCTUnwrap(UserSettings.fetchOne($0, key: 1)) }
+    }
+
+    /// An iPhone on 2.0.0 or earlier sends its own choice with the rest of its row.
+    private func olderPhone(
+        opens opening: Opening, in bundle: inout LampSyncSettingsBundle, _ change: (inout UserSettings) -> Void = { _ in }
+    ) throws {
+        try row(in: &bundle) { db in
+            var row = try XCTUnwrap(UserSettings.fetchOne(db, key: 1))
+            opening.write(to: &row)
+            change(&row)
+            // Later than anything done here, so its row wins a tie of edits.
+            row.updatedAt = Date().addingTimeInterval(60)
+            try row.update(db)
+        }
+    }
+
+    @MainActor
+    private func openingPhone(_ name: String, _ opening: Opening) throws -> PlanPhone {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let phone = PlanPhone(name, in: root)
+        // Left as installed, it is nobody's edit.
+        if opening != Opening() { try phone.database.updateSettings { opening.write(to: &$0) } }
+        return phone
+    }
+
+    @MainActor
+    func testJoiningALibraryKeepsWhereThisPhoneOpensReadings() async throws {
+        for (own, theirs) in [
+            (Opening(), Opening(inApp: false)),
+            (Opening(), Opening(inApp: false, app: "Logos")),
+            (Opening(inApp: false, app: "Logos"), Opening()),
+            (Opening(inApp: false, app: "Logos"), Opening(app: "Olive Tree"))
+        ] {
+            let what = "\(own) joins \(theirs)"
+            var bundle = LampSyncSettingsBundle()
+            try await openingPhone("first", Opening()).sync(&bundle)
+            try olderPhone(opens: theirs, in: &bundle) { $0.planWpm = 220 }
+            let library = bundle.userSettings
+
+            let joining = try openingPhone("joining", own)
+            try await joining.sync(&bundle)
+            XCTAssertEqual(try opening(of: joining), own, what)
+            XCTAssertEqual(try joining.database.syncSnapshot().settings.planWpm, 220, what)
+            XCTAssertEqual(bundle.userSettings, library, "Nothing of its own to send: \(what)")
+
+            // One with something to send leaves the library's two as they were.
+            let sending = try openingPhone("sending", own)
+            try sending.database.updateSettings { $0.planReaderCount = 3 }
+            try await sending.sync(&bundle)
+            XCTAssertEqual(try opening(of: sending), own, what)
+            let sent = try rowSettings(in: &bundle)
+            XCTAssertEqual(Opening(sent), theirs, what)
+            XCTAssertEqual(sent.planReaderCount, 3, what)
+            XCTAssertEqual(sent.planWpm, 220, what)
+        }
+    }
+
+    @MainActor
+    func testALaterSyncKeepsWhereThisPhoneOpensReadings() async throws {
+        let logos = Opening(inApp: false, app: "Logos"), oliveTree = Opening(app: "Olive Tree")
+        for own in [Opening(), Opening(inApp: false, app: "YouVersion")] {
+            let phone = try openingPhone("phone", own)
+            try await phone.follow("a", true)
+            var bundle = LampSyncSettingsBundle()
+            for _ in 0..<2 { try await phone.sync(&bundle) }
+
+            // Only the older phone's choice, which is nothing to take or send.
+            try olderPhone(opens: logos, in: &bundle)
+            var library = bundle.userSettings
+            try await phone.sync(&bundle)
+            XCTAssertEqual(try opening(of: phone), own)
+            XCTAssertEqual(bundle.userSettings, library)
+
+            // With a setting this phone takes.
+            try olderPhone(opens: oliveTree, in: &bundle) { $0.planWpm = 220 }
+            library = bundle.userSettings
+            try await phone.sync(&bundle)
+            XCTAssertEqual(try opening(of: phone), own)
+            XCTAssertEqual(try phone.database.syncSnapshot().settings.planWpm, 220)
+            XCTAssertEqual(bundle.userSettings, library)
+
+            // With edits on both sides, merged one by one.
+            try phone.database.updateSettings { $0.planReaderCount = 3 }
+            try olderPhone(opens: logos, in: &bundle) { $0.planWpm = 230 }
+            try await phone.sync(&bundle)
+            XCTAssertEqual(try opening(of: phone), own)
+            let merged = try rowSettings(in: &bundle)
+            XCTAssertEqual(Opening(merged), logos)
+            for settings in [merged, try phone.database.syncSnapshot().settings] {
+                XCTAssertEqual(settings.planWpm, 230)
+                XCTAssertEqual(settings.planReaderCount, 3)
+            }
+
+            // With an edit here alone.
+            try phone.database.updateSettings { $0.planWpm = 240 }
+            try await phone.sync(&bundle)
+            XCTAssertEqual(try opening(of: phone), own)
+            let sent = try rowSettings(in: &bundle)
+            XCTAssertEqual(Opening(sent), logos)
+            XCTAssertEqual(sent.planWpm, 240)
+            try await assertSettled([phone], bundle)
+        }
+    }
+
+    @MainActor
+    func testPhonesThatOpenReadingsDifferentlyComeToRest() async throws {
+        let logos = Opening(inApp: false, app: "Logos")
+        let one = try openingPhone("one", logos), two = try openingPhone("two", Opening())
+        try await one.follow("a", true)
+        var bundle = LampSyncSettingsBundle()
+        for phone in [one, two] { try await phone.sync(&bundle) }
+        XCTAssertEqual(Opening(try rowSettings(in: &bundle)), Opening(), "The first to publish sends no choice of its own")
+        try await assertSettled([one, two], bundle)
+        XCTAssertEqual(try opening(of: one), logos)
+        XCTAssertEqual(try opening(of: two), Opening())
+
+        // A new choice asks for a sync, which has nothing to send and settles it.
+        try one.database.updateSettings { Opening().write(to: &$0) }
+        try two.database.updateSettings { logos.write(to: &$0) }
+        for phone in [one, two] {
+            XCTAssertTrue(try phone.hasUnsyncedChanges)
+            let library = bundle.userSettings
+            try await phone.sync(&bundle)
+            XCTAssertEqual(bundle.userSettings, library)
+            XCTAssertFalse(try phone.hasUnsyncedChanges)
+        }
+        try await assertSettled([one, two], bundle)
+        XCTAssertEqual(try opening(of: one), Opening())
+        XCTAssertEqual(try opening(of: two), logos)
+    }
+
+    /// iCloud Drive can keep a second copy of the bundle beside the current one.
+    @MainActor
+    func testResolvingTwoCopiesOfALibraryKeepsWhereReadingsOpenInIt() async throws {
+        let logos = Opening(inApp: false, app: "Logos"), own = Opening(app: "YouVersion")
+        let phone = try openingPhone("phone", own)
+        var current = LampSyncSettingsBundle()
+        try await phone.sync(&current)
+        var version = current
+        try olderPhone(opens: logos, in: &version)
+        try olderPhone(opens: Opening(app: "Olive Tree"), in: &current)
+        try await phone.sync(&current, versions: [version])
+        XCTAssertEqual(Opening(try rowSettings(in: &current)), Opening(app: "Olive Tree"))
+
+        // A current copy with no row, as a Mac writes an empty library.
+        current.userSettings = nil
+        try await phone.sync(&current, versions: [version])
+        XCTAssertEqual(Opening(try rowSettings(in: &current)), logos)
+        XCTAssertEqual(try opening(of: phone), own)
     }
 
     @MainActor

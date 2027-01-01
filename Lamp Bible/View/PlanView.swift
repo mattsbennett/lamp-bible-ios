@@ -478,36 +478,13 @@ struct PlanView: View {
         case .place(let place):
             PhoneLibraryPlaces.open(place, in: navigator)
         case .reading(let reading, let planID):
-            if let settings = userSettings, !settings.planInAppBible {
-                openOutsideLamp(reading, appName: settings.planExternalBible)
-            } else {
-                navigator.open(ReadingsView.reader(at: reading, planID: planID))
-            }
+            navigator.open(ReadingsView.reader(at: reading, planID: planID))
         case .book(let id):
             navigator.open(.book(LampExactID(id)))
         case .writing(let id):
             navigator.openWriting(asScreen: true) { await LinkedWriting.load(id: id) }
         case .deck(let deck):
             navigator.openCover(.deck(deck))
-        }
-    }
-
-    /// Match the plan’s reading rows. With no Bible selected, tapping a
-    /// reading marks it read or undoes its tick.
-    private func openOutsideLamp(_ reading: ReadingMetaData, appName: String?) {
-        let app = ReadingsView.appAtTap(named: appName, installed: apps.confirmed)
-        Task {
-            if let app {
-                let url = await Task.detached { app.getFullUrl(sv: reading.sv, ev: reading.ev) }.value
-                guard let url, await UIApplication.shared.open(url) else { return }
-            }
-            let id = reading.id
-            await Task.detached {
-                let db = UserDatabase.shared
-                if !db.isReadingCompleted(id) { try? db.addCompletedReading(id) }
-                else if app == nil { try? db.removeCompletedReading(id) }
-            }.value
-            WidgetDataService.shared.refreshWidget()
         }
     }
 

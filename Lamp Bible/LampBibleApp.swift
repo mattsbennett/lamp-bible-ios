@@ -1205,6 +1205,11 @@ struct StudyUITestLibrary {
             }
         }
 
+        // As an older version's switch, here or on another device, left it.
+        if ProcessInfo.processInfo.arguments.contains("-lamp-in-app-bible-off") {
+            try user.updateSettings { $0.planInAppBible = false }
+        }
+
         if ProcessInfo.processInfo.arguments.contains("-lamp-continue-fixture") {
             for id in ["books", "writing", "decks"] { try user.setKept(true, id: id) }
         }

@@ -295,9 +295,15 @@ class UserSettingsSyncManager {
         let readingIDs: [String]
     }
 
+    /// The settings devices share, without the row's time or the two about
+    /// where a plan's readings open (`planInAppBible`, `planExternalBible`),
+    /// so a difference in those is never an edit to settle.
     private nonisolated func comparableSettings(_ settings: UserSettings) -> UserSettings {
+        let standard = UserSettings()
         var value = settings
         value.updatedAt = .distantPast
+        value.planInAppBible = standard.planInAppBible
+        value.planExternalBible = standard.planExternalBible
         return value
     }
 
@@ -311,7 +317,8 @@ class UserSettingsSyncManager {
 
     struct SettingsMergePlan {
         /// The settings this device takes: the other device's, or both
-        /// devices' edits merged. Nil when its own stand.
+        /// devices' edits merged. Nil when its own stand. The two
+        /// about where a plan's readings open are never taken.
         let settings: UserSettings?
         let joining: Bool
         let readings: [CompletedReading]
@@ -322,7 +329,8 @@ class UserSettingsSyncManager {
     /// Each setting from the device that changed it since `base`. One both
     /// changed goes to the later edit, judged by the row's time since no
     /// setting keeps its own, and to the remote's on a tie, as this device
-    /// is the one arriving.
+    /// is the one arriving. The two about where a plan's readings open have
+    /// no part in it.
     nonisolated static func mergingFields(
         base: UserSettings, local: UserSettings, remote: UserSettings
     ) -> UserSettings {
@@ -339,8 +347,6 @@ class UserSettingsSyncManager {
         // dropped here, and only a new choice here can extend the list.
         for id in base.planIds where !local.isPlanSelected(id) { merged.removePlan(id) }
         for id in local.planIds where !base.isPlanSelected(id) { merged.addPlan(id) }
-        take(\.planInAppBible)
-        take(\.planExternalBible)
         take(\.planWpm)
         take(\.planNotification)
         take(\.planNotificationHour)
@@ -525,7 +531,15 @@ class UserSettingsSyncManager {
         let readingIDs: [String]
     }
 
-    private nonisolated func portableSettingsData(from localURL: URL) throws -> PortableSettingsSnapshot {
+    /// This device's settings database as the library is to hold it.
+    /// `library` is the row it replaces there, nil where there is none.
+    private nonisolated func portableSettingsData(
+        from localURL: URL, replacing library: UserSettings?
+    ) throws -> PortableSettingsSnapshot {
+        // Where a plan's readings open is for each device. An older build
+        // still takes what the row says, so it says what it did, or what a
+        // new installation's does.
+        let opening = library ?? UserSettings()
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("lamp-settings-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -535,7 +549,13 @@ class UserSettingsSyncManager {
         let snapshot: (UserSettings, [String]) = try {
             let queue = try DatabaseQueue(path: copyURL.path)
             _ = try queue.writeWithoutTransaction { db in
-                try db.execute(sql: "UPDATE user_settings SET sync_settings_json = NULL WHERE id = 1")
+                try db.execute(
+                    sql: """
+                        UPDATE user_settings
+                        SET sync_settings_json = NULL, plan_in_app_bible = ?, plan_external_bible = ? WHERE id = 1
+                        """,
+                    arguments: [opening.planInAppBible, opening.planExternalBible]
+                )
                 // A switch and the provider it can restore belong to this device.
                 try db.execute(sql: "DROP TABLE IF EXISTS sync_backend_transition")
                 try db.execute(sql: "DROP TABLE IF EXISTS local_flags")
@@ -794,6 +814,8 @@ extension UserSettingsSyncManager {
     ) throws -> BundleSettingsParticipant {
         let remote = bundle?.userSettings
         var merged: MergeResult?
+        // The current copy's row, or a version's where that copy has none.
+        var libraryRow: UserSettings?
         func merge(_ bundle: LampSyncSettingsBundle, base: SettingsSyncBase?) throws -> MergeResult? {
             guard let data = bundle.userSettings else { return nil }
             return try mergeRemoteData(
@@ -803,9 +825,12 @@ extension UserSettingsSyncManager {
         if versions.isEmpty {
             merged = try bundle.flatMap { try merge($0, base: base) }
         } else {
-            for version in versions { _ = try merge(version, base: nil) }
+            for version in versions {
+                libraryRow = try merge(version, base: nil)?.remoteSettings ?? libraryRow
+            }
             merged = try bundle.flatMap { try merge($0, base: nil) }
         }
+        libraryRow = merged?.remoteSettings ?? libraryRow
         // Plan progress after the settings database, which carries what
         // phones without it changed, and before that database is copied to
         // publish, so phones without it see what the ledger changed.
@@ -815,7 +840,7 @@ extension UserSettingsSyncManager {
             }
         )
         try database.checkpointForSync()
-        let portable = try portableSettingsData(from: database.databaseURL)
+        let portable = try portableSettingsData(from: database.databaseURL, replacing: libraryRow)
         let publishes = shouldPublish(portable.settings, readingIDs: portable.readingIDs, after: merged)
             || !versions.isEmpty || planChanged
         return BundleSettingsParticipant(

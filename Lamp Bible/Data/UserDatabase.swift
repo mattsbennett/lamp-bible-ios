@@ -56,8 +56,8 @@ class UserDatabase {
         Self.hasUnsyncedChanges(in: getSettings())
     }
 
-    static func hasUnsyncedChanges(in settings: UserSettings) -> Bool {
-        let lastExported = UserDefaults.standard.object(forKey: lastExportedAtKey) as? Date ?? .distantPast
+    static func hasUnsyncedChanges(in settings: UserSettings, defaults: UserDefaults = .standard) -> Bool {
+        let lastExported = defaults.object(forKey: lastExportedAtKey) as? Date ?? .distantPast
         return settings.updatedAt > lastExported
     }
 
@@ -837,12 +837,11 @@ class UserDatabase {
             }
             let plan = try makePlan(local, CompletedReading.fetchAll(db))
             if let remote = plan.settings {
-                // Overwrite all fields except sync_settings_json and id
+                // Every field except id and this device's own: the sync
+                // settings, and the two about where a plan's readings open.
                 try db.execute(sql: """
                     UPDATE user_settings SET
                         selected_plan_ids = ?,
-                        plan_in_app_bible = ?,
-                        plan_external_bible = ?,
                         plan_wpm = ?,
                         plan_notification = ?,
                         plan_notification_hour = ?,
@@ -871,8 +870,6 @@ class UserDatabase {
                     WHERE id = 1
                     """, arguments: [
                         remote.selectedPlanIds,
-                        remote.planInAppBible,
-                        remote.planExternalBible,
                         remote.planWpm,
                         remote.planNotification,
                         remote.planNotificationHour,

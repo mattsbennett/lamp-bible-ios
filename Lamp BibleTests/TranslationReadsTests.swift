@@ -872,7 +872,7 @@ final class TranslationReadsTests: XCTestCase {
                 let update = ReaderView.sceneTranslationUpdate(restored: id, preferred: "BSB", database: api)
                 XCTAssertEqual(update, id == "ASVs" ? nil : "ESV")
                 let legacy = LegacyRealmData(
-                    planIds: "legacy", planInAppBible: true, planExternalBible: nil, planWpm: 200,
+                    planIds: "legacy", planExternalBible: nil, planWpm: 200,
                     planNotification: false, planNotificationHour: 9, planNotificationMinute: 0,
                     readerTranslationId: id, readerCrossReferenceSort: "r", readerFontSize: 19, completedReadingIds: []
                 )
@@ -2052,7 +2052,7 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertNil(phone.summary(moduleID: id, kind: .translation))
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
         let legacy = LegacyRealmData(
-            planIds: "legacy", planInAppBible: true, planExternalBible: nil, planWpm: 200,
+            planIds: "legacy", planExternalBible: nil, planWpm: 200,
             planNotification: false, planNotificationHour: 9, planNotificationMinute: 0,
             readerTranslationId: id, readerCrossReferenceSort: "r", readerFontSize: 19, completedReadingIds: []
         )

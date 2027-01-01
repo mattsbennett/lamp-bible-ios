@@ -96,7 +96,6 @@ final class RealmMigrationTests: XCTestCase {
         migrate()
         let settings = database.getSettings()
         XCTAssertEqual(settings.planIds, [companion, intermediate])
-        XCTAssertFalse(settings.planInAppBible)
         XCTAssertEqual(settings.planExternalBible, "com.example.bible")
         XCTAssertEqual(settings.planWpm, 220.5)
         XCTAssertTrue(settings.planNotification)

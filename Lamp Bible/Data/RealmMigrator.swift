@@ -16,7 +16,6 @@ import LampModuleKit
 /// inspected and asserted on without a live Realm or the shared UserDatabase.
 struct LegacyRealmData: Equatable {
     var planIds: String
-    var planInAppBible: Bool
     var planExternalBible: String?
     var planWpm: Double
     var planNotification: Bool
@@ -95,7 +94,6 @@ class RealmMigrator {
                 current[keyPath: key] = old[keyPath: key]
             }
         }
-        restore(\.planInAppBible)
         restore(\.planExternalBible)
         restore(\.planWpm)
         restore(\.planNotification)
@@ -120,7 +118,6 @@ class RealmMigrator {
             ?? legacy.readerTranslationId
         return { settings in
             settings.selectedPlanIds = legacy.planIds
-            settings.planInAppBible = legacy.planInAppBible
             settings.planExternalBible = legacy.planExternalBible
             settings.planWpm = legacy.planWpm
             settings.planNotification = legacy.planNotification
@@ -186,7 +183,6 @@ class RealmMigrator {
         return LegacyRealmData(
             // Plans become a comma-separated string of IDs
             planIds: oldUser.plans.compactMap { planNames[String($0.id)] }.joined(separator: ","),
-            planInAppBible: oldUser.planInAppBible,
             planExternalBible: oldUser.planExternalBible,
             planWpm: oldUser.planWpm,
             planNotification: oldUser.planNotification,

@@ -1108,6 +1108,25 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try capture(#"\b(?:userDb|store)\s*\.\s*read\s*[(\{]"#, in: unified).count, 0)
     }
 
+    /// An older version could turn Lamp's reader off for plans, and a device
+    /// can still hold that. Only what keeps the value as it is names it.
+    func testNothingGoesByTheOldInAppBibleSwitch() throws {
+        var counts: [String: Int] = [:]
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") + swiftFiles(under: "LampBibleWidget") {
+            let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
+            let count = try capture(#"(planInAppBible|plan_in_app_bible)"#, in: source).count
+            if count > 0 { counts[file.lastPathComponent] = count }
+        }
+        XCTAssertEqual(counts, [
+            // The stored property and its column.
+            "UserModels.swift": 3, "UserDatabase.swift": 1,
+            // Left out of a comparison (2) and sent back as it was (2).
+            "UserSettingsSyncManager.swift": 4,
+            // The old store's own column, and a fixture that turns it off.
+            "RealmMigrator.swift": 1, "LampBibleApp.swift": 1
+        ])
+    }
+
     /// Pin local aliases by file and count. This is a tripwire, not proof
     /// of the receiver's type or that a call goes through the claim.
     func testTranslationRegistryReceivers() throws {
