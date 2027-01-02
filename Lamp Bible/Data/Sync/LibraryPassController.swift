@@ -1629,6 +1629,10 @@ extension LibrarySyncPass {
         let report = Report(result)
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
         defaults.set(true, forKey: Self.passFinishedKey(source))
+        // First, so that a failure here owes a pass too, and waits longer
+        // each time: `passFinished` ends the wait of one that owes none.
+        var deckFailures: [String] = []
+        await mirrorDecks(written, failures: &deckFailures)
         if let checks {
             checks.recordMissingModules(report.missing, source: source, checked: result.refusals.isEmpty)
             if await olderDeviceIsWriting() { checks.olderDeviceSyncing = true }
@@ -1641,12 +1645,11 @@ extension LibrarySyncPass {
             // on is the one that can mend it.
             checks.passFinished(at: source, held: result.heldWritings, lost: Self.lostPictures(in: result),
                                 unsupplied: unsupplied, lateCopies: result.lateCopies,
-                                needsAnotherPass: result.needsAnotherPass || !outcome.deferred.isEmpty
+                                needsAnotherPass: result.needsAnotherPass || !deckFailures.isEmpty
                                     || !holding.waiting.isEmpty || !hasSettledUp)
         }
         try await part.finish()
-        var failures = outcome.failures
-        await mirrorDecks(written, failures: &failures)
+        let failures = outcome.failures + deckFailures
         for failure in failures { libraryPassLogger.error("Library sync: \(failure, privacy: .private)") }
         guard failures.isEmpty else { throw LibrarySyncError.incomplete(failures) }
         // Keep what we began with. An edit during the pass must still

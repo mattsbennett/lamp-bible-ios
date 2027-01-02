@@ -661,4 +661,111 @@ final class WithdrawnCopyTests: XCTestCase {
         let result = try await poll(at: 1)
         XCTAssertTrue(result.synced)
     }
+
+    // MARK: Work a pass leaves
+
+    /// Runs a pass that ends in failures, and answers them.
+    private func failures(of phone: Phone) async throws -> [String] {
+        do {
+            try await phone.run()
+            XCTFail("Expected a failure")
+            return []
+        } catch LibrarySyncError.incomplete(let failures) { return failures }
+    }
+
+    /// The wait for a copy is over and the folder refuses the send. The
+    /// waiting passes noted the library as it is, and the bundle hasn't moved,
+    /// so nothing else would bring the poll back to it.
+    func testASendRefusedOnceItsWaitIsOverIsTriedAgain() async throws {
+        let here = try await phone(at: folder()), checks = here.checks, notes = "Notes/notes.lamp"
+        let start = ModuleDatabase.nowMilliseconds() + 60_000, day: Int64 = 86_400_000
+        func at<T>(_ time: Int64, _ work: () async throws -> T) async throws -> T {
+            try await LampLibrary.$fixedMilliseconds.withValue(time, operation: work)
+        }
+        func write(_ text: String) async throws {
+            _ = try await here.store.phone.library.setPersonalVerseNote(reference: 1_001_001, content: text)
+        }
+        func isUnsent() async -> Bool {
+            await LibrarySyncPass.hasUnsentNotes(
+                inModule: LampSyncLocalDeletion.notesCollectionID, source: source, database: here.store, defaults: here.suite.defaults)
+        }
+        try await at(start) { try await write("Light") }
+        for time in [start + 1, start + 2] { try await at(time) { _ = try await here.run() } }
+        let sentAtFirst = await isUnsent()
+        XCTAssertFalse(sentAtFirst)
+        var bundle = try here.copies.bundle()
+        bundle.manifest = try bundle.manifest.recordingWrite(
+            notes, revision: "\"" + String(repeating: "a", count: 64) + "\"", replacing: nil, at: start + 3)
+        try put(bundle.encoded(), in: here.copies)
+        try await at(start + 4) { try await write("Light, and more") }
+        for time in [start + 5, start + 5 + day] { try await at(time) { _ = try await here.run() } }
+        let isLocalWork = await here.hasLocalWork(), unsent = await isUnsent()
+        XCTAssertEqual([isLocalWork, unsent], [false, true])
+
+        let poll = poll(here), before = try here.copies.bytes()
+        // Taken, so that what is owed afterwards is the refused pass's own.
+        XCTAssertTrue(checks.claimAnotherPass(at: poll.start + .seconds(121)))
+        let folder = here.copies.root.appendingPathComponent("Library/Notes")
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        let refused = try await at(start + 5 + day + 120_000) { try await failures(of: here) }
+        XCTAssertEqual(refused.count, 1)
+        XCTAssertTrue(refused.first?.hasPrefix(notes) == true)
+        XCTAssertEqual(try here.copies.bytes(), before)
+        let stillUnsent = await isUnsent(), stillLocalWork = await here.hasLocalWork()
+        XCTAssertEqual([stillUnsent, stillLocalWork], [true, false])
+        let early = await poll.isDue(at: 121 + 239), then = await poll.isDue(at: 121 + 240)
+        XCTAssertEqual([early, then], [false, true])
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        try await at(start + 6 + day + 120_000) { _ = try await here.run() }
+        let sent = await isUnsent()
+        XCTAssertFalse(sent)
+        XCTAssertFalse(checks.claimAnotherPass(at: poll.start + .seconds(7_200)))
+    }
+
+    /// A deck that comes and can't be kept here fails the pass after the
+    /// library's part of it is done. Each time it does, the next waits longer.
+    func testDecksThatCannotBeKeptAreTriedLessAndLessOften() async throws {
+        let here = try await phone(at: folder())
+        let decks = PresentationDeckStorage(documentsURL: here.store.documentsURL, defaults: here.suite.defaults).syncedStore
+        let theirs = LampPresentationDeckStore(rootURL: here.copies.root.appendingPathComponent("Made elsewhere"))
+        let made = try theirs.save(LampPresentationDeck(
+            id: "sunday", title: "Sunday", slides: [.init(layout: .title, blocks: [.init(kind: .title, text: "Sunday")])]))
+        let folder = here.copies.root.appendingPathComponent("Library/" + LampPresentationDeckPortableLayout.directoryPath)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: made, to: folder.appendingPathComponent(made.lastPathComponent))
+        try? FileManager.default.removeItem(at: decks.decksDirectoryURL)
+        try FileManager.default.createDirectory(at: decks.rootURL, withIntermediateDirectories: true)
+        try Data().write(to: decks.decksDirectoryURL)
+
+        let poll = poll(here), before = try here.copies.bytes()
+        // The poll looks into the folders once, and starts a pass for the deck.
+        let forTheDeck = await poll.isDue(at: 0)
+        XCTAssertTrue(forTheDeck)
+        let first = try await failures(of: here)
+        XCTAssertEqual(first.count, 1)
+        XCTAssertTrue(first.first?.hasPrefix("mirroring decks: ") == true)
+        XCTAssertEqual(try here.copies.bytes(), before)
+        let early = await poll.isDue(at: 119)
+        XCTAssertFalse(early)
+        // The first was timed by the clock itself, so it is taken well after.
+        var second = 3_600
+        let taken = await poll.isDue(at: second)
+        XCTAssertTrue(taken)
+        for wait in [240, 480, 960, 1_800, 1_800] {
+            let failed = try await failures(of: here)
+            XCTAssertEqual(failed, first)
+            let held = await poll.isDue(at: second + wait - 1)
+            second += wait
+            let due = await poll.isDue(at: second)
+            XCTAssertEqual([held, due], [false, true], "\(wait)")
+        }
+
+        try FileManager.default.removeItem(at: decks.decksDirectoryURL)
+        try await here.run()
+        XCTAssertEqual(try decks.deck(id: "sunday")?.title, "Sunday")
+        let owed = await poll.isDue(at: second + 7_200)
+        XCTAssertFalse(owed)
+    }
 }
