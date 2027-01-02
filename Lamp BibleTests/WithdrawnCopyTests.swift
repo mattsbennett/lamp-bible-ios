@@ -503,7 +503,7 @@ final class WithdrawnCopyTests: XCTestCase {
     /// room. Neither wait is the other's.
     func testAnotherPassOwedDoesNotSetTheWaitBesideCopies() async throws {
         let here = try await phone(at: folder()), poll = poll(here), checks = here.checks, other = otherWriter(here.copies)
-        checks.passFinished(at: source, held: [], needsAnotherPass: true, now: poll.start)
+        checks.settleAnotherPass(at: source, isOwed: true, now: poll.start)
         for second in [120, 360, 840, 1_800] {
             XCTAssertTrue(checks.claimAnotherPass(at: poll.start + .seconds(second)))
         }
@@ -522,7 +522,7 @@ final class WithdrawnCopyTests: XCTestCase {
     /// sent and nobody's file has moved.
     func testAnotherPassOwedRunsOnceThePollNoLongerWaits() async throws {
         let here = try await phone(at: folder()), poll = poll(here), checks = here.checks
-        checks.passFinished(at: source, held: [], needsAnotherPass: true, now: poll.start)
+        checks.settleAnotherPass(at: source, isOwed: true, now: poll.start)
         // It is due at 120 seconds, and the poll waits from then until 240.
         for second in [30, 60, 120] {
             checks.endedBesideCopies(at: source, now: poll.start + .seconds(second))
@@ -591,7 +591,8 @@ final class WithdrawnCopyTests: XCTestCase {
                 XCTAssertTrue(checks.claimAnotherPass(at: poll))
             }
             // What a pass at another server ends with isn't this one's.
-            checks.passFinished(at: UserModulesFixture.otherSource, held: [], needsAnotherPass: false)
+            checks.passFinished(at: UserModulesFixture.otherSource, held: [])
+            checks.settleAnotherPass(at: UserModulesFixture.otherSource, isOwed: false)
             XCTAssertEqual(checks.lateCopies, text)
             let shown = Hosted(Form { Section { LateCopiesNotice(text: checks.lateCopies) } header: { Text("Sync") } })
             try await shown.eventually("the notice") { shown.says(text) }
@@ -724,17 +725,132 @@ final class WithdrawnCopyTests: XCTestCase {
         XCTAssertFalse(checks.claimAnotherPass(at: poll.start + .seconds(7_200)))
     }
 
+    /// A deck from another device, in the folder. Answers the phone's own.
+    private func bringDeck(to phone: Phone) throws -> LampPresentationDeckStore {
+        let theirs = LampPresentationDeckStore(rootURL: phone.copies.root.appendingPathComponent("Made elsewhere"))
+        let made = try theirs.save(LampPresentationDeck(
+            id: "sunday", title: "Sunday", slides: [.init(layout: .title, blocks: [.init(kind: .title, text: "Sunday")])]))
+        let folder = phone.copies.root.appendingPathComponent("Library/" + LampPresentationDeckPortableLayout.directoryPath)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: made, to: folder.appendingPathComponent(made.lastPathComponent))
+        return PresentationDeckStorage(documentsURL: phone.store.documentsURL, defaults: phone.suite.defaults).syncedStore
+    }
+
+    /// The same phone, with `act` run at each call the deck pull makes.
+    private func phone(_ phone: Phone, asDecksComeDown act: @escaping @Sendable (String) async throws -> Void) -> Phone {
+        var pass = LibrarySyncPass(storage: WatchedDecks(store: phone.copies.storage, act: act), source: source,
+                                   database: phone.store, defaults: phone.suite.defaults)
+        pass.patience = .immediate
+        pass.coordinator = phone.checks
+        return Phone(store: phone.store, user: phone.user, suite: phone.suite, checks: phone.checks, copies: phone.copies, pass: pass)
+    }
+
+    /// The app's iCloud store. Only the deck pull lists and reads files so.
+    private struct WatchedDecks: LibraryEndpoint, LampSyncVersionedStore, LampSyncRootedStore {
+        var store: ICloudLibraryStorage
+        let act: @Sendable (String) async throws -> Void
+
+        var librarySource: String { store.librarySource }
+        func listFiles(path: String) async throws -> [StoredFileListing] {
+            try await act(path)
+            return try await store.listFiles(path: path)
+        }
+        func readDatedFile(path: String, listed: Date?) async throws -> DatedFile {
+            try await act(path)
+            return try await store.readDatedFile(path: path, listed: listed)
+        }
+
+        func requiringRoot() -> Self { .init(store: store.requiringRoot(), act: act) }
+        func makingRoot() throws -> Self { try .init(store: store.makingRoot(), act: act) }
+        func list(directory: String) async throws -> [LampSyncRemoteEntry]? { try await store.list(directory: directory) }
+        func read(path: String) async throws -> LampSyncRemoteFile? { try await store.read(path: path) }
+        func read(path: String, into url: URL) async throws -> LampSyncDownloadedFile? { try await store.read(path: path, into: url) }
+        func revision(path: String) async throws -> String? { try await store.revision(path: path) }
+        func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) async throws -> String? {
+            try await store.write(data, to: path, condition: condition)
+        }
+        func write(fileAt url: URL, to path: String, condition: LampSyncWriteCondition) async throws -> String? {
+            try await store.write(fileAt: url, to: path, condition: condition)
+        }
+        func delete(path: String, condition: LampSyncWriteCondition) async throws { try await store.delete(path: path, condition: condition) }
+        func readWithVersions(
+            path: String, into url: URL
+        ) async throws -> (current: LampSyncDownloadedFile?, versions: [LampSyncDownloadedFile]) {
+            try await store.readWithVersions(path: path, into: url)
+        }
+        func resolveVersions(
+            of path: String, writing data: Data, ifRevision revision: String, resolving versions: Set<String>
+        ) async throws -> String {
+            try await store.resolveVersions(of: path, writing: data, ifRevision: revision, resolving: versions)
+        }
+        func hasVersions(path: String) async throws -> Bool { try await store.hasVersions(path: path) }
+        func isAvailable() async -> Bool { await store.isAvailable() }
+        func readFile(path: String) async throws -> Data { try await store.readFile(path: path) }
+        func directoryURL(for type: ModuleType) -> URL? { store.directoryURL(for: type) }
+        func getSyncStatus(type: ModuleType, fileName: String) async -> ModuleSyncStatus { .notAvailable }
+    }
+
+    /// Decks can take minutes to come down. What core found is said before.
+    func testWhatAPassFoundIsSaidBeforeItsDecksComeDown() async throws {
+        let here = try await phone(at: folder()), checks = here.checks, notes = "Notes/notes.lamp"
+        let start = ModuleDatabase.nowMilliseconds() + 60_000, hour: Int64 = 3_600_000
+        func at(_ time: Int64, _ work: () async throws -> Void) async throws {
+            try await LampLibrary.$fixedMilliseconds.withValue(time, operation: work)
+        }
+        func write(_ text: String) async throws {
+            _ = try await here.store.phone.library.setPersonalVerseNote(reference: 1_001_001, content: text)
+        }
+        try await at(start) { try await write("Light") }
+        for time in [start + 1, start + 2] { try await at(time) { _ = try await here.run() } }
+        var bundle = try here.copies.bundle()
+        bundle.manifest = try bundle.manifest.recordingWrite(
+            notes, revision: "\"" + String(repeating: "a", count: 64) + "\"", replacing: nil, at: start + 3)
+        try put(bundle.encoded(), in: here.copies)
+        try await at(start + 4) { try await write("Light, and more") }
+        try await at(start + 5) { _ = try await here.run() }
+        XCTAssertNil(checks.lateCopies)
+        checks.recordMissingModules(["Translations/ESVs.lamp": .notOnServer], source: source)
+
+        let source = source, seen = OSAllocatedUnfairLock(initialState: [[Bool]]())
+        let watched = phone(here) { _ in
+            let now = await MainActor.run { [checks.missingModules[source] == nil, checks.lateCopies != nil] }
+            seen.withLock { $0.append(now) }
+        }
+        try await at(start + 5 + hour) { _ = try await watched.run() }
+        XCTAssertEqual(seen.withLock { $0.first }, [true, true])
+    }
+
+    /// A change of server ends the pass as its decks come down: as they are
+    /// listed, or during one, which the pull would list as not fetched.
+    func testAPassEndedAsItsDecksComeDownLeavesNoRetryAndNoError() async throws {
+        let deck = LampPresentationDeckPortableLayout.directoryPath + "/sunday.lampdeck"
+        for (path, asksFirst) in [(LampPresentationDeckPortableLayout.directoryPath, false), (deck, false), (deck, true)] {
+            let here = try await phone(at: folder()), checks = here.checks, decks = try bringDeck(to: here)
+            let poll = ContinuousClock.now
+            // One owed already is left as it was.
+            if asksFirst { checks.settleAnotherPass(at: source, isOwed: true, now: poll) }
+            let ended = phone(here) { asked in
+                guard asked == path else { return }
+                withUnsafeCurrentTask { $0?.cancel() }
+                try Task.checkCancellation()
+            }
+            do {
+                try await Task { _ = try await ended.run() }.value
+                XCTFail("Expected it to end")
+            } catch is CancellationError {}
+            XCTAssertEqual(checks.claimAnotherPass(at: poll + .seconds(120)), asksFirst, path)
+            XCTAssertNil(checks.uncheckedLibraries[source])
+            XCTAssertNil(try? decks.deck(id: "sunday"))
+            try await here.run()
+            XCTAssertEqual(try decks.deck(id: "sunday")?.title, "Sunday")
+            XCTAssertFalse(checks.claimAnotherPass(at: poll + .seconds(7_200)))
+        }
+    }
+
     /// A deck that comes and can't be kept here fails the pass after the
     /// library's part of it is done. Each time it does, the next waits longer.
     func testDecksThatCannotBeKeptAreTriedLessAndLessOften() async throws {
-        let here = try await phone(at: folder())
-        let decks = PresentationDeckStorage(documentsURL: here.store.documentsURL, defaults: here.suite.defaults).syncedStore
-        let theirs = LampPresentationDeckStore(rootURL: here.copies.root.appendingPathComponent("Made elsewhere"))
-        let made = try theirs.save(LampPresentationDeck(
-            id: "sunday", title: "Sunday", slides: [.init(layout: .title, blocks: [.init(kind: .title, text: "Sunday")])]))
-        let folder = here.copies.root.appendingPathComponent("Library/" + LampPresentationDeckPortableLayout.directoryPath)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(at: made, to: folder.appendingPathComponent(made.lastPathComponent))
+        let here = try await phone(at: folder()), decks = try bringDeck(to: here)
         try? FileManager.default.removeItem(at: decks.decksDirectoryURL)
         try FileManager.default.createDirectory(at: decks.rootURL, withIntermediateDirectories: true)
         try Data().write(to: decks.decksDirectoryURL)

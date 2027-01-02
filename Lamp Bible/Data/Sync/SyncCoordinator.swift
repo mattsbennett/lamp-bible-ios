@@ -138,13 +138,10 @@ class SyncCoordinator: ObservableObject {
     /// The time, for a test to set.
     var clock: () -> ContinuousClock.Instant = { .now }
 
-    /// Takes what a pass at `source` left waiting. Work that needs another
-    /// pass is no failure: the poll makes one after two minutes, then waits
-    /// twice as long each time, up to half an hour. The poll stops while Lamp
-    /// is in the background, so this never wakes it there.
+    /// Takes what core's part of a pass at `source` left waiting, before the
+    /// decks come down, which can take minutes.
     func passFinished(at source: String, held: [LampWritingPictureFault], lost: Set<LostPictures.Picture> = [],
-                      unsupplied: [String] = [], lateCopies late: String? = nil, needsAnotherPass: Bool,
-                      now: ContinuousClock.Instant = .now) {
+                      unsupplied: [String] = [], lateCopies late: String? = nil) {
         // One that ended as the server changed says nothing of the new one.
         guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
         if heldWritings != held { heldWritings = held }
@@ -152,12 +149,20 @@ class SyncCoordinator: ObservableObject {
         if unsuppliedAttachments != unsupplied { unsuppliedAttachments = unsupplied }
         database.lostPictures.replace(with: lost)
         besideCopies = nil
-        if needsAnotherPass { oweAnotherPass(at: source, now: now) } else { anotherPass = nil }
+    }
+
+    /// Settles, once all of a pass at `source` is done, whether it needs
+    /// another. That is no failure: the poll makes one after two minutes, then
+    /// waits twice as long each time, up to half an hour. The poll stops while
+    /// Lamp is in the background, so this never wakes it there.
+    func settleAnotherPass(at source: String, isOwed: Bool, now: ContinuousClock.Instant = .now) {
+        guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
+        if isOwed { oweAnotherPass(at: source, now: now) } else { anotherPass = nil }
     }
 
     /// Has the poll make another pass, though no revision moves and nothing
     /// here waits to be sent. One already owed keeps its time and its wait,
-    /// and only a pass that finishes settles it (`passFinished`).
+    /// and only a pass that finishes settles it (`settleAnotherPass`).
     func oweAnotherPass(at source: String, now: ContinuousClock.Instant = .now) {
         guard LampExactID.same(source, moveSource.withLock({ $0 })), anotherPass == nil else { return }
         let wait = Duration.seconds(LampSyncFilePlan.firstRetryInterval)

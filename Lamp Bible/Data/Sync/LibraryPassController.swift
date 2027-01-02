@@ -1629,10 +1629,6 @@ extension LibrarySyncPass {
         let report = Report(result)
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
         defaults.set(true, forKey: Self.passFinishedKey(source))
-        // First, so that a failure here owes a pass too, and waits longer
-        // each time: `passFinished` ends the wait of one that owes none.
-        var deckFailures: [String] = []
-        await mirrorDecks(written, failures: &deckFailures)
         if let checks {
             checks.recordMissingModules(report.missing, source: source, checked: result.refusals.isEmpty)
             if await olderDeviceIsWriting() { checks.olderDeviceSyncing = true }
@@ -1644,10 +1640,18 @@ extension LibrarySyncPass {
             // isn't said: nothing here waits, and the device it was written
             // on is the one that can mend it.
             checks.passFinished(at: source, held: result.heldWritings, lost: Self.lostPictures(in: result),
-                                unsupplied: unsupplied, lateCopies: result.lateCopies,
-                                needsAnotherPass: result.needsAnotherPass || !deckFailures.isEmpty
-                                    || !holding.waiting.isEmpty || !hasSettledUp)
+                                unsupplied: unsupplied, lateCopies: result.lateCopies)
         }
+        let deckFailures: [String]
+        do { deckFailures = try await mirrorDecks(written) } catch {
+            // Ended, it can't say what is owed. The settings are in all the same.
+            try await part.finish()
+            throw error
+        }
+        // Once, with the decks' failures: settled before them, a pass that
+        // owed only those would begin the wait again each time.
+        checks?.settleAnotherPass(at: source, isOwed: result.needsAnotherPass || !deckFailures.isEmpty
+            || !holding.waiting.isEmpty || !hasSettledUp)
         try await part.finish()
         let failures = outcome.failures + deckFailures
         for failure in failures { libraryPassLogger.error("Library sync: \(failure, privacy: .private)") }
@@ -1720,7 +1724,9 @@ extension LibrarySyncPass {
         NotificationCenter.default.post(name: name, object: nil, userInfo: info)
     }
 
-    func mirrorDecks(_ written: LampSyncSettingsStore.Snapshot, failures: inout [String]) async {
+    /// Brings the decks down, and answers what failed. Throws only where the
+    /// pass was ended, which is no failure of the decks.
+    private func mirrorDecks(_ written: LampSyncSettingsStore.Snapshot) async throws -> [String] {
         do {
             let manifest = written.bundle.manifest
             let pulled = try await PresentationDeckSync.pull(
@@ -1731,6 +1737,8 @@ extension LibrarySyncPass {
                 into: decks,
                 isAppDatabase: database.isAppDatabase
             )
+            // Ended during a file, the pull lists it with those not fetched.
+            try Task.checkCancellation()
             // Files a deck wanted that couldn't be fetched don't fail the
             // pass, which would leave its revision unremembered and the poll
             // running it again every 30 seconds: they're retried on their own.
@@ -1738,8 +1746,10 @@ extension LibrarySyncPass {
             if !pulled.unfetched.isEmpty {
                 print("[LibrarySync] decks: \(pulled.unfetched.count) file(s) not fetched, tried again later: \(pulled.unfetched.sorted().joined(separator: ", "))")
             }
+            return []
         } catch {
-            failures.append("mirroring decks: \(error.localizedDescription)")
+            if Self.isEnded(error) || Task.isCancelled { throw CancellationError() }
+            return ["mirroring decks: \(error.localizedDescription)"]
         }
     }
 }

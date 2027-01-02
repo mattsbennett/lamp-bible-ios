@@ -6097,10 +6097,11 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertEqual(held.map(\.id), ["w"])
             let picture = LostPictures.Picture(module: LampPersonalModule.writing.id, writing: "w", file: "sun.png")
             let unsupplied = ["NoteMedia/notes/1/map.png"]
-            checks.passFinished(at: pass.source, held: held, lost: [picture], unsupplied: unsupplied, needsAnotherPass: true)
+            checks.passFinished(at: pass.source, held: held, lost: [picture], unsupplied: unsupplied)
+            checks.settleAnotherPass(at: pass.source, isOwed: true)
             // What a pass at another server ends with isn't this one's.
-            checks.passFinished(at: UserModulesFixture.otherSource, held: [], unsupplied: ["NoteMedia/notes/2/sun.png"],
-                                needsAnotherPass: false)
+            checks.passFinished(at: UserModulesFixture.otherSource, held: [], unsupplied: ["NoteMedia/notes/2/sun.png"])
+            checks.settleAnotherPass(at: UserModulesFixture.otherSource, isOwed: false)
             XCTAssertEqual(checks.heldWritings, held)
             XCTAssertEqual(checks.unsuppliedAttachments, unsupplied)
             XCTAssertTrue(store.lostPictures.contains(picture))
@@ -6153,19 +6154,20 @@ final class PersonalLibraryTests: XCTestCase {
     func testAnotherPassWaitsTwiceAsLongEachTimeUpToHalfAnHour() async throws {
         let (_, _, pass, checks) = try await heldFixture()
         var now = ContinuousClock.now
-        checks.passFinished(at: pass.source, held: [], needsAnotherPass: true, now: now)
+        checks.settleAnotherPass(at: pass.source, isOwed: true, now: now)
         for wait in [120, 240, 480, 960, 1_800, 1_800] {
             XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(wait - 1)), "\(wait)")
             now += .seconds(wait)
             XCTAssertTrue(checks.claimAnotherPass(at: now), "\(wait)")
             // The pass that was made for it, needing one more.
-            checks.passFinished(at: pass.source, held: [], needsAnotherPass: true, now: now)
+            checks.settleAnotherPass(at: pass.source, isOwed: true, now: now)
         }
-        checks.passFinished(at: pass.source, held: [], needsAnotherPass: false, now: now)
+        checks.settleAnotherPass(at: pass.source, isOwed: false, now: now)
         XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
         checks.oweAnotherPass(at: "a server left since", now: now)
         XCTAssertFalse(checks.claimAnotherPass(at: now + .seconds(7_200)))
-        checks.passFinished(at: pass.source, held: [], needsAnotherPass: true, now: now)
+        checks.settleAnotherPass(at: pass.source, isOwed: true, now: now)
+        checks.settleAnotherPass(at: "a server left since", isOwed: false, now: now)
         XCTAssertTrue(checks.claimAnotherPass(at: now + .seconds(120)), "It begins again")
     }
 
@@ -6551,7 +6553,7 @@ final class PersonalLibraryTests: XCTestCase {
         draft.media = [made]
         checks.passFinished(at: pass.source, held: [], lost: [
             .init(module: LampPersonalModule.writing.id, writing: "w", file: "sun.png")
-        ], needsAnotherPass: false)
+        ])
         // Deleted elsewhere since the page opened, so the save puts it back.
         let put = try await writings.saveHeld(draft, moduleId: WritingCollection.id, over: 1_730_000_010, openedAfter: store.personalWrites.deletions,
                                               since: store.personalWrites.count)
@@ -6580,7 +6582,7 @@ final class PersonalLibraryTests: XCTestCase {
         let open = try await page("w", writings), base = try await writings.storedSecond(id: "w")
         checks.passFinished(at: pass.source, held: [], lost: [
             .init(module: LampPersonalModule.writing.id, writing: "w", file: "sun.png")
-        ], needsAnotherPass: false)
+        ])
         try await library.savePersonalDevotional(
             words("w", "Theirs ![Sun](\(link))", media: list([(link, "sun.png")]), at: 1_730_000_020), preserveLastModified: true)
         var draft = open
