@@ -838,7 +838,8 @@ final class WithdrawnCopyTests: XCTestCase {
                 try await Task { _ = try await ended.run() }.value
                 XCTFail("Expected it to end")
             } catch is CancellationError {}
-            XCTAssertEqual(checks.claimAnotherPass(at: poll + .seconds(120)), asksFirst, path)
+            // Well after one begun as the pass ended would be due.
+            XCTAssertEqual(checks.claimAnotherPass(at: poll + .seconds(3_600)), asksFirst, path)
             XCTAssertNil(checks.uncheckedLibraries[source])
             XCTAssertNil(try? decks.deck(id: "sunday"))
             try await here.run()
