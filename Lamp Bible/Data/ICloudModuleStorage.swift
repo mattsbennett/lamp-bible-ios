@@ -420,6 +420,9 @@ struct ICloudLibraryStorage: LibraryEndpoint, LampSyncVersionedStore, LampSyncRo
     ) async throws -> String {
         try await store.resolveVersions(of: path, writing: data, ifRevision: revision, resolving: versions)
     }
+    func resolveVersions(of path: String, keeping revision: String, resolving versions: Set<String>) async throws {
+        try await store.resolveVersions(of: path, keeping: revision, resolving: versions)
+    }
     func hasVersions(path: String) async throws -> Bool { try await store.hasVersions(path: path) }
 
     // MARK: Module storage, as the importers read it
