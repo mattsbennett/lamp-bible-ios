@@ -179,8 +179,6 @@ struct ModuleInfo {
                 info.details += rows(describing: database, as: "Database")
             case .bundled(let database):
                 info.details += rows(describing: database, as: "Built-in Database")
-            case .shared(let database):
-                info.details += rows(describing: database, as: "Library Database")
             }
             for table in record.tables {
                 for (index, row) in table.rows.enumerated() {
@@ -255,7 +253,7 @@ struct ModuleInfo {
     }
 
     nonisolated static func file(at url: URL) -> LampModuleRecord.File {
-        // The shared database's URL lives as long as the app and can keep its first answer.
+        // A URL keeps its first answer, so a long-lived one is asked afresh.
         let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         return LampModuleRecord.File(url: url, byteCount: values?.fileSize, modifiedAt: values?.contentModificationDate, sha256: nil)
     }

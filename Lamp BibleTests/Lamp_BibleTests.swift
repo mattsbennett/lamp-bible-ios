@@ -28212,7 +28212,6 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertNotNil(plan.details.first { $0.label == "Module File" })
         XCTAssertEqual(notes.details.map(\.label), ["ID"])
         XCTAssertNil(notes.about.first { $0.label == "Author" })
-        for info in [plan, notes] { XCTAssertFalse(info.details.contains { $0.label == "Library Database" }) }
     }
 
     func testClaimedTallyReadsFrozenTablesOffMain() async throws {
